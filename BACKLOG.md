@@ -32,7 +32,19 @@ The central agent maintains the assignment log in the primary checkout of `main`
 
 ## Assignment log
 
-No roadmap items have been claimed yet. When claiming an item, replace this line with a record using the format below. Keep completed records so later agents can find the review and integrated commit.
+### DOC-01 · In progress
+
+- Owner: `doc01_export`. Reviewer: primary agent.
+- Branch: `codex/doc-01-google-docs` in `/private/tmp/repo-workspace-doc-01`. Base: `937e1be`.
+- Scope: Publish a selected committed revision to a new Google Doc, including its diagrams and source revision.
+- 2026-11-29 · User approved. Primary agent assigned the export UI, conversion, provider integration, and tests.
+
+### DOC-03 · In progress
+
+- Owner: `doc03_evidence`. Reviewer: primary agent.
+- Branch: `codex/doc-03-code-evidence` in `/private/tmp/repo-workspace-doc-03`. Base: `937e1be`.
+- Scope: Attach revision-aware repository evidence to chat and cite it in a document.
+- 2026-11-29 · User approved. Primary agent assigned evidence capture, citations, source inspection, and tests.
 
 ```text
 <task ID> · <status>
