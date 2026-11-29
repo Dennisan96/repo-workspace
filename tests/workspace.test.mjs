@@ -637,7 +637,7 @@ test('text selection offers comments, chat references and a reviewable Backspace
   assert.match(sent,/In this section \[@1\] can you clarify/)
   assert.match(sent,/\[@2\] Comment on Document/)
   assert.match(sent,/\[@3\] Comment on Document[\s\S]*Related to \[@2\] please explain/)
-  assert.match(sent,/\[@4\] Suggestion for Document/)
+  assert.doesNotMatch(sent,/\[@4\] Suggestion for Document/)
   await page.locator('.sent-draft mark').getByText('[@1]',{exact:true}).waitFor()
   await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
     method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
@@ -1149,7 +1149,11 @@ test('comments leave the document on resolution and remain in the collapsed arch
   assert.match(await summary.textContent(),/^Resolved/)
   assert.equal(await resolved.getAttribute('open'),null)
   await summary.click()
-  assert.equal(await panel.getByText('Codex · Version 4',{exact:true}).count(),2)
+  assert.equal(await resolved.getByText('Codex · Version 4',{exact:true}).count(),1)
+  const open=panel.locator('section.comment-group')
+  assert.equal(await open.getByText('Codex · Version 4',{exact:true}).count(),1)
+  assert.equal(await open.getByRole('button',{name:'Resolve',exact:true}).count(),1)
+  assert.equal(await resolved.getByRole('button',{name:'Resolve',exact:true}).count(),0)
 })
 
 test('version history keeps drafts and pending previews separate from committed document views',async t=>{
@@ -1369,7 +1373,6 @@ test('inline diagram references retain their exact node and edge across review, 
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
   await page.getByText('Version 5 saved.',{exact:true}).waitFor()
   await page.getByRole('button',{name:'Comments',exact:true}).click()
-  await comments.locator('summary').click()
   await comments.getByText('Diagram element removed',{exact:true}).waitFor()
   assert.equal(await comments.getByRole('button',{name:'Show in document',exact:true}).count(),0)
 })
@@ -1397,4 +1400,145 @@ test('an unnamed edge can be labeled in the first document preview',{timeout:100
   const expected=diagramFence({...graph,edges:[{...graph.edges[0],label:'Continue'}]})
     .replace('\n',' \t\r\n').replace('\n```','\r\n``` \t')
   assert.equal(store('snapshot').fields.body,expected)
+  assert.deepEqual(store('snapshot').pending,[])
+  assert.equal(await page.getByText(/Unsent.*suggestion/).count(),0)
+  assert.equal(await page.getByRole('button',{name:/Edit unsent suggestion/}).count(),0)
+})
+
+test('a committed suggestion linked in chat becomes a reference and leaves other feedback intact',async t=>{
+  const {page,store}=await workspace(t,false)
+  const markdown='## Delivery guardrails\n\nThe worker sends webhooks every minute.'
+  const create=store('create_document',{title:'Delivery',markdown,op:'retire-create'})
+  await page.locator('#artifact-title').getByText('Delivery',{exact:true}).waitFor()
+  store('apply',{head:1,ids:[create.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const editor=page.locator('#selection-review')
+  const heading=page.getByRole('heading',{name:'Delivery guardrails',exact:true})
+  await heading.click()
+  await actions.getByRole('button',{name:'Suggest edit',exact:true}).click()
+  await editor.getByRole('textbox').fill('Webhook guardrails')
+  await editor.getByRole('button',{name:'Save suggestion',exact:true}).click()
+  await page.getByRole('button',{name:/Edit unsent suggestion:/}).waitFor()
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Keep [@1] as context for the next question.')
+  await page.locator('#body p').click()
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  await editor.getByRole('textbox').fill('Check the frequency after applying [@1].')
+  await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  await page.getByRole('button',{name:'Changes',exact:true}).click()
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  const references=page.getByRole('list',{name:'Document references'})
+  await references.getByRole('button',{name:/Insert \[@1\] for/}).waitFor()
+  assert.equal(await page.getByRole('button',{name:/Edit unsent suggestion/}).count(),0)
+  assert.equal(await prompt.inputValue(),'Keep [@1] as context for the next question.')
+  assert.match(await page.locator('#chat-review-queue').textContent(),/Unsent · 1 comment ·/)
+  await page.reload()
+  await references.getByRole('button',{name:/Edit unsent comment: Check the frequency/}).click()
+  assert.equal(await editor.getByRole('textbox').inputValue(),'Check the frequency after applying [@1].')
+})
+
+test('a webhook diagram exposes overflow, clear ports and full selected labels',async t=>{
+  const {page,store}=await workspace(t,false)
+  await page.setViewportSize({width:1310,height:900})
+  const long='Permanent error or retry budget exhausted before successful delivery'
+  const diagram={id:'webhooks',title:'Outbound webhook delivery',nodes:[
+    {id:'api',label:'Events API'},{id:'outbox',label:'Transactional outbox'},
+    {id:'worker',label:'Delivery worker'},{id:'retry',label:'Exponential retry scheduler'},
+    {id:'sink',label:'Customer endpoint'},{id:'dlq',label:'Dead-letter queue'},
+  ],edges:[
+    {id:'record',from:'api',to:'outbox',label:'Save event'},
+    {id:'publish',from:'outbox',to:'worker',label:'Publish ready delivery'},
+    {id:'send',from:'worker',to:'sink',label:'Signed HTTP POST'},
+    {id:'success',from:'sink',to:'worker',label:'Acknowledge delivery'},
+    {id:'schedule',from:'worker',to:'retry',label:'Transient error'},
+    {id:'retry',from:'retry',to:'worker',label:'Next attempt'},
+    {id:'exhaust',from:'worker',to:'dlq',label:long},
+    {id:'replay',from:'dlq',to:'outbox',label:'Replay after operator repair'},
+  ]}
+  store('create_document',{title:'Reliable webhooks',markdown:diagramFence(diagram),op:'qa-webhook-diagram'})
+  const figure=page.locator('#body .workspace-diagram')
+  await figure.getByText('Outbound webhook delivery',{exact:true}).waitFor()
+  const stage=figure.locator('.workspace-diagram-stage')
+  assert.ok(await stage.evaluate(el=>el.clientWidth>0))
+  const outgoingPorts=await figure.locator('[data-diagram-element="send"],[data-diagram-element="exhaust"]').evaluateAll(elements=>
+    elements.map(el=>el.querySelector('.workspace-diagram-wire').getAttribute('d').match(/^M [^ ]+ [^ ]+/)[0]))
+  assert.equal(new Set(outgoingPorts).size,2)
+  const exhausted=figure.getByRole('button',{name:long,exact:true})
+  assert.equal(await exhausted.getAttribute('data-diagram-truncated'),'')
+  await exhausted.press('Enter')
+  await page.getByRole('group',{name:'Document review actions'}).getByText(long,{exact:true}).waitFor()
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({width:420,height:800})
+  const hint=figure.getByText('Scroll sideways to see the full diagram',{exact:true})
+  await hint.waitFor()
+  assert.equal(await stage.getAttribute('tabindex'),'0')
+  const above=await hint.evaluate(el=>el.getBoundingClientRect().bottom<=el.parentElement.nextElementSibling.getBoundingClientRect().top)
+  assert.ok(above)
+  await figure.getByRole('button',{name:'Scroll diagram right',exact:true}).click()
+  await page.waitForFunction(()=>document.querySelector('#body .workspace-diagram-stage').scrollLeft>0)
+  await stage.evaluate(el=>{el.scrollLeft=0})
+  await stage.focus()
+  await page.keyboard.press('ArrowRight')
+  await page.waitForFunction(()=>document.querySelector('#body .workspace-diagram-stage').scrollLeft>0)
+})
+
+test('reviewing the revised first draft saves the target edit and agent reply together',async t=>{
+  const {page,store,state}=await workspace(t,false)
+  const graph={id:'preview',title:'Delivery flow',nodes:[{id:'start',label:'Intake'},{id:'end',label:'Worker'}],
+    edges:[{id:'send',from:'start',to:'end',label:'Queue'}]}
+  const text=diagramFence(graph)+'\n\nKeep delivery logs.'
+  const original=store('create_document',{title:'Delivery spec',markdown:text,op:'draft-reply-create'})
+  const edge=page.locator('#body [data-diagram-element="send"]')
+  await edge.getByText('Queue',{exact:true}).waitFor()
+  const shaft=await edge.locator('.workspace-diagram-edge-hit').evaluate(path=>{
+    const point=path.getPointAtLength(path.getTotalLength()*.19)
+    const screen=point.matrixTransform(path.getScreenCTM())
+    return {x:screen.x,y:screen.y}
+  })
+  await page.mouse.click(shaft.x,shaft.y)
+  const toolbar=page.getByRole('group',{name:'Document review actions'})
+  await toolbar.getByRole('button',{name:'Comment',exact:true}).click()
+  const editor=page.locator('#selection-review')
+  await editor.getByRole('textbox').fill('Name what is being queued.')
+  await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+  const outgoing=new Promise(resolve=>{state.onWrite=message=>{
+    if (message.method==='turn/start') resolve(message.params.input[0].text)
+  }})
+  await page.getByRole('button',{name:'Send message',exact:true}).click()
+  await page.locator('.user').waitFor()
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'thread'}}})
+  })
+  const prompt=await outgoing
+  assert.match(prompt,new RegExp('base_proposal_id: '+original.proposal_id))
+  const id=prompt.match(/Comment ID: ([a-f0-9-]{36})/)[1]
+  const reply='Named the queued delivery job.'
+  store('suggest',{base:1,draft:original.proposal_id,op:'draft-reply',author:'codex',
+    edits:[{target:'body',value:text.replace('"label":"Queue"','"label":"Queue delivery job"')}],
+    comment_replies:[{comment_id:id,reply}]})
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
+    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
+  }}))
+  await page.locator('#stop').waitFor({state:'hidden'})
+  await page.getByRole('button',{name:'Changes',exact:true}).click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  const revised=queue.locator('.change-group').filter({hasText:'Revised draft'})
+  await revised.locator('.removed').getByRole('img',{name:'Delivery flow'}).waitFor()
+  await revised.locator('.added').getByRole('img',{name:'Delivery flow'}).waitFor()
+  assert.equal(await revised.getByText('Keep delivery logs.',{exact:true}).count(),0)
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  assert.equal(await revised.getByRole('button',{name:'Accepted',exact:true}).count(),2)
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
+  await edge.getByText('Queue delivery job',{exact:true}).waitFor()
+  assert.deepEqual(store('snapshot').pending,[])
+  assert.deepEqual(store('list_versions'),[2])
+  await page.getByRole('button',{name:'Read addressed comment on Queue',exact:true}).click()
+  await page.getByRole('region',{name:'Comments'}).locator('section.comment-group').getByText(reply,{exact:true}).waitFor()
 })

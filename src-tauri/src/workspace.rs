@@ -214,6 +214,7 @@ pub enum Command {
         op: String,
         edits: Vec<store::Edit>,
         replaces: Option<i64>,
+        draft: Option<i64>,
     },
     Dismiss {
         id: i64,
@@ -357,10 +358,19 @@ pub fn dispatch(
             op,
             edits,
             replaces,
-        } => match replaces {
-            Some(previous) => store::replace_suggestion(&mut w.db()?, &op, base, edits, previous),
-            None => store::propose(&mut w.db()?, "You", &op, base, edits),
-        },
+            draft,
+        } => {
+            let mut db = w.db()?;
+            if let Some(previous) = replaces {
+                store::replace_suggestion(&mut db, &op, base, edits, previous)
+            } else if let Some(draft) = draft {
+                let (draft, fields) = store::edit_draft(&db, "You", &op, base, Some(draft))?
+                    .ok_or_else(|| anyhow!("The draft is unavailable."))?;
+                store::propose_draft(&mut db, "You", &op, base, draft, fields, edits, Vec::new())
+            } else {
+                store::propose(&mut db, "You", &op, base, edits)
+            }
+        }
         Command::Dismiss { id } => {
             store::dismiss(&w.db()?, id)?;
             Ok(Value::Null)

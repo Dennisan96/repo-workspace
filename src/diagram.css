@@ -32,8 +32,41 @@
   display: block;
   flex: none;
   margin-inline: auto;
+  width: min(100%,var(--diagram-width));
+  min-width: var(--diagram-readable-width);
   max-width: none;
+  height: auto;
   user-select: none;
+}
+
+.workspace-diagram-stage:focus-visible {
+  outline: 2px solid var(--diagram-focus);
+  outline-offset: -2px;
+}
+
+.workspace-diagram-overflow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px;
+  border-bottom: 1px solid var(--line,#e8e8e6);
+  color: var(--muted,#65606b);
+  text-align: center;
+  font-size: 11px;
+}
+
+.workspace-diagram-overflow button {
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--ink);
+  font-size: 17px;
+}
+
+.workspace-diagram-overflow button:hover {
+  background: var(--wash,#eee);
 }
 
 .workspace-diagram [role="button"] {
@@ -111,4 +144,9 @@
 .workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-wire {
   stroke: var(--diagram-focus);
   stroke-width: 2.2;
+}
+
+.workspace-diagram-svg:has(.workspace-diagram-edge:is(:hover,:focus-visible,[aria-pressed="true"]))
+  .workspace-diagram-edge:not(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-wire {
+  opacity: .35;
 }

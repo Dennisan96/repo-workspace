@@ -250,8 +250,16 @@ pub fn list(db: &Connection) -> Result<Value> {
         return Ok(json!({"head":null,"changes":[]}));
     };
     let current = snapshot(&tx, head)?;
+    let initial = current["title"] == "" && current["body"] == "";
     let mut rows = Vec::new();
     for proposal in pending(&tx)? {
+        let draft = if initial {
+            crate::store::draft_parent(&tx, proposal.id)?
+                .map(|id| Ok::<_, anyhow::Error>((id, crate::store::draft_fields(&tx, id)?)))
+                .transpose()?
+        } else {
+            None
+        };
         for (index, change) in proposal.changes.iter().enumerate() {
             let (status, resolved, start) = match resolve(change, &proposal.original, &current) {
                 Review::Ready(edit) => ("ready", Some(edit), change.range.start),
@@ -267,11 +275,26 @@ pub fn list(db: &Connection) -> Result<Value> {
                 "range":resolved.as_ref().filter(|_| change.target=="body" && current["body"]!="")
                     .map(|change|[change.range.start,change.range.end]),
                 "status":status,
-                "initial":current["title"]=="" && current["body"]=="",
+                "initial":initial,
             });
             if status != "applied" {
                 row["before"] = resolved.as_ref().unwrap_or(change).before.clone();
                 row["after"] = change.after.clone();
+            }
+            if let Some((id, fields)) = &draft {
+                row["draft_parent"] = json!(id);
+                row["draft_before"] = fields[&change.target].clone();
+                row["draft_diff"] = json!(changes(
+                    fields,
+                    vec![Edit {
+                        target: change.target.clone(),
+                        value: change.after.clone(),
+                    }]
+                )
+                .into_iter()
+                .map(|edit| json!({"before":edit.before,"after":edit.after,
+                    "start":edit.range.start,"proposed_start":edit.proposed_start}))
+                .collect::<Vec<_>>());
             }
             rows.push(row);
         }
@@ -323,26 +346,6 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
             );
         }
         current[&target] = json!(lines.concat());
-    }
-    let limit = if current.get("title").is_some() {
-        512_000
-    } else {
-        16_000
-    };
-    ensure!(
-        current["body"]
-            .as_str()
-            .is_some_and(|body| !body.trim().is_empty() && body.len() <= limit),
-        "Expected nonempty document text up to {limit} bytes."
-    );
-    if current.get("title").is_some() {
-        ensure!(
-            current["title"]
-                .as_str()
-                .is_some_and(|title| !title.trim().is_empty()),
-            "Accept the document title before committing."
-        );
-        crate::diagram::validate_body(current["body"].as_str().unwrap())?;
     }
     Ok(())
 }
@@ -431,6 +434,7 @@ pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>)
         "Some selected changes are no longer pending."
     );
     apply_changes(&mut document, applying)?;
+    crate::store::validate_document(&document)?;
     tx.execute(
         "INSERT INTO versions(doc) VALUES(?)",
         [document.to_string()],
@@ -479,6 +483,7 @@ fn retain_unreviewed(tx: &Transaction, version: i64, remainder: PendingRemainder
     } = remainder;
     if changes.is_empty() {
         crate::store::publish_replies(tx, id, version)?;
+        crate::store::retire_draft_parents(tx, id)?;
         return Ok(());
     }
     let targets = changes
@@ -491,6 +496,7 @@ fn retain_unreviewed(tx: &Transaction, version: i64, remainder: PendingRemainder
         .all(|change| matches!(resolve(change, &original, &latest), Review::Applied(_)))
     {
         crate::store::publish_replies(tx, id, version)?;
+        crate::store::retire_draft_parents(tx, id)?;
         return Ok(());
     }
     let rebased = changes
@@ -648,6 +654,41 @@ mod tests {
             .unwrap()
             .iter()
             .any(|row| row["after"] == "Finish.\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_first_draft_accepts_original_title_and_revised_body_together() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created =
+            store::create_document(&mut db, "codex", "start", "Delivery", "Original body.")?;
+        let updated = store::propose_with_replies(
+            &mut db,
+            "codex",
+            "revise",
+            1,
+            vec![edit("body", "Revised body.")],
+            serde_json::from_value(json!([
+                {"comment_id":"first-feedback","reply":"Used the revised body."}
+            ]))?,
+        )?;
+        let picks = serde_json::from_value(json!([
+            {"proposal":created["proposal_id"],"index":0},
+            {"proposal":updated["proposal_id"],"index":0}
+        ]))?;
+        assert_eq!(commit(&mut db, 1, "mixed", picks)?, 2);
+        let state = store::snapshot(&db)?;
+        assert_eq!(
+            state["fields"],
+            json!({"title":"Delivery","body":"Revised body."})
+        );
+        assert_eq!(
+            state["addressed_comments"][0]["comment_id"],
+            "first-feedback"
+        );
+        let retained = list(&db)?;
+        assert_eq!(retained["changes"][0]["status"], "replace");
+        assert_eq!(retained["changes"][0]["after"], "Original body.");
         Ok(())
     }
 

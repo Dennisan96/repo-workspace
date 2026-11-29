@@ -8,7 +8,6 @@ const NODE_HEIGHT=56
 const COLUMN_GAP=52
 const ROW_GAP=106
 const GUTTER=30
-const BADGE_HEIGHT=22
 let nextMarker=0
 
 function validId(value) {
@@ -116,7 +115,32 @@ function cubicPoint(a,b,c,d,t) {
 const point=({x,y})=>`${x} ${y}`
 const between=(a,b,t)=>({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t})
 
-function route(from,to,lane,sideLanes,width) {
+function exitSide(from,to) {
+  return from.row<to.row ? 1 : -1
+}
+
+function edgePorts(edges,positions) {
+  const ports=new Map(edges.map(edge=>[edge.id,{from:0,to:0}]))
+  const groups=new Map()
+  for (const edge of edges) {
+    if (edge.from===edge.to) continue
+    for (const [end,other] of [['from','to'],['to','from']]) {
+      const node=positions.get(edge[end]), peer=positions.get(edge[other])
+      const id=edge[end]+':'+exitSide(node,peer)
+      const group=groups.get(id) || []
+      group.push({edge,end,slope:(peer.x-node.x)/Math.max(1,Math.abs(peer.row-node.row))})
+      groups.set(id,group)
+    }
+  }
+  for (const group of groups.values()) {
+    group.sort((a,b)=>a.slope-b.slope)
+    const step=Math.min(26,114/Math.max(1,group.length-1))
+    group.forEach(({edge,end},index)=>{ports.get(edge.id)[end]=(index-(group.length-1)/2)*step})
+  }
+  return ports
+}
+
+function route(from,to,ports,lane,sideLanes,width) {
   const laneOffset=lane*22
   if (from===to) {
     const port=Math.max(-40,Math.min(40,laneOffset*.42))
@@ -129,16 +153,15 @@ function route(from,to,lane,sideLanes,width) {
   }
   if (Math.abs(from.row-to.row)===1) {
     const direction=from.row<to.row?1:-1
-    const port=Math.max(-60,Math.min(60,laneOffset*.45))
-    const a={x:from.x+port,y:from.y+direction*NODE_HEIGHT/2}
-    const d={x:to.x+port,y:to.y-direction*NODE_HEIGHT/2}
+    const a={x:from.x+ports.from,y:from.y+direction*NODE_HEIGHT/2}
+    const d={x:to.x+ports.to,y:to.y-direction*NODE_HEIGHT/2}
     const b={x:a.x+laneOffset,y:a.y+direction*ROW_GAP*.42}
     const c={x:d.x+laneOffset,y:d.y-direction*ROW_GAP*.42}
     return {path:`M ${point(a)} C ${point(b)} ${point(c)} ${point(d)}`,candidates:[.5,.3,.7].map(t=>cubicPoint(a,b,c,d,t)),bounds:[a,b,c,d]}
   }
   if (from.row===to.row) {
-    const a={x:from.x,y:from.y-NODE_HEIGHT/2}
-    const d={x:to.x,y:to.y-NODE_HEIGHT/2}
+    const a={x:from.x+ports.from,y:from.y-NODE_HEIGHT/2}
+    const d={x:to.x+ports.to,y:to.y-NODE_HEIGHT/2}
     const rise=48+Math.abs(laneOffset)*1.5
     const b={x:a.x+laneOffset,y:a.y-rise}
     const c={x:d.x+laneOffset,y:d.y-rise}
@@ -146,17 +169,22 @@ function route(from,to,lane,sideLanes,width) {
   }
   // Route arrows that span several rows through an outside lane so they
   // never cross a box in a row in between.
-  const side=from.x+to.x<width?-1:1
   const firstRow=Math.min(from.row,to.row)
   const lastRow=Math.max(from.row,to.row)
+  const available=lanes=>{
+    const index=lanes.findIndex(rows=>rows.every(([first,last])=>last<firstRow || lastRow<first))
+    return index===-1 ? lanes.length : index
+  }
+  const midpoint=from.x+to.x-width
+  const side=midpoint===0 ? (available(sideLanes.get(-1))<available(sideLanes.get(1))?-1:1) : Math.sign(midpoint)
   const lanes=sideLanes.get(side)
-  let index=lanes.findIndex(rows=>rows.every(([first,last])=>last<firstRow || lastRow<first))
-  if (index===-1) index=lanes.push([])-1
+  const index=available(lanes)
+  if (index===lanes.length) lanes.push([])
   lanes[index].push([firstRow,lastRow])
   const x=side===1 ? width-GUTTER+22+index*24 : GUTTER-22-index*24
   const direction=from.row<to.row?1:-1
-  const a={x:from.x,y:from.y+direction*NODE_HEIGHT/2}
-  const d={x:to.x,y:to.y-direction*NODE_HEIGHT/2}
+  const a={x:from.x+ports.from,y:from.y+direction*NODE_HEIGHT/2}
+  const d={x:to.x+ports.to,y:to.y-direction*NODE_HEIGHT/2}
   const b={x,y:a.y+direction*34}
   const c={x,y:d.y-direction*34}
   return {
@@ -180,10 +208,9 @@ function shorten(text,maxWidth) {
   return chars.join('')+'…'
 }
 
-function nodeLines(text) {
+function labelLines(text,maxWidth) {
   const words=text.trim().split(/\s+/u)
   const lines=[]
-  const maxWidth=NODE_WIDTH-22
   while (words.length && lines.length<2) {
     let line=words.shift()
     while (words.length && textWidth(line+' '+words[0])<=maxWidth) line+=' '+words.shift()
@@ -191,6 +218,14 @@ function nodeLines(text) {
     lines.push(shorten(line,maxWidth))
   }
   return lines
+}
+
+function drawLabel(element,lines,x,y,lineHeight,klass) {
+  if (lines.some(line=>line.endsWith('…'))) element.dataset.diagramTruncated=''
+  const text=svgElement('text',{x,y,class:klass})
+  lines.forEach((line,index)=>text.append(svgElement('tspan',
+    {x,y:y+(index-(lines.length-1)/2)*lineHeight},line+(index<lines.length-1?' ':''))))
+  element.append(text)
 }
 
 function target(kind,id,label,name,interactive,description) {
@@ -211,17 +246,17 @@ function boxOverlap(a,b) {
   return Math.abs(a.x-b.x)*2<a.width+b.width+6 && Math.abs(a.y-b.y)*2<a.height+b.height+6
 }
 
-function badgePosition(candidates,width,occupied) {
-  const side=width/2+28
-  for (const [dx,dy] of [[0,0],[0,-27],[0,27],[-side,0],[side,0],[-side,-27],[side,-27],
-    [-side,27],[side,27],[0,-54],[0,54],[-side*2,0],[side*2,0]]) {
+function badgePosition(candidates,width,height,occupied) {
+  const side=width/2+28,step=height+5
+  for (const [dx,dy] of [[0,0],[0,-step],[0,step],[-side,0],[side,0],[-side,-step],[side,-step],
+    [-side,step],[side,step],[0,-step*2],[0,step*2],[-side*2,0],[side*2,0]]) {
     for (const {x,y} of candidates) {
-      const box={x:x+dx,y:y+dy,width,height:BADGE_HEIGHT,anchor:{x,y}}
+      const box={x:x+dx,y:y+dy,width,height,anchor:{x,y}}
       if (occupied.every(other=>!boxOverlap(box,other))) return box
     }
   }
-  const y=Math.max(...occupied.map(other=>other.y+other.height/2))+BADGE_HEIGHT/2+8
-  return {x:candidates[0].x,y,width,height:BADGE_HEIGHT,anchor:candidates[0]}
+  const y=Math.max(...occupied.map(other=>other.y+other.height/2))+height/2+8
+  return {x:candidates[0].x,y,width,height,anchor:candidates[0]}
 }
 
 export function renderDiagram(diagram,{interactive=true}={}) {
@@ -254,16 +289,17 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   const bounds=[{x:0,y:0},{x:width,y:height}]
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
   const sideLanes=new Map([[-1,[]],[1,[]]])
+  const ports=edgePorts(diagram.edges,positions)
   for (const edge of diagram.edges) {
     const from=positions.get(edge.from),to=positions.get(edge.to)
     const group=groups.get(pairKey(edge))
     const lane=group.indexOf(edge.id)-(group.length-1)/2
-    const {path,candidates,bounds:pathBounds}=route(from,to,lane,sideLanes,width)
+    const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,width)
     const label=edge.label || ''
     const name=label.trim() || edge.id
     const element=target('edge',edge.id,label,name,interactive,from.label+' → '+to.label)
-    const text=shorten(name,130)
-    const badge=badgePosition(candidates,textWidth(text)+16,occupied)
+    const lines=labelLines(name,146)
+    const badge=badgePosition(candidates,Math.max(...lines.map(textWidth))+16,lines.length===1?22:36,occupied)
     occupied.push(badge)
     bounds.push(...pathBounds,{x:badge.x-badge.width/2-8,y:badge.y-badge.height/2-8},
       {x:badge.x+badge.width/2+8,y:badge.y+badge.height/2+8})
@@ -277,18 +313,16 @@ export function renderDiagram(diagram,{interactive=true}={}) {
       svgElement('path',{d:path,class:'workspace-diagram-wire','marker-end':`url(#${markerId})`}),
       svgElement('rect',{x:badge.x-badge.width/2,y:badge.y-badge.height/2,width:badge.width,height:badge.height,rx:5,
         class:'workspace-diagram-edge-badge','data-diagram-anchor':''}),
-      svgElement('text',{x:badge.x,y:badge.y,class:'workspace-diagram-edge-label'},text),
     )
+    drawLabel(element,lines,badge.x,badge.y,13,'workspace-diagram-edge-label')
     svg.append(element)
   }
   for (const {id,label} of diagram.nodes) {
     const {x,y}=positions.get(id)
     const element=target('node',id,label,label,interactive)
-    const lines=nodeLines(label)
     element.append(svgElement('rect',{x:x-NODE_WIDTH/2,y:y-NODE_HEIGHT/2,width:NODE_WIDTH,height:NODE_HEIGHT,rx:9,
       class:'workspace-diagram-node-box','data-diagram-anchor':''}))
-    lines.forEach((line,index)=>element.append(svgElement('text',{x,y:y+(index-(lines.length-1)/2)*18,
-      class:'workspace-diagram-node-label'},line)))
+    drawLabel(element,labelLines(label,NODE_WIDTH-22),x,y,18,'workspace-diagram-node-label')
     svg.append(element)
   }
   const left=Math.floor(Math.min(...bounds.map(item=>item.x))),top=Math.floor(Math.min(...bounds.map(item=>item.y)))
@@ -297,7 +331,41 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   svg.setAttribute('viewBox',`${left} ${top} ${viewWidth} ${viewHeight}`)
   svg.setAttribute('width',viewWidth)
   svg.setAttribute('height',viewHeight)
+  svg.style.setProperty('--diagram-width',viewWidth+'px')
+  svg.style.setProperty('--diagram-readable-width',Math.round(viewWidth*.8)+'px')
+  const hint=document.createElement('div')
+  hint.className='workspace-diagram-overflow'
+  hint.hidden=true
+  const text=document.createElement('span')
+  text.textContent='Scroll sideways to see the full diagram'
+  const buttons=[[-1,'‹','left'],[1,'›','right']].map(([direction,glyph,name])=>{
+    const button=document.createElement('button')
+    button.type='button'
+    button.textContent=glyph
+    button.setAttribute('aria-label','Scroll diagram '+name)
+    button.onclick=()=>stage.scrollBy({left:direction*Math.max(150,stage.clientWidth*.7),
+      behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+    return button
+  })
+  hint.append(buttons[0],text,buttons[1])
   stage.append(svg)
-  figure.append(stage)
+  figure.append(hint,stage)
   return figure
+}
+
+export function fitDocumentDiagrams(container) {
+  for (const figure of container.querySelectorAll('.workspace-diagram')) {
+    const stage=figure.querySelector('.workspace-diagram-stage')
+    const overflow=stage.clientWidth>0 && stage.scrollWidth>stage.clientWidth+1
+    figure.querySelector('.workspace-diagram-overflow').hidden=!overflow
+    if (overflow) {
+      stage.tabIndex=0
+      stage.setAttribute('role','region')
+      stage.setAttribute('aria-label',(figure.querySelector('figcaption')?.textContent || 'Diagram')+' · Scroll sideways')
+    } else {
+      stage.removeAttribute('tabindex')
+      stage.removeAttribute('role')
+      stage.removeAttribute('aria-label')
+    }
+  }
 }

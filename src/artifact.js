@@ -1,4 +1,5 @@
 import { diagramElement, documentDiagram, documentMarkdown, hydrateDocumentDiagrams, markdown, replaceDiagramLabel } from './markdown.js'
+import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountReferenceHighlights, referenceAnchor, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
@@ -155,14 +156,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const restoreSummaryFocus=previousSummary && document.activeElement===previousSummary
     const resolvedOpen=expandResolved ?? previousSummary?.parentElement.open ?? false
     list.replaceChildren()
-    for (const addressed of [false,true]) {
-      const group=threads.filter(thread=>Boolean(thread.addresses.length)===addressed)
+    for (const resolved of [false,true]) {
+      const group=threads.filter(thread=>Boolean(thread.resolution)===resolved)
       if (!group.length) {
-        if (!addressed) list.append(part('p','comment-empty',threads.length?'No open comments.':'No comments on this version.'))
+        if (!resolved) list.append(part('p','comment-empty',threads.length?'No open comments.':'No comments on this version.'))
         continue
       }
-      const section=part(addressed?'details':'section','comment-group','')
-      if (addressed) {
+      const section=part(resolved?'details':'section','comment-group','')
+      if (resolved) {
         section.open=resolvedOpen
         const summary=part('summary','comment-resolved','Resolved')
         summary.append(part('span','comment-resolved-count',String(group.length)))
@@ -358,11 +359,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       localStorage.getItem(JSON.stringify([sessionId,repo,key])) !== null ||
       localStorage.getItem(JSON.stringify([repo,key])) !== null)
     const result = await invoke('snapshot',{hasLocalDraft})
-    if (seq !== refreshSequence || (loaded && JSON.stringify(result) === JSON.stringify(doc))) return
+    if (seq !== refreshSequence) return
+    const unchanged=loaded && JSON.stringify(result)===JSON.stringify(doc)
+    const firstSnapshot=!doc
+    if (!unchanged) doc=result
+    chat.reconcileSuggestions(new Set(doc?.pending.map(item=>item.id)),reviewDraft?.mode==='comment'?reviewText.value:'')
+    if (unchanged) return
     loaded=true
     trace('artifact.snapshot',{artifact:result?.artifact_id || null,version:result?.version,pending:result?.pending.map(p=>p.id)})
-    const firstSnapshot = !doc
-    doc = result
     if (!doc) { selected.clear(); closeHistoryMenu(); hideToolbar(); closeReview(); changed(); return }
     selected = new Set([...selected].filter(id => doc.pending.some(p => p.id === id)))
     if (firstSnapshot) {
@@ -373,13 +377,15 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         if (doc.pending.some(item=>item.id===id && item.author==='You')) selected.add(id)
       }
     }
+    if (!selected.size && doc.initial_proposal_id) selected.add(doc.initial_proposal_id)
     if (firstSnapshot || !localStorage.getItem(draftKey())) selectField(target)
     render()
     changeQueue.sync()
   }
-  function initialDocument() {
-    if (doc.artifact_id !== 'document' || !doc.initial_proposal_id) return null
-    return {title:previewValue('title'),body:previewValue('body')}
+  function draftProposalId() {
+    if (doc.artifact_id!=='document' || !doc.initial_proposal_id) return null
+    return doc.pending.findLast(item=>selected.has(item.id) && item.edits.some(edit=>edit.target==='body')
+      && item.edits.some(edit=>edit.target==='title'))?.id || doc.initial_proposal_id
   }
   async function stage(key, value, version, options={}) {
     if (!repo) throw new Error('Finish opening the repository before saving.')
@@ -390,10 +396,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     controls()
     try {
       const edits=previous ? previous.edits.map(edit=>edit.target===key ? {target:key,value} : edit)
-        : initial
-        ? Object.entries({...initial,[key]:value}).map(([target,value])=>({target,value}))
         : [{target:key,value}]
-      const result = await invoke('suggest', {base:version,op:operation,edits,...(previous?{replaces:previous.id}:{})})
+      const result = await invoke('suggest', {base:version,op:operation,edits,...(previous?{replaces:previous.id}:initial?{draft:initial}:{})})
       if (previous) selected.delete(previous.id)
       else for (const pending of doc.pending) {
         if (initial || (pending.edits.length === 1 && pending.edits[0].target === key)) selected.delete(pending.id)
@@ -425,7 +429,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (savingText) return
     savingText = true
     try {
-      await saveField(target,$('value').value,base,{initial:initialDocument()})
+      await saveField(target,$('value').value,base,{initial:draftProposalId()})
     } catch(e) { report(e) }
     finally { savingText = false; controls() }
   }
@@ -454,9 +458,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       anchor=null
     }
     const kind=doc.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
-    const preview=selected.size ? ', previewing suggestions '+[...selected].join(', ') : ''
+    const draft=draftProposalId()
+    const preview=draft ? ', preview proposal '+draft : selected.size ? ', previewing suggestions '+[...selected].join(', ') : ''
     const excerpt=diagram?.label || (visual ? visual.alt : quote || (key==='body' ? '' : previewValue(key)))
-    return {label:kind+' ('+location+', version '+doc.version+preview+')',excerpt,anchor,version:doc.version}
+    return {label:kind+' ('+location+', version '+doc.version+preview+')',excerpt,anchor,version:doc.version,
+      ...(draft?{baseProposalId:draft}:{})}
   }
   function suggestionReference(proposal,excerpt='',replacement,sourceAnchor,editable) {
     const kind=doc?.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
@@ -584,6 +590,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function openToolbar(item) {
     anchor=item
     syncDiagramSelection()
+    const context=$('selection-context')
+    context.hidden=!item.diagram || !item.element.hasAttribute('data-diagram-truncated')
+    context.textContent=context.hidden?'':item.diagram.label
     $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
     positionToolbar()
   }
@@ -781,7 +790,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function scheduleReferenceHighlights() {
     if (referenceFrame==null) referenceFrame=requestAnimationFrame(highlightReferencesOnDocument)
   }
-  const resizeReview=new ResizeObserver(positionReviewControls)
+  const resizeReview=new ResizeObserver(()=>{
+    positionReviewControls()
+    fitDocumentDiagrams($('body'))
+  })
   resizeReview.observe(root)
   resizeReview.observe(review)
   resizeReview.observe(root.querySelector('article'))
@@ -831,7 +843,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const {key,quote,range,diagram}=anchor
     const context=reference(anchor)
     const source=previewValue(key)
-    const initial=initialDocument()
+    const initial=draftProposalId()
     if (diagram && mode==='suggest') {
       const before=initial ? source : doc.fields.body
       const accepted=documentDiagram(before,diagram.diagramId)?.diagram
@@ -1049,7 +1061,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       $('selection-comment').focus()
       return
     }
-    if (e.key!=='Enter') return
+    if (e.key!=='Enter' || e.target.closest('.workspace-diagram')) return
     selectField('body')
     if (doc?.artifact_id==='document') {
       openProseToolbar('body',e.target)
@@ -1210,6 +1222,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         }
         $('body').innerHTML=documentMarkdown.renderer.render(tokens,documentMarkdown.options,{})
         hydrateDocumentDiagrams($('body'),{interactive:renderedInteractive})
+        fitDocumentDiagrams($('body'))
       }
       if (!historical && $('body').querySelector('.workspace-diagram')) $('body').setAttribute('role','group')
       for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0

@@ -1,3 +1,4 @@
+import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
 
@@ -101,6 +102,7 @@ function appendDiff(panel,value,kind,label,html) {
 export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onClose,onCommit,changed}) {
   const heading=panel.querySelector('h2')
   const list=panel.querySelector('.change-queue-items')
+  new ResizeObserver(()=>fitDocumentDiagrams(list)).observe(list)
   const feedback=panel.querySelector('.change-queue-status')
   const count=panel.querySelector('.change-queue-count')
   const acceptAll=panel.querySelector('.change-accept-all')
@@ -116,7 +118,8 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   function bulkChanges() {
     const ready=state?.changes.filter(item=>item.status==='ready') || []
     const selectedReplacements=state?.changes.filter(item=>item.status==='replace' && accepted.has(keyFor(item))) || []
-    return ready.filter(item=>!selectedReplacements.some(other=>overlap(item,other)))
+    const superseded=new Set(ready.map(item=>item.draft_parent).filter(Boolean))
+    return ready.filter(item=>!superseded.has(item.proposal) && !selectedReplacements.some(other=>overlap(item,other)))
   }
 
   function controls() {
@@ -127,7 +130,11 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
     acceptAll.disabled=busy
     const all=available.length && available.every(item=>accepted.has(keyFor(item)))
     acceptAll.textContent=all?(accepted.size>available.length?'Clear clean edits':'Clear selection'):'Accept all'
-    commit.disabled=busy || !accepted.size
+    const initial=state?.changes.some(item=>item.initial)
+    const complete=!initial || ['title','body'].every(target=>
+      state.changes.some(item=>item.target===target && accepted.has(keyFor(item))))
+    commit.disabled=busy || !accepted.size || !complete
+    if (!complete && accepted.size) count.textContent='Select a title and body to save the first version'
     commit.textContent=busy?'Committing…':'Commit version'
   }
 
@@ -159,8 +166,10 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
     sourceButton.hidden=!markdown || !state?.changes.some(item=>item.target==='body' && item.status!=='applied')
     sourceButton.setAttribute('aria-pressed',String(showSource))
     list.replaceChildren()
+    const changes=[...(state?.changes || [])].sort((a,b)=>
+      Number(Boolean(b.draft_parent))-Number(Boolean(a.draft_parent)) || (a.draft_parent && b.draft_parent ? b.proposal-a.proposal : 0))
     let group, groupId
-    for (const item of state?.changes || []) {
+    for (const item of changes) {
       if (groupId!==item.proposal) {
         groupId=item.proposal
         group=document.createElement('section')
@@ -169,7 +178,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         groupHeader.className='change-group-heading'
         const source=document.createElement('h3')
         const author=item.author==='codex'?'Codex':item.author==='claude'?'Claude Code':item.author
-        source.textContent=author+' · Suggestion '+item.proposal
+        source.textContent=author+' · Suggestion '+item.proposal+(item.draft_parent?' · Revised draft':'')
         const dismiss=action('Dismiss suggestion')
         dismiss.disabled=busy
         dismiss.onclick=()=>dismissProposal(item.proposal)
@@ -216,7 +225,22 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         beforeHtml=markdownExcerpt(item.before,before,item.line-1,parsed)
         afterHtml=markdownExcerpt(item.after,after,item.proposed_start,parsed)
       }
-      if (item.status==='replace') {
+      if (item.draft_diff) {
+        if (!item.draft_diff.length) {
+          const note=document.createElement('p')
+          note.className='change-carried-forward'
+          note.textContent='Carried forward from the preview'
+          diff.append(note)
+        }
+        const after=proposals.get(item.proposal)?.edits.find(edit=>edit.target===item.target)?.value
+        for (const change of item.draft_diff) {
+          const renderBody=markdown && !showSource && item.target==='body'
+          if (change.before!=='') appendDiff(diff,change.before,'removed',null,
+            renderBody && markdownExcerpt(change.before,item.draft_before,change.start,parsed))
+          if (change.after!=='') appendDiff(diff,change.after,'added',null,
+            renderBody && markdownExcerpt(change.after,after,change.proposed_start,parsed))
+        }
+      } else if (item.status==='replace') {
         appendDiff(diff,item.before,'removed','Current version',beforeHtml)
         appendDiff(diff,item.after,'added','Proposed change',afterHtml)
       } else if (item.status!=='applied') {
@@ -227,6 +251,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       group.append(card)
     }
     list.querySelector('[data-change-key="'+focused+'"]')?.focus({preventScroll:true})
+    fitDocumentDiagrams(list)
     controls()
   }
 
@@ -312,7 +337,9 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
     if (all) for (const item of available) accepted.delete(keyFor(item))
     else {
       for (const item of available) {
-        if (!alternatives.includes(item)) accepted.add(keyFor(item))
+        if (alternatives.includes(item)) continue
+        for (const other of state.changes) if (overlap(item,other)) accepted.delete(keyFor(other))
+        accepted.add(keyFor(item))
       }
       if (alternatives.length) feedback.textContent='Choose one edit in each overlapping section. Other changes are accepted.'
     }
@@ -321,7 +348,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
     render()
   }
   commit.onclick=async()=>{
-    if(busy || !accepted.size)return
+    if(commit.disabled)return
     const picks=state.changes.filter(item=>accepted.has(keyFor(item))).map(({proposal,index,status})=>
       status==='replace'?{proposal,index,replace:true}:{proposal,index})
     attempt ||= {head:state.head,operation:crypto.randomUUID(),picks}

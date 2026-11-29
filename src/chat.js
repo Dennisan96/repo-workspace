@@ -8,11 +8,12 @@ import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, 
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
 
-function formatReference({id,number,label,excerpt,comment,suggestion}, includeId=false) {
+function formatReference({id,number,label,excerpt,comment,suggestion,baseProposalId}, includeId=false) {
   const quote=excerpt ? '\n'+excerpt.split('\n').map(line=>'> '+line).join('\n') : ''
   const kind=comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
-  return tokenFor(number)+' '+kind+label+(comment && includeId?' · Comment ID: '+id:'')+quote+(detail ? '\n\n'+detail : '')
+  const ids=includeId?(comment?' · Comment ID: '+id:'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:''):''
+  return tokenFor(number)+' '+kind+label+ids+quote+(detail ? '\n\n'+detail : '')
 }
 
 export function mountChat({record,root,call,changed,saveRecord,trace,referencesChanged,locateReference,editFeedback}) {
@@ -156,6 +157,33 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     saveRecord()
     referencesChanged()
     return reference
+  }
+  function reconcileSuggestions(pending, openComment) {
+    const current=draftReferences()
+    const expired=current.filter(item=>item.suggestion && !item.reused &&
+      !sending(item.id) && !pending.has(item.suggestion.id))
+    if (!expired.length) return
+    const removed=new Set(expired)
+    const used=new Set([
+      ...referenceNumbers(prompt.value),...referenceNumbers(openComment),
+      ...current.flatMap(item=>referenceNumbers(item.comment || '')),
+    ])
+    const remaining=current.flatMap(item=>{
+      if (!removed.has(item)) return [item]
+      if (!used.has(item.number)) return []
+      const {suggestion,...reference}=item
+      return [{...reference,label:reference.label.replace(/suggestion \d+, base version /,'version ')}]
+    })
+    const compacted=compactDraft(remaining,prompt.value)
+    const numbers=new Map(current.map(item=>[item.number,compacted.numbers.get(item.number) ?? null]))
+    const position=index=>renumberReferences(prompt.value.slice(0,index),numbers).length
+    const selection=[position(prompt.selectionStart),position(prompt.selectionEnd),prompt.selectionDirection]
+    prompt.value=record.draft=compacted.value
+    prompt.setSelectionRange(...selection)
+    record.references=compacted.items
+    renderReferences()
+    saveRecord()
+    referencesChanged(numbers)
   }
   function useReference(id,editor=prompt,range) {
     function importReference(id) {
@@ -424,7 +452,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   return {
     get busy(){return Boolean(run)},get attention(){return requests.size>0},
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
-    pendingFeedback,saveFeedback,commentReferences,
+    pendingFeedback,saveFeedback,reconcileSuggestions,commentReferences,
     canEditFeedback(id){return !sending(id) && pendingFeedback().some(item=>item.id===id)},
     renderHighlights,
     addReference(reference,editor=prompt) {

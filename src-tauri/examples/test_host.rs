@@ -58,6 +58,7 @@ enum Request {
         edits: Vec<store::Edit>,
         author: Option<String>,
         replaces: Option<i64>,
+        draft: Option<i64>,
         #[serde(default)]
         comment_replies: Vec<store::CommentReply>,
     },
@@ -134,11 +135,25 @@ fn main() -> Result<()> {
             edits,
             author,
             replaces,
+            draft,
             comment_replies,
         } => {
             let author = author.as_deref().unwrap_or("You");
             if let Some(previous) = replaces {
                 store::replace_suggestion(&mut db, &op, base, edits, previous)?
+            } else if let Some(draft) = draft {
+                let (draft, fields) = store::edit_draft(&db, author, &op, base, Some(draft))?
+                    .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
+                store::propose_draft(
+                    &mut db,
+                    author,
+                    &op,
+                    base,
+                    draft,
+                    fields,
+                    edits,
+                    comment_replies,
+                )?
             } else if comment_replies.is_empty() {
                 store::propose(&mut db, author, &op, base, edits)?
             } else {

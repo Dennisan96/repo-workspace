@@ -15,6 +15,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY, author TEXT, op TEXT, base INTEGER, edits TEXT, committed INTEGER, UNIQUE(author,op));
         CREATE TABLE IF NOT EXISTS dismissed(proposal_id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS proposal_drafts(proposal_id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS proposal_replacements(proposal_id INTEGER PRIMARY KEY, previous_id INTEGER NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS review_commits(operation TEXT PRIMARY KEY, base INTEGER NOT NULL, picks TEXT NOT NULL, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS proposal_replies(proposal_id INTEGER NOT NULL, comment_id TEXT NOT NULL, reply TEXT NOT NULL, version INTEGER, PRIMARY KEY(proposal_id,comment_id));
@@ -174,12 +175,143 @@ pub fn snapshot_with_draft(db: &Connection, has_local_draft: bool) -> Result<Val
     if !has_local_draft && baseline && pending.is_empty() {
         return Ok(Value::Null);
     }
-    let initial = pending.first().filter(|_| baseline).map(|p| &p["id"]);
+    let initial = if !baseline {
+        None
+    } else {
+        let complete = pending.iter().find(|p| {
+            let edits = p["edits"].as_array().unwrap();
+            ["title", "body"]
+                .into_iter()
+                .all(|key| edits.iter().any(|edit| edit["target"] == key))
+        });
+        complete.or_else(|| pending.first()).map(|p| &p["id"])
+    };
     Ok(
         json!({"artifact_id":if generic {"document"} else {ARTIFACT},"version":head,"fields":fields,"pending":pending,"initial_proposal_id":initial,
             "addressed_comments":addressed_comments(&tx)?}),
     )
 }
+pub fn draft_parent(db: &Connection, id: i64) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT draft_id FROM proposal_drafts WHERE proposal_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub fn draft_fields(db: &Connection, id: i64) -> Result<Value> {
+    let edits: String = db
+        .query_row("SELECT edits FROM proposals WHERE id=?", [id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
+    let mut fields = json!({});
+    for edit in serde_json::from_str::<Vec<Edit>>(&edits)? {
+        fields[edit.target] = edit.value;
+    }
+    ensure!(
+        fields["title"].as_str().is_some() && fields["body"].as_str().is_some(),
+        "Choose a draft that has both a title and a body."
+    );
+    Ok(fields)
+}
+
+// The stored draft ID is also consulted on retries after the first version is committed.
+pub fn edit_draft(
+    db: &Connection,
+    author: &str,
+    op: &str,
+    base: i64,
+    requested: Option<i64>,
+) -> Result<Option<(i64, Value)>> {
+    let existing = db
+        .query_row(
+            "SELECT id FROM proposals WHERE author=? AND op=?",
+            params![author, op],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let id = if let Some(id) = existing {
+        let previous = draft_parent(db, id)?;
+        ensure!(
+            requested.is_none() || requested == previous,
+            "Operation ID already used for a different draft."
+        );
+        previous
+    } else if let Some(id) = requested {
+        Some(id)
+    } else {
+        let document = snapshot(db)?;
+        document["initial_proposal_id"]
+            .as_i64()
+            .filter(|_| document["artifact_id"] == "document" && document["version"] == base)
+    };
+    id.map(|id| Ok((id, draft_fields(db, id)?))).transpose()
+}
+
+pub fn retire_draft_parents(db: &Connection, proposal: i64) -> Result<()> {
+    let mut child = proposal;
+    while let Some(parent) = draft_parent(db, child)? {
+        db.execute("INSERT OR IGNORE INTO dismissed SELECT id FROM proposals WHERE id=? AND committed IS NULL", [parent])?;
+        child = parent;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ProposalLinks {
+    replaces: Option<i64>,
+    draft: Option<i64>,
+}
+
+pub fn propose_draft(
+    db: &mut Connection,
+    author: &str,
+    op: &str,
+    base: i64,
+    draft: i64,
+    mut fields: Value,
+    edits: Vec<Edit>,
+    replies: Vec<CommentReply>,
+) -> Result<Value> {
+    ensure!(
+        base > 0 && (1..=2).contains(&edits.len()),
+        "Supply a draft version and a title or body edit."
+    );
+    let mut seen = HashSet::new();
+    for edit in edits {
+        ensure!(
+            matches!(edit.target.as_str(), "title" | "body") && seen.insert(edit.target.clone()),
+            "Unknown or repeated draft field {}",
+            edit.target
+        );
+        fields[edit.target] = edit.value;
+    }
+    let edits = ["title", "body"]
+        .into_iter()
+        .map(|target| Edit {
+            target: target.into(),
+            value: fields[target].clone(),
+        })
+        .collect();
+    propose_with_template(
+        db,
+        author,
+        op,
+        base,
+        edits,
+        replies,
+        delivery_template(),
+        ProposalLinks {
+            draft: Some(draft),
+            ..Default::default()
+        },
+    )
+}
+
 pub fn propose(
     db: &mut Connection,
     author: &str,
@@ -205,7 +337,7 @@ pub fn propose_with_replies(
         edits,
         replies,
         delivery_template(),
-        None,
+        ProposalLinks::default(),
     )
 }
 pub fn replace_suggestion(
@@ -215,6 +347,7 @@ pub fn replace_suggestion(
     edits: Vec<Edit>,
     previous_id: i64,
 ) -> Result<Value> {
+    let draft = draft_parent(db, previous_id)?;
     propose_with_template(
         db,
         "You",
@@ -223,7 +356,10 @@ pub fn replace_suggestion(
         edits,
         Vec::new(),
         delivery_template(),
-        Some(previous_id),
+        ProposalLinks {
+            replaces: Some(previous_id),
+            draft,
+        },
     )
 }
 pub fn create_document(
@@ -250,7 +386,7 @@ pub fn create_document(
         ],
         Vec::new(),
         json!({"title":"","body":""}),
-        None,
+        ProposalLinks::default(),
     )
 }
 fn propose_with_template(
@@ -261,8 +397,9 @@ fn propose_with_template(
     edits: Vec<Edit>,
     mut replies: Vec<CommentReply>,
     template: Value,
-    replaces: Option<i64>,
+    links: ProposalLinks,
 ) -> Result<Value> {
+    let ProposalLinks { replaces, draft } = links;
     ensure!(
         !op.is_empty() && op.len() <= 200 && (1..=16).contains(&edits.len()),
         "Supply an operation ID and 1–16 edits"
@@ -368,6 +505,20 @@ fn propose_with_template(
         "Operation ID already used for different edits"
     );
     if inserted == 1 {
+        if let Some(draft) = draft {
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM proposals WHERE id=? AND id<>? AND base=? AND committed IS NULL
+                    AND id NOT IN (SELECT proposal_id FROM dismissed))
+                    AND ?=(SELECT max(id) FROM versions)",
+                params![draft,id,base,base], |row| row.get(0),
+            )?;
+            ensure!(active && doc["title"]=="" && doc["body"]=="",
+                "The draft changed. Read the document and review the current version before proposing another edit.");
+            tx.execute(
+                "INSERT INTO proposal_drafts VALUES (?,?)",
+                params![id, draft],
+            )?;
+        }
         if let Some(previous_id) = replaces {
             let changed = tx.execute(
                 "INSERT OR IGNORE INTO dismissed SELECT id FROM proposals
@@ -389,7 +540,7 @@ fn propose_with_template(
             )
             .optional()?;
         ensure!(
-            previous == replaces,
+            previous == replaces && draft_parent(&tx, id)? == draft,
             "Operation ID already used for a different suggestion."
         );
     }
@@ -444,6 +595,30 @@ pub fn dismiss(db: &Connection, id: i64) -> Result<()> {
     }
     Ok(())
 }
+pub fn validate_document(current: &Value) -> Result<()> {
+    let limit = if current.get("title").is_some() {
+        512_000
+    } else {
+        16_000
+    };
+    ensure!(
+        current["body"]
+            .as_str()
+            .is_some_and(|body| !body.trim().is_empty() && body.len() <= limit),
+        "Expected nonempty document text up to {limit} bytes."
+    );
+    if current.get("title").is_some() {
+        ensure!(
+            current["title"]
+                .as_str()
+                .is_some_and(|title| !title.trim().is_empty()),
+            "Accept the document title before committing."
+        );
+        crate::diagram::validate_body(current["body"].as_str().unwrap())?;
+    }
+    Ok(())
+}
+
 pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
     ensure!(!ids.is_empty(), "Select a suggestion");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -488,10 +663,9 @@ pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
             params![head + 1, id],
         )?;
         publish_replies(&tx, *id, head + 1)?;
+        retire_draft_parents(&tx, *id)?;
     }
-    if doc.get("title").is_some() {
-        crate::diagram::validate_body(doc["body"].as_str().unwrap())?;
-    }
+    validate_document(&doc)?;
     tx.execute(
         "INSERT INTO versions VALUES(?,?)",
         params![head + 1, doc.to_string()],
