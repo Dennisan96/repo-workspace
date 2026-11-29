@@ -1,5 +1,6 @@
 mod claude_commands;
 mod claude_sessions;
+mod clipboard;
 mod codex_sessions;
 mod diagram;
 mod diagram_preview;
@@ -135,7 +136,8 @@ fn main() -> Result<()> {
             workspace_request,
             start,
             choose_repo,
-            open_link
+            open_link,
+            clipboard::copy_review
         ])
         .build(tauri::generate_context!())?;
     app.run(|app, event| {

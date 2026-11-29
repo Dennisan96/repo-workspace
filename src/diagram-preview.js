@@ -7,7 +7,7 @@ const CROSSING_REPORT_LIMIT=200
 const PROPERTIES=[
   'fill','fill-opacity','stroke','stroke-opacity','stroke-width','stroke-linecap',
   'stroke-linejoin','stroke-dasharray','stroke-dashoffset','opacity','font-family',
-  'font-size','font-weight','letter-spacing','text-anchor','dominant-baseline',
+  'font-size','font-weight','letter-spacing','text-anchor','dominant-baseline','color','paint-order',
 ]
 
 function svgElement(tag,attributes) {
@@ -75,12 +75,28 @@ function labelSignals(svg,stageRect,viewport,scroll) {
   return {truncatedLabels,clippedLabels,offscreenLabelCount}
 }
 
-function previewVector(figure,stage,svg,viewport,scroll,image) {
-  const {width,height}=viewport
+function inlineDrawingStyles(svg) {
+  const clone=svg.cloneNode(true)
+  const originals=[svg,...svg.querySelectorAll('*')]
+  const copies=[clone,...clone.querySelectorAll('*')]
+  originals.forEach((source,index)=>{
+    const css=getComputedStyle(source)
+    for (const property of PROPERTIES) copies[index].style.setProperty(property,css.getPropertyValue(property))
+  })
+  return clone
+}
+
+function drawingFrame({width,height},image,color) {
   const frame=svgElement('svg',{width:image.width,height:image.height,viewBox:`0 0 ${width} ${height}`})
   const styles=svgElement('style',{})
   styles.textContent=`@font-face{font-family:Geist;src:url(${geist}) format('woff2');font-weight:100 900}`
-  frame.append(styles,svgElement('rect',{width,height,fill:getComputedStyle(figure).backgroundColor}))
+  frame.append(styles,svgElement('rect',{width,height,fill:color}))
+  return frame
+}
+
+function previewVector(figure,stage,svg,viewport,scroll,image) {
+  const {width,height}=viewport
+  const frame=drawingFrame(viewport,image,getComputedStyle(figure).backgroundColor)
 
   const css=getComputedStyle(stage)
   const dot=css.backgroundImage.match(/rgba?\([^)]*\)/)?.[0]
@@ -91,13 +107,7 @@ function previewVector(figure,stage,svg,viewport,scroll,image) {
     frame.append(pattern,svgElement('rect',{width,height,fill:'url(#preview-dot)'}))
   }
 
-  const clone=svg.cloneNode(true)
-  const originals=[svg,...svg.querySelectorAll('*')]
-  const copies=[clone,...clone.querySelectorAll('*')]
-  originals.forEach((source,index)=>{
-    const css=getComputedStyle(source)
-    for (const property of PROPERTIES) copies[index].style.setProperty(property,css.getPropertyValue(property))
-  })
+  const clone=inlineDrawingStyles(svg)
   const rect=svg.getBoundingClientRect(),stageRect=stage.getBoundingClientRect()
   clone.setAttribute('width',rect.width)
   clone.setAttribute('height',rect.height)
@@ -120,6 +130,20 @@ async function pngBase64(vector,{width,height}) {
   const png=canvas.toDataURL('image/png').split(',')[1]
   if (!png) throw new Error('The diagram preview could not be encoded.')
   return png
+}
+
+// Rasterize the full SVG bounds even when the visible document scrolls.
+export async function renderDiagramImage(svg) {
+  const {width,height}=svg.viewBox.baseVal
+  const scale=Math.min(2,4096/Math.max(width,height))
+  const image={width:Math.max(1,Math.round(width*scale)),height:Math.max(1,Math.round(height*scale))}
+  await waitForAsset(document.fonts.load('600 13px Geist')).catch(()=>{})
+  const frame=drawingFrame({width,height},image,'#ffffff')
+  const clone=inlineDrawingStyles(svg)
+  clone.setAttribute('width',width)
+  clone.setAttribute('height',height)
+  frame.append(clone)
+  return {png:await pngBase64(new XMLSerializer().serializeToString(frame),image),width}
 }
 
 // Measure the same figure as the document, then render just its scrollable

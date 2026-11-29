@@ -43,7 +43,7 @@ function connect() {
 export async function invoke(command, {sessionId, events, ...args}) {
   if (!browserMode) {
     if (command === 'start') return desktopInvoke(command, {sessionId, ...args, events:new Channel(events)})
-    if (command === 'choose_repo' || command === 'open_link') return desktopInvoke(command, {sessionId, ...args})
+    if (command === 'choose_repo' || command === 'open_link' || command === 'copy_review') return desktopInvoke(command, {sessionId, ...args})
     return desktopInvoke('workspace_request', {sessionId, request:{command, args}})
   }
   if (command === 'open_link') {

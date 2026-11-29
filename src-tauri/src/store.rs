@@ -2,6 +2,7 @@ use anyhow::{bail, ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -71,6 +72,18 @@ pub fn committed_version(db: &Connection, id: i64) -> Result<Value> {
         ARTIFACT
     };
     Ok(json!({"version":id,"artifact_id":artifact,"fields":fields}))
+}
+
+pub fn revision_for_copy(db: &Connection, id: i64) -> Result<Value> {
+    let mut revision = committed_version(db, id)?;
+    let mut source = Sha256::new();
+    if let Some(name) = db.path().and_then(|path| Path::new(path).file_name()) {
+        source.update(name.as_encoded_bytes());
+    }
+    source.update([0]);
+    source.update(serde_json::to_vec(&revision)?);
+    revision["source_id"] = json!(format!("{:x}", source.finalize())[..16]);
+    Ok(revision)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
