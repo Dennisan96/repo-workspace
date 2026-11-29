@@ -452,6 +452,8 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 .comment-resolution,.comment-empty {margin:8px 0;color:var(--muted);font-size:12px}
 .comment-actions {display:flex;flex-wrap:wrap;gap:4px;margin:8px -4px -4px}
 .comment-actions button {font-size:12px}
+.comment-resolve {gap:4px}
+.comment-resolve svg {width:13px;height:13px}
 #comment-status:not(:empty) {padding:7px 16px;border-top:1px solid var(--line);color:#5d447c;font-size:12px}
 #comment-peek {position:fixed;z-index:5;display:flex;flex-direction:column;width:min(340px,calc(95vw - 24px));max-height:min(420px,calc(100dvh - 122px));border:1px solid var(--line);border-radius:10px;background:#fff;box-shadow:0 5px 20px #25251d20;overflow:hidden}
 .comment-peek-heading,.comment-peek-footer {display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none;padding:5px 10px 5px 13px}
@@ -464,6 +466,7 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 #comment-peek .comment-card {border:0;padding:10px 13px 12px}
 #comment-peek .comment-card + .comment-card {border-top:1px solid var(--line);border-radius:0;margin-top:0}
 #comment-peek .comment-context blockquote {display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+#comment-peek .comment-actions {justify-content:flex-end;margin-top:6px}
 #comment-peek-status:not(:empty) {padding:4px 13px;color:#5d447c;font-size:12px}
 .document-comment-marker {position:absolute;z-index:1;pointer-events:auto;min-width:22px;height:22px;gap:3px;padding:0 4px;border:1px solid #ddd1e6;border-radius:7px;background:#faf7fc;color:#725789;font-size:11px}
 .document-comment-marker:hover,.document-comment-marker:focus-visible,.document-comment-marker[aria-expanded="true"] {background:#f0e7f6}

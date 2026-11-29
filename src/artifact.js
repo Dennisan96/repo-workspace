@@ -39,6 +39,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     commentsButton.hidden=!doc || !chat.commentThreads().length
     commentsButton.disabled=editingRequests>0 || changeQueue.busy
     commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
+    for (const button of root.querySelectorAll('.comment-resolve')) button.disabled=commentsButton.disabled
     const previewed=Number(localStorage.getItem(previewKey()))
     $('apply-preview').hidden=!!historical || changeQueue.open || selected.size!==1 || !selected.has(previewed)
     $('apply-preview').disabled=$('apply').disabled
@@ -179,6 +180,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return card
   }
 
+  function commentResolveButton(id) {
+    const button=part('button','quiet comment-resolve','Resolve')
+    button.type='button'
+    button.disabled=editingRequests>0 || changeQueue.busy
+    const icon=graphIcon('check')
+    icon.setAttribute('aria-hidden','true')
+    button.prepend(icon)
+    button.onclick=()=>resolveComment(id,button)
+    return button
+  }
+
   function inlineCommentThreads() {
     return commentThreads().filter(thread=>!thread.resolution && thread.addresses.some(entry=>entry.reply))
   }
@@ -224,7 +236,15 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (contents!==peekContents) {
       const offset=peekThreads.scrollTop
       peekContents=contents
-      peekThreads.replaceChildren(...threads.map(thread=>commentCard(thread,true)))
+      peekThreads.replaceChildren(...threads.map(thread=>{
+        const card=commentCard(thread,true)
+        if (!historical) {
+          const actions=part('div','comment-actions','')
+          actions.append(commentResolveButton(thread.reference.id))
+          card.append(actions)
+        }
+        return card
+      }))
       peekThreads.scrollTop=offset
       $('peek-all-comments').onclick=()=>openComments(threads.at(-1).reference.id)
     }
@@ -267,12 +287,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         const origin=part('button','quiet','View in chat')
         origin.onclick=()=>{closeComments(false);showChatTurn(turnId)}
         actions.append(origin)
-        if (!resolution && !historical) {
-          const resolve=part('button','quiet','Resolve')
-          resolve.disabled=editingRequests>0
-          resolve.onclick=()=>resolveComment(reference.id)
-          actions.append(resolve)
-        }
+        if (!resolution && !historical) actions.append(commentResolveButton(reference.id))
         card.append(actions)
         section.append(card)
       }
@@ -280,26 +295,40 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     if (restoreSummaryFocus) list.querySelector('summary')?.focus({preventScroll:true})
   }
-  async function resolveComment(id) {
-    if (editingRequests || historical) return
+  async function resolveComment(id,button) {
+    if (editingRequests || historical || changeQueue.busy) return
+    const source=commentPeek.contains(button) ? peekAnchor : null
+    const status=source ? peekStatus : commentFeedback
+    let resolved=false
+    let restorePeekFocus=false
+    let message
+    status.textContent=''
     editingRequests++
-    renderComments()
     controls()
     try {
       await invoke('resolve_comment',{commentId:id,version:doc.version})
+      const focused=document.activeElement
+      restorePeekFocus=source && peekAnchor===source && (focused===document.body || commentPeek.contains(focused))
       await refresh()
-      commentFeedback.textContent='Comment resolved.'
+      resolved=true
+      message='Comment resolved.'
       trace('artifact.comment_resolved',{version:doc.version})
     } catch (error) {
-      commentFeedback.textContent=error.message || String(error)
+      message=error.message || String(error)
     } finally {
       editingRequests--
-      renderComments()
+      const feedback=source && peekAnchor!==source ? $('document-update-status') : status
+      feedback.textContent=message
       controls()
-      const card=[...commentPanel.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===id)
-      const collapsed=card?.closest('details:not([open])')
-      const focus=collapsed ? collapsed.querySelector('summary') : card
-      focus?.focus({preventScroll:true})
+      if (source) {
+        if (peekAnchor===source) (resolved || !button.isConnected ? $('comment-peek-title') : button).focus({preventScroll:true})
+        else if (resolved && !peekAnchor && restorePeekFocus) commentsButton.focus({preventScroll:true})
+      } else if (!commentPanel.hidden) {
+        const card=[...commentPanel.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===id)
+        const collapsed=card?.closest('details:not([open])')
+        const focus=collapsed ? collapsed.querySelector('summary') : card
+        focus?.focus({preventScroll:true})
+      }
     }
   }
   function closeHistoryMenu() {

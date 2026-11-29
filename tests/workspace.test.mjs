@@ -54,6 +54,7 @@ async function workspace(t, withArtifact=true) {
     if(cmd==='write_harness') {state.writes.push({sessionId,...data});state.onWrite?.(data.message);return}
     if(cmd==='take_diagram_preview') return null
     if(cmd==='suggest') await state.beforeSuggest?.()
+    if(cmd==='resolve_comment') await state.beforeResolve?.()
     return store(cmd,data)
   })
   await page.addInitScript(() => {
@@ -1273,7 +1274,7 @@ test('comments leave the document on resolution and remain in the collapsed arch
   assert.equal(await resolved.getByRole('button',{name:'Resolve',exact:true}).count(),0)
 })
 
-test('comments on the same passage share an inline marker and show all of its replies',async t=>{
+test('resolving a comment in an inline group leaves the other comment open',async t=>{
   const {page,store,state}=await workspace(t,false)
   const body='## Delivery contract\n\nSend a retry key with every delivery.'
   const created=store('create_document',{title:'Webhook delivery',markdown:body,op:'shared-comment-anchor'})
@@ -1310,10 +1311,46 @@ test('comments on the same passage share an inline marker and show all of its re
   store('apply',{head:2,ids:[revision.proposal_id]})
   const marker=page.getByRole('button',{name:'Read 2 addressed comments on Delivery contract',exact:true})
   const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
+  const comments=page.getByRole('region',{name:'Comments'})
   await marker.click()
   for (const reply of replies) await peek.getByText(reply,{exact:true}).waitFor()
   await page.getByRole('heading',{name:'Webhook delivery',exact:true}).click()
   await peek.waitFor({state:'hidden'})
+
+  await marker.click()
+  const resolve=peek.locator('.comment-card').filter({hasText:'Which header carries the retry key?'})
+    .getByRole('button',{name:'Resolve',exact:true})
+  state.beforeResolve=()=>{throw new Error('Could not resolve the comment. Try again.')}
+  await resolve.click()
+  await peek.getByText('Could not resolve the comment. Try again.',{exact:true}).waitFor()
+  assert.equal(await peek.getByRole('button',{name:'Resolve',exact:true}).count(),2)
+  assert.equal(await resolve.evaluate(el=>el===document.activeElement),true)
+  state.beforeResolve=undefined
+  await resolve.press('Enter')
+  await peek.getByText('Comment resolved.',{exact:true}).waitFor()
+  await peek.getByText(replies[0],{exact:true}).waitFor({state:'detached'})
+  await peek.getByText(replies[1],{exact:true}).waitFor()
+  const lastMarker=page.getByRole('button',{name:'Read addressed comment on Delivery contract',exact:true})
+  await lastMarker.waitFor()
+  assert.equal(await lastMarker.getAttribute('aria-expanded'),'true')
+  assert.equal(await heading.isVisible(),true)
+  assert.equal(await comments.isVisible(),false)
+
+  await peek.getByRole('button',{name:'Resolve',exact:true}).click()
+  await peek.waitFor({state:'hidden'})
+  await lastMarker.waitFor({state:'detached'})
+  await page.locator('#document-update-status').getByText('Comment resolved.',{exact:true}).waitFor()
+  const commentsButton=page.getByRole('button',{name:'Comments',exact:true})
+  assert.equal(await commentsButton.evaluate(el=>el===document.activeElement),true)
+  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').fields.body,body+'\n\nTreat retries as the same delivery.')
+  await page.reload()
+  await commentsButton.click()
+  const archive=comments.locator('details')
+  const summary=archive.locator('summary')
+  assert.equal(await archive.getAttribute('open'),null)
+  await summary.click()
+  for (const reply of replies) await archive.getByText(reply,{exact:true}).waitFor()
 })
 
 test('version history keeps drafts and pending previews separate from committed document views',async t=>{
@@ -1642,6 +1679,7 @@ test('inline diagram references retain their exact node and edge across review, 
   await marker.click()
   await peek.getByText('Clarified dispatch ownership.',{exact:true}).waitFor()
   assert.equal(await node('delivery').getAttribute('aria-pressed'),null)
+  assert.equal(await peek.getByRole('button',{name:'Resolve',exact:true}).count(),0)
   await page.locator('#history-latest').click()
   await peek.waitFor({state:'hidden'})
 
@@ -1860,7 +1898,13 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   await edge.getByText('Queue delivery job',{exact:true}).waitFor()
   assert.deepEqual(store('snapshot').pending,[])
   assert.deepEqual(store('list_versions'),[2])
-  await page.getByRole('button',{name:'Read addressed comment on Queue',exact:true}).click()
-  await page.getByRole('dialog',{name:'Comment thread',exact:true}).getByText(reply,{exact:true}).waitFor()
+  const marker=page.getByRole('button',{name:'Read addressed comment on Queue',exact:true})
+  const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
+  await marker.click()
+  await peek.getByText(reply,{exact:true}).waitFor()
   assert.equal(await page.getByRole('region',{name:'Comments'}).isVisible(),false)
+  await peek.getByRole('button',{name:'Resolve',exact:true}).click()
+  await peek.waitFor({state:'hidden'})
+  await marker.waitFor({state:'detached'})
+  await edge.getByText('Queue delivery job',{exact:true}).waitFor()
 })
