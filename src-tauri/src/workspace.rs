@@ -183,6 +183,15 @@ pub enum Command {
     },
     ReadChat {},
     ReadScreen {},
+    ListExternalSessions {
+        harness: String,
+        cursor: Option<String>,
+    },
+    ReadExternalSession {
+        harness: String,
+        upstream_id: String,
+        cursor: Option<String>,
+    },
     Snapshot {
         has_local_draft: Option<bool>,
     },
@@ -232,6 +241,55 @@ pub enum Command {
     },
 }
 
+pub struct ExternalSessionRequest {
+    folder: PathBuf,
+    harness: String,
+    upstream_id: Option<String>,
+    cursor: Option<String>,
+}
+
+impl ExternalSessionRequest {
+    pub fn run(self) -> Result<Value, String> {
+        let folder = &self.folder;
+        let cursor = self.cursor.as_deref();
+        let result = (|| match (self.harness.as_str(), self.upstream_id.as_deref()) {
+            ("codex", None) => crate::codex_sessions::list(&binary("codex")?, folder, cursor),
+            ("codex", Some(id)) => {
+                crate::codex_sessions::read(&binary("codex")?, folder, id, cursor)
+            }
+            ("claude", None) => crate::claude_sessions::list(folder, cursor),
+            ("claude", Some(id)) => crate::claude_sessions::read(folder, id, cursor),
+            _ => Err(anyhow!("Unknown harness")),
+        })();
+        result.map_err(|err| err.to_string())
+    }
+}
+
+pub fn external_session_request(
+    state: &Shared,
+    session_id: &str,
+    command: &Command,
+) -> Option<Result<ExternalSessionRequest, String>> {
+    let (harness, upstream_id, cursor) = match command {
+        Command::ListExternalSessions { harness, cursor } => (harness, None, cursor),
+        Command::ReadExternalSession {
+            harness,
+            upstream_id,
+            cursor,
+        } => (harness, Some(upstream_id.clone()), cursor),
+        _ => return None,
+    };
+    Some(with(state, session_id, |w| {
+        let folder = w.repo.as_ref().context("Choose a folder first")?.clone();
+        Ok(ExternalSessionRequest {
+            folder,
+            harness: harness.clone(),
+            upstream_id,
+            cursor: cursor.clone(),
+        })
+    }))
+}
+
 pub fn dispatch(
     root: &Path,
     state: &Shared,
@@ -240,6 +298,9 @@ pub fn dispatch(
     emit: impl Fn(Value) -> Result<()> + Send + 'static,
 ) -> Result<Value, String> {
     with(state, session_id, |w| match request {
+        Command::ListExternalSessions { .. } | Command::ReadExternalSession { .. } => Err(anyhow!(
+            "Session discovery requires an external session reader"
+        )),
         Command::ListFolders { path } => list_folders(&path),
         Command::BindFolder { path } => Ok(json!(bind_folder(w, root, session_id, &path)?)),
         Command::UseFolder { source_id } => {
@@ -320,7 +381,14 @@ pub fn dispatch(
         } => {
             ensure_id(&run_id)?;
             if let Some(id) = &resume {
-                ensure_id(id)?;
+                if harness == "codex" {
+                    ensure!(
+                        !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control),
+                        "Invalid Codex session ID"
+                    );
+                } else {
+                    ensure_id(id)?;
+                }
             }
             ensure!(!w.running()?, "Another turn is active in this chat");
             let db =

@@ -1,3 +1,5 @@
+mod claude_sessions;
+mod codex_sessions;
 mod harness;
 mod mcp;
 mod review_queue;
@@ -12,15 +14,21 @@ use tauri::{ipc::Channel, Manager, State};
 use workspace::{Command, Shared};
 
 #[tauri::command]
-fn workspace_request(
+async fn workspace_request(
     app: tauri::AppHandle,
-    state: State<Shared>,
+    state: State<'_, Shared>,
     session_id: String,
     request: Command,
 ) -> Result<Value, String> {
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
     if matches!(request, Command::Start { .. }) {
         return Err("Start requires an event channel".into());
+    }
+    if let Some(job) = workspace::external_session_request(&state, &session_id, &request) {
+        let job = job?;
+        return tauri::async_runtime::spawn_blocking(move || job.run())
+            .await
+            .map_err(|e| e.to_string())?;
     }
     workspace::dispatch(&root, &state, &session_id, request, |_| Ok(()))
 }
@@ -65,6 +73,7 @@ async fn choose_repo(
             path: folder.path().to_owned(),
         },
     )
+    .await
 }
 #[tauri::command]
 fn open_link(url: String) -> Result<(), String> {

@@ -1,7 +1,7 @@
 import artifactInstructions from '../src-tauri/src/artifact-instructions.txt?raw'
 // Translate the two installed harnesses' structured protocols into conversation items.
 // The harness owns the conversation, tool execution, and permission policy.
-export function connectHarness({harness, folder, remote, prompt, commands, discover, write, publish, identify, finish, ask}) {
+export function connectHarness({harness, folder, remote, prompt, commands, discover, write, publish, identify, submitted, requireOriginalSession, finish, ask}) {
   let thread=remote
   let activeTurn
   let showedText=false
@@ -45,6 +45,10 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
       return
     }
     if(m.id===2) {
+      if(requireOriginalSession && m.result.thread.id!==remote) {
+        finish('Codex opened a different thread. The original session was not continued.')
+        return
+      }
       thread=m.result.thread.id;identify(thread)
       const input=[{type:'text',text:prompt,text_elements:[]}]
       const skill=commands().find(s=>s.path && '/'+s.name===prompt.split(/\s+/)[0])
@@ -52,7 +56,7 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
       rpc(3,'turn/start',{threadId:thread,input})
       return
     }
-    if(m.id===3){activeTurn=m.result.turn.id;return}
+    if(m.id===3){activeTurn=m.result.turn.id;submitted();return}
     const p=m.params || {}
     if(p.threadId && p.threadId!==thread) return
     if(m.method==='item/agentMessage/delta'){text(p.itemId,p.delta,true);return}
@@ -75,11 +79,16 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
   }
   function claude(m) {
     if(m.type==='system' && m.subtype==='init'){
+      if(requireOriginalSession && m.session_id!==remote) {
+        finish('Claude Code opened a different session. The original session was not continued.')
+        return
+      }
       identify(m.session_id)
       discover((m.slash_commands || []).map(name=>({name})))
       return
     }
     if(m.type==='control_request') {
+      if(m.request?.subtype==='can_use_tool') submitted()
       const r=m.request,id=m.request_id
       const respond=response=>write({type:'control_response',response:{subtype:'success',request_id:id,response}})
       if(r.subtype==='can_use_tool') {
@@ -92,9 +101,10 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
     const parent=m.parent_tool_use_id || ''
     if(m.type==='stream_event') {
       const e=m.event, index=e.index
-      if(e.type==='message_start')streams.set(parent,e.message.id)
+      if(e.type==='message_start'){submitted();streams.set(parent,e.message.id)}
       if(e.type==='content_block_delta' && e.delta.type==='text_delta' && !parent)text(streams.get(parent)+':'+index,e.delta.text,true)
     } else if(m.type==='assistant') {
+      submitted()
       for(const [index,b] of m.message.content.entries()) {
         if(b.type==='text' && !parent)text(m.message.id+':'+index,b.text)
         if(b.type==='tool_use') {
@@ -107,6 +117,7 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
     } else if(m.type==='system' && ['task_started','task_progress','task_notification'].includes(m.subtype)) {
       activity(m.tool_use_id || m.task_id,'Subagent · '+(m.description || m.task_id),m.summary || m.last_tool_name || '',m.status || 'Working')
     } else if(m.type==='result') {
+      if(!m.is_error)submitted()
       if(!m.is_error && !showedText)text('result',m.result)
       finish(m.is_error ? m.errors?.join('\n') || m.result || 'Claude Code could not finish the turn.' : '')
     }

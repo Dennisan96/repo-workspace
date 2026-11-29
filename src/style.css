@@ -92,6 +92,40 @@ h1,h2,h3,p,figure {margin:0}
 .harness-choice select {appearance:none;border:0;background:transparent;padding:3px 20px 3px 8px;cursor:pointer;font-size:12px}
 .harness-choice [data-icon] {position:absolute;right:3px;pointer-events:none}
 .harness-choice [data-icon] svg,.folder-trigger [data-icon]:last-child svg {width:12px;height:12px}
+.existing-session-trigger {min-width:28px;white-space:nowrap}
+.existing-session-trigger:hover:not(:disabled) {background:var(--wash)}
+.existing-session-trigger svg {width:14px;height:14px}
+.has-document .existing-session-trigger > span:last-child {display:none}
+@media(max-width:460px) {
+  .existing-session-trigger > span:last-child {display:none}
+}
+.existing-session-dialog {width:min(600px,calc(100vw - 24px));max-height:min(680px,calc(100dvh - 32px));padding:0;margin:auto;border:1px solid #deddda;border-radius:16px;box-shadow:0 20px 80px #26241f30;color:var(--ink);background:#fff}
+.existing-session-dialog[open] {display:flex;flex-direction:column}
+.existing-session-dialog::backdrop {background:#22211c52}
+.existing-session-header {display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 18px;border-bottom:1px solid var(--line)}
+.existing-session-heading-group {min-width:0}
+.existing-session-header h2 {font-size:16px;font-weight:620;letter-spacing:-.02em}
+.existing-session-header p {font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.existing-session-header button {flex:none}
+.existing-session-content {min-height:0;overflow:auto;padding:10px 14px;overscroll-behavior:contain}
+.existing-session-content > button {display:flex;margin:4px auto}
+#external-session-list {display:grid;gap:3px}
+.existing-session-row {width:100%;display:block;padding:8px 10px;text-align:left}
+.existing-session-row:hover {background:var(--wash)}
+.existing-session-row-content {display:grid;min-width:0;gap:2px}
+.existing-session-row-content strong {font-weight:560;overflow-wrap:anywhere}
+.existing-session-row-content small,.existing-session-message > strong {font-size:11px;color:var(--muted)}
+.existing-session-snippet {color:#595750;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.existing-session-preview-header {display:grid;gap:4px;align-items:start;justify-items:start;padding:0 4px 9px}
+.existing-session-preview-header button > svg {transform:rotate(180deg)}
+.existing-session-preview-header h3 {font-size:15px;font-weight:580;overflow-wrap:anywhere}
+.existing-session-message {padding:10px;border-radius:9px;margin:4px 0 8px;overflow-wrap:anywhere}
+.existing-session-message.user {background:#f5f4f2;white-space:pre-wrap}
+.existing-session-message .message-body {margin-top:4px}
+.existing-session-message .message-body a {color:inherit;text-decoration:none;pointer-events:none}
+.existing-session-footer {display:flex;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--line)}
+.existing-session-footer > p {flex:1;min-width:0;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.existing-session-footer > button {flex:none}
 .send {width:30px;height:30px;margin-left:auto;border-radius:100%;color:#fff;background:#2e2e2b}
 .send:hover {background:#111}
 .send svg {width:18px;height:18px}

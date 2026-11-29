@@ -355,7 +355,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         return queue
       },
       publish(item,append){put({...item,id:turn.id+':'+item.id},append)},
-      identify(id){remote=id;trace('chat.thread',{thread:id},turn.id);persist()},
+      identify(id){remote=id;record.upstreamId=id;saveRecord();trace('chat.thread',{thread:id},turn.id);persist()},
+      submitted:commitSubmission,requireOriginalSession:record.external===true,
       finish,ask
     })
     turn.stop=()=>{
@@ -372,11 +373,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         else protocol.receive(event.message)
       } catch(e){void finish(String(e))}
     }
-    // Launch first so a missing binary leaves the draft available for retry.
-    changed();status.textContent=''
-    try {
-      await call('start',{harness:record.harness,runId:turn.id,resume:remote,events:channel})
-      if(turn.ending || run!==turn){await call('stop_harness',{runId:turn.id});return}
+    function commitSubmission() {
+      if(run!==turn || turn.ending || !turn.submitting)return
       if(!record.started)record.title=(draft || references[0].label).replace(/\s+/g,' ').slice(0,70)
       turn.submitting=null
       record.started=true;record.nativeChat=true
@@ -409,6 +407,14 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})})
       referencesChanged()
       changed()
+    }
+    // An external session can fail to resume after the harness process launches.
+    // Keep the message and queued references until the provider accepts the turn.
+    changed();status.textContent=''
+    try {
+      await call('start',{harness:record.harness,runId:turn.id,resume:remote,events:channel})
+      if(turn.ending || run!==turn){await call('stop_harness',{runId:turn.id});return}
+      if(!record.external)commitSubmission()
       await protocol.start()
     } catch(e) {
       trace('chat.start_failed',{error:String(e)},turn.id)
@@ -448,6 +454,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       const saved=interrupted || await call('read_chat')
       if(saved) {
         const data=JSON.parse(saved);remote=data.remote;commands=data.commands || []
+        if (remote && record.upstreamId!==remote) {
+          record.upstreamId=remote
+          saveRecord()
+        }
         for(const item of data.items){
           if(toolIsRunning(item))item.state='Interrupted'
           if(item.references?.some(reference=>!reference.id)) {

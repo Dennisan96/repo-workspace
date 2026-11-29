@@ -3,6 +3,7 @@ import { mountChat } from './chat.js'
 import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
+import { mountExistingSessions } from './existing-sessions.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
@@ -47,6 +48,29 @@ function activate(record) {
 function create() {
   const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:'codex',draft:'',started:false}
   records.unshift(record);save();activate(record)
+}
+async function attachExistingSession(scope,session,messages) {
+  if (session.folder!==scope.folder) throw new Error('The session belongs to a different folder. Select its original folder to continue.')
+  const candidates=records.filter(record=>record.started && record.harness===scope.harness && record.folder===scope.folder)
+  let known=candidates.find(record=>record.upstreamId===session.id)
+  // Older app chats kept the provider ID only in their saved transcript.
+  if (!known) {
+    const unindexed=candidates.filter(record=>!record.upstreamId)
+    await Promise.all(unindexed.map(async record=>{
+      const saved=await invoke('read_chat',{sessionId:record.id})
+      if (saved) record.upstreamId=JSON.parse(saved).remote || undefined
+    }))
+    known=candidates.find(record=>record.upstreamId===session.id)
+  }
+  if (known) return ()=>{ save();activate(known) }
+  const id=crypto.randomUUID()
+  const folder=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId})
+  if (folder!==session.folder) throw new Error('The selected folder changed. Reopen the session picker to continue.')
+  const items=messages.map(({id,kind,text})=>({id:'external:'+id,kind,text}))
+  await invoke('save_chat',{sessionId:id,data:JSON.stringify({remote:session.id,commands:[],items})})
+  const record={id,title:session.title || 'Untitled session',folder,harness:scope.harness,draft:'',
+    started:true,nativeChat:true,external:true,upstreamId:session.id}
+  return ()=>{ records.unshift(record);save();activate(record) }
 }
 function collapse(value) {
   if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
@@ -133,6 +157,8 @@ function makeView(record) {
     const locked=record.started || chat.busy || choosing || initializing
     el('open').disabled=locked || artifact.busy
     el('harness').disabled=locked
+    el('open-existing-session').hidden=!bound
+    el('open-existing-session').disabled=chat.busy || choosing || initializing
     const feedbackEditDirty=artifact.feedbackEditDirty
     el('start').disabled=chat.busy || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
@@ -285,6 +311,12 @@ function makeView(record) {
   }
   el('harness').value=record.harness
   el('harness').onchange=e=>{record.harness=e.target.value;save()}
+  mountExistingSessions(root,{
+    call,attach:attachExistingSession,
+    scope:()=>bound && !initializing && !choosing && !chat.busy ? {
+      sessionId:record.id,folder:record.folder,harness:record.harness,agent:record.harness==='codex'?'Codex':'Claude Code',
+    } : null,
+  })
   prompt.value=record.draft
   chat.renderHighlights()
   prompt.oninput=()=>{record.draft=prompt.value;save();drawSidebar()}

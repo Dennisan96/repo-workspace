@@ -45,6 +45,8 @@ async function workspace(t, withArtifact=true) {
     }
     if(cmd==='save_chat') {state.chats.set(sessionId,data.data);return}
     if(cmd==='read_chat') return state.chats.get(sessionId) || null
+    if(cmd==='list_external_sessions') return state.listExternal?.(data)
+    if(cmd==='read_external_session') return state.readExternal?.(data)
     if(cmd==='stop_harness') return
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
     if(cmd==='write_harness') {state.writes.push({sessionId,...data});state.onWrite?.(data.message);return}
@@ -80,6 +82,103 @@ async function workspace(t, withArtifact=true) {
   await open()
   return {page,open,state,store}
 }
+
+test('saved sessions preview without launching an agent and continue by their original provider ID', async t=>{
+  const {page,state}=await workspace(t)
+  const active={id:'11111111-1111-4111-8111-111111111111',title:'Running analysis',folder:state.folder,source:'cli',active:true}
+  const saved={id:'22222222-2222-4222-8222-222222222222',title:'Saved delivery analysis',folder:state.folder,source:'appServer'}
+  async function written(method) {
+    let result
+    while (!(result=state.writes.findLast(({message})=>message.method===method))) {
+      await new Promise(resolve=>{state.onWrite=resolve})
+    }
+    return result.message
+  }
+  state.listExternal=({harness,cursor})=>{
+    assert.equal(harness,'codex')
+    return cursor ? {sessions:[saved],nextCursor:null} : {sessions:[active],nextCursor:'older-sessions'}
+  }
+  state.readExternal=({harness,upstreamId,cursor})=>{
+    assert.equal(harness,'codex')
+    if(upstreamId===active.id)return {session:active,messages:[],nextCursor:null}
+    assert.equal(upstreamId,saved.id)
+    return cursor
+      ? {session:saved,messages:[{id:'a',kind:'user',text:'Earlier question from the CLI'}],nextCursor:null}
+      : {session:saved,messages:[{id:'b',kind:'assistant',text:'The **webhook** falls back to email.'}],nextCursor:'older-turns'}
+  }
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Keep this unsent draft')
+  const open=page.getByRole('button',{name:'Open existing session',exact:true})
+  const picker=page.getByRole('dialog',{name:'Open existing session'})
+  const proceed=picker.getByRole('button',{name:'Continue session'})
+  await open.click()
+  await picker.getByRole('button',{name:/Running analysis/}).click()
+  await picker.getByText(/This session is in use/).waitFor()
+  assert.equal(await proceed.isDisabled(),true)
+  await picker.getByRole('button',{name:'Saved sessions'}).click()
+  await picker.getByRole('button',{name:'More sessions'}).click()
+  await picker.getByRole('button',{name:/Saved delivery analysis.*Local/}).click()
+  await picker.getByText('webhook',{exact:true}).waitFor()
+  await picker.getByRole('button',{name:'Load earlier messages'}).click()
+  await picker.getByText('Earlier question from the CLI',{exact:true}).waitFor()
+  assert.deepEqual(await picker.locator('.message-body').allTextContents(),[
+    'Earlier question from the CLI','The webhook falls back to email.\n',
+  ])
+  assert.equal(await page.evaluate(()=>window.testLaunches?.length || 0),0)
+  await proceed.click()
+  await page.locator('#messages').getByText('Earlier question from the CLI').waitFor()
+  assert.equal(await page.evaluate(()=>window.testLaunches?.length || 0),0)
+  const rows=page.getByRole('navigation',{name:'Sessions',exact:true})
+  await rows.getByRole('button',{name:'Keep this unsent draft'}).click()
+  assert.equal(await prompt.inputValue(),'Keep this unsent draft')
+  await open.click()
+  await picker.getByRole('button',{name:'More sessions'}).click()
+  await picker.getByRole('button',{name:/Saved delivery analysis/}).click()
+  await proceed.click()
+  assert.equal(await rows.getByRole('button',{name:'Saved delivery analysis'}).count(),1)
+  await page.reload()
+  await page.locator('#messages').getByText('The webhook falls back to email.').waitFor()
+
+  await prompt.fill('Follow up on delivery.')
+  await page.getByRole('button',{name:'Email events',exact:true}).click()
+  await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat',exact:true}).click()
+  const draft=await prompt.inputValue()
+  const references=page.getByRole('list',{name:'Document references'})
+  await references.getByText('Email events',{exact:true}).waitFor()
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.waitForFunction(()=>window.testLaunches?.length===1)
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{id:1,result:{}}}))
+  const resume=await written('thread/resume')
+  assert.equal(resume.params.threadId,saved.id)
+  assert.equal(resume.params.cwd,state.folder)
+  assert.equal(await prompt.inputValue(),draft)
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{id:2,error:{message:'Session is already held by another app'}}}))
+  await page.getByText('Session is already held by another app',{exact:true}).waitFor()
+  await page.getByRole('button',{name:'Send message'}).waitFor()
+  assert.equal(await prompt.inputValue(),draft)
+  assert.equal(await references.getByText('Email events',{exact:true}).count(),1)
+  assert.equal(state.writes.some(({message})=>message.method==='turn/start' || message.method==='thread/start'),false)
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.waitForFunction(()=>window.testLaunches?.length===2)
+  await page.evaluate(id=>{
+    const emit=message=>window.testLaunches[1].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id}}})
+  },saved.id)
+  const turn=await written('turn/start')
+  assert.equal(turn.params.threadId,saved.id)
+  assert.match(turn.params.input[0].text,/Follow up on delivery/)
+  assert.match(turn.params.input[0].text,/Email events/)
+  await page.evaluate(id=>{
+    const emit=message=>window.testLaunches[1].events.onmessage({message})
+    emit({id:3,result:{turn:{id:'continued-turn'}}})
+    emit({method:'item/agentMessage/delta',params:{threadId:id,itemId:'answer',delta:'Continuing the saved analysis.'}})
+    emit({method:'turn/completed',params:{threadId:id,turn:{status:'completed'}}})
+  },saved.id)
+  await page.getByText('Continuing the saved analysis.',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),'')
+  assert.equal(await references.isVisible(),false)
+})
 
 test('reopening a repository restores the paragraph draft and its original base', async t => {
   const {page,open,store}=await workspace(t)
