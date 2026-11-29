@@ -32,7 +32,7 @@ The central agent maintains the assignment log in the primary checkout of `main`
 
 ## Assignment log
 
-### DOC-01 · In review
+### DOC-01 · Merged, Google reviewer check open
 
 - Owner: `doc01_export`. Reviewer: primary agent.
 - Branch: `codex/doc-01-google-docs` in `/private/tmp/repo-workspace-doc-01`. Base: `937e1be`.
@@ -41,14 +41,18 @@ The central agent maintains the assignment log in the primary checkout of `main`
 - 2026-11-29 · User chose clipboard handoff to avoid Google authentication in the workspace. Owner redirected to implement and verify copy and paste.
 - 2026-11-29 · Submitted `9133dd3`. Primary agent reviewed revision isolation, browser and macOS clipboard formats, and the pasted diagram. A disposable workspace is available for the signed-in Google Docs check.
 - 2026-11-29 · Author confirmed the live paste worked. Changes requested: give Export a visible toolbar label. Independent QA will check the integrated workflows.
+- 2026-11-29 · Reviewed `c8534ca` with the visible Export label and merged as `a1a55c3`. All 74 integrated tests passed. Independent QA reproduced toolbar clipping with pending changes, shared comments, and unsent feedback. Follow-up assigned to the export owner on `codex/export-toolbar-fit` in `/private/tmp/repo-workspace-export-toolbar-fit`, based on `a1a55c3`.
+- 2026-11-29 · Reviewed toolbar fix `aa69d27` and merged as `77d3a54`. Independent QA verified all busy-toolbar actions at eight widths from 320 to 1440 px, ordinary rich paste, separate PNG paste, and version history on merged main. The author confirmed live Google Docs paste. A second-account check for comment retention across two separate Google Docs remains open.
+- 2026-11-29 · Reviewed compact navigation fix `e02966a` and merged as `0c6e8b8`. With sessions expanded at 320 px, QA could close the document, reopen it, and export the selected revision. Final `npm test` passed 43 UI, 3 browser-bridge, and 29 Rust tests.
 
-### DOC-03 · In review
+### DOC-03 · Done
 
 - Owner: `doc03_evidence`. Reviewer: primary agent.
 - Branch: `codex/doc-03-code-evidence` in `/private/tmp/repo-workspace-doc-03`. Base: `937e1be`.
 - Scope: Attach revision-aware repository evidence to chat and cite it in a document.
 - 2026-11-29 · User approved. Primary agent assigned evidence capture, citations, source inspection, and tests.
 - 2026-11-29 · Submitted `9cfdd81`. Reviewed the Git snapshot and working-copy behavior, including the requested fix for a moved session folder. The branch passed all 72 tests and an authenticated Codex citation check.
+- 2026-11-29 · Integrated as `38e0a9e`. Independent Chrome QA reopened the inspected Git lines and working-copy capture after two subsequent commits and after moving the repository. The exported design kept the source path, symbol, line range, and revision readable. All 74 combined tests passed.
 
 ```text
 <task ID> · <status>
