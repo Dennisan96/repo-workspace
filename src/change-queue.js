@@ -1,5 +1,5 @@
 import { graphIcon } from './icons.js'
-import { documentMarkdown } from './markdown.js'
+import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
 
 const action=(label,className='quiet')=>{
   const button=document.createElement('button')
@@ -82,6 +82,7 @@ function appendDiff(panel,value,kind,label,html) {
   if (html) {
     content.className='change-markdown'
     content.innerHTML=html
+    hydrateDocumentDiagrams(content,{interactive:false})
     for (const table of content.querySelectorAll('table')) {
       const wrapper=document.createElement('div')
       wrapper.className='change-markdown-table'

@@ -402,6 +402,7 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 .change-sign {color:#85696e;font:12px/1.5 var(--mono)}
 .change-diff.added .change-sign {color:#477458}
 .change-excerpt {flex:1;min-width:0;max-height:270px;overflow:auto;overflow-wrap:anywhere;font:13px/1.55 Geist,sans-serif}
+.change-excerpt:has(.workspace-diagram) {max-height:none;overflow:visible}
 .change-excerpt img {display:block;max-width:100%;height:auto;margin:4px 0}
 .change-text {white-space:pre-wrap}
 .change-markdown :is(p,ul,ol,blockquote,pre,.change-markdown-table) {margin:0 0 .6em}

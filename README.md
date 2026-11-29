@@ -30,11 +30,13 @@ Use **+** in the session sidebar to start a chat. Type your message, choose its 
 
 To pick up a saved local conversation, select its original folder and coding agent, then choose **Open existing session** in the composer. The picker lets you read the transcript before choosing **Continue session**. Send a message from the opened chat to resume the original conversation. Close the provider session in the other app first if it is still in use.
 
-## Try the delivery diagram
+## Review diagrams in a document
 
-1. Ask your agent to create an event delivery diagram using the artifact tools. Open **Document** in the chat header and pick the **Email events** arrow. Choose **Add to chat**. A reference to that edge and the accepted version appears in the composer. Add “Rename this arrow to Queued email using the artifact tools” and submit.
-2. Drag **Webhook worker**. Its new position appears as a pending human suggestion. Select the agent's label suggestion to preview both edits on the diagram.
-3. Click **Apply selected**. Both changes enter one saved version. Reopen the same session to retrieve the document and pending suggestions. Click the paragraph to draft a text change. Unsubmitted wording restores in its field when you return.
+1. Ask your agent to create an inline diagram, for example “Create a delivery design doc with a diagram showing the email and webhook paths.” Open **Document**, then click a box or arrow. You can also focus it and press Enter or Space.
+2. Choose **Add to chat** to insert a reference at the cursor, **Comment** to queue feedback, or **Suggest edit** to propose a new label. Use **Changes** to preview and commit the edits you accept.
+3. A reference includes the diagram ID, element kind, element ID, and document version. The reference still finds the element after a label change if its IDs stay the same. For full diagram edits, ask the agent to keep the IDs on surviving elements.
+
+Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 
 New sessions start as chat only. An artifact proposal makes **Document** available in that chat. Dismissing the only proposal before applying any edits returns the workspace to chat only. Earlier edited documents stay available in their original sessions. SQLite holds accepted versions and proposals under the app's local data directory. Both harnesses get a session-specific artifact MCP server. A design document uses a title and Markdown body, and its first proposal opens the side panel. The delivery diagram also supports node labels, edge labels, and node positions. A conflicting Apply preserves the original drafts. Each chat has its own working folder and harness conversation ID. Follow-up turns resume the same conversation. SQLite stores the native messages. Older terminal sessions open as read-only text and the next message starts a fresh harness conversation. Quitting stops active processes.
 

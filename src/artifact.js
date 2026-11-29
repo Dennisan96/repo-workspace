@@ -1,4 +1,4 @@
-import { documentMarkdown, markdown } from './markdown.js'
+import { diagramElement, documentDiagram, documentMarkdown, hydrateDocumentDiagrams, markdown, replaceDiagramLabel } from './markdown.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountReferenceHighlights, referenceAnchor, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
@@ -23,7 +23,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     invoke,sessionId,refresh,getDocument:()=>doc,onClose:()=>closeChanges(),onCommit:showCommittedVersion,changed:controls,
   })
   let referenceFrame
-  let anchor, reviewDraft, renderedMarkdown, savingReview=false
+  let anchor, reviewDraft, renderedMarkdown, renderedInteractive, savingReview=false
   const report=e=>{ $('feedback').textContent=String(e);trace('artifact.error',{error:String(e)}) }
   function controls() {
     $('suggest').disabled=savingText || !!historical
@@ -175,7 +175,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         const attached=Boolean(referenceTarget(anchor))
         const context=part('div','comment-context','')
         if (reference.excerpt) context.append(part('blockquote','',reference.excerpt))
-        if (!attached) context.append(part('span','',anchor?'Original text changed':'Document comment'))
+        if (!attached) context.append(part('span','',anchor?.diagramId?'Diagram element removed':anchor?'Original text changed':'Document comment'))
         card.append(context,part('p','comment-text',reference.comment))
         for (const entry of addresses.filter(entry=>entry.reply)) {
           const response=part('div','comment-reply','')
@@ -428,10 +428,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     } catch(e) { report(e) }
     finally { savingText = false; controls() }
   }
-  function reference({key,quote,visual,range,element}) {
+  function reference({key,quote,visual,range,element,diagram}) {
     let location=visual ? 'image '+visual.index : key
     let anchor={key,artifact:doc.artifact_id}
-    if (visual) {
+    if (diagram) {
+      const {diagramId,elementKind,elementId,label}=diagram
+      location=diagramLocation(diagram)
+      anchor={...anchor,diagramId,elementKind,elementId,text:label}
+    } else if (visual) {
       anchor={...anchor,image:visual.index,text:visual.alt}
     } else if (quote && element) {
       const source=key==='body' ? $('body') : $('artifact-title')
@@ -450,14 +454,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const kind=doc.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
     const preview=selected.size ? ', previewing suggestions '+[...selected].join(', ') : ''
-    const excerpt=visual ? visual.alt : quote || (key==='body' ? '' : previewValue(key))
+    const excerpt=diagram?.label || (visual ? visual.alt : quote || (key==='body' ? '' : previewValue(key)))
     return {label:kind+' ('+location+', version '+doc.version+preview+')',excerpt,anchor,version:doc.version}
   }
   function suggestionReference(proposal,excerpt='',replacement,sourceAnchor,editable) {
     const kind=doc?.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
     const names={body:kind==='Document'?'Document body':'Overview',title:'Title',
       router:'Router',email:'Email worker',webhook:'Webhook worker',email_path:'Email path',webhook_path:'Webhook path'}
-    const detail=replacement!==undefined
+    const diagram=sourceAnchor?.diagramId ? sourceAnchor : null
+    const detail=diagram && replacement!==undefined
+      ? 'Change the '+diagram.elementKind+' label to '+JSON.stringify(replacement)+'.'
+      : replacement!==undefined
       ? (replacement ? 'Replace the quoted text with '+JSON.stringify(replacement) : 'Delete the quoted text.')
       : proposal.edits.map(({target,value})=>{
         const text=typeof value==='string' ? value : JSON.stringify(value)
@@ -470,22 +477,45 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       return (names[field] || field)+(target.endsWith('_pos')?' position':'')
     })
     return {
-      label:kind+' (suggestion '+proposal.id+', base version '+proposal.base+')',
+      label:kind+' ('+(diagram ? diagramLocation(diagram)+', ' : '')+'suggestion '+proposal.id+', base version '+proposal.base+')',
       excerpt,
       anchor,
-      suggestion:{id:proposal.id,label:'Suggestion '+proposal.id+' · '+fields.join(', '),detail,
+      suggestion:{id:proposal.id,label:'Suggestion '+proposal.id+' · '+(diagram
+        ? (diagram.elementKind==='node'?'Node':'Edge')+' label' : fields.join(', ')),detail,
         ...(editable?{editable}:{})},
     }
   }
+  function diagramLocation({diagramId,elementKind,elementId,endpoints}) {
+    return 'diagram '+diagramId+', '+elementKind+' '+elementId+(endpoints ? ' ('+endpoints+')' : '')
+  }
+  function diagramSelection(target) {
+    const element=target?.closest('[data-diagram-element]')
+    const figure=element?.closest('.workspace-diagram[data-diagram-id]')
+    if (!figure) return null
+    const diagramId=figure.dataset.diagramId
+    const {diagramKind:elementKind,diagramElement:elementId}=element.dataset
+    const diagram=documentDiagram(previewValue('body'),diagramId)?.diagram
+    const definition=diagramElement(diagram,elementKind,elementId)
+    const endpoints=elementKind==='edge' && definition ? definition.from+' → '+definition.to : undefined
+    const value=definition?.label || ''
+    const label=value || endpoints || element.dataset.diagramLabel
+    return {element,key:'body',quote:label,diagram:{diagramId,elementKind,elementId,label,value,endpoints}}
+  }
+  function highlightKey(anchor) {
+    return JSON.stringify(anchor?.diagramId ? [anchor.diagramId,anchor.elementKind,anchor.elementId] : anchor)
+  }
+  const diagramFocusRect=element=>element.matches('[data-diagram-element]')
+    ? element.querySelector('[data-diagram-anchor]') || element : element
   $('point').onclick = () => attachReference(reference({key:target}))
   function hideToolbar() {
+    if (anchor?.diagram) anchor.element.setAttribute('aria-pressed','false')
     anchor=null
     toolbar.hidden=true
   }
   function positionToolbar() {
     if (historical || !anchor || root.hidden) return
     if (!anchor.element.isConnected) {hideToolbar();return}
-    const rect=anchor.range?.getBoundingClientRect() || anchor.element.getBoundingClientRect()
+    const rect=anchorRect(anchor)
     const panel=root.getBoundingClientRect(), visible=scroll.getBoundingClientRect()
     toolbar.hidden=rect.bottom<visible.top || rect.top>visible.bottom
     if (toolbar.hidden) return
@@ -494,8 +524,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     toolbar.style.left=left+'px'
     toolbar.style.top=(above>=visible.top ? above : Math.min(rect.bottom+6,visible.bottom-toolbar.offsetHeight))+'px'
   }
+  function targetRect(target) {
+    return target && (target instanceof Range ? target : diagramFocusRect(target)).getBoundingClientRect()
+  }
   function anchorRect({element,range}) {
-    return range?.getBoundingClientRect() || element.getBoundingClientRect()
+    return targetRect(range || element)
   }
   function positionEditor() {
     if (historical || review.hidden || root.hidden || !reviewDraft) return
@@ -520,6 +553,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const selection=window.getSelection()
     if (selection.isCollapsed || !selection.rangeCount) return null
     const range=selection.getRangeAt(0)
+    if ([...$('body').querySelectorAll('.workspace-diagram')].some(diagram=>range.intersectsNode(diagram))) return null
     for (const key of ['body','title']) {
       const element=$(key==='body'?'body':'artifact-title')
       if (element.contains(range.startContainer) && element.contains(range.endContainer)) {
@@ -530,7 +564,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return null
   }
   function openToolbar(item) {
+    if (anchor?.diagram && anchor.element!==item.element) anchor.element.setAttribute('aria-pressed','false')
     anchor=item
+    if (item.diagram) item.element.setAttribute('aria-pressed','true')
     $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
     positionToolbar()
   }
@@ -571,6 +607,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function referenceTarget(anchor) {
     if (!doc || !anchor || anchor.artifact!==doc.artifact_id) return null
+    if (anchor.diagramId) {
+      const figures=$('body').querySelectorAll('.workspace-diagram[data-diagram-id]')
+      const figure=[...figures].find(figure=>figure.dataset.diagramId===anchor.diagramId)
+      return figure && [...figure.querySelectorAll('[data-diagram-element]')].find(element=>
+        element.dataset.diagramKind===anchor.elementKind && element.dataset.diagramElement===anchor.elementId)
+    }
     if (anchor.image) {
       const img=$('body').querySelectorAll('img')[anchor.image-1]
       return img?.alt===anchor.text ? img : null
@@ -581,14 +623,23 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const source=anchor.key==='title' ? $('artifact-title') : $('body')
     if (!anchor.text) return source
-    const text=source.textContent
+    const nodes=document.createTreeWalker(source,NodeFilter.SHOW_TEXT)
+    // Preserve saved offsets while excluding labels and accessibility text from prose matches.
+    let text=source.textContent
+    if (source.querySelector('.workspace-diagram')) {
+      const fragments=[]
+      for (let node=nodes.nextNode();node;node=nodes.nextNode()) {
+        fragments.push(node.parentElement.closest('.workspace-diagram')?'\0'.repeat(node.length):node.data)
+      }
+      text=fragments.join('')
+      nodes.currentNode=source
+    }
     let start=anchor.start ?? 0
     if (text.slice(start,start+anchor.text.length)!==anchor.text) {
       start=text.indexOf(anchor.text)
       if (start<0 || text.indexOf(anchor.text,start+1)!==-1) return null
     }
     const end=start+anchor.text.length
-    const nodes=document.createTreeWalker(source,NodeFilter.SHOW_TEXT)
     const range=document.createRange()
     let offset=0, found=false
     for (let node=nodes.nextNode();node;node=nodes.nextNode()) {
@@ -621,13 +672,18 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function targetRects(target) {
     if (!target) return []
-    return target instanceof Range ? [...target.getClientRects()] : [target.getBoundingClientRect()]
+    return target instanceof Range ? [...target.getClientRects()] : [targetRect(target)]
   }
   function editFeedbackAt(event) {
     if (event.detail!==1 || !window.getSelection().isCollapsed) return false
-    const hit=chat.pendingFeedback().find(reference=>
-      (reference.comment || reference.suggestion?.editable) && targetRects(feedbackTarget(reference)).some(rect=>
-        event.clientX>=rect.left && event.clientX<=rect.right && event.clientY>=rect.top && event.clientY<=rect.bottom))
+    const target=event.target.closest('[data-diagram-element]')
+    const hit=chat.pendingFeedback().find(reference=>{
+      if (!reference.comment && !reference.suggestion?.editable) return false
+      const resolved=feedbackTarget(reference)
+      if (referenceAnchor(reference)?.diagramId) return target && target===resolved
+      return !target && targetRects(resolved).some(rect=>
+        event.clientX>=rect.left && event.clientX<=rect.right && event.clientY>=rect.top && event.clientY<=rect.bottom)
+    })
     if (!hit) return false
     editFeedback(hit)
     return true
@@ -646,7 +702,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       const anchor=referenceAnchor(reference)
       if (!anchor) continue
       const draft=pending.has(reference.id) && (reference.comment || reference.suggestion?.editable)
-      const key=JSON.stringify(anchor)
+      const key=highlightKey(anchor)
       if (!anchors.has(key)) anchors.set(key,{target:draft?feedbackTarget(reference):referenceTarget(anchor),references:[]})
       const group=anchors.get(key)
       if (!group.target && draft) group.target=feedbackTarget(reference)
@@ -686,9 +742,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     for (const {reference,addresses,resolution} of commentThreads().reverse()) {
       if (resolution || !addresses.some(item=>item.reply && item.version===(historical?.version ?? doc.version))) continue
       const anchor=referenceAnchor(reference)
-      const key=JSON.stringify(anchor)
+      const key=highlightKey(anchor)
       if (placed.has(key)) continue
-      const rect=referenceTarget(anchor)?.getBoundingClientRect()
+      const rect=targetRect(referenceTarget(anchor))
       if (!rect?.width || !rect.height) continue
       placed.add(key)
       const marker=part('button','document-comment-marker','')
@@ -711,7 +767,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   resizeReview.observe(root)
   resizeReview.observe(review)
   resizeReview.observe(root.querySelector('article'))
-  scroll.addEventListener('scroll',positionReviewControls)
+  // A wide diagram can scroll independently within the document panel.
+  scroll.addEventListener('scroll',positionReviewControls,true)
   toolbar.addEventListener('mousedown',event=>event.preventDefault())
   function feedbackEditDirty() {
     if (!reviewDraft?.feedbackId) return false
@@ -752,10 +809,23 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!anchor || savingReview) return
     if (feedbackEditDirty()) {focusFeedbackEdit();return}
     const reviewAnchor=anchor
-    const {key,quote,range}=anchor
+    const {key,quote,range,diagram}=anchor
     const context=reference(anchor)
     const source=previewValue(key)
     const initial=initialDocument()
+    if (diagram && mode==='suggest') {
+      const before=initial ? source : doc.fields.body
+      const accepted=documentDiagram(before,diagram.diagramId)?.diagram
+      const displayed=documentDiagram(source,diagram.diagramId)?.diagram
+      if (JSON.stringify(accepted)!==JSON.stringify(displayed)) {
+        $('document-update-status').textContent='Review the pending diagram changes before suggesting another label.'
+        return
+      }
+      $('document-update-status').textContent=''
+      showReview({mode:'diagram',key,quote,source:before,version:doc.version,initial,context,anchor:reviewAnchor},diagram.value)
+      reviewText.select()
+      return
+    }
     const start=quote ? source.indexOf(quote) : -1
     const markup=range?.commonAncestorContainer.parentElement?.closest('strong,em,s,code,a')
     const unique=start>=0 && source.indexOf(quote,start+1)===-1
@@ -779,6 +849,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     hideToolbar()
     reviewDraft={...draft,originalValue:value}
     $('selection-review-label').textContent=mode==='comment'?(feedbackId?'Edit unsent comment':'Comment for the agent')
+      : mode==='diagram' ? 'Edit '+draft.context.anchor.elementKind+' label'
       : field ? (markdown?'Edit Markdown':key==='title'?'Edit title':key==='body'?'Edit overview':'Edit label') : 'Replacement text'
     $('selection-save').textContent=feedbackId?'Save changes':mode==='comment'?'Save comment':'Save suggestion'
     $('selection-cancel').textContent='Cancel'
@@ -788,7 +859,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     reviewText.rows=field && markdown?5:2
     reviewText.value=value
     $('selection-review-input').hidden=false
-    $('selection-save').disabled=mode==='comment' && !value.trim()
+    $('selection-save').disabled=mode==='diagram' || (mode==='comment' && !value.trim())
     review.hidden=false
     showReferencePicker()
     highlightReferences()
@@ -810,7 +881,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const element=range ? range.startContainer.parentElement : resolved || $('doc-title')
     const key=referenceAnchor(reference)?.key || 'body'
     if (resolved) {
-      const rect=resolved.getBoundingClientRect(), panel=scroll.getBoundingClientRect()
+      const rect=anchorRect({element,range}), panel=scroll.getBoundingClientRect()
       if (rect.bottom>panel.bottom || rect.top<panel.top) scroll.scrollTop+=rect.top-panel.top-panel.height/3
     }
     const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range},context:reference}
@@ -829,13 +900,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (typeof source!=='string') return
     const {mode,start,replacement}=edit
     showReview({...common,mode,key:edit.key,start,source,previous,version:previous.base,
-      replaceLength:replacement?.length},mode==='suggest'?replacement:source)
+      replaceLength:replacement?.length},mode==='suggest' || mode==='diagram'?replacement:source)
   }
   $('selection-comment').onclick=()=>openReview('comment')
   $('selection-suggest').onclick=()=>openReview('suggest')
   reviewText.oninput=()=>{
     if (!reviewDraft) return
     const {mode,key,version,feedbackId}=reviewDraft
+    if (mode==='diagram') {
+      $('selection-save').disabled=reviewText.value.trim()===reviewDraft.originalValue
+      $('selection-feedback').textContent=''
+    }
     if (mode==='comment') {
       $('selection-save').disabled=!reviewText.value.trim()
       $('selection-feedback').textContent=''
@@ -856,7 +931,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!reviewDraft || savingReview) return
     const draft=reviewDraft
     const {mode,key,quote,source,start,version,initial,context,feedbackId,previous}=draft
-    const value=reviewText.value
+    const value=mode==='diagram' ? reviewText.value.trim() : reviewText.value
     if (mode==='comment') {
       if (!value.trim()) {reviewText.focus();return}
       const missing=referenceNumbers(value).find(number=>!chat.draftReferences().some(item=>item.number===number))
@@ -879,10 +954,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (draft.request?.value!==value) draft.request={value,op:crypto.randomUUID()}
       const editable=mode==='field' ? {key,mode} : {key,mode,start,replacement:value}
       const options={initial,previous,feedbackId,operation:draft.request.op,
-        makeReference:proposal=>suggestionReference(proposal,quote,mode==='suggest'?value:undefined,context.anchor,editable)}
+        makeReference:proposal=>suggestionReference(proposal,quote,mode==='suggest' || mode==='diagram'?value:undefined,context.anchor,editable)}
       if (mode==='field' && !previous) await saveField(key,value,version,options)
       else {
-        const replacement=mode==='suggest' ? source.slice(0,start)+value+source.slice(start+(draft.replaceLength ?? quote.length)) : value
+        const replacement=mode==='diagram' ? replaceDiagramLabel(source,context.anchor,value)
+          : mode==='suggest' ? source.slice(0,start)+value+source.slice(start+(draft.replaceLength ?? quote.length)) : value
         await stage(key,replacement,version,options)
       }
       trace('artifact.selection_suggestion',{target:key,version,deleted:value===''})
@@ -890,7 +966,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         closeReview()
         window.getSelection().removeAllRanges()
         scroll.scrollTop=scrollTop
-        const focus=key==='body'?$('body'):key==='title'?$('artifact-title'):svg.querySelector('[data-target="'+key+'"]')
+        const focus=mode==='diagram' ? referenceTarget(context.anchor)
+          : key==='body'?$('body'):key==='title'?$('artifact-title'):svg.querySelector('[data-target="'+key+'"]')
         focus?.focus({preventScroll:true})
       }
     } catch(error) {
@@ -938,10 +1015,22 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if(link){e.preventDefault();if(/^https?:\/\//i.test(link.getAttribute('href')))invoke('open_link',{url:link.href}).catch(report);return}
     if (historical) return
     selectField('body')
-    if (doc?.artifact_id==='document') openProseToolbar('body',e.target)
+    if (doc?.artifact_id==='document') {
+      const diagram=diagramSelection(e.target)
+      if (diagram) openToolbar(diagram)
+      else if (!e.target.closest('.workspace-diagram')) openProseToolbar('body',e.target)
+    }
   }
   $('body').onkeydown = e => {
-    if (historical || e.key!=='Enter' || e.target.closest('a')) return
+    if (historical || (e.key!=='Enter' && e.key!==' ') || e.target.closest('a')) return
+    const diagram=diagramSelection(e.target)
+    if (diagram) {
+      e.preventDefault()
+      openToolbar(diagram)
+      $('selection-comment').focus()
+      return
+    }
+    if (e.key!=='Enter') return
     selectField('body')
     if (doc?.artifact_id==='document') {
       openProseToolbar('body',e.target)
@@ -1091,15 +1180,19 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     $('overview').querySelector('h2').hidden=general
     $('body').classList.toggle('message-body',general)
     if(general){
-      if (renderedMarkdown!==fields.body) {
+      const interactive=!historical
+      if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
         if (anchor?.key==='body') hideToolbar()
         renderedMarkdown=fields.body
+        renderedInteractive=interactive
         const tokens=documentMarkdown.parse(fields.body,{})
         for (const token of tokens) {
           if (token.map && token.tag && token.nesting>=0) token.attrSet('data-source-line',String(token.map[0]))
         }
         $('body').innerHTML=documentMarkdown.renderer.render(tokens,documentMarkdown.options,{})
+        hydrateDocumentDiagrams($('body'),{interactive:renderedInteractive})
       }
+      if (!historical && $('body').querySelector('.workspace-diagram')) $('body').setAttribute('role','group')
       for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0
     } else {
       renderedMarkdown=undefined
@@ -1252,7 +1345,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!target) return false
     const focus=target instanceof Range ? (anchor.key==='title' ? $('artifact-title') : $('body')) : target
     focus.focus?.({preventScroll:true})
-    const rect=target.getBoundingClientRect()
+    if (anchor.diagramId) {
+      const stage=target.closest('.workspace-diagram-stage')
+      const {left,right}=stage.getBoundingClientRect()
+      const label=targetRect(target)
+      if (label.left<left || label.right>right) stage.scrollLeft+=label.left-(left+right-label.width)/2
+    }
+    const rect=targetRect(target)
     const panel=scroll.getBoundingClientRect()
     scroll.scrollTop+=rect.top-panel.top-panel.height/3
     scheduleReferenceHighlights()

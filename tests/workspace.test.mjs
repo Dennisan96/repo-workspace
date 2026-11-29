@@ -1222,3 +1222,173 @@ test('version history renders old diagram labels without interactive editing con
   await page.getByRole('button',{name:'Queued email',exact:true}).waitFor()
   assert.equal(store('snapshot').version,3)
 })
+
+const diagramFence=graph=>['```workspace-diagram',JSON.stringify(graph),'```'].join('\n')
+
+test('inline diagram references retain their exact node and edge across review, reload and history',{timeout:20000},async t=>{
+  const {page,store,state}=await workspace(t,false)
+  await page.setViewportSize({width:1320,height:900})
+  const delivery={id:'delivery',title:'Event delivery',nodes:[
+    {id:'router',label:'Router'},{id:'email',label:'Email worker'},{id:'webhook',label:'Webhook worker'},
+  ],edges:[
+    {id:'route',from:'router',to:'email',label:'Deliver'},{id:'webhook-route',from:'router',to:'webhook'},
+  ]}
+  const recovery={...delivery,id:'recovery',title:'Event recovery'}
+  const example='~~~markdown\n'+diagramFence({...delivery,id:'example'})+'\n~~~'
+  const before=['## Delivery routing','Router',diagramFence(delivery),'## Failure recovery',diagramFence(recovery),example].join('\n\n')
+  const creation=store('create_document',{title:'Delivery strategy',markdown:before,op:'structured-diagram'})
+  store('apply',{head:1,ids:[creation.proposal_id]})
+  const body=page.locator('#body')
+  const figure=id=>body.locator('.workspace-diagram[data-diagram-id="'+id+'"]')
+  const node=id=>figure(id).locator('[data-diagram-kind="node"][data-diagram-element="router"]')
+  const edge=id=>figure(id).locator('[data-diagram-kind="edge"][data-diagram-element="route"]')
+  const clickPart=element=>element.locator('[data-diagram-anchor]').click()
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const references=page.getByRole('list',{name:'Document references'})
+  const editor=page.locator('#selection-review')
+
+  await figure('delivery').waitFor()
+  assert.equal(await body.getAttribute('role'),'group')
+  assert.equal(await figure('example').count(),0)
+  await node('delivery').press('Space')
+  assert.equal(await node('delivery').getAttribute('aria-pressed'),'true')
+  assert.equal(await actions.getByRole('button',{name:'Comment',exact:true}).evaluate(el=>el===document.activeElement),true)
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  await editor.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain why the router owns fan-out.')
+  await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+  await references.getByText('Explain why the router owns fan-out.',{exact:true}).waitFor()
+  await clickPart(node('delivery'))
+  await editor.getByRole('textbox',{name:'Edit unsent comment'}).waitFor()
+  await editor.getByRole('button',{name:'Cancel',exact:true}).click()
+
+  await body.locator('p').getByText('Router',{exact:true}).click()
+  await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+  await references.getByRole('button',{name:'Find [@2] in document',exact:true}).click()
+  assert.equal(await body.evaluate(el=>el===document.activeElement),true)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Compare both paths using the notes.')
+  await prompt.evaluate(el=>el.setSelectionRange(8,8))
+  await clickPart(edge('recovery'))
+  await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+  assert.equal(await prompt.inputValue(),'Compare [@3] both paths using the notes.')
+  await clickPart(edge('delivery'))
+  await actions.getByRole('button',{name:'Suggest edit',exact:true}).click()
+  const label=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
+  assert.equal(await label.inputValue(),'Deliver')
+  await label.fill('Dispatch email')
+  await editor.getByRole('button',{name:'Save suggestion',exact:true}).click()
+  await page.waitForFunction(()=>document.querySelector('[data-diagram-id="delivery"] [data-diagram-element="route"]')?.dataset.diagramLabel==='Dispatch email')
+
+  await page.reload()
+  const queued=references.getByRole('button',{name:/Edit unsent suggestion: Suggestion \d+ · Edge label/})
+  await queued.click()
+  assert.equal(await label.inputValue(),'Dispatch email')
+  await label.fill('Queue email')
+  await editor.getByRole('button',{name:'Save changes',exact:true}).click()
+  await edge('delivery').getByText('Queue email',{exact:true}).waitFor()
+  assert.equal(await edge('recovery').getAttribute('data-diagram-label'),'Deliver')
+  const staged=store('snapshot').pending.find(item=>item.author==='You')
+  const updated={...delivery,edges:[{...delivery.edges[0],label:'Queue email'},delivery.edges[1]]}
+  assert.equal(staged.edits[0].value,before.replace(diagramFence(delivery),diagramFence(updated)))
+
+  const sent=new Promise(resolve=>{state.onWrite=message=>{
+    if (message.method==='turn/start') resolve(message.params.input[0].text)
+  }})
+  await page.getByRole('button',{name:'Send message',exact:true}).click()
+  await page.locator('.user').waitFor()
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'thread'}}})
+  })
+  const outgoing=await sent
+  assert.match(outgoing,/Comment on Document \(diagram delivery, node router, version 2\) · Comment ID:/)
+  assert.match(outgoing,/Reference to Document \(diagram recovery, edge route \(router → email\), version 2\)\n> Deliver/)
+  assert.match(outgoing,/Suggestion for Document \(diagram delivery, edge route, suggestion \d+, base version 2\)[\s\S]*Change the edge label to "Queue email"\./)
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
+    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
+  }}))
+  await page.locator('#stop').waitFor({state:'hidden'})
+
+  const changes=page.getByRole('button',{name:'Changes',exact:true})
+  await changes.click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  await queue.locator('.added').getByRole('img',{name:'Event delivery'}).waitFor()
+  assert.equal(await queue.locator('.workspace-diagram [role=button]').count(),0)
+  const source=queue.getByRole('button',{name:'Markdown source',exact:true})
+  await source.click()
+  await queue.getByText(/"label":"Queue email"/).waitFor()
+  assert.equal(await queue.locator('.workspace-diagram').count(),0)
+  await source.click()
+  await queue.getByRole('button',{name:'Accept',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  assert.equal(store('snapshot').fields.body,staged.edits[0].value)
+
+  const versionHistory=page.getByRole('button',{name:'Version history',exact:true})
+  await versionHistory.click()
+  await page.getByRole('button',{name:'Version 2',exact:true}).click()
+  await body.getByRole('img',{name:'Event delivery'}).waitFor()
+  assert.equal(await node('delivery').getAttribute('role'),null)
+  assert.equal(await edge('delivery').getAttribute('data-diagram-label'),'Deliver')
+  await clickPart(edge('delivery'))
+  assert.equal(await actions.isVisible(),false)
+  await page.locator('#history-latest').click()
+  await node('delivery').waitFor()
+
+  const after={...updated,nodes:[{...updated.nodes[0],label:'Dispatch router'},...updated.nodes.slice(1)]}
+  const commentId=outgoing.match(/Comment ID: ([a-f0-9-]{36})/)[1]
+  store('suggest',{base:3,op:'rename-graph-node',author:'codex',edits:[
+    {target:'body',value:staged.edits[0].value.replace(diagramFence(updated),diagramFence(after))}
+  ],comment_replies:[{comment_id:commentId,reply:'Clarified dispatch ownership.'}]})
+  await changes.click()
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
+  await page.reload()
+  await page.getByRole('button',{name:'Read addressed comment on Router',exact:true}).click()
+  const comments=page.getByRole('region',{name:'Comments'})
+  await comments.getByText('Clarified dispatch ownership.',{exact:true}).waitFor()
+  await comments.getByRole('button',{name:'Show in document',exact:true}).click()
+  assert.equal(await node('delivery').getAttribute('data-diagram-label'),'Dispatch router')
+  assert.equal(await node('delivery').evaluate(el=>el===document.activeElement),true)
+  assert.equal(await node('recovery').getAttribute('data-diagram-label'),'Router')
+
+  const removed={...after,nodes:after.nodes.slice(1),edges:[]}
+  store('suggest',{base:4,op:'remove-graph-node',author:'codex',edits:[
+    {target:'body',value:store('snapshot').fields.body.replace(diagramFence(after),diagramFence(removed))}
+  ]})
+  await changes.click()
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 5 saved.',{exact:true}).waitFor()
+  await page.getByRole('button',{name:'Comments',exact:true}).click()
+  await comments.locator('summary').click()
+  await comments.getByText('Diagram element removed',{exact:true}).waitFor()
+  assert.equal(await comments.getByRole('button',{name:'Show in document',exact:true}).count(),0)
+})
+
+test('an unnamed edge can be labeled in the first document preview',{timeout:10000},async t=>{
+  const {page,store}=await workspace(t,false)
+  const graph={id:'initial',nodes:[{id:'start',label:'Start'},{id:'end',label:'End'}],
+    edges:[{id:'next',from:'start',to:'end'}]}
+  store('create_document',{title:'Untitled edge',markdown:diagramFence(graph).replaceAll('\n',' \t\r\n')+' \t',op:'initial-structured-diagram'})
+  const edge=page.locator('#body [data-diagram-kind="edge"][data-diagram-element="next"]')
+  await edge.press('Enter')
+  await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Suggest edit',exact:true}).click()
+  const editor=page.locator('#selection-review')
+  const label=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
+  assert.equal(await label.inputValue(),'')
+  await label.fill('Continue')
+  await editor.getByRole('button',{name:'Save suggestion',exact:true}).click()
+  await edge.getByText('Continue',{exact:true}).waitFor()
+  await page.getByRole('button',{name:'Changes',exact:true}).click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  const edited=queue.getByRole('article').filter({has:page.getByText('Continue',{exact:true})})
+  await edited.getByRole('button',{name:'Accept',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
+  const expected=diagramFence({...graph,edges:[{...graph.edges[0],label:'Continue'}]})
+    .replace('\n',' \t\r\n').replace('\n```','\r\n``` \t')
+  assert.equal(store('snapshot').fields.body,expected)
+})
