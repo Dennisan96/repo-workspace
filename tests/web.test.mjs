@@ -37,7 +37,8 @@ const artifact=(name,args)=>{
 }
 const diagram={id:'delivery',title:'Delivery flow',
   nodes:[{id:'api',label:'Events API'},{id:'worker',label:'Delivery worker'}],
-  edges:[{id:'dispatch',from:'api',to:'worker',label:'Queue delivery'}]}
+  edges:[{id:'dispatch',from:'api',to:'worker',label:'Queue delivery'}],
+  layout:{main_path:['dispatch']}}
 
 function preview(source){
   const content=artifact('preview_diagram',{diagram})
@@ -149,6 +150,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await fresh.getByText('Create a design document.',{exact:true}).waitFor()
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     await fresh.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await fresh.getByRole('button',{name:'Queue delivery',exact:true}).waitFor()
   } finally {
     await browser?.close()
     await server?.close()

@@ -3,6 +3,7 @@ import {fitDocumentDiagrams, renderDiagram} from './diagram.js'
 
 const SVG='http://www.w3.org/2000/svg'
 const IMAGE_LIMIT=1200
+const CROSSING_REPORT_LIMIT=200
 const PROPERTIES=[
   'fill','fill-opacity','stroke','stroke-opacity','stroke-width','stroke-linecap',
   'stroke-linejoin','stroke-dasharray','stroke-dashoffset','opacity','font-family',
@@ -13,6 +14,14 @@ function svgElement(tag,attributes) {
   const element=document.createElementNS(SVG,tag)
   for (const [name,value] of Object.entries(attributes)) element.setAttribute(name,value)
   return element
+}
+
+function waitForAsset(promise) {
+  let timer
+  const timeout=new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(new Error('A diagram preview asset did not load in time.')),3500)
+  })
+  return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer))
 }
 
 function edgeBoxCrossings(svg,diagram) {
@@ -101,7 +110,7 @@ function previewVector(figure,stage,svg,viewport,scroll,image) {
 async function pngBase64(vector,{width,height}) {
   const image=new Image()
   image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(vector)
-  await image.decode()
+  await waitForAsset(image.decode())
   const canvas=document.createElement('canvas')
   canvas.width=width
   canvas.height=height
@@ -128,7 +137,7 @@ export async function renderDiagramPreview(diagram,{panelWidth,scrollX=0,scrollY
   document.body.append(host)
   try {
     // Use the same loaded font for measuring the text bounds.
-    await document.fonts.load('600 13px Geist').catch(()=>{})
+    await waitForAsset(document.fonts.load('600 13px Geist')).catch(()=>{})
     fitDocumentDiagrams(host)
     const viewport={width:stage.clientWidth,height:Math.min(stage.clientHeight,IMAGE_LIMIT)}
     if (!viewport.width || !viewport.height) throw new Error('The diagram viewport could not be measured.')
@@ -137,10 +146,12 @@ export async function renderDiagramPreview(diagram,{panelWidth,scrollX=0,scrollY
     const scroll={x:offset(scrollX,maxX),y:offset(scrollY,maxY),maxX,maxY}
     const scale=Math.min(1,IMAGE_LIMIT/viewport.width)
     const image={width:Math.round(viewport.width*scale),height:Math.max(1,Math.round(viewport.height*scale))}
+    const crossings=edgeBoxCrossings(svg,diagram)
     const report={diagramId:diagram.id,title:diagram.title,panelWidth,viewport,image,scroll,signals:{
       horizontalOverflow:maxX>0,
       ...labelSignals(svg,stage.getBoundingClientRect(),viewport,scroll),
-      edgeBoxCrossings:edgeBoxCrossings(svg,diagram),
+      edgeBoxCrossingCount:crossings.length,
+      edgeBoxCrossings:crossings.slice(0,CROSSING_REPORT_LIMIT),
     }}
     return {png:await pngBase64(previewVector(figure,stage,svg,viewport,scroll,image),image),report}
   } finally {

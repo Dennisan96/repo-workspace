@@ -4,7 +4,6 @@ import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
 import { mountExistingSessions } from './existing-sessions.js'
-import { renderDiagramPreview } from './diagram-preview.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
@@ -188,6 +187,8 @@ function makeView(record) {
       if (!request || chat.runId!==runId) return
       let result
       try {
+        const {renderDiagramPreview}=await import('./diagram-preview.js')
+        if (chat.runId!==runId) return
         const {width:panelWidth,source}=documentPreviewSize(root)
         const {diagram,scrollX,scrollY}=request
         const preview=await renderDiagramPreview(diagram,{panelWidth,scrollX,scrollY})
