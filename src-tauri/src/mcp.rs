@@ -1,5 +1,5 @@
 use crate::{
-    diagram,
+    diagram, diagram_preview,
     store::{self, ARTIFACT},
 };
 use anyhow::{ensure, Result};
@@ -8,12 +8,17 @@ use std::{
     io::{self, BufRead, Write},
     path::Path,
 };
-fn tools() -> Value {
+fn tools(preview_available: bool) -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
     let label = json!({"type":"string","maxLength":160});
     let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
-    json!([
+    let diagram = json!({"type":"object","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
+        "id":id,"title":label,
+        "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label}}},
+        "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}}
+    }});
+    let mut list = json!([
         {"name":"create_document","description":"Create the editable document in the workspace side panel. Use for a design doc, spec, plan, other requested document, or a standalone diagram when there is no existing document. Supply a title and the full Markdown body, without duplicating the title. Put editable diagrams in top-level workspace-diagram fences containing one compact JSON line with id, nodes, and edges. Use stable IDs on the diagram, nodes and edges so the user can select each shape or arrow. If a document exists, use read_artifact and suggest_changes or suggest_diagram instead.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":{"type":"string"}}}},
         {"name":"list_artifacts","description":"List the open document and its accepted version.","inputSchema":empty},
         {"name":"read_artifact","description":"Read the current artifact ID, accepted fields and pending proposals. Before first commit, initial_proposal_id identifies the initial preview; the proposal edits include its title and complete Markdown. A document has title and Markdown body, including structured workspace-diagram fences and their stable diagram, node and edge IDs. The legacy delivery diagram has node and edge fields.","inputSchema":empty},
@@ -23,17 +28,25 @@ fn tools() -> Value {
             "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string"},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}},
         {"name":"suggest_diagram","description":"Propose an editable diagram in the Markdown document. For an uncommitted first draft, also pass the base_proposal_id from the user reference or initial_proposal_id. Replaces the graph with the same ID while preserving its location, or appends a new one. Preserve the IDs of existing nodes and arrows that keep their meaning. Use suggest_changes with a workspace-diagram fence to insert a graph at a specific point in the prose or replace a static image.","inputSchema":{"type":"object","required":["base_version_id","operation_id","diagram"],"additionalProperties":false,"properties":{
             "base_version_id":{"type":"integer","minimum":1},"base_proposal_id":{"type":"integer","minimum":1},"operation_id":{"type":"string"},"comment_replies":replies,
-            "diagram":{"type":"object","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
-                "id":id,"title":label,
-                "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label}}},
-                "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}}
-            }}
+            "diagram":diagram
         }}},
         {"name":"suggest_diagram_label","description":"Change the label of exactly one node or arrow in an editable document diagram. Use the diagram ID, element kind, and element ID from the user reference and the base version from read_artifact. For an uncommitted first draft, also pass the base_proposal_id from the user reference or initial_proposal_id. Include the exact Comment ID and a short reply when the edit addresses a comment.","inputSchema":{"type":"object","required":["base_version_id","operation_id","diagram_id","element_kind","element_id","label"],"additionalProperties":false,"properties":{
             "base_version_id":{"type":"integer","minimum":1},"base_proposal_id":{"type":"integer","minimum":1},"operation_id":{"type":"string"},"comment_replies":replies,
             "diagram_id":id,"element_kind":{"enum":["node","edge"]},"element_id":id,"label":label
         }}}
-    ])
+    ]);
+    if preview_available {
+        let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
+        list.as_array_mut().unwrap().push(json!({
+            "name":"preview_diagram",
+            "description":"Inspect an unsaved diagram candidate in the current document panel. Returns a rendered PNG and layout observations at the panel's width without changing the document or staging a proposal. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
+            "annotations":{"readOnlyHint":true,"openWorldHint":false},
+            "inputSchema":{"type":"object","required":["diagram"],"additionalProperties":false,"properties":{
+                "diagram":diagram,"scroll_x":offset,"scroll_y":offset
+            }}
+        }));
+    }
+    list
 }
 fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value> {
     let a = &p["arguments"];
@@ -151,8 +164,43 @@ fn comment_replies(arguments: &Value) -> Result<Vec<store::CommentReply>> {
         .unwrap_or_default())
 }
 
+fn tool_result(
+    db: &mut rusqlite::Connection,
+    author: &str,
+    params: &Value,
+    session_run: Option<(&str, &str)>,
+) -> Result<Value> {
+    if params["name"] == "preview_diagram" {
+        let (session, run) = session_run.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Diagram preview needs an active Repo Workspace chat with a bound folder."
+            )
+        })?;
+        let request = serde_json::from_value(params["arguments"].clone())?;
+        let preview = diagram_preview::render(db, session, run, request)?;
+        return Ok(json!({"content":[
+            {"type":"text","text":preview.report.to_string()},
+            {"type":"image","mimeType":"image/png","data":preview.png}
+        ]}));
+    }
+    let mut receipt = call(db, author, params)?;
+    if receipt["status"] == "pending" && receipt["proposal_id"].is_i64() {
+        let location = if params["name"] == "create_document" {
+            "Document"
+        } else {
+            "Document → Changes"
+        };
+        receipt["review_location"] = json!(location);
+    }
+    Ok(json!({"content":[{"type":"text","text":receipt.to_string()}]}))
+}
+
 pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> Result<()> {
     let mut db = store::open(path)?;
+    let session_run = trace.and_then(crate::trace::Trace::session_run);
+    if session_run.is_some() {
+        diagram_preview::initialize(&db)?;
+    }
     for line in io::stdin().lock().lines() {
         let Ok(m) = serde_json::from_str::<Value>(&line?) else {
             continue;
@@ -172,19 +220,9 @@ pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> 
                 })
             }
             Some("ping") => json!({}),
-            Some("tools/list") => json!({"tools":tools()}),
-            Some("tools/call") => match call(&mut db, author, &m["params"]) {
-                Ok(mut receipt) => {
-                    if receipt["status"] == "pending" && receipt["proposal_id"].is_i64() {
-                        let location = if m["params"]["name"] == "create_document" {
-                            "Document"
-                        } else {
-                            "Document → Changes"
-                        };
-                        receipt["review_location"] = json!(location);
-                    }
-                    json!({"content":[{"type":"text","text":receipt.to_string()}]})
-                }
+            Some("tools/list") => json!({"tools":tools(session_run.is_some())}),
+            Some("tools/call") => match tool_result(&mut db, author, &m["params"], session_run) {
+                Ok(content) => content,
                 Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
             },
             _ => {
@@ -211,6 +249,42 @@ pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_discovery_is_scoped_to_a_workspace_and_shares_the_diagram_schema() -> Result<()> {
+        let names = |list: &Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(!names(&tools(false))
+            .iter()
+            .any(|name| name == "preview_diagram"));
+        let listed = tools(true);
+        let locate = |name| {
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(
+            locate("preview_diagram")["inputSchema"]["properties"]["diagram"],
+            locate("suggest_diagram")["inputSchema"]["properties"]["diagram"],
+        );
+        let mut db = store::open(Path::new(":memory:"))?;
+        let request = json!({"name":"preview_diagram","arguments":{}});
+        assert!(tool_result(&mut db, "codex", &request, None)
+            .unwrap_err()
+            .to_string()
+            .contains("active Repo Workspace chat"));
+        assert!(tool_result(&mut db, "codex", &request, Some(("chat", "turn"))).is_err());
+        assert!(store::snapshot(&db)?.is_null());
+        Ok(())
+    }
 
     #[test]
     fn preview_diagram_edit_commits_the_revised_draft_and_retires_its_ancestors() -> Result<()> {

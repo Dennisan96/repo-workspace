@@ -41,6 +41,9 @@ impl Trace {
             .write_all(&line)?;
         Ok(())
     }
+    pub fn session_run(&self) -> Option<(&str, &str)> {
+        Some((&self.session, self.run.as_deref()?))
+    }
     pub fn note(&self, name: &str, detail: Value) {
         if let Err(e) = self.record(name, detail) {
             eprintln!("Session trace: {e}")

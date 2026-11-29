@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    diagram_preview,
     harness::{self, Session},
     store, trace,
 };
@@ -147,7 +148,7 @@ fn bind_folder(w: &mut Workspace, root: &Path, id: &str, folder: &Path) -> Resul
     let tx = registry.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let filename = artifact_file(&tx, root, id, &path, &hash)?;
     let db = root.join(filename);
-    store::open(&db)?;
+    diagram_preview::initialize(&store::open(&db)?)?;
     tx.execute("INSERT OR REPLACE INTO bindings VALUES (?,?)", [id, &path])?;
     tx.commit()?;
     w.db = Some(db);
@@ -254,6 +255,15 @@ pub enum Command {
     },
     Snapshot {
         has_local_draft: Option<bool>,
+    },
+    TakeDiagramPreview {
+        run_id: String,
+    },
+    FinishDiagramPreview {
+        run_id: String,
+        id: String,
+        preview: Option<diagram_preview::Preview>,
+        error: Option<String>,
     },
     ListVersions {},
     ListChanges {},
@@ -394,6 +404,29 @@ pub fn dispatch(
         Command::Snapshot { has_local_draft } => {
             store::snapshot_with_draft(&w.db()?, has_local_draft.unwrap_or(false))
         }
+        Command::TakeDiagramPreview { run_id } => {
+            if w.session
+                .as_ref()
+                .is_some_and(|session| session.run_id == run_id)
+            {
+                return diagram_preview::take(&w.db()?, session_id, &run_id);
+            }
+            Ok(Value::Null)
+        }
+        Command::FinishDiagramPreview {
+            run_id,
+            id,
+            preview,
+            error,
+        } => {
+            if w.session
+                .as_ref()
+                .is_some_and(|session| session.run_id == run_id)
+            {
+                diagram_preview::finish(&w.db()?, session_id, &run_id, &id, preview, error)?;
+            }
+            Ok(Value::Null)
+        }
         Command::ListVersions {} => Ok(json!(store::committed_versions(&w.db()?)?)),
         Command::ListChanges {} => crate::review_queue::list(&w.db()?),
         Command::CommitChanges {
@@ -512,6 +545,9 @@ pub fn dispatch(
         Command::StopHarness { run_id } => {
             if w.session.as_ref().is_some_and(|s| s.run_id == run_id) {
                 w.session.take();
+                let _ = w
+                    .db()
+                    .and_then(|db| diagram_preview::discard_run(&db, session_id, &run_id));
             }
             Ok(Value::Null)
         }

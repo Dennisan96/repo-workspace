@@ -49,7 +49,7 @@ struct Block {
 }
 
 impl Diagram {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(valid_id(&self.id), "Invalid diagram ID: {}", self.id);
         ensure!(
             (1..=MAX_NODES).contains(&self.nodes.len()) && self.edges.len() <= MAX_EDGES,
