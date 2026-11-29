@@ -32,20 +32,23 @@ The central agent maintains the assignment log in the primary checkout of `main`
 
 ## Assignment log
 
-### DOC-01 · In progress
+### DOC-01 · In review
 
 - Owner: `doc01_export`. Reviewer: primary agent.
 - Branch: `codex/doc-01-google-docs` in `/private/tmp/repo-workspace-doc-01`. Base: `937e1be`.
 - Scope: Copy a selected committed revision with formatting, captioned diagrams, and source revision for the author to paste into Google Docs.
 - 2026-11-29 · User approved. Primary agent assigned the export UI, conversion, provider integration, and tests.
 - 2026-11-29 · User chose clipboard handoff to avoid Google authentication in the workspace. Owner redirected to implement and verify copy and paste.
+- 2026-11-29 · Submitted `9133dd3`. Primary agent reviewed revision isolation, browser and macOS clipboard formats, and the pasted diagram. A disposable workspace is available for the signed-in Google Docs check.
+- 2026-11-29 · Author confirmed the live paste worked. Changes requested: give Export a visible toolbar label. Independent QA will check the integrated workflows.
 
-### DOC-03 · In progress
+### DOC-03 · In review
 
 - Owner: `doc03_evidence`. Reviewer: primary agent.
 - Branch: `codex/doc-03-code-evidence` in `/private/tmp/repo-workspace-doc-03`. Base: `937e1be`.
 - Scope: Attach revision-aware repository evidence to chat and cite it in a document.
 - 2026-11-29 · User approved. Primary agent assigned evidence capture, citations, source inspection, and tests.
+- 2026-11-29 · Submitted `9cfdd81`. Reviewed the Git snapshot and working-copy behavior, including the requested fix for a moved session folder. The branch passed all 72 tests and an authenticated Codex citation check.
 
 ```text
 <task ID> · <status>
