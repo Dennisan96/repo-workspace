@@ -189,7 +189,9 @@ h1,h2,h3,p,figure {margin:0}
 .approval-actions {display:flex;gap:8px;margin-top:8px}
 .approval label,.approval input,.approval select {display:block;max-width:100%;margin:6px 0}
 .running-dot.needs-input {background:#ad7038}
-.document {width:clamp(402px,39vw,650px);border-left:1px solid var(--line);display:flex;flex-direction:column}
+.document {width:clamp(51%,calc(100% - 312px),62%);border-left:1px solid var(--line);display:flex;flex-direction:column}
+.has-document .chat-center {padding-inline:clamp(14px,2.2vw,36px)}
+.has-document .greeting h1 {font-size:clamp(25px,2.2vw,33px)}
 .doc-toolbar {display:flex;align-items:center;justify-content:space-between;padding:8px 16px;height:44px;flex:none;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .doc-toolbar strong,.metadata,figcaption span,.editor-heading,.editor-actions,.review-head {display:flex;align-items:center;gap:7px}
 .doc-toolbar strong {font-size:12px;font-weight:550}
@@ -203,7 +205,6 @@ article {max-width:100%;overflow:hidden}
 @media(max-width:1050px){
   body {grid-template-columns:180px minmax(0,1fr)}
   .has-document .chat-center {padding-inline:14px}
-  .has-document .greeting h1 {font-size:25px}
   .has-document .harness-choice {margin-left:0}
 }
 @media(max-width:800px) {

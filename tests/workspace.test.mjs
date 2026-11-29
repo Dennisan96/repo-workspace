@@ -453,6 +453,28 @@ test('empty chats stay chat-only until a proposal exists, and dismissing it rest
   assert.equal(await page.locator('#messages').isVisible(),true)
 })
 
+test('the document takes most of the shared workspace while chat stays usable',async t=>{
+  const {page,store}=await workspace(t,false)
+  store('create_document',{title:'Delivery design',markdown:'## Architecture\n\nValidate each event before delivery.',op:'document-width'})
+  await page.getByRole('heading',{name:'Delivery design',exact:true}).waitFor()
+  const chat=page.getByRole('region',{name:'Agent chat',exact:true})
+  const doc=page.getByRole('complementary',{name:'Session document',exact:true})
+  const layout=page.locator('.workspace-view')
+  const composer=chat.locator('.composer-tools')
+  for (const viewport of [{width:1440,height:900},{width:900,height:580}]) {
+    await page.setViewportSize(viewport)
+    const [area,chatPane,docPane]=await Promise.all([layout.boundingBox(),chat.boundingBox(),doc.boundingBox()])
+    assert.ok(docPane.width>area.width/2)
+    assert.ok(chatPane.width>=300)
+    assert.ok(Math.abs(chatPane.x+chatPane.width-docPane.x)<1)
+    assert.ok(await composer.evaluate(el=>el.scrollWidth<=el.clientWidth))
+  }
+  await doc.getByRole('button',{name:'Close document',exact:true}).click()
+  const [area,chatPane]=await Promise.all([layout.boundingBox(),chat.boundingBox()])
+  assert.equal(await doc.isVisible(),false)
+  assert.equal(chatPane.width,area.width)
+})
+
 test('a Claude permission request requires a click and keeps the multiline draft intact',async t=>{
   const {page,state}=await workspace(t,false)
   await page.locator('#harness').selectOption('claude')
