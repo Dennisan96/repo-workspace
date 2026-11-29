@@ -2263,6 +2263,10 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   await nodeLabel.fill('Receipt intake')
   await nodeLabel.press('Enter')
   await body.getByRole('button',{name:'Receipt intake',exact:true}).waitFor()
+  const nodeSummary=page.locator('#pending .suggestion').filter({has:page.getByRole('button',{name:'Node label',exact:true})})
+  assert.equal(await nodeSummary.locator('del').innerText(),'Inbox')
+  assert.equal(await nodeSummary.locator('ins').innerText(),'Receipt intake')
+  assert.doesNotMatch(await nodeSummary.innerText(),/"nodes":/)
 
   await part('send').locator('[data-diagram-anchor]').dblclick()
   const edgeLabel=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
@@ -2307,6 +2311,13 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Receipt intake')
   assert.equal(await part('send').getAttribute('data-diagram-label'),'Send immediately')
   assert.match(store('snapshot').fields.body,/Evidence expires quarterly\.$/)
+  store('suggest',{author:'codex',base:5,op:'agent-structure',edits:[
+    {target:'body',value:store('snapshot').fields.body.replace('Receipt delivery','Receipt workflow')}
+  ]})
+  const diagramReview=page.locator('#pending').getByRole('button',{name:'Review diagram changes',exact:true})
+  await diagramReview.click()
+  await queue.locator('.added').getByRole('img',{name:'Receipt workflow',exact:true}).waitFor()
+  await queue.getByRole('button',{name:'View document',exact:true}).click()
 
   await page.getByRole('button',{name:'Version history',exact:true}).click()
   await page.getByRole('button',{name:'Version 3',exact:true}).click()

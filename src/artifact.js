@@ -1,4 +1,4 @@
-import { diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel } from './markdown.js'
+import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel } from './markdown.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
@@ -1346,7 +1346,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     node.textContent=text
     return node
   }
-  function reviewChange(edit) {
+  function reviewChange(edit,baseVersion) {
     const field=edit.target.replace(/_pos$/, '')
     const edge=field.endsWith('_path')
     const destination=edge ? field.slice(0,-5) : field
@@ -1363,6 +1363,25 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     let before=format(doc.fields[edit.target]), after=format(edit.value)
     if (doc.artifact_id==='document' && edit.target==='body') {
       const delta=bodyChange(before,after)
+      const diagram=diagramEditSummary(before,after,delta,baseVersion===doc.version)
+      if (diagram?.elementId) {
+        const label=(diagram.elementKind==='node'?'Node':'Edge')+' label'
+        const target=part('button','review-anchor',label)
+        target.title='Go to '+diagramLocation(diagram)
+        target.onclick=()=>locateAnchor({artifact:doc.artifact_id,key:'body',...diagram})
+        const values=part('div','diagram-label-summary','')
+        const arrow=part('span','','→')
+        arrow.setAttribute('aria-hidden','true')
+        values.append(part('del','before',diagram.before || 'Unlabeled'),arrow,part('ins','after',diagram.after || 'Unlabeled'))
+        change.append(target,values)
+        return change
+      }
+      if (diagram) {
+        const review=part('button','review-anchor','Review diagram changes')
+        review.onclick=openChanges
+        change.append(review)
+        return change
+      }
       const summarize=text=>shortLabel(text.replace(/!\[([^\]]*)\]\(data:image\/[^)]*\)/g,
         (_,alt)=>alt ? '[Image] '+alt : '[Image]'),800)
       before=summarize(delta.before)
@@ -1415,7 +1434,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       item.className = 'suggestion'
       item.append(row)
       if(doc.artifact_id==='document' && p.id===doc.initial_proposal_id)item.append(part('div','change','Create document'))
-      else item.append(...p.edits.map(reviewChange))
+      else item.append(...p.edits.map(edit=>reviewChange(edit,p.base)))
       const actions=part('div','suggestion-actions','')
       const queue=part('button','quiet','')
       queue.type='button'

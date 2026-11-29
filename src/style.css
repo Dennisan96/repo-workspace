@@ -335,6 +335,8 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 .change del,.change ins {display:block;padding-left:10px;border-left:2px solid #ddd0ec;white-space:pre-wrap}
 .change del {color:#897c81;text-decoration-color:#b09aa4}
 .change ins {color:#35624e;text-decoration:none}
+.diagram-label-summary {display:flex;align-items:baseline;flex-wrap:wrap;gap:5px;color:var(--muted)}
+.diagram-label-summary del,.diagram-label-summary ins {display:inline;padding:0;border:0}
 .suggestion-actions {display:flex;justify-content:space-between;gap:8px}
 .suggestion-actions button {color:#77717a;font-size:11px;padding:3px 0}
 .suggestion-actions button:hover {text-decoration:underline}

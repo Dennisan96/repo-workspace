@@ -141,6 +141,42 @@ export function diagramElement(diagram,kind,id) {
   return elements?.find(element=>element.id===id)
 }
 
+export function diagramEditSummary(source,proposed,delta,currentBase) {
+  const changedBlock=(markdown,excerpt)=>{
+    if (!excerpt || !markdown.includes('```workspace-diagram')) return null
+    const end=delta.start+excerpt.split('\n').length
+    return documentMarkdown.parse(markdown,{}).find(token=>token.meta?.workspaceDiagram &&
+      token.map[0]<end && delta.start<token.map[1])
+  }
+  const oldBlock=changedBlock(source,delta.before)
+  const newBlock=changedBlock(proposed,delta.after)
+  if (!oldBlock && !newBlock) return null
+  const fallback={diagramChanged:true}
+  if (!currentBase || !oldBlock || !newBlock ||
+    oldBlock.map[0]+1!==delta.start || newBlock.map[0]+1!==delta.start ||
+    delta.before.includes('\n') || delta.after.includes('\n')) return fallback
+  const before=oldBlock.meta.workspaceDiagram
+  const after=newBlock.meta.workspaceDiagram
+  if (before.id!==after.id) return fallback
+  const edits=[]
+  for (const [kind,list] of [['node','nodes'],['edge','edges']]) {
+    for (const element of before[list]) {
+      const candidate=after[list].find(item=>item.id===element.id)
+      if (!candidate) continue
+      const oldLabel=element.label || '', newLabel=candidate.label || ''
+      if (oldLabel!==newLabel) edits.push({
+        diagramId:before.id,elementKind:kind,elementId:element.id,before:oldLabel,after:newLabel
+      })
+      if (candidate.label==null) delete element.label
+      else element.label=candidate.label
+    }
+  }
+  // Field order and JSON whitespace can differ even in a label-only proposal.
+  const comparable=diagram=>JSON.stringify(diagram,(_,value)=>value && typeof value==='object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b))) : value)
+  return edits.length===1 && comparable(before)===comparable(after) ? edits[0] : fallback
+}
+
 export function replaceDiagramLabel(source,{diagramId,elementKind,elementId},label) {
   const block=documentDiagram(source,diagramId)
   const element=diagramElement(block?.diagram,elementKind,elementId)
