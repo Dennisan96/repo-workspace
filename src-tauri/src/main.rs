@@ -1,5 +1,6 @@
 mod claude_commands;
 mod claude_sessions;
+mod code_evidence;
 mod codex_sessions;
 mod diagram;
 mod diagram_preview;

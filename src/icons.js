@@ -24,9 +24,10 @@ import arrow from 'lucide-static/icons/arrow-right.svg?raw'
 import mail from 'lucide-static/icons/mail.svg?raw'
 import webhook from 'lucide-static/icons/webhook.svg?raw'
 import router from 'lucide-static/icons/git-fork.svg?raw'
+import code from 'lucide-static/icons/code-xml.svg?raw'
 
 const icons = {plus, sidebar, close, send, chat, folder, file, book, panel, switch:toggle, layers, drive, history, workflow,
-  move, cursor, at, check, reopen, terminal, down, arrow, email:mail, webhook, router}
+  move, cursor, at, check, reopen, terminal, down, arrow, email:mail, webhook, router, code}
 export function paintIcons(root) {
  for (const slot of root.querySelectorAll('[data-icon]')) {
   slot.innerHTML = icons[slot.dataset.icon]

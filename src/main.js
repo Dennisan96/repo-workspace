@@ -4,6 +4,7 @@ import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
 import { mountExistingSessions } from './existing-sessions.js'
+import { mountCodeEvidence } from './code-evidence.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
@@ -139,7 +140,7 @@ function makeView(record) {
   artifactButton.className='document-button'
   artifactButton.setAttribute('aria-label','Document')
   artifactButton.append(graphIcon('file'),document.createTextNode('Document'),artifactUpdates)
-  let choosing=false, bound=false, initializing=true, pendingFeedbackId
+  let choosing=false, bound=false, archived=false, initializing=true, pendingFeedbackId
   const openingFeedback='Opening the document…'
   const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
   let hadArtifact=false
@@ -172,11 +173,16 @@ function makeView(record) {
   const chat=mountChat({record,root,call,trace,saveRecord:save,changed(){controls();drawSidebar()},
     referencesChanged(numbers){artifact.updateReferences(numbers)},
     locateReference(reference){
+      if (reference.codeEvidenceId) {
+        void codeEvidence.open(reference.codeEvidenceId,reference.label)
+        return
+      }
       if (docPane.hidden && artifact.exists) {panel(true,'locate_reference');controls()}
       if (!artifact.locateReference(reference)) status.textContent='This reference points to content that has changed.'
     },
     editFeedback,
   })
+  const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder})
   let renderingPreview=false
   async function pollDiagramPreview() {
     const runId=chat.runId
@@ -212,10 +218,11 @@ function makeView(record) {
     const locked=record.started || chat.busy || choosing || initializing
     el('open').disabled=locked || artifact.busy
     el('harness').disabled=locked
-    el('open-existing-session').hidden=!bound
+    el('open-existing-session').hidden=!bound || archived
     el('open-existing-session').disabled=chat.busy || choosing || initializing
+    codeEvidence.setAvailability(bound && !archived,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
-    el('start').disabled=chat.busy || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    el('start').disabled=archived || chat.busy || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
     el('start').hidden=chat.busy
     el('stop').hidden=!chat.busy
@@ -280,7 +287,7 @@ function makeView(record) {
       if (path) {
         setMenu(false)
         trace('ui.folder_selected',{source:sourceId?'recent':'picker'})
-        record.folder=path;save();bound=true;await artifact.bind(path);drawSidebar();chat.commandScopeChanged()
+        record.folder=path;save();bound=true;archived=false;await artifact.bind(path);drawSidebar();chat.commandScopeChanged()
         status.textContent=''
       }
     } catch(error) {
@@ -390,7 +397,7 @@ function makeView(record) {
   el('stop').onclick=()=>chat.stop()
   root.querySelector('form').onsubmit=e=>{
     e.preventDefault()
-    if(initializing || choosing || chat.busy || artifact.savingFeedback)return
+    if(initializing || choosing || archived || chat.busy || artifact.savingFeedback)return
     if(artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
@@ -402,8 +409,12 @@ function makeView(record) {
   async function restore() {
     if(record.started)await chat.restore()
     if (record.folder) {
-      const path=await call('use_folder',{sourceId:record.id})
-      bound=true;await artifact.bind(path);chat.refreshCommands()
+      const binding=await call('use_folder',{sourceId:record.id})
+      archived=binding.available===false
+      bound=true
+      await artifact.bind(archived ? binding.folder : binding)
+      if (archived) status.textContent='The session folder is unavailable or has changed. The saved conversation and document are available.'
+      else chat.refreshCommands()
     }
   }
   restore().catch(error=>{status.textContent=String(error)}).finally(()=>{

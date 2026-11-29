@@ -23,6 +23,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS proposal_replacements(proposal_id INTEGER PRIMARY KEY, previous_id INTEGER NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS review_commits(operation TEXT PRIMARY KEY, base INTEGER NOT NULL, picks TEXT NOT NULL, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS proposal_replies(proposal_id INTEGER NOT NULL, comment_id TEXT NOT NULL, reply TEXT NOT NULL, version INTEGER, PRIMARY KEY(proposal_id,comment_id));
+        CREATE TABLE IF NOT EXISTS code_evidence(id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS resolved_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS reopened_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);")?;
     Ok(db)

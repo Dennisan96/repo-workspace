@@ -1,6 +1,6 @@
 export const tokenFor=number=>'[@'+number+']'
 export const isReviewItem=reference=>Boolean(reference.comment || reference.suggestion)
-export const referenceLabel=reference=>reference.comment || reference.suggestion?.label || reference.excerpt || reference.label
+export const referenceLabel=reference=>reference.codeEvidenceId ? reference.label : reference.comment || reference.suggestion?.label || reference.excerpt || reference.label
 
 export function referenceAnchor(reference) {
   if (reference.anchor !== undefined) return reference.anchor
