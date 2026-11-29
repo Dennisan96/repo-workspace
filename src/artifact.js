@@ -304,7 +304,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     root.classList.toggle('viewing-history',!!historical)
     $('history-banner').hidden=!historical
     $('history-status').textContent=historical ? 'Viewing version '+historical.version+' · Read-only' : ''
-    $('editor').hidden=$('review').hidden=$('document-update-status').hidden=!!historical
+    $('review').hidden=$('document-update-status').hidden=!!historical
     review.hidden=!!historical || !reviewDraft
     hideToolbar()
     if (doc) render()
@@ -1207,6 +1207,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       $('body').setAttribute('title','Suggest an edit')
     }
     $('architecture').hidden=general
+    $('editor').hidden=general || !!historical
     root.querySelector('.board-hint').hidden=!!historical
     $('overview').querySelector('h2').hidden=general
     $('body').classList.toggle('message-body',general)
