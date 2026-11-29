@@ -960,6 +960,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     fitDocumentDiagrams($('body'))
   })
   resizeReview.observe(root)
+  resizeReview.observe(scroll)
   resizeReview.observe(review)
   resizeReview.observe(commentPeek)
   resizeReview.observe(root.querySelector('article'))

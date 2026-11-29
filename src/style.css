@@ -192,9 +192,17 @@ h1,h2,h3,p,figure {margin:0}
 .document {width:clamp(51%,calc(100% - 312px),62%);border-left:1px solid var(--line);display:flex;flex-direction:column}
 .has-document .chat-center {padding-inline:clamp(14px,2.2vw,36px)}
 .has-document .greeting h1 {font-size:clamp(25px,2.2vw,33px)}
-.doc-toolbar {display:flex;align-items:center;justify-content:space-between;padding:8px 16px;height:44px;flex:none;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+/* Let the action groups wrap at the available pane width while keeping their focus order. */
+.doc-toolbar {container:document-toolbar / inline-size;display:flex;flex:none;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:4px 6px;min-height:44px;padding:5px 12px;border-block:1px solid var(--line)}
+.doc-toolbar:has(#document-history[aria-expanded="true"]) {position:relative;z-index:9}
+.doc-feedback-actions,.doc-view-actions {display:flex;flex:none;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:3px;max-width:100%}
+.doc-feedback-actions:not(:has(> button:not([hidden]))) {display:none}
+.doc-feedback-actions > button,.doc-view-actions > button,#document-history {min-width:32px;min-height:32px;white-space:nowrap}
+@container document-toolbar (max-width: 440px) {
+  #expand-doc span:last-child,#document-comments span:last-child {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+}
 .doc-toolbar strong,.metadata,figcaption span,.editor-heading,.editor-actions,.review-head {display:flex;align-items:center;gap:7px}
-.doc-toolbar strong {font-size:12px;font-weight:550}
+.doc-toolbar strong {margin-right:auto;font-size:12px;font-weight:550;white-space:nowrap}
 .scroll {position:relative;overflow:auto;min-height:0;flex:1}
 .document-reference-layer {position:absolute;inset:0 0 auto;height:0;pointer-events:none;z-index:1}
 .document-reference-highlight {position:absolute;border-radius:3px;background:#9c74c126;box-shadow:0 0 0 1px #9c74c13d}
@@ -293,17 +301,9 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 @container (min-width: 810px) {
   .review-focus .viewing-history .scroll {display:block}
 }
-@media (max-width:480px) {
-  .doc-toolbar {padding-inline:10px}
-  #expand-doc {margin-right:0}
-  #expand-doc span:last-child {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-}
-.doc-toolbar strong {margin-right:auto}
 #document-unsent {padding:4px 6px;border-radius:5px;background:#f2edf6;color:#685575;font-size:11px;white-space:nowrap}
 #document-unsent:hover {background:#e9dff0}
-#apply-preview {margin-right:6px;white-space:nowrap}
 #document-update-status:not(:empty) {padding:5px 16px;border-bottom:1px solid var(--line);color:#5d447c;background:#faf8fc;font-size:12px}
-#expand-doc {margin-right:8px}
 .document article {padding:20px}
 .document h1 {font-size:30px;letter-spacing:-.045em;font-weight:580}
 .document h2 {font-size:17px}
@@ -494,6 +494,3 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 .document-comment-marker {position:absolute;z-index:1;pointer-events:auto;min-width:22px;height:22px;gap:3px;padding:0 4px;border:1px solid #ddd1e6;border-radius:7px;background:#faf7fc;color:#725789;font-size:11px}
 .document-comment-marker:hover,.document-comment-marker:focus-visible,.document-comment-marker[aria-expanded="true"] {background:#f0e7f6}
 .document-comment-marker svg {width:12px;height:12px}
-@media (max-width:480px) {
-  #document-comments span:last-child {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-}
