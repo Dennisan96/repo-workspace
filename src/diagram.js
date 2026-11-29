@@ -23,6 +23,25 @@ function hasFields(value,allowed) {
   return Object.keys(value).every(key=>allowed.includes(key))
 }
 
+function validLayout(layout,edges) {
+  if (!layout || typeof layout!=='object' || Array.isArray(layout) || !hasFields(layout,['main_path','return_edges'])) return false
+  const {main_path:main=[],return_edges:returns=[]}=layout
+  if (!Array.isArray(main) || !Array.isArray(returns)) return false
+  const returnIds=new Set(returns)
+  if (returnIds.size!==returns.length || returns.some(id=>!edges.has(id))) return false
+  const visited=new Set()
+  let previousEnd
+  for (const id of main) {
+    const edge=edges.get(id)
+    if (!edge || returnIds.has(id) || (previousEnd!==undefined && edge.from!==previousEnd)) return false
+    if (previousEnd===undefined) visited.add(edge.from)
+    if (visited.has(edge.to)) return false
+    visited.add(edge.to)
+    previousEnd=edge.to
+  }
+  return true
+}
+
 export function parseDiagram(source) {
   const line=source.trim()
   if (/[\r\n]/.test(line)) return null
@@ -30,7 +49,7 @@ export function parseDiagram(source) {
   try { diagram=JSON.parse(line) }
   catch { return null }
   if (!diagram || !validId(diagram.id)
-    || !hasFields(diagram,['id','title','nodes','edges'])
+    || !hasFields(diagram,['id','title','nodes','edges','layout'])
     || (diagram.title!=null && !validText(diagram.title))
     || !Array.isArray(diagram.nodes) || !diagram.nodes.length || diagram.nodes.length>24
     || !Array.isArray(diagram.edges) || diagram.edges.length>48) return null
@@ -40,14 +59,15 @@ export function parseDiagram(source) {
       || !validText(node.label) || !node.label.trim() || !hasFields(node,['id','label'])) return null
     nodes.add(node.id)
   }
-  const edges=new Set()
+  const edges=new Map()
   for (const edge of diagram.edges) {
     if (!edge || !validId(edge.id) || edges.has(edge.id)
       || !nodes.has(edge.from) || !nodes.has(edge.to)
       || (edge.label!=null && !validText(edge.label))
       || !hasFields(edge,['id','from','to','label'])) return null
-    edges.add(edge.id)
+    edges.set(edge.id,edge)
   }
+  if (Object.hasOwn(diagram,'layout') && !validLayout(diagram.layout,edges)) return null
   return diagram
 }
 
@@ -58,12 +78,19 @@ function svgElement(tag,attributes={},text) {
   return element
 }
 
-// Visit available nodes in document order. In a cycle, break the tie in the
-// same order and route the resulting backward arrows around the graph.
-function layout({nodes,edges}) {
+// Visit available nodes in document order. Break a cycle at the earliest
+// unresolved main-path step, or use document order when there is no hint.
+function layout({nodes,edges},mainEdges,returnEdges) {
   const remaining=new Map(nodes.map(node=>[node.id,{...node,rank:0,incoming:0,next:[]}]))
-  for (const {from,to} of edges) {
-    if (from===to) continue
+  const edgesById=new Map(edges.map(edge=>[edge.id,edge]))
+  const mainNodes=new Set()
+  for (const id of mainEdges) {
+    const {from,to}=edgesById.get(id)
+    mainNodes.add(from)
+    mainNodes.add(to)
+  }
+  for (const {id,from,to} of edges) {
+    if (from===to || returnEdges.has(id)) continue
     remaining.get(from).next.push(to)
     remaining.get(to).incoming++
   }
@@ -72,7 +99,8 @@ function layout({nodes,edges}) {
   const islands=[]
   while (remaining.size) {
     const available=[...remaining.values()]
-    const node=available.find(item=>item.incoming===0) || available[0]
+    const node=available.find(item=>item.incoming===0)
+      || remaining.get([...mainNodes].find(id=>remaining.has(id))) || available[0]
     remaining.delete(node.id)
     if (connected.has(node.id)) {
       const layer=columns.get(node.rank) || []
@@ -90,12 +118,17 @@ function layout({nodes,edges}) {
   // wide canvas. Connected ranks keep siblings on one row.
   const rows=[...columns.entries()].sort(([a],[b])=>a-b).map(([,layer])=>layer)
   for (let index=0;index<islands.length;index+=3) rows.push(islands.slice(index,index+3))
-  const width=Math.max(320,Math.max(...rows.map(row=>row.length))*(NODE_WIDTH+COLUMN_GAP)-COLUMN_GAP+2*GUTTER)
+  const maxColumns=Math.max(...rows.map(row=>row.length))
+  const pitch=NODE_WIDTH+COLUMN_GAP
+  const width=Math.max(320,maxColumns*pitch-COLUMN_GAP+2*GUTTER)
+  const mainX=(width-(maxColumns-1)*pitch)/2
   const positions=new Map()
   rows.forEach((row,index)=>{
-    const start=(width-(row.length-1)*(NODE_WIDTH+COLUMN_GAP))/2
-    row.forEach((node,column)=>positions.set(node.id,{
-      label:node.label,row:index,x:start+column*(NODE_WIDTH+COLUMN_GAP),y:GUTTER+NODE_HEIGHT/2+index*(NODE_HEIGHT+ROW_GAP)
+    const mainIndex=row.findIndex(node=>mainNodes.has(node.id))
+    const ordered=mainIndex>=0 ? [row[mainIndex],...row.filter((_,column)=>column!==mainIndex)] : row
+    const start=mainIndex>=0 ? mainX : (width-(row.length-1)*pitch)/2
+    ordered.forEach((node,column)=>positions.set(node.id,{
+      label:node.label,row:index,x:start+column*pitch,y:GUTTER+NODE_HEIGHT/2+index*(NODE_HEIGHT+ROW_GAP)
     }))
   })
   return {positions,width,height:2*GUTTER+NODE_HEIGHT+(rows.length-1)*(NODE_HEIGHT+ROW_GAP)}
@@ -120,7 +153,7 @@ function exitSide(from,to) {
   return from.row<to.row ? 1 : -1
 }
 
-function edgePorts(edges,positions) {
+function edgePorts(edges,positions,mainEdges) {
   const ports=new Map(edges.map(edge=>[edge.id,{from:0,to:0}]))
   const groups=new Map()
   for (const edge of edges) {
@@ -135,13 +168,16 @@ function edgePorts(edges,positions) {
   }
   for (const group of groups.values()) {
     group.sort((a,b)=>a.slope-b.slope)
-    const step=Math.min(26,114/Math.max(1,group.length-1))
-    group.forEach(({edge,end},index)=>{ports.get(edge.id)[end]=(index-(group.length-1)/2)*step})
+    const mainIndex=group.findIndex(({edge})=>mainEdges.has(edge.id))
+    const center=mainIndex>=0 ? mainIndex : (group.length-1)/2
+    const reach=Math.max(center,group.length-1-center,1)
+    const step=Math.min(26,57/reach)
+    group.forEach(({edge,end},index)=>{ports.get(edge.id)[end]=(index-center)*step})
   }
   return ports
 }
 
-function route(from,to,ports,lane,sideLanes,width) {
+function route(from,to,ports,lane,sideLanes,width,isReturn) {
   const laneOffset=lane*22
   if (from===to) {
     const port=Math.max(-40,Math.min(40,laneOffset*.42))
@@ -152,7 +188,7 @@ function route(from,to,ports,lane,sideLanes,width) {
     const c={x:d.x+20+laneOffset*.5,y:d.y-extent}
     return {path:`M ${point(a)} C ${point(b)} ${point(c)} ${point(d)}`,candidates:[.5,.32,.68].map(t=>cubicPoint(a,b,c,d,t)),bounds:[a,b,c,d]}
   }
-  if (Math.abs(from.row-to.row)===1) {
+  if (!isReturn && Math.abs(from.row-to.row)===1) {
     const direction=from.row<to.row?1:-1
     const a={x:from.x+ports.from,y:from.y+direction*NODE_HEIGHT/2}
     const d={x:to.x+ports.to,y:to.y-direction*NODE_HEIGHT/2}
@@ -168,7 +204,7 @@ function route(from,to,ports,lane,sideLanes,width) {
     const c={x:d.x+laneOffset,y:d.y-rise}
     return {path:`M ${point(a)} C ${point(b)} ${point(c)} ${point(d)}`,candidates:[.5,.32,.68].map(t=>cubicPoint(a,b,c,d,t)),bounds:[a,b,c,d]}
   }
-  // Route arrows that span several rows through an outside lane so they
+  // Route long arrows and marked returns through an outside lane so they
   // never cross a box in a row in between.
   const firstRow=Math.min(from.row,to.row)
   const lastRow=Math.max(from.row,to.row)
@@ -177,7 +213,8 @@ function route(from,to,ports,lane,sideLanes,width) {
     return index===-1 ? lanes.length : index
   }
   const midpoint=from.x+to.x-width
-  const side=midpoint===0 ? (available(sideLanes.get(-1))<available(sideLanes.get(1))?-1:1) : Math.sign(midpoint)
+  const fromSide=isReturn && Math.sign(from.x-to.x)
+  const side=fromSide || (midpoint===0 ? (available(sideLanes.get(-1))<available(sideLanes.get(1))?-1:1) : Math.sign(midpoint))
   const lanes=sideLanes.get(side)
   const index=available(lanes)
   if (index===lanes.length) lanes.push([])
@@ -189,15 +226,21 @@ function route(from,to,ports,lane,sideLanes,width) {
   const b={x,y:a.y+direction*34}
   const c={x,y:d.y-direction*34}
   // Join the horizontal approach to the vertical lane without a tangent break.
-  const radius=20
+  const radius=Math.min(20,Math.abs(c.y-b.y)*.45)
   const shoulderX=x-side*radius
   const laneStart={x,y:b.y+direction*radius}
   const laneEnd={x,y:c.y-direction*radius}
+  const candidates=[.5,.3,.7,.15,.85].map(t=>between(laneStart,laneEnd,t))
+  if (isReturn) {
+    const shoulder={x:shoulderX,y:c.y}, control={x:d.x,y:c.y}
+    // Try the approach to the destination so a label can stay inside the columns.
+    candidates.unshift(...[.38,.55].map(t=>between(between(shoulder,control,t),between(control,d,t),t)))
+  }
   return {
     path:`M ${point(a)} Q ${a.x} ${b.y} ${shoulderX} ${b.y}`
       +` Q ${point(b)} ${point(laneStart)} L ${point(laneEnd)}`
       +` Q ${point(c)} ${shoulderX} ${c.y} Q ${d.x} ${c.y} ${point(d)}`,
-    candidates:[.5,.3,.7,.15,.85].map(t=>between(laneStart,laneEnd,t)),
+    candidates,
     bounds:[a,b,c,d],
   }
 }
@@ -277,7 +320,9 @@ function badgeCutout({x,y,width,height}) {
 }
 
 export function renderDiagram(diagram,{interactive=true}={}) {
-  const {positions,width,height}=layout(diagram)
+  const mainEdges=new Set(diagram.layout?.main_path)
+  const returnEdges=new Set(diagram.layout?.return_edges)
+  const {positions,width,height}=layout(diagram,mainEdges,returnEdges)
   const figure=document.createElement('figure')
   figure.className='workspace-diagram'
   figure.dataset.diagramId=diagram.id
@@ -309,12 +354,12 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   const bounds=[{x:0,y:0},{x:width,y:height}]
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
   const sideLanes=new Map([[-1,[]],[1,[]]])
-  const ports=edgePorts(diagram.edges,positions)
+  const ports=edgePorts(diagram.edges,positions,mainEdges)
   for (const edge of diagram.edges) {
     const from=positions.get(edge.from),to=positions.get(edge.to)
     const group=groups.get(pairKey(edge))
-    const lane=group.indexOf(edge.id)-(group.length-1)/2
-    const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,width)
+    const lane=mainEdges.has(edge.id) ? 0 : group.indexOf(edge.id)-(group.length-1)/2
+    const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,width,returnEdges.has(edge.id))
     const label=edge.label || ''
     const name=label.trim() || edge.id
     const element=target('edge',edge.id,label,name,interactive,from.label+' → '+to.label)

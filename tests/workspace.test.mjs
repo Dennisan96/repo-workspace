@@ -1333,6 +1333,51 @@ test('version history renders old diagram labels without interactive editing con
 
 const diagramFence=graph=>['```workspace-diagram',JSON.stringify(graph),'```'].join('\n')
 
+test('diagram layout hints align the main path and keep declared returns selectable', async t=>{
+  const {page,store}=await workspace(t,false)
+  const nodes=[['upload','Upload'],['extract','Extract'],['validate','Validate'],['review','Clerk review'],['publish','Publish']]
+    .map(([id,label])=>({id,label}))
+  const edges=[['prepare','upload','extract','Stored invoice'],['check','extract','validate','Extracted record'],
+    ['flagged','validate','review','No'],['approved','validate','publish','Yes'],['recheck','review','validate','Corrected fields']]
+    .map(([id,from,to,label])=>({id,from,to,label}))
+  const main_path=['prepare','check','approved']
+  const baseline={id:'baseline',title:'Default layout',nodes,edges}
+  const empty={...baseline,id:'empty',title:'Empty hints',layout:{main_path:[],return_edges:[]}}
+  const hinted={...baseline,id:'hinted',title:'Invoice approval',layout:{main_path,return_edges:['recheck','audit']},
+    edges:[...edges,{id:'audit',from:'publish',to:'review',label:'Audit review'}]}
+  const cyclic={...baseline,id:'cyclic',nodes:[...nodes].reverse(),layout:{main_path},
+    edges:edges.map(edge=>edge.id==='recheck'?{...edge,to:'extract'}:edge)}
+  store('create_document',{title:'Invoice layouts',markdown:[hinted,baseline,empty,cyclic].map(diagramFence).join('\n\n'),op:'layout-hints'})
+  const figure=id=>page.locator('#body [data-diagram-id="'+id+'"]')
+  const geometry=id=>figure(id).evaluate(el=>{
+    const boxes=[...el.querySelectorAll('.workspace-diagram-node-box')].map(box=>({id:box.parentNode.dataset.diagramElement,
+      x:box.x.baseVal.value,top:box.y.baseVal.value,right:box.x.baseVal.value+box.width.baseVal.value}))
+    const paths=[...el.querySelectorAll('.workspace-diagram-wire')].map(path=>{
+      const bounds=path.getBBox(), start=path.getPointAtLength(0), end=path.getPointAtLength(path.getTotalLength())
+      return {id:path.parentNode.dataset.diagramElement,d:path.getAttribute('d'),right:bounds.x+bounds.width,start:start.y,end:end.y}
+    })
+    return {boxes,paths}
+  })
+  const defaults=await geometry('baseline')
+  assert.deepEqual(await geometry('empty'),defaults)
+  const main=['upload','extract','validate','publish']
+  assert.ok(new Set(defaults.boxes.filter(box=>main.includes(box.id)).map(box=>box.x)).size>1)
+  const guided=await geometry('hinted')
+  assert.equal(new Set(guided.boxes.filter(box=>main.includes(box.id)).map(box=>box.x)).size,1)
+  const loop=await geometry('cyclic')
+  const flow=main.map(id=>loop.boxes.find(box=>box.id===id).top)
+  assert.ok(flow.every((top,index)=>index===0 || top>flow[index-1]))
+  const returns=guided.paths.find(path=>path.id==='recheck')
+  assert.ok(returns.start>returns.end,'Return points from review back to validation')
+  assert.ok(returns.right>Math.max(...guided.boxes.map(box=>box.right)),'Return runs outside the box columns')
+  const audit=guided.paths.find(path=>path.id==='audit')
+  assert.equal(audit.start,audit.end,'A declared return between peers still renders')
+  const edge=figure('hinted').getByRole('button',{name:'Corrected fields',exact:true})
+  await edge.locator('[data-diagram-anchor]').click()
+  await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).waitFor()
+  assert.equal(await edge.getAttribute('aria-pressed'),'true')
+})
+
 test('inline diagram references retain their exact node and edge across review, reload and history',{timeout:20000},async t=>{
   const {page,store,state}=await workspace(t,false)
   await page.setViewportSize({width:1320,height:900})

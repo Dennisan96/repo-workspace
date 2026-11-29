@@ -17,6 +17,75 @@ pub struct Diagram {
     title: Option<String>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    #[serde(
+        default,
+        deserialize_with = "LayoutHints::from_object",
+        skip_serializing_if = "LayoutHints::is_empty"
+    )]
+    layout: LayoutHints,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct LayoutHints {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    main_path: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    return_edges: Vec<String>,
+}
+
+impl LayoutHints {
+    fn from_object<'de, D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Struct deserialization also accepts positional arrays. This field
+        // is an optional JSON object in both the diagram and the tool schema.
+        let object = serde_json::Map::deserialize(deserializer)?;
+        serde_json::from_value(serde_json::Value::Object(object)).map_err(serde::de::Error::custom)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.main_path.is_empty() && self.return_edges.is_empty()
+    }
+
+    fn validate(&self, edges: &[Edge], known_edges: &HashSet<&str>) -> Result<()> {
+        let mut returns = HashSet::new();
+        for id in &self.return_edges {
+            ensure!(
+                known_edges.contains(id.as_str()),
+                "Unknown return edge: {id}"
+            );
+            ensure!(returns.insert(id.as_str()), "Duplicate return edge: {id}");
+        }
+
+        let mut visited = HashSet::new();
+        let mut previous_end = None;
+        for id in &self.main_path {
+            let edge = edges
+                .iter()
+                .find(|edge| edge.id == *id)
+                .with_context(|| format!("Unknown main path edge: {id}"))?;
+            ensure!(
+                !returns.contains(id.as_str()),
+                "Main path edge {id} cannot also be a return edge."
+            );
+            if let Some(end) = previous_end {
+                ensure!(
+                    end == edge.from,
+                    "Main path edges must be contiguous at {id}."
+                );
+            } else {
+                visited.insert(edge.from.as_str());
+            }
+            ensure!(
+                visited.insert(edge.to.as_str()),
+                "Main path cannot revisit a node at {id}."
+            );
+            previous_end = Some(edge.to.as_str());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -89,7 +158,7 @@ impl Diagram {
                     .with_context(|| format!("Invalid label for edge {}", edge.id))?;
             }
         }
-        Ok(())
+        self.layout.validate(&self.edges, &edges)
     }
 
     fn fenced(&self) -> Result<String> {
@@ -282,6 +351,7 @@ pub fn relabel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     const EXAMPLE: &str = r#"{"id":"delivery","nodes":[{"id":"router","label":"Router"},{"id":"worker","label":"Worker"}],"edges":[{"id":"first","from":"router","to":"worker","label":"Send"},{"id":"second","from":"router","to":"worker","label":"Send"},{"id":"loop","from":"worker","to":"worker"}]}"#;
 
@@ -308,6 +378,50 @@ mod tests {
         assert!(validate_body(&valid.replace("\"id\":\"second\"", "\"id\":\"first\"")).is_err());
         assert!(validate_body(&format!("{OPEN}\n{EXAMPLE}")).is_err());
         assert!(validate_body(&valid.replace("{\"id\"", "{\n\"id\"")).is_err());
+    }
+
+    #[test]
+    fn layout_hints_require_a_directed_main_path_and_distinct_known_returns() -> Result<()> {
+        let mut graph: Value = serde_json::from_str(EXAMPLE)?;
+        graph["edges"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"back","from":"worker","to":"router"}));
+        let base = serde_json::from_value::<Diagram>(graph.clone())?.fenced()?;
+        for layout in [json!({}), json!({"main_path":[],"return_edges":[]})] {
+            graph["layout"] = layout;
+            assert_eq!(
+                serde_json::from_value::<Diagram>(graph.clone())?.fenced()?,
+                base
+            );
+        }
+        for layout in [
+            json!(null),
+            json!([]),
+            json!({"main_path":null}),
+            json!({"return_edges":null}),
+            json!({"main_path":["missing"]}),
+            json!({"return_edges":["missing"]}),
+            json!({"return_edges":["back","back"]}),
+            json!({"main_path":["first","second"]}),
+            json!({"main_path":["first","back"]}),
+            json!({"main_path":["loop"]}),
+            json!({"main_path":["first"],"return_edges":["first"]}),
+            json!({"unrecognized":[]}),
+        ] {
+            graph["layout"] = layout;
+            assert!(
+                validate_body(&format!("{OPEN}\n{graph}\n{CLOSE}")).is_err(),
+                "{graph}"
+            );
+        }
+        graph["layout"] = json!({"main_path":["first"],"return_edges":["back","loop"]});
+        let body = upsert("", serde_json::from_value(graph)?)?;
+        let updated = relabel(&body, "delivery", ElementKind::Edge, "back", "Retry")?;
+        let diagram = blocks(&updated)?.remove(0).diagram;
+        assert_eq!(diagram.layout.main_path, ["first"]);
+        assert_eq!(diagram.layout.return_edges, ["back", "loop"]);
+        Ok(())
     }
 
     #[test]

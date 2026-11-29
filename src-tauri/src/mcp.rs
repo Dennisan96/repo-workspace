@@ -16,7 +16,11 @@ fn tools(preview_available: bool) -> Value {
     let diagram = json!({"type":"object","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
         "id":id,"title":label,
         "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label}}},
-        "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}}
+        "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}},
+        "layout":{"type":"object","additionalProperties":false,"properties":{
+            "main_path":{"type":"array","maxItems":23,"uniqueItems":true,"items":id,"description":"Ordered edge IDs forming a contiguous path without revisiting nodes. Aligns its steps in one column."},
+            "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
+        }}
     }});
     let mut list = json!([
         {"name":"create_document","description":"Create the editable document in the workspace side panel. Use for a design doc, spec, plan, other requested document, or a standalone diagram when there is no existing document. Supply a title and the full Markdown body, without duplicating the title. Put editable diagrams in top-level workspace-diagram fences containing one compact JSON line with id, nodes, and edges. Use stable IDs on the diagram, nodes and edges so the user can select each shape or arrow. If a document exists, use read_artifact and suggest_changes or suggest_diagram instead.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":{"type":"string"}}}},
@@ -275,6 +279,11 @@ mod tests {
             locate("preview_diagram")["inputSchema"]["properties"]["diagram"],
             locate("suggest_diagram")["inputSchema"]["properties"]["diagram"],
         );
+        let layout = &locate("preview_diagram")["inputSchema"]["properties"]["diagram"]
+            ["properties"]["layout"];
+        assert_eq!(layout["type"], "object");
+        assert_eq!(layout["properties"]["main_path"]["uniqueItems"], true);
+        assert_eq!(layout["properties"]["return_edges"]["uniqueItems"], true);
         let mut db = store::open(Path::new(":memory:"))?;
         let request = json!({"name":"preview_diagram","arguments":{}});
         assert!(tool_result(&mut db, "codex", &request, None)
