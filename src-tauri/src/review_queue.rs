@@ -7,7 +7,10 @@ use std::{
     ops::Range,
 };
 
-use crate::store::Edit;
+use crate::{
+    diagram::{self, LabelChange},
+    store::Edit,
+};
 
 #[derive(Clone)]
 struct Change {
@@ -16,6 +19,7 @@ struct Change {
     proposed_start: usize,
     before: Value,
     after: Value,
+    label: Option<LabelChange>,
 }
 
 struct Proposal {
@@ -89,18 +93,40 @@ fn body_edits<'a>(before: &'a str, after: &'a str, markdown: bool) -> Vec<LineEd
             &after.split_inclusive('\n').collect::<Vec<_>>(),
         );
     }
-    let before = crate::diagram::review_units(before);
-    let after = crate::diagram::review_units(after);
-    // The diff matches diagram blocks as units, but callers still address lines.
-    let mut offsets = Vec::with_capacity(before.len() + 1);
+    let old = diagram::review_units(before);
+    let new = diagram::review_units(after);
+    let mut anchors = diagram::review_anchors(&old, &new);
+    anchors.push((old.len(), new.len()));
+    let old: Vec<_> = old.into_iter().map(|(text, _)| text).collect();
+    let new: Vec<_> = new.into_iter().map(|(text, _)| text).collect();
+
+    // A surviving diagram ID is a boundary between prose edits, even when its
+    // own content changed. The queue addresses the resulting chunks by line.
+    let mut offsets = Vec::with_capacity(old.len() + 1);
     offsets.push(0);
-    for unit in &before {
+    for unit in &old {
         offsets.push(offsets.last().unwrap() + line_count(unit));
     }
-    line_edits(&before, &after)
-        .into_iter()
-        .map(|(range, insert)| (offsets[range.start]..offsets[range.end], insert))
-        .collect()
+    let mut edits = Vec::new();
+    let (mut old_start, mut new_start) = (0, 0);
+    for (i, j) in anchors {
+        edits.extend(
+            line_edits(&old[old_start..i], &new[new_start..j])
+                .into_iter()
+                .map(|(range, insert)| {
+                    (
+                        offsets[old_start + range.start]..offsets[old_start + range.end],
+                        insert,
+                    )
+                }),
+        );
+        if i < old.len() && old[i] != new[j] {
+            edits.push((offsets[i]..offsets[i + 1], vec![new[j]]));
+        }
+        old_start = i + 1;
+        new_start = j + 1;
+    }
+    edits
 }
 
 fn line_count(text: &str) -> usize {
@@ -130,13 +156,39 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
                     let proposed_start = range.start - removed + added;
                     removed += range.len();
                     added += insert.iter().map(|unit| line_count(unit)).sum::<usize>();
-                    changes.push(Change {
+                    let before = lines[range.clone()].concat();
+                    let after = insert.concat();
+                    let change = Change {
                         target: target.clone(),
-                        before: json!(lines[range.clone()].concat()),
-                        after: json!(insert.concat()),
+                        before: json!(before),
+                        after: json!(after),
                         range,
                         proposed_start,
-                    });
+                        label: None,
+                    };
+                    if let Some(labels) = diagram::label_changes(&before, &after) {
+                        let split = labels.len() > 1;
+                        let individual = labels
+                            .into_iter()
+                            .map(|label| {
+                                let after = if split {
+                                    label.apply(&before)?
+                                } else {
+                                    after.clone()
+                                };
+                                Ok(Change {
+                                    after: json!(after),
+                                    label: Some(label),
+                                    ..change.clone()
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>();
+                        if let Ok(individual) = individual {
+                            changes.extend(individual);
+                            continue;
+                        }
+                    }
+                    changes.push(change);
                 }
                 continue;
             }
@@ -147,6 +199,7 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
             proposed_start: 0,
             before: before.clone(),
             after: value,
+            label: None,
         });
     }
     changes
@@ -204,6 +257,31 @@ fn resolve(change: &Change, original: &Value, current: &Value) -> Review {
         return Review::Ready(change.clone());
     }
     let mut resolved = change.clone();
+    if let Some(label) = &change.label {
+        let Some((range, fence, current_label)) = label.target.read(head.as_str().unwrap()) else {
+            return Review::Conflict;
+        };
+        if current_label == label.after {
+            return Review::Applied(range.start);
+        }
+        resolved.range = range;
+        resolved.before = json!(fence);
+        let Ok(after) = label.apply(fence) else {
+            return Review::Conflict;
+        };
+        resolved.after = json!(after);
+        resolved
+            .label
+            .as_mut()
+            .unwrap()
+            .before
+            .clone_from(&current_label);
+        return if current_label == label.before {
+            Review::Ready(resolved)
+        } else {
+            Review::Replace(resolved)
+        };
+    }
     if change.target != "body" || old == "" {
         if head == &change.after {
             return Review::Applied(0);
@@ -272,6 +350,7 @@ pub fn list(db: &Connection) -> Result<Value> {
                 "line":(change.target=="body").then(|| resolved.as_ref().map_or(start, |edit| edit.range.start)+1),
                 "proposed_start":(change.target=="body").then_some(change.proposed_start),
                 "base_version":proposal.base,
+                "label_target":change.label.as_ref().map(|label| &label.target),
                 "range":resolved.as_ref().filter(|_| change.target=="body" && current["body"]!="")
                     .map(|change|[change.range.start,change.range.end]),
                 "status":status,
@@ -279,7 +358,7 @@ pub fn list(db: &Connection) -> Result<Value> {
             });
             if status != "applied" {
                 row["before"] = resolved.as_ref().unwrap_or(change).before.clone();
-                row["after"] = change.after.clone();
+                row["after"] = resolved.as_ref().unwrap_or(change).after.clone();
             }
             if let Some((id, fields)) = &draft {
                 row["draft_parent"] = json!(id);
@@ -320,11 +399,21 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
             continue;
         }
         changes.sort_by_key(|change| change.range.start);
-        for pair in changes.windows(2) {
-            ensure!(
-                !patches_overlap(&pair[0].range, &pair[1].range),
-                "Accepted text changes overlap. Select one change in that section."
-            );
+        for (i, change) in changes.iter().enumerate() {
+            for other in &changes[i + 1..] {
+                if other.range.start > change.range.end {
+                    break;
+                }
+                if let (Some(a), Some(b)) = (&change.label, &other.label) {
+                    if a.target != b.target {
+                        continue;
+                    }
+                }
+                ensure!(
+                    !patches_overlap(&change.range, &other.range),
+                    "Accepted text changes overlap. Select one change in that section."
+                );
+            }
         }
         let mut lines = current[&target]
             .as_str()
@@ -333,17 +422,24 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         for change in changes.into_iter().rev() {
-            ensure!(lines.get(change.range.clone()).is_some_and(|text|json!(text.concat())==change.before),
-                "The text changed while you were reviewing. Review the current version before committing.");
-            lines.splice(
-                change.range,
-                change
-                    .after
-                    .as_str()
-                    .unwrap()
-                    .split_inclusive('\n')
-                    .map(str::to_owned),
-            );
+            let current_text = lines.get(change.range.clone()).map(|text| text.concat());
+            let stale = "The text changed while you were reviewing. Review the current version before committing.";
+            let current_text = current_text.ok_or_else(|| anyhow::anyhow!(stale))?;
+            let after = if change.before == current_text {
+                change.after.as_str().unwrap().to_owned()
+            } else if let Some(label) = change.label {
+                ensure!(
+                    label
+                        .target
+                        .read(&current_text)
+                        .is_some_and(|(_, _, current_label)| current_label == label.before),
+                    "{stale}"
+                );
+                label.apply(&current_text)?
+            } else {
+                bail!("{stale}");
+            };
+            lines.splice(change.range, after.split_inclusive('\n').map(str::to_owned));
         }
         current[&target] = json!(lines.concat());
     }

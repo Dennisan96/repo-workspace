@@ -16,9 +16,13 @@ const labels={
   router_pos:'Router position',email_pos:'Email worker position',webhook_pos:'Webhook worker position',
 }
 const keyFor=({proposal,index})=>proposal+':'+index
+const selectionFormat=2
 const selectable=item=>item.status==='ready' || item.status==='replace'
 function overlap(a,b) {
   if (a.target!==b.target || keyFor(a)===keyFor(b)) return false
+  if (a.label_target && b.label_target) {
+    return ['diagram_id','kind','element_id'].every(key=>a.label_target[key]===b.label_target[key])
+  }
   if (!a.range || !b.range) return true
   const [start,end]=a.range, [otherStart,otherEnd]=b.range
   if (start===end) return otherStart<=start && start<=otherEnd
@@ -139,7 +143,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   }
 
   function remember() {
-    localStorage.setItem(savedKey,JSON.stringify({head:state?.head,accepted:[...accepted]}))
+    localStorage.setItem(savedKey,JSON.stringify({format:selectionFormat,head:state?.head,accepted:[...accepted]}))
   }
 
   function select(item,checked) {
@@ -192,7 +196,9 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       card.dataset.changeCard=keyFor(item)
       const header=document.createElement('header')
       const title=document.createElement('h4')
-      title.textContent=(labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
+      const label=item.label_target
+      title.textContent=label ? (label.kind==='node'?'Node':'Edge')+' label · '+label.element_id
+        : (labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
       header.append(title)
       if (selectable(item)) {
         const selected=accepted.has(keyFor(item))
@@ -209,10 +215,13 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         header.append(status)
       }
       card.append(header)
-      if (item.status==='conflict') {
+      if (item.status==='conflict' || (selectable(item) && changes.some(other=>selectable(other) && overlap(item,other)))) {
         const conflict=document.createElement('p')
         conflict.className='change-conflict'
-        conflict.textContent='The current version also changes nearby text. Ask the agent to update this suggestion against the latest version.'
+        conflict.textContent=item.status==='conflict'
+          ? label ? 'The diagram element changed or is missing. Revise this suggestion against the current version.'
+            : 'The current version also changes nearby text. Ask the agent to update this suggestion against the latest version.'
+          : 'Overlaps another suggestion. Choose which edit to commit.'
         card.append(conflict)
       }
       const diff=document.createElement('div')
@@ -295,7 +304,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       }
       if (!state || state.head!==latest.head) {
         const saved=JSON.parse(localStorage.getItem(savedKey) || 'null')
-        accepted=new Set(saved?.head===latest.head?saved.accepted:[])
+        accepted=new Set(saved?.format===selectionFormat && saved.head===latest.head?saved.accepted:[])
         attempt=null
       }
       const available=new Set(latest.changes.filter(selectable).map(keyFor))

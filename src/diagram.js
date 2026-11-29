@@ -286,7 +286,7 @@ function target(kind,id,label,name,interactive,description) {
     'data-diagram-element':id,
     'data-diagram-label':label,
   }
-  if (interactive) Object.assign(attrs,{role:'button',tabindex:0,'aria-label':name,'aria-pressed':'false'})
+  if (interactive) Object.assign(attrs,{role:'button',tabindex:0,'aria-label':name,'aria-pressed':'false','aria-keyshortcuts':'F2'})
   if (interactive && description) attrs['aria-description']=description
   const element=svgElement('g',attrs)
   element.append(svgElement('title',{},description?name+' · '+description:name))
