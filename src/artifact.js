@@ -20,6 +20,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   const changesButton=$('document-changes')
   const commentsButton=$('document-comments'), commentPanel=$('comment-panel')
   const commentFeedback=$('comment-status')
+  const commentPeek=$('comment-peek'), peekThreads=$('comment-peek-threads'), peekStatus=$('comment-peek-status')
+  let peekAnchor, peekContents
   const changeQueue=mountChangeQueue($('change-queue'),{
     invoke,sessionId,refresh,getDocument:()=>doc,onClose:()=>closeChanges(),onCommit:showCommittedVersion,changed:controls,
   })
@@ -64,6 +66,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function openChanges() {
     if (editingRequests || drag || !doc) return
+    closeCommentPeek()
     closeComments(false)
     closeHistoryMenu()
     if (historical) showVersion(null)
@@ -114,6 +117,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function openComments(id) {
     if (!doc || changeQueue.busy) return
+    closeCommentPeek()
     if (changeQueue.open) closeChanges()
     closeHistoryMenu()
     hideToolbar()
@@ -139,14 +143,94 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   commentsButton.onclick=()=>commentPanel.hidden ? openComments() : closeComments()
   $('close-comments').onclick=()=>closeComments()
-  commentPanel.addEventListener('click',event=>{
-    const link=event.target.closest('a')
-    if (!link) return
-    event.preventDefault()
-    if (/^https?:\/\//i.test(link.getAttribute('href'))) {
-      invoke('open_link',{url:link.href}).catch(error=>{commentFeedback.textContent=String(error)})
+  for (const [panel,status] of [[commentPanel,commentFeedback],[commentPeek,peekStatus]]) {
+    panel.addEventListener('click',event=>{
+      const link=event.target.closest('a')
+      if (!link) return
+      event.preventDefault()
+      if (/^https?:\/\//i.test(link.getAttribute('href'))) {
+        invoke('open_link',{url:link.href}).catch(error=>{status.textContent=String(error)})
+      }
+    })
+  }
+
+  function commentCard({reference,addresses,resolution,reply},attached) {
+    const card=part('div','comment-card','')
+    card.dataset.commentId=reference.id
+    card.tabIndex=-1
+    const context=part('div','comment-context','')
+    if (reference.excerpt) context.append(part('blockquote','',reference.excerpt))
+    if (!attached) {
+      const anchor=referenceAnchor(reference)
+      context.append(part('span','',anchor?.diagramId?'Diagram element removed':anchor?'Original text changed':'Document comment'))
     }
-  })
+    card.append(context,part('p','comment-text',reference.comment))
+    const responses=addresses.filter(entry=>entry.reply)
+      .map(entry=>[(entry.author==='claude'?'Claude Code':'Codex')+' · Version '+entry.version,entry.reply])
+    if (resolution && reply && !responses.length) responses.push(['Agent reply in chat',reply])
+    for (const [label,text] of responses) {
+      const response=part('div','comment-reply','')
+      const content=part('div','comment-reply-text','')
+      content.innerHTML=markdown.render(text)
+      response.append(part('strong','',label),content)
+      card.append(response)
+    }
+    if (resolution) card.append(part('p','comment-resolution','Resolved in Version '+resolution.version))
+    return card
+  }
+
+  function inlineCommentThreads() {
+    return commentThreads().filter(thread=>!thread.resolution && thread.addresses.some(entry=>entry.reply))
+  }
+
+  function commentMarker(key) {
+    return [...referenceLayer.querySelectorAll('.document-comment-marker')].find(marker=>marker.dataset.commentAnchor===key)
+  }
+
+  function closeCommentPeek(restoreFocus=false) {
+    if (!peekAnchor) return
+    const marker=restoreFocus && commentMarker(highlightKey(peekAnchor))
+    peekAnchor=null
+    peekContents=null
+    commentPeek.hidden=true
+    review.hidden=!!historical || !reviewDraft || !commentPanel.hidden || changeQueue.open
+    if (marker) marker.focus({preventScroll:true})
+    scheduleReferenceHighlights()
+  }
+
+  function openCommentPeek(source) {
+    if (peekAnchor && highlightKey(peekAnchor)===highlightKey(source)) {
+      closeCommentPeek(true)
+      return
+    }
+    peekAnchor=source
+    peekStatus.textContent=''
+    peekThreads.scrollTop=0
+    hideToolbar()
+    review.hidden=true
+    commentPeek.hidden=false
+    renderCommentPeek()
+    if (!commentPeek.hidden) $('comment-peek-title').focus({preventScroll:true})
+    scheduleReferenceHighlights()
+    trace('artifact.comment_peek_opened',{version:historical?.version ?? doc.version})
+  }
+
+  function renderCommentPeek() {
+    if (!peekAnchor) return
+    const key=highlightKey(peekAnchor)
+    const threads=inlineCommentThreads().filter(({reference})=>highlightKey(referenceAnchor(reference))===key)
+    if (!threads.length) {closeCommentPeek();return}
+    const contents=JSON.stringify(threads)
+    if (contents!==peekContents) {
+      const offset=peekThreads.scrollTop
+      peekContents=contents
+      peekThreads.replaceChildren(...threads.map(thread=>commentCard(thread,true)))
+      peekThreads.scrollTop=offset
+      $('peek-all-comments').onclick=()=>openComments(threads.at(-1).reference.id)
+    }
+    positionCommentPeek()
+  }
+  $('close-comment-peek').onclick=()=>closeCommentPeek(true)
 
   function renderComments(expandResolved) {
     if (commentPanel.hidden) return
@@ -169,33 +253,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         summary.append(part('span','comment-resolved-count',String(group.length)))
         section.append(summary)
       } else section.append(part('h3','','Open'))
-      for (const {reference,addresses,resolution,reply,turnId} of group.reverse()) {
-        const card=part('div','comment-card','')
-        card.dataset.commentId=reference.id
-        card.tabIndex=-1
+      for (const thread of group.reverse()) {
+        const {reference,resolution,turnId}=thread
         const anchor=referenceAnchor(reference)
         const attached=Boolean(referenceTarget(anchor))
-        const context=part('div','comment-context','')
-        if (reference.excerpt) context.append(part('blockquote','',reference.excerpt))
-        if (!attached) context.append(part('span','',anchor?.diagramId?'Diagram element removed':anchor?'Original text changed':'Document comment'))
-        card.append(context,part('p','comment-text',reference.comment))
-        for (const entry of addresses.filter(entry=>entry.reply)) {
-          const response=part('div','comment-reply','')
-          response.append(part('strong','',(entry.author==='claude'?'Claude Code':'Codex')+' · Version '+entry.version))
-          const content=part('div','comment-reply-text','')
-          content.innerHTML=markdown.render(entry.reply)
-          response.append(content)
-          card.append(response)
-        }
-        if (resolution && reply && !addresses.some(entry=>entry.reply)) {
-          const response=part('div','comment-reply','')
-          response.append(part('strong','','Agent reply in chat'))
-          const content=part('div','comment-reply-text','')
-          content.innerHTML=markdown.render(reply)
-          response.append(content)
-          card.append(response)
-        }
-        if (resolution) card.append(part('p','comment-resolution','Resolved in Version '+resolution.version))
+        const card=commentCard(thread,attached)
         const actions=part('div','comment-actions','')
         if (attached) {
           const reveal=part('button','quiet','Show in document')
@@ -247,6 +309,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   async function openHistoryMenu() {
     if (!doc || historyButton.disabled) return
+    closeCommentPeek()
     const request=++historyRequest
     historyMenu.hidden=false
     historyButton.setAttribute('aria-expanded','true')
@@ -298,6 +361,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function showVersion(snapshot) {
     if (changeQueue.open) closeChanges()
+    closeCommentPeek()
     closeComments(false)
     if (!historical && snapshot) liveScrollTop=scroll.scrollTop
     historical=snapshot
@@ -521,6 +585,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       const element=referenceTarget(draftAnchor)
       if (element) parts.add(element)
     }
+    if (!historical && peekAnchor?.diagramId) {
+      const element=referenceTarget(peekAnchor)
+      if (element) parts.add(element)
+    }
     for (const part of selectedDiagramParts) {
       if (!parts.has(part)) part.setAttribute('aria-pressed','false')
     }
@@ -553,6 +621,18 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function anchorRect({element,range}) {
     return targetRect(range || element)
   }
+  function placeAnchoredCard(card,rect,panel) {
+    const gap=10
+    const right=rect.right+gap, left=rect.left-card.offsetWidth-gap
+    const besideRight=right+card.offsetWidth<=panel.right-gap
+    const besideLeft=left>=panel.left+gap
+    const x=besideRight ? right : besideLeft ? left : panel.right-card.offsetWidth-gap
+    const above=rect.top-card.offsetHeight-gap
+    const y=besideRight || besideLeft ? rect.top
+      : rect.bottom+gap+card.offsetHeight<=panel.bottom ? rect.bottom+gap : above
+    card.style.left=Math.max(panel.left+gap,x)+'px'
+    card.style.top=Math.max(panel.top+gap,Math.min(y,panel.bottom-card.offsetHeight-gap))+'px'
+  }
   function positionEditor() {
     syncDiagramSelection()
     if (historical || review.hidden || root.hidden || !reviewDraft) return
@@ -562,16 +642,22 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const validAnchor=element.isConnected && (!range || !range.collapsed)
     const rect=validAnchor ? anchorRect(reviewDraft.anchor)
       : new DOMRect(panel.left+saved.x,panel.top+saved.y-scroll.scrollTop,saved.width,saved.height)
-    const gap=10
-    const right=rect.right+gap, left=rect.left-review.offsetWidth-gap
-    const besideRight=right+review.offsetWidth<=panel.right-gap
-    const besideLeft=left>=panel.left+gap
-    const x=besideRight ? right : besideLeft ? left : panel.right-review.offsetWidth-gap
-    const above=rect.top-review.offsetHeight-gap
-    const y=besideRight || besideLeft ? rect.top
-      : rect.bottom+gap+review.offsetHeight<=panel.bottom ? rect.bottom+gap : above
-    review.style.left=Math.max(panel.left+gap,x)+'px'
-    review.style.top=Math.max(panel.top+gap,Math.min(y,panel.bottom-review.offsetHeight-gap))+'px'
+    placeAnchoredCard(review,rect,panel)
+  }
+  function positionCommentPeek() {
+    if (!peekAnchor) return
+    const target=referenceTarget(peekAnchor)
+    const rect=targetRect(target)
+    const panel=scroll.getBoundingClientRect()
+    const stage=peekAnchor.diagramId && target?.closest('.workspace-diagram-stage')?.getBoundingClientRect()
+    if (root.hidden || !root.isConnected || !rect?.width || rect.bottom<=panel.top || rect.top>=panel.bottom ||
+      (stage && (rect.right<=stage.left || rect.left>=stage.right))) {
+      closeCommentPeek()
+      return
+    }
+    const marker=commentMarker(highlightKey(peekAnchor))?.getBoundingClientRect()
+    placeAnchoredCard(commentPeek,{left:rect.left,right:Math.max(rect.right,marker?.right ?? rect.right),
+      top:rect.top,bottom:rect.bottom},panel)
   }
   function proseSelection() {
     const selection=window.getSelection()
@@ -588,6 +674,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return null
   }
   function openToolbar(item) {
+    closeCommentPeek()
     anchor=item
     syncDiagramSelection()
     const context=$('selection-context')
@@ -626,9 +713,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   root.addEventListener('pointerdown',event=>{
     if (!toolbar.contains(event.target) && !event.target.closest('#body,#artifact-title')) hideToolbar()
   })
+  document.addEventListener('pointerdown',event=>{
+    if (peekAnchor && !commentPeek.contains(event.target) && !event.target.closest('.document-comment-marker')) closeCommentPeek()
+  })
   function positionReviewControls() {
     positionToolbar()
     positionEditor()
+    positionCommentPeek()
     scheduleReferenceHighlights()
   }
   function referenceTarget(anchor) {
@@ -718,10 +809,19 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     referenceFrame=null
     syncDiagramSelection()
     const focusedComment=referenceLayer.contains(document.activeElement) ? document.activeElement.dataset.referenceId : null
-    referenceLayer.replaceChildren()
-    if (!root.isConnected || root.hidden || !doc || !commentPanel.hidden || changeQueue.open) return
+    if (!root.isConnected || root.hidden || !doc || !commentPanel.hidden || changeQueue.open) {
+      referenceLayer.replaceChildren()
+      return
+    }
+    // Keep addressed markers in place while repositioning an open thread or redrawing highlights.
+    const previousMarkers=new Map()
+    for (const child of [...referenceLayer.children]) {
+      if (child.dataset.commentAnchor) previousMarkers.set(child.dataset.commentAnchor,child)
+      else child.remove()
+    }
     const panel=scroll.getBoundingClientRect()
     const anchors=new Map()
+    const peekKey=peekAnchor && highlightKey(peekAnchor)
     const addressed=new Set(doc.addressed_comments?.map(item=>item.comment_id))
     const pending=new Set(chat.pendingFeedback().map(reference=>reference.id))
     for (const reference of historical ? [] : chat.visibleReferences()) {
@@ -734,6 +834,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       const group=anchors.get(key)
       if (!group.target && draft) group.target=feedbackTarget(reference)
       group.references.push({reference,draft})
+    }
+    if (peekKey && (!peekAnchor.diagramId || historical) && !anchors.has(peekKey)) {
+      anchors.set(peekKey,{target:referenceTarget(peekAnchor),references:[]})
     }
     for (const {target,references} of anchors.values()) {
       const boxes=targetRects(target).filter(rect=>rect.width>0 && rect.height>0)
@@ -765,27 +868,40 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         if (focusedComment===reference.id && draft) badge.focus({preventScroll:true})
       }
     }
-    const placed=new Set()
-    for (const {reference,addresses,resolution} of commentThreads().reverse()) {
-      if (resolution || !addresses.some(item=>item.reply && item.version===(historical?.version ?? doc.version))) continue
+    const markers=new Map()
+    for (const {reference} of inlineCommentThreads()) {
       const anchor=referenceAnchor(reference)
+      if (!anchor) continue
       const key=highlightKey(anchor)
-      if (placed.has(key)) continue
+      markers.set(key,{anchor,reference,count:(markers.get(key)?.count || 0)+1})
+    }
+    for (const [key,{anchor,reference,count}] of markers) {
       const rect=targetRect(referenceTarget(anchor))
       if (!rect?.width || !rect.height) continue
-      placed.add(key)
-      const marker=part('button','document-comment-marker','')
-      marker.type='button'
+      const marker=previousMarkers.get(key) || part('button','document-comment-marker','')
+      previousMarkers.delete(key)
       marker.dataset.referenceId=reference.id
-      marker.title='Read addressed comment'
-      marker.setAttribute('aria-label','Read addressed comment on '+(reference.excerpt || 'document'))
-      marker.append(graphIcon('chat'))
-      marker.style.left=Math.max(2,Math.min(rect.right-panel.left+scroll.scrollLeft+6,scroll.clientWidth-26))+'px'
+      marker.title=count===1?'Read addressed comment':'Read '+count+' addressed comments'
+      marker.setAttribute('aria-label',marker.title+' on '+(reference.excerpt || 'document'))
+      marker.setAttribute('aria-expanded',String(peekKey===key))
+      marker.onclick=()=>openCommentPeek(anchor)
+      if (!marker.isConnected) {
+        marker.type='button'
+        marker.dataset.commentAnchor=key
+        marker.setAttribute('aria-haspopup','dialog')
+        marker.setAttribute('aria-controls','comment-peek')
+        referenceLayer.append(marker)
+      }
+      if (marker.dataset.count!==String(count)) {
+        marker.dataset.count=String(count)
+        marker.replaceChildren(graphIcon('chat'))
+        if (count>1) marker.append(String(count))
+      }
+      marker.style.left=Math.max(2,Math.min(rect.right-panel.left+scroll.scrollLeft+6,scroll.clientWidth-marker.offsetWidth-4))+'px'
       marker.style.top=rect.top-panel.top+scroll.scrollTop-4+'px'
-      marker.onclick=()=>openComments(reference.id)
-      referenceLayer.append(marker)
-      if (focusedComment===reference.id) marker.focus({preventScroll:true})
     }
+    for (const marker of previousMarkers.values()) marker.remove()
+    positionCommentPeek()
   }
   function scheduleReferenceHighlights() {
     if (referenceFrame==null) referenceFrame=requestAnimationFrame(highlightReferencesOnDocument)
@@ -796,6 +912,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   })
   resizeReview.observe(root)
   resizeReview.observe(review)
+  resizeReview.observe(commentPeek)
   resizeReview.observe(root.querySelector('article'))
   // A wide diagram can scroll independently within the document panel.
   scroll.addEventListener('scroll',positionReviewControls,true)
@@ -809,6 +926,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function focusFeedbackEdit() {
     if (!reviewDraft?.feedbackId) return
+    closeCommentPeek()
     if (changeQueue.open) closeChanges()
     closeComments(false)
     if (historical) showVersion(null)
@@ -900,6 +1018,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function editFeedback(reference) {
     if (!doc || savingReview || !chat.canEditFeedback(reference.id)) return
     if (feedbackEditDirty()) {focusFeedbackEdit();return}
+    closeCommentPeek()
     if (changeQueue.open) closeChanges()
     closeComments(false)
     if (historical) showVersion(null)
@@ -1070,6 +1189,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   root.addEventListener('keydown',e=>{
     if (e.key==='Escape') {
+      if (peekAnchor) {closeCommentPeek(true);return}
       hideToolbar()
       if (!historyMenu.hidden) {closeHistoryMenu();historyButton.focus()}
       if (!commentPanel.hidden) closeComments()
@@ -1176,6 +1296,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     controls()
     renderDocument(historical || doc,historical?.fields || fields)
     renderComments()
+    renderCommentPeek()
     updateSuggestionActions()
   }
   function updateSuggestionActions() {
@@ -1406,6 +1527,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       }
       if (doc) {
         renderComments()
+        renderCommentPeek()
         updateSuggestionActions()
         controls()
       }
@@ -1413,6 +1535,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
     locateReference(reference) {
       if (changeQueue.open) closeChanges()
+      closeCommentPeek()
       closeComments(false)
       if (historical) showVersion(null)
       return locateAnchor(referenceAnchor(reference))

@@ -1158,7 +1158,32 @@ test('comments leave the document on resolution and remain in the collapsed arch
   const marker=page.getByRole('button',{name:'Read addressed comment on Delivery contract',exact:true})
   await marker.waitFor()
   assert.equal(await page.locator('.document-reference-badge').count(),0)
+  const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
+  const scroll=page.locator('.document .scroll')
+  await marker.scrollIntoViewIfNeeded()
+  const beforePeek=await scroll.evaluate(el=>el.scrollTop)
+  await marker.press('Enter')
+  await peek.getByText('Specify the retry header.',{exact:true}).waitFor()
+  await peek.getByText('Named the required request header.',{exact:true}).waitFor()
+  assert.equal(await panel.isVisible(),false)
+  assert.equal(await peek.getByText('Renamed the heading to Retry policy.',{exact:true}).count(),0)
+  assert.equal(await page.locator('#body').getByRole('heading',{name:'Delivery contract'}).isVisible(),true)
+  assert.equal(await scroll.evaluate(el=>el.scrollTop),beforePeek)
+  await page.keyboard.press('Escape')
+  await peek.waitFor({state:'hidden'})
+  assert.equal(await marker.evaluate(el=>el===document.activeElement),true)
+
+  const viewport=page.viewportSize()
+  await page.setViewportSize({width:420,height:800})
   await marker.click()
+  await peek.waitFor()
+  const bounds=await peek.boundingBox()
+  assert.ok(bounds.x>=0 && bounds.x+bounds.width<=420)
+  await peek.getByRole('button',{name:'Close comment preview',exact:true}).click()
+  await peek.waitFor({state:'hidden'})
+  await page.setViewportSize(viewport)
+  await marker.click()
+  await peek.getByRole('button',{name:'All comments',exact:true}).click()
   await panel.getByText('Named the required request header.',{exact:true}).waitFor()
   await panel.getByText('Renamed the heading to Retry policy.',{exact:true}).waitFor()
   await panel.getByText('Original text changed',{exact:true}).waitFor()
@@ -1180,6 +1205,49 @@ test('comments leave the document on resolution and remain in the collapsed arch
   assert.equal(await open.getByText('Codex · Version 4',{exact:true}).count(),1)
   assert.equal(await open.getByRole('button',{name:'Resolve',exact:true}).count(),1)
   assert.equal(await resolved.getByRole('button',{name:'Resolve',exact:true}).count(),0)
+})
+
+test('comments on the same passage share an inline marker and show all of its replies',async t=>{
+  const {page,store,state}=await workspace(t,false)
+  const body='## Delivery contract\n\nSend a retry key with every delivery.'
+  const created=store('create_document',{title:'Webhook delivery',markdown:body,op:'shared-comment-anchor'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  const heading=page.getByRole('heading',{name:'Delivery contract',exact:true})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const editor=page.locator('#selection-review')
+  const ids=[]
+  for (const comment of ['Which header carries the retry key?','How long does the server keep the key?']) {
+    await heading.click()
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    await editor.getByRole('textbox').fill(comment)
+    await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+    const sent=new Promise(resolve=>{state.onWrite=message=>{
+      if (message.method==='turn/start') resolve(message.params.input[0].text)
+    }})
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    await page.locator('.user').nth(ids.length).waitFor()
+    await page.evaluate(()=>{
+      const emit=message=>window.testLaunches.at(-1).events.onmessage({message})
+      emit({id:1,result:{}})
+      emit({id:2,result:{thread:{id:'thread'}}})
+    })
+    ids.push((await sent).match(/Comment ID: ([a-f0-9-]{36})/)[1])
+    await page.evaluate(()=>window.testLaunches.at(-1).events.onmessage({message:{
+      method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
+    }}))
+    await page.locator('#stop').waitFor({state:'hidden'})
+  }
+  const replies=['Use the Idempotency-Key request header.','Keep the key for 24 hours after the first delivery attempt.']
+  const revision=store('suggest',{base:2,op:'same-anchor-replies',author:'codex',
+    edits:[{target:'body',value:body+'\n\nTreat retries as the same delivery.'}],
+    comment_replies:ids.map((id,index)=>({comment_id:id,reply:replies[index]}))})
+  store('apply',{head:2,ids:[revision.proposal_id]})
+  const marker=page.getByRole('button',{name:'Read 2 addressed comments on Delivery contract',exact:true})
+  const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
+  await marker.click()
+  for (const reply of replies) await peek.getByText(reply,{exact:true}).waitFor()
+  await page.getByRole('heading',{name:'Webhook delivery',exact:true}).click()
+  await peek.waitFor({state:'hidden'})
 })
 
 test('version history keeps drafts and pending previews separate from committed document views',async t=>{
@@ -1391,7 +1459,12 @@ test('inline diagram references retain their exact node and edge across review, 
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
   await page.getByText('Version 4 saved.',{exact:true}).waitFor()
   await page.reload()
-  await page.getByRole('button',{name:'Read addressed comment on Router',exact:true}).click()
+  const marker=page.getByRole('button',{name:'Read addressed comment on Router',exact:true})
+  const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
+  await marker.click()
+  await peek.getByText('Clarified dispatch ownership.',{exact:true}).waitFor()
+  assert.equal(await node('delivery').getAttribute('aria-pressed'),'true')
+  await peek.getByRole('button',{name:'All comments',exact:true}).click()
   const comments=page.getByRole('region',{name:'Comments'})
   await comments.getByText('Clarified dispatch ownership.',{exact:true}).waitFor()
   await comments.getByRole('button',{name:'Show in document',exact:true}).click()
@@ -1399,14 +1472,31 @@ test('inline diagram references retain their exact node and edge across review, 
   assert.equal(await node('delivery').evaluate(el=>el===document.activeElement),true)
   assert.equal(await node('recovery').getAttribute('data-diagram-label'),'Router')
 
+  const titleChange=store('suggest',{base:4,op:'update-title-after-reply',author:'codex',edits:[
+    {target:'title',value:'Delivery strategy and recovery'}
+  ]})
+  store('apply',{head:4,ids:[titleChange.proposal_id]})
+  await page.locator('#version').getByText('Version 5',{exact:true}).waitFor()
+  await marker.click()
+  await peek.getByText('Codex · Version 4',{exact:true}).waitFor()
+  await peek.getByRole('button',{name:'Close comment preview',exact:true}).click()
+  await versionHistory.click()
+  await page.getByRole('button',{name:'Version 4',exact:true}).click()
+  await marker.click()
+  await peek.getByText('Clarified dispatch ownership.',{exact:true}).waitFor()
+  assert.equal(await node('delivery').getAttribute('aria-pressed'),null)
+  await page.locator('#history-latest').click()
+  await peek.waitFor({state:'hidden'})
+
   const removed={...after,nodes:after.nodes.slice(1),edges:[]}
-  store('suggest',{base:4,op:'remove-graph-node',author:'codex',edits:[
+  store('suggest',{base:5,op:'remove-graph-node',author:'codex',edits:[
     {target:'body',value:store('snapshot').fields.body.replace(diagramFence(after),diagramFence(removed))}
   ]})
   await changes.click()
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 5 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 6 saved.',{exact:true}).waitFor()
+  assert.equal(await marker.isVisible(),false)
   await page.getByRole('button',{name:'Comments',exact:true}).click()
   await comments.getByText('Diagram element removed',{exact:true}).waitFor()
   assert.equal(await comments.getByRole('button',{name:'Show in document',exact:true}).count(),0)
@@ -1599,5 +1689,6 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   assert.deepEqual(store('snapshot').pending,[])
   assert.deepEqual(store('list_versions'),[2])
   await page.getByRole('button',{name:'Read addressed comment on Queue',exact:true}).click()
-  await page.getByRole('region',{name:'Comments'}).locator('section.comment-group').getByText(reply,{exact:true}).waitFor()
+  await page.getByRole('dialog',{name:'Comment thread',exact:true}).getByText(reply,{exact:true}).waitFor()
+  assert.equal(await page.getByRole('region',{name:'Comments'}).isVisible(),false)
 })

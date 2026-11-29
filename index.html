@@ -147,6 +147,15 @@
         </section>
         <div class="document-reference-layer"></div>
         </div>
+        <section id="comment-peek" role="dialog" aria-labelledby="comment-peek-title" hidden>
+          <header class="comment-peek-heading">
+            <h2 id="comment-peek-title" tabindex="-1">Comment thread</h2>
+            <button id="close-comment-peek" class="icon-button" type="button" aria-label="Close comment preview"><span data-icon="close"></span></button>
+          </header>
+          <div id="comment-peek-threads" role="region" tabindex="0" aria-label="Comment and replies"></div>
+          <p id="comment-peek-status" role="status"></p>
+          <footer class="comment-peek-footer"><button id="peek-all-comments" class="quiet" type="button">All comments</button></footer>
+        </section>
         <section id="selection-review" aria-labelledby="selection-review-label" hidden>
           <label id="selection-review-label" for="selection-review-text"></label>
           <blockquote id="selection-quote" hidden></blockquote>
