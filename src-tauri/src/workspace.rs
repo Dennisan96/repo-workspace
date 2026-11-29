@@ -10,7 +10,8 @@ use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    io::Write,
+    fs::File,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -46,6 +47,64 @@ fn folders(dir: &Path) -> Result<rusqlite::Connection> {
         "CREATE TABLE IF NOT EXISTS chats(session TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS bindings(session TEXT PRIMARY KEY, folder TEXT NOT NULL); CREATE TABLE IF NOT EXISTS transcripts(session TEXT PRIMARY KEY, screen TEXT NOT NULL); CREATE TABLE IF NOT EXISTS artifact_paths(session TEXT,folder TEXT,db TEXT NOT NULL,PRIMARY KEY(session,folder))",
     )?;
     Ok(db)
+}
+
+fn saved_chats(root: &Path) -> Result<Value> {
+    let db = folders(root)?;
+    let mut query = db.prepare(
+        "SELECT c.session, b.folder, json_extract(c.data, '$.harness'),
+                json_extract(c.data, '$.remote'), json_extract(c.data, '$.external'),
+                coalesce(nullif(json_extract(c.data, '$.title'), ''),
+                    (SELECT coalesce(json_extract(item.value, '$.displayText'), json_extract(item.value, '$.text'))
+                     FROM json_each(c.data, '$.items') AS item
+                     WHERE json_extract(item.value, '$.kind') = 'user' ORDER BY item.key LIMIT 1))
+         FROM chats AS c JOIN bindings AS b ON c.session = b.session
+         WHERE json_valid(c.data) ORDER BY c.rowid DESC",
+    )?;
+    let mut rows = query.query([])?;
+    let mut chats = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let title: Option<String> = row.get(5)?;
+        let Some(title) = title.filter(|title| !title.trim().is_empty()) else {
+            continue;
+        };
+        let harness: Option<String> = row.get(2)?;
+        let harness = harness.or_else(|| recorded_harness(root, &id));
+        let Some(harness) = harness.filter(|name| matches!(name.as_str(), "codex" | "claude"))
+        else {
+            continue;
+        };
+        let folder: String = row.get(1)?;
+        let upstream: Option<String> = row.get(3)?;
+        let external: Option<bool> = row.get(4)?;
+        let title: String = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(70)
+            .collect();
+        chats.push(json!({"id":id,"title":title,"folder":folder,"harness":harness,
+            "upstreamId":upstream,"external":external.unwrap_or(false),"started":true,"nativeChat":true,"draft":""}));
+    }
+    Ok(json!(chats))
+}
+
+fn recorded_harness(root: &Path, id: &str) -> Option<String> {
+    ensure_id(id).ok()?;
+    let path = root.join("session-events").join(format!("{id}.jsonl"));
+    let trace = BufReader::new(File::open(path).ok()?);
+    trace.lines().map_while(Result::ok).find_map(|line| {
+        let entry: Value = serde_json::from_str(&line).ok()?;
+        if matches!(
+            entry["event"].as_str(),
+            Some("harness.start" | "chat.submit")
+        ) {
+            return entry["detail"]["harness"].as_str().map(str::to_owned);
+        }
+        None
+    })
 }
 fn resolve_folder(path: &Path) -> Result<PathBuf> {
     let expanded = match path.strip_prefix("~") {
@@ -181,6 +240,7 @@ pub enum Command {
     SaveChat {
         data: String,
     },
+    ListSavedChats {},
     ReadChat {},
     ReadScreen {},
     ListExternalSessions {
@@ -319,6 +379,7 @@ pub fn dispatch(
             )?;
             Ok(Value::Null)
         }
+        Command::ListSavedChats {} => saved_chats(root),
         Command::ReadChat {} | Command::ReadScreen {} => {
             let query = if matches!(request, Command::ReadChat {}) {
                 "SELECT data FROM chats WHERE session=?"

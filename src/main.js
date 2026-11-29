@@ -67,9 +67,10 @@ async function attachExistingSession(scope,session,messages) {
   const folder=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId})
   if (folder!==session.folder) throw new Error('The selected folder changed. Reopen the session picker to continue.')
   const items=messages.map(({id,kind,text})=>({id:'external:'+id,kind,text}))
-  await invoke('save_chat',{sessionId:id,data:JSON.stringify({remote:session.id,commands:[],items})})
   const record={id,title:session.title || 'Untitled session',folder,harness:scope.harness,draft:'',
     started:true,nativeChat:true,external:true,upstreamId:session.id}
+  await invoke('save_chat',{sessionId:id,data:JSON.stringify({remote:session.id,commands:[],items,
+    title:record.title,harness:record.harness,external:true})})
   return ()=>{ records.unshift(record);save();activate(record) }
 }
 function collapse(value) {
@@ -367,5 +368,18 @@ function makeView(record) {
 }
 const active=records.find(r=>r.id===localStorage.getItem('workspace.activeSession')) || records[0]
 if(active) activate(active)
-else create()
-setInterval(()=>views.get(current.id)?.poll(),900)
+if(browserMode) {
+  void invoke('list_saved_chats',{sessionId:active?.id || crypto.randomUUID()}).then(saved=>{
+    const known=new Set(records.map(record=>record.id))
+    const recovered=saved.filter(record=>!known.has(record.id))
+    if (recovered.length) {
+      records.push(...recovered)
+      save()
+    }
+  }).catch(error=>console.warn('Could not recover saved chats',error)).finally(()=>{
+    if (current) drawSidebar()
+    else if (records.length) activate(records[0])
+    else create()
+  })
+} else if (!active) create()
+setInterval(()=>views.get(current?.id)?.poll(),900)

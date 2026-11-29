@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { createServer } from 'vite'
 import { chromium } from 'playwright-core'
 
-test('browser reload preserves a partial turn and resumes the saved conversation', async () => {
+test('browser reload resumes a partial turn and a fresh browser can recover the saved chat and document', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-web-test-'))
   const repo = join(dir, 'delivery-service')
   const oldPath = process.env.PATH
@@ -19,9 +19,14 @@ test('browser reload preserves a partial turn and resumes the saved conversation
     // and browser transport all run, with no model account required.
     await writeFile(join(dir, 'codex'), `#!/usr/bin/env node
 const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
 const thread='11111111-1111-1111-1111-111111111111'
 let resumed=false
 const send=msg=>console.log(JSON.stringify(msg))
+const config=key=>{
+  const prefix='mcp_servers.workspace_artifacts.'+key+'='
+  return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
+}
 createInterface({input:process.stdin}).on('line',line=>{
   const {id,method,params}=JSON.parse(line)
   if(method==='initialize')send({id,result:{}})
@@ -31,6 +36,15 @@ createInterface({input:process.stdin}).on('line',line=>{
     send({id,result:{thread:{id:thread}}})
   }
   if(method==='turn/start'){
+    if(params.input[0].text==='Create a design document.'){
+      const request={id:1,jsonrpc:'2.0',method:'tools/call',params:{name:'create_document',arguments:{
+        title:'Delivery retry design',markdown:'Keep one dispatch record per delivery.',operation_id:'web-recovery-doc'}}}
+      const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\\n',encoding:'utf8'})
+      if(child.status!==0||JSON.parse(child.stdout).result.isError){
+        send({id,error:{code:-32603,message:'Could not create the fixture document.'}})
+        return
+      }
+    }
     send({id,result:{turn:{id:'turn'}}})
     send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:resumed?'Resumed after reload.':'Streaming the first turn.'}})
     if(resumed)send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
@@ -76,6 +90,22 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByText('Resumed after reload.').waitFor()
     assert.equal(await page.locator('.user').count(),2)
     assert.equal(await page.locator('.document').isVisible(),false)
+
+    await page.locator('#prompt').fill('Create a design document.')
+    await page.locator('#start').click()
+    await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
+    await page.locator('#document-changes').click()
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+
+    const fresh=await browser.newPage()
+    fresh.setDefaultTimeout(30000)
+    await fresh.goto('http://127.0.0.1:' + server.httpServer.address().port)
+    await fresh.locator('#sessions').getByRole('button',{name:'Review delivery retries.',exact:true}).waitFor()
+    await fresh.getByText('Create a design document.',{exact:true}).waitFor()
+    await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
+    await fresh.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   } finally {
     await browser?.close()
     await server?.close()

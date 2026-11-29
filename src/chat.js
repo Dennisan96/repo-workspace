@@ -210,9 +210,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   const agent=()=>record.harness==='codex'?'Codex':'Claude Code'
   const items=()=>Array.from(entries.values())
+  const savedChat=()=>JSON.stringify({remote,commands,items:items(),harness:record.harness,
+    title:record.started?record.title:undefined,external:record.external})
   function persist() {
     clearTimeout(timer);timer=null
-    const data=JSON.stringify({remote,commands,items:items()})
+    const data=savedChat()
     saveQueue=saveQueue.then(()=>call('save_chat',{data})).catch(e=>{status.textContent='Could not save chat. '+e})
     return saveQueue
   }
@@ -502,7 +504,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         renderHighlights()
         mentions.refresh()
         referencesChanged()
-        if(interrupted){await call('save_chat',{data:JSON.stringify({remote,commands,items:items()})});sessionStorage.removeItem(reloadKey)}
+        if(interrupted){await call('save_chat',{data:savedChat()});sessionStorage.removeItem(reloadKey)}
       } else if(record.started && !record.nativeChat) {
         const screen=await call('read_screen')
         if(screen) {

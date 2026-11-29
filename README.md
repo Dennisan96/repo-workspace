@@ -15,7 +15,7 @@ Open [Repo Workspace in your browser](http://127.0.0.1:5173/). Use **Select fold
 
 Vite picks up frontend changes. After editing Rust, refresh the browser. Each new page connection runs Cargo’s incremental build before serving workspace commands. Compile errors appear in the dev server terminal. Refreshing during an active turn stops that turn. The page restores its partial reply and you can continue in the same conversation.
 
-Browser test sessions use their own data directory at `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. The session list and drafts live in browser storage for this URL. Run `npm run test:web` for the browser reload regression with headless Chrome.
+The web app saves chats and documents in `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. Opening the same web instance in another browser recovers saved chats from that directory. Unsent drafts and the active chat stay in browser storage for this URL. Run `npm run test:web` for the browser reload and recovery regression with headless Chrome.
 
 ## Run on macOS
 
