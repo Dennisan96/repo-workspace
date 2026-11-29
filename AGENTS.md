@@ -1,3 +1,7 @@
+# Coordinate parallel work in Git
+
+Give each subagent that edits the app its own Git worktree and branch. Agree on the files or interfaces it owns before it starts. Have it commit its changes and report what it verified. Review each branch before integrating it into `main`, then verify the combined workflow in the running app. Keep local session data, document exports, and build output out of version control.
+
 # Complete the user workflow
 
 Design and verify the full workflow around each feature. Start at the user's normal entry point and follow the task through the outcome they came for. After a key action, show the result in context, confirm what happened, and make any remaining work easy to find. Include recovery when an action fails or only partially completes. Discuss the intended workflow with the user when an important decision about how it should work is unclear.
