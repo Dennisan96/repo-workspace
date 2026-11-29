@@ -96,9 +96,6 @@ h1,h2,h3,p,figure {margin:0}
 .existing-session-trigger:hover:not(:disabled) {background:var(--wash)}
 .existing-session-trigger svg {width:14px;height:14px}
 .has-document .existing-session-trigger > span:last-child {display:none}
-@media(max-width:460px) {
-  .existing-session-trigger > span:last-child {display:none}
-}
 .existing-session-dialog {width:min(600px,calc(100vw - 24px));max-height:min(680px,calc(100dvh - 32px));padding:0;margin:auto;border:1px solid #deddda;border-radius:16px;box-shadow:0 20px 80px #26241f30;color:var(--ink);background:#fff}
 .existing-session-dialog[open] {display:flex;flex-direction:column}
 .existing-session-dialog::backdrop {background:#22211c52}
@@ -494,3 +491,28 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 .document-comment-marker {position:absolute;z-index:1;pointer-events:auto;min-width:22px;height:22px;gap:3px;padding:0 4px;border:1px solid #ddd1e6;border-radius:7px;background:#faf7fc;color:#725789;font-size:11px}
 .document-comment-marker:hover,.document-comment-marker:focus-visible,.document-comment-marker[aria-expanded="true"] {background:#f0e7f6}
 .document-comment-marker svg {width:12px;height:12px}
+
+@media (max-width:460px) {
+  body:not(.collapsed) {grid-template-columns:clamp(106px,31vw,132px) minmax(0,1fr)}
+  .sidebar {padding-inline:6px}
+  .side-brand {gap:6px;padding-inline:4px;font-size:12px}
+  .brand-glyph {width:14px;height:14px}
+  .list-heading {margin-inline:4px 0}
+  .session-row {gap:5px;padding:7px 6px;font-size:12px;line-height:1.35}
+  .session-row > svg {display:none}
+  .session-row span {white-space:normal;overflow-wrap:anywhere}
+  .running-dot {flex:none}
+  .topbar {gap:4px;padding-inline:8px}
+  #sidebar-toggle,#compact-new,#header-actions {flex:none}
+  #session-title {min-width:0}
+  .topbar .document-button {min-height:32px;white-space:nowrap}
+  .chat-center,.has-history .chat-center {padding-inline:10px}
+  .composer {padding-inline:10px}
+  .composer-tools {position:relative;flex-wrap:wrap}
+  .composer-tools .folder-wrap {position:static;max-width:44%}
+  .folder-menu {width:min(224px,100%)}
+  .composer-tools .harness-choice {margin-left:0}
+  .composer-tools .harness-choice select {padding-inline:4px 16px}
+  .existing-session-trigger > span:last-child {display:none}
+  .composer-tools > button,.composer-tools .harness-choice {flex-shrink:0}
+}

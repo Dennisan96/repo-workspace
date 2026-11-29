@@ -129,6 +129,9 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
   }
   await addComment('Shared review anchor','Shared review note about dispatch.')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const originalTitle='Review delivery retries and fallback ownership'
+  await prompt.fill(originalTitle)
   const sent=new Promise(resolve=>{state.onWrite=message=>{
     if (message.method==='turn/start') resolve(message.params.input[0].text)
   }})
@@ -141,9 +144,12 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   })
   const sharedId=(await sent).match(/Comment ID: ([a-f0-9-]{36})/)?.[1]
   assert.ok(sharedId)
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
-    method:'turn/completed',params:{threadId:'toolbar-thread',turn:{status:'completed'}}
-  }}))
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({method:'item/agentMessage/delta',params:{threadId:'toolbar-thread',itemId:'compact-chat-answer',
+      delta:'Delivery retries keep one dispatch record per delivery. Timeouts use the fallback queue.'}})
+    emit({method:'turn/completed',params:{threadId:'toolbar-thread',turn:{status:'completed'}}})
+  })
   await page.locator('#stop').waitFor({state:'hidden'})
   const next=store('suggest',{base:2,op:'toolbar-design-revised',author:'codex',
     edits:[{target:'body',value:markdown+'\n\nReview on Fridays.'}],
@@ -235,7 +241,79 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await comments.getByRole('button',{name:'View document'}).tap()
   await button('Close document').tap()
   await page.locator('.document').waitFor({state:'hidden'})
-  assert.equal(await page.locator('.document-button').evaluate(button=>button===document.activeElement),true)
+  const documentToggle=button('Document')
+  assert.equal(await documentToggle.evaluate(button=>button===document.activeElement),true)
+  const assertCompactNavigation=async ()=>{
+    const layout=await page.locator('.main').evaluate(main=>{
+      const accessibleTarget=control=>{
+        const {left,right,top,height}=control.getBoundingClientRect()
+        return left>=0 && right<=innerWidth && [left+4,(left+right)/2,right-4]
+          .every(x=>control.contains(document.elementFromPoint(x,top+height/2)))
+      }
+      const nav=[...main.querySelectorAll('.topbar button')].filter(button=>button.offsetWidth)
+      const tools=[...main.querySelectorAll('.composer-tools button,.composer-tools select')]
+        .filter(control=>control.offsetWidth)
+      const toolRows=new Set(tools.map(control=>{
+        const {top,height}=control.getBoundingClientRect()
+        return Math.round(top+height/2)
+      })).size
+      return {scrollX,toolRows,nav:nav.map(control=>[control.id,accessibleTarget(control)]),
+        tools:tools.map(control=>[control.id,accessibleTarget(control)]),
+        prompt:main.querySelector('#prompt').clientWidth,reading:main.querySelector('#messages').clientWidth}
+    })
+    assert.equal(layout.scrollX,0)
+    assert.ok(layout.nav.every(([,fits])=>fits),JSON.stringify(layout.nav))
+    assert.deepEqual(layout.tools.map(([id])=>id),['open','harness','open-existing-session','attach-code','start'])
+    assert.ok(layout.tools.every(([,fits])=>fits),JSON.stringify(layout.tools))
+    assert.ok(layout.prompt>=160 && layout.reading>=180 && layout.toolRows<=2,JSON.stringify(layout))
+    assert.match(await documentToggle.innerText(),/Document\s*Changes/)
+  }
+  const sidebar=page.getByRole('complementary',{name:'Agent sessions'})
+  await sidebar.waitFor()
+  await assertCompactNavigation()
+  const draft='Follow up on fallback ownership.'
+  await prompt.fill(draft)
+  await sidebar.getByRole('button',{name:'New agent session'}).tap()
+  await page.locator('#open').tap()
+  const picker=page.getByRole('dialog',{name:'Session folder'})
+  await picker.waitFor()
+  const pickerBounds=await picker.boundingBox()
+  assert.ok(pickerBounds.x>=0 && pickerBounds.x+pickerBounds.width<=320)
+  await page.keyboard.press('Escape')
+  await picker.waitFor({state:'hidden'})
+  const otherTitle='Inspect settlement alert routing and reviewer notifications'
+  await prompt.fill(otherTitle)
+  const sessions=sidebar.getByRole('navigation',{name:'Sessions'})
+  for (const title of [originalTitle,otherTitle]) {
+    const label=sessions.getByRole('button',{name:title,exact:true}).locator('span')
+    assert.ok(await label.evaluate(label=>label.clientHeight>=30 && label.scrollHeight===label.clientHeight
+      && label.scrollWidth===label.clientWidth))
+  }
+  await sessions.getByRole('button',{name:originalTitle,exact:true}).tap()
+  assert.equal(await prompt.inputValue(),draft)
+  await page.getByText('Delivery retries keep one dispatch record per delivery.',{exact:false}).waitFor()
+  await assertCompactNavigation()
+  if (process.env.DOC01_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'compact-chat-with-sessions.png')})
+  }
+  await button('Hide sessions').tap()
+  await sidebar.waitFor({state:'hidden'})
+  assert.equal(await page.evaluate(()=>localStorage.getItem('workspace.collapsed')),'true')
+  await button('New agent session').waitFor()
+  await assertCompactNavigation()
+  await button('Show sessions').tap()
+  await sidebar.waitFor()
+  assert.equal(await page.evaluate(()=>localStorage.getItem('workspace.collapsed')),'false')
+
+  await documentToggle.tap()
+  await changes.getByRole('button',{name:'View document'}).tap()
+  await button('Comments').waitFor()
+  await button('Show 1 unsent feedback item in chat').waitFor()
+  await exportButton.tap()
+  await copy.getByText('Delivery retry design · Version 3',{exact:true}).waitFor()
+  if (process.env.DOC01_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'compact-reopened-export.png')})
+  }
 })
 
 test('saved sessions preview without launching an agent and continue by their original provider ID', async t=>{
