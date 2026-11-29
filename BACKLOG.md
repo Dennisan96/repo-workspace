@@ -1,6 +1,6 @@
 # Product backlog
 
-The first release should let an engineer investigate a repository, draft and revise a technical proposal, and send a committed version to a teammate for review. **DOC-01, publish to Google Docs, is the first priority.** Independent items can proceed in parallel.
+The first release should let an engineer investigate a repository, draft and revise a technical proposal, and send a committed version to a teammate for review. **DOC-01, copy a revision for Google Docs, is the first priority.** Independent items can proceed in parallel.
 
 ## Feature queue
 
@@ -8,7 +8,7 @@ An item is **Ready** when its dependencies are Done and it has no assignment. A 
 
 | ID | Deliverable | Depends on | Acceptance |
 | --- | --- | --- | --- |
-| DOC-01 | Publish a committed version to Google Docs | — | Export a chosen committed revision and open the resulting link as a teammate. Headings, lists, tables, code, and captioned diagrams remain readable. The teammate can comment using Google Docs. Identify the source revision and verify a later export preserves the earlier document and its review comments. Pending edits stay local. |
+| DOC-01 | Copy a committed version for Google Docs | — | Copy a chosen committed revision, then paste it into a Google Doc using the ordinary Paste action. Headings, lists, tables, code, captioned diagrams, and the source revision remain readable. Pending edits stay local. The author shares through Google Docs and the teammate can comment there. Paste a later revision into a new Doc and verify the earlier Doc retains its comments. The workspace needs no Google credentials. |
 | DOC-02 | Open, save, and find repository Markdown documents | — | Open an existing `docs/*.md`, propose and commit edits, and explicitly save the result back to its path. Reopen by filename or title from a fresh session. Preserve editable diagram IDs. If Git or another editor changes the file, show both versions and let the author reconcile them before saving. |
 | DOC-03 | Attach code evidence to design claims | — | Attach a file, line range, or symbol to a question and cite it from a document. A reviewer can open the relevant code at the revision the agent inspected even after the branch advances. Distinguish working-copy evidence, verified current behavior, and proposed changes. If a source is unavailable, show what was cited. |
 | DOC-04 | Edit prose and diagram labels in place | — | Select a sentence and type its replacement, or rename a box or arrow where it appears. Undo the local edit and review the result as a suggestion. When human and agent edits overlap, retain both drafts and let the author choose what to commit. |
@@ -36,8 +36,9 @@ The central agent maintains the assignment log in the primary checkout of `main`
 
 - Owner: `doc01_export`. Reviewer: primary agent.
 - Branch: `codex/doc-01-google-docs` in `/private/tmp/repo-workspace-doc-01`. Base: `937e1be`.
-- Scope: Publish a selected committed revision to a new Google Doc, including its diagrams and source revision.
+- Scope: Copy a selected committed revision with formatting, captioned diagrams, and source revision for the author to paste into Google Docs.
 - 2026-11-29 · User approved. Primary agent assigned the export UI, conversion, provider integration, and tests.
+- 2026-11-29 · User chose clipboard handoff to avoid Google authentication in the workspace. Owner redirected to implement and verify copy and paste.
 
 ### DOC-03 · In progress
 
