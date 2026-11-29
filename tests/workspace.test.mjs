@@ -926,10 +926,16 @@ test('removing the first reference renumbers the draft and the matching document
   assert.equal((await page.locator('#prompt').inputValue()).trim(),'[@1]')
   await page.getByRole('button',{name:'Find [@1] in document',exact:true}).click()
   await page.reload()
-  await marks.filter({hasText:/^1$/}).waitFor()
-  const heading=await page.getByRole('heading',{name:'Extraction',exact:true}).boundingBox()
-  const highlight=await page.locator('.document-reference-highlight').boundingBox()
-  assert.ok(Math.abs(highlight.y-heading.y)<14)
+  await page.waitForFunction(()=>{
+    const badges=document.querySelectorAll('.document-reference-badge')
+    const heading=[...document.querySelectorAll('#body h2')].find(item=>item.textContent==='Extraction')
+    const title=heading?.getBoundingClientRect()
+    const highlight=document.querySelector('.document-reference-highlight')?.getBoundingClientRect()
+    return badges.length===1 && badges[0].textContent==='1' &&
+      title?.width>0 && highlight?.width>0 && highlight.height>0 &&
+      Math.abs(highlight.y-title.y)<14 &&
+      highlight.right>title.left && highlight.left<title.right
+  })
 })
 
 test('one changes queue collects agent edits and commits only accepted hunks',async t=>{
