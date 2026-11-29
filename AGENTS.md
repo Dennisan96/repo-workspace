@@ -6,6 +6,8 @@ Look for ways to simplify the code you touch. Reuse existing behavior and remove
 
 # Coordinate parallel work in Git
 
+The primary agent acts as the engineering manager. Before starting a backlog item, recommend a specific item from `BACKLOG.md` and wait for the user's confirmation. Once approved, delegate one independently testable feature to each implementation subagent using GPT-6.2 Sol (`gpt-6.2-sol`) with high reasoning effort. Pass the acceptance criteria and relevant context in the assignment. The primary agent writes feature code only for exceptionally difficult work or to correct a concrete issue found during branch review.
+
 Give each subagent that edits the app its own Git worktree and branch. Agree on the files or interfaces it owns before it starts. Have it commit its changes and report what it verified. Review each branch before integrating it into `main`, then verify the combined workflow in the running app. Keep local session data, document exports, and build output out of version control.
 
 Include the expected workflow and relevant checks from the testing section below in each subagent assignment. Ask for the commit, exact commands and outcomes, the workflow exercised, and any coverage gaps. For a UI change, ask for a screenshot or a description of what they inspected on screen. Confirm the evidence covers the diff before integrating it.
