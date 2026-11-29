@@ -66,6 +66,11 @@ The central agent maintains the assignment log in the primary checkout of `main`
 - Branch: `codex/doc-04-inline-edit` in `/private/tmp/repo-workspace-doc-04`. Base: `181772c`.
 - 2026-11-29 · Approved and assigned direct prose and diagram label editing, undo, and overlapping suggestion review.
 
+### AGENT-01 and AGENT-02 · Harness foundation in progress
+
+- Foundation coordinator and integration reviewer: harness architecture chat, branch `codex/harness-foundation` in `/private/tmp/rw-harness-foundation`. Base `8918c76`.
+- 2026-11-29 · User approved the shared Rust session service for desktop and web, durable recovery, and qualification on both harnesses. Provider adapters and fixture tests are assigned to `providers` on `codex/harness-providers` in `/private/tmp/rw-harness-providers`. Session ownership and persistence are assigned to `runtime` on `codex/harness-runtime` in `/private/tmp/rw-harness-runtime`. Chat UI and client contract tests are assigned to `client` on `codex/harness-client` in `/private/tmp/rw-harness-client`. All three start at `8918c76`. The coordinator integrates the shared browser host and verifies both entry points. DOC-02 and DOC-04 keep their existing owners.
+
 ```text
 <task ID> · <status>
 Owner / reviewer:
