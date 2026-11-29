@@ -1,10 +1,15 @@
 import artifactInstructions from '../src-tauri/src/artifact-instructions.txt?raw'
+
+const claudeSignedOut=message=>typeof message==='string' && /^not logged in\s*[·-]\s*please run \/login[.!]?$/i.test(message.trim())
+const claudeSignIn='Run claude auth login in a terminal to sign in to Claude Code, then send your message again.'
+
 // Translate the two installed harnesses' structured protocols into conversation items.
 // The harness owns the conversation, tool execution, and permission policy.
 export function connectHarness({harness, folder, remote, prompt, commands, discover, write, publish, identify, submitted, requireOriginalSession, finish, ask}) {
   let thread=remote
   let activeTurn
   let showedText=false
+  let claudeThread
   const streams=new Map()
   const text=(id,value,append=false)=>{
     if (!value) return
@@ -77,18 +82,22 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
       case 'webSearch': activity(i.id,'Web search',i.query,state);break
     }
   }
+  function acceptClaudeTurn() {
+    if(claudeThread && claudeThread!==thread){thread=claudeThread;identify(thread)}
+    submitted()
+  }
   function claude(m) {
     if(m.type==='system' && m.subtype==='init'){
       if(requireOriginalSession && m.session_id!==remote) {
         finish('Claude Code opened a different session. The original session was not continued.')
         return
       }
-      identify(m.session_id)
+      claudeThread=m.session_id
       discover((m.slash_commands || []).map(name=>({name})))
       return
     }
     if(m.type==='control_request') {
-      if(m.request?.subtype==='can_use_tool') submitted()
+      if(m.request?.subtype==='can_use_tool') acceptClaudeTurn()
       const r=m.request,id=m.request_id
       const respond=response=>write({type:'control_response',response:{subtype:'success',request_id:id,response}})
       if(r.subtype==='can_use_tool') {
@@ -101,10 +110,15 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
     const parent=m.parent_tool_use_id || ''
     if(m.type==='stream_event') {
       const e=m.event, index=e.index
-      if(e.type==='message_start'){submitted();streams.set(parent,e.message.id)}
+      if(e.type==='message_start'){acceptClaudeTurn();streams.set(parent,e.message.id)}
       if(e.type==='content_block_delta' && e.delta.type==='text_delta' && !parent)text(streams.get(parent)+':'+index,e.delta.text,true)
     } else if(m.type==='assistant') {
-      submitted()
+      if(!parent && (m.is_api_error_message || m.error==='authentication_failed')) {
+        const error=m.message.content.find(part=>part.type==='text')?.text
+        if(claudeSignedOut(error)){finish(claudeSignIn,true);return}
+        if(m.error==='authentication_failed'){finish(error || 'Claude Code authentication failed.');return}
+      }
+      acceptClaudeTurn()
       for(const [index,b] of m.message.content.entries()) {
         if(b.type==='text' && !parent)text(m.message.id+':'+index,b.text)
         if(b.type==='tool_use') {
@@ -117,9 +131,11 @@ export function connectHarness({harness, folder, remote, prompt, commands, disco
     } else if(m.type==='system' && ['task_started','task_progress','task_notification'].includes(m.subtype)) {
       activity(m.tool_use_id || m.task_id,'Subagent · '+(m.description || m.task_id),m.summary || m.last_tool_name || '',m.status || 'Working')
     } else if(m.type==='result') {
-      if(!m.is_error)submitted()
+      const error=m.errors?.join('\n') || m.result || 'Claude Code could not finish the turn.'
+      if(m.is_error && claudeSignedOut(error)){finish(claudeSignIn,true);return}
+      if(!m.is_error)acceptClaudeTurn()
       if(!m.is_error && !showedText)text('result',m.result)
-      finish(m.is_error ? m.errors?.join('\n') || m.result || 'Claude Code could not finish the turn.' : '')
+      finish(m.is_error ? error : '')
     }
   }
   return {

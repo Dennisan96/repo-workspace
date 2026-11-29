@@ -1,3 +1,4 @@
+mod claude_commands;
 mod claude_sessions;
 mod codex_sessions;
 mod diagram;
@@ -26,7 +27,7 @@ async fn workspace_request(
     if matches!(request, Command::Start { .. }) {
         return Err("Start requires an event channel".into());
     }
-    if let Some(job) = workspace::external_session_request(&state, &session_id, &request) {
+    if let Some(job) = workspace::provider_request(&state, &session_id, &request) {
         let job = job?;
         return tauri::async_runtime::spawn_blocking(move || job.run())
             .await

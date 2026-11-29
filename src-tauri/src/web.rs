@@ -1,6 +1,6 @@
 // One local browser connection owns this process and its harness sessions.
 // EOF drops Shared and stops any children whose protocol client disconnected.
-use crate::workspace::{self, Command, ExternalSessionRequest, Shared};
+use crate::workspace::{self, Command, ProviderRequest, Shared};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,7 +37,7 @@ pub fn serve(root: &Path) -> Result<()> {
     let state = Shared::default();
     // Discovery can wait on a separate provider process. Keep the stdio loop
     // available for live turns, and only pass a captured folder to the worker.
-    let (discovery, jobs) = sync_channel::<(Value, ExternalSessionRequest)>(1);
+    let (discovery, jobs) = sync_channel::<(Value, ProviderRequest)>(1);
     std::thread::spawn(move || {
         for (id, job) in jobs {
             if respond(id, job.run()).is_err() {
@@ -55,9 +55,7 @@ pub fn serve(root: &Path) -> Result<()> {
                 continue;
             }
         };
-        if let Some(job) =
-            workspace::external_session_request(&state, &req.session_id, &req.request)
-        {
+        if let Some(job) = workspace::provider_request(&state, &req.session_id, &req.request) {
             match job {
                 Err(err) => respond(id, Err(err))?,
                 Ok(job) => match discovery.try_send((id, job)) {

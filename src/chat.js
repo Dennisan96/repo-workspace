@@ -287,11 +287,24 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     requests.clear();$('requests').replaceChildren()
   }
   const menu=$('commands')
+  let claudeDiscovery,commandsDismissed=false
   function refreshCommands(){
     const query=prompt.value
     menu.replaceChildren()
-    if(/^\/[^\s]*$/.test(query)) {
-      for(const command of commands.filter(c=>('/'+c.name).startsWith(query)).slice(0,12)){
+    if(!commandsDismissed && /^\/[^\s]*$/.test(query)) {
+      let available=commands
+      if(record.harness==='claude' && !commands.length && record.folder) {
+        if(claudeDiscovery?.folder!==record.folder) {
+          const request={folder:record.folder,commands:[]}
+          claudeDiscovery=request
+          call('list_claude_commands').then(list=>{
+            request.commands=list
+            if(claudeDiscovery===request)refreshCommands()
+          }).catch(()=>{request.failed=true})
+        }
+        available=claudeDiscovery.commands
+      }
+      for(const command of available.filter(c=>('/'+c.name).startsWith(query)).slice(0,12)){
         const pick=node('button','','/'+command.name)
         pick.type='button'
         pick.onclick=()=>{prompt.value='/'+command.name+' ';prompt.oninput();menu.hidden=true;prompt.focus()}
@@ -300,14 +313,18 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     }
     menu.hidden=!menu.childElementCount
   }
-  prompt.addEventListener('input',refreshCommands)
+  prompt.addEventListener('input',()=>{
+    commandsDismissed=false
+    if(claudeDiscovery?.failed && !prompt.value.startsWith('/'))claudeDiscovery=null
+    refreshCommands()
+  })
   prompt.addEventListener('keydown',e=>{
     if (e.defaultPrevented || e.isComposing) return
     if(!menu.hidden && e.key==='ArrowDown'){e.preventDefault();menu.firstChild.focus()}
-    if(e.key==='Escape')menu.hidden=true
+    if(e.key==='Escape'){commandsDismissed=true;menu.hidden=true}
   })
   menu.onkeydown=e=>{
-    if(e.key==='Escape'){menu.hidden=true;prompt.focus()}
+    if(e.key==='Escape'){commandsDismissed=true;menu.hidden=true;prompt.focus()}
     if(e.key==='ArrowDown'||e.key==='ArrowUp'){
       e.preventDefault()
       const next=e.key==='ArrowDown'?e.target.nextElementSibling:e.target.previousElementSibling
@@ -362,13 +379,14 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (references.length) renderReferences()
     trace('chat.submit',{harness:record.harness,characters:value.length},turn.id)
     let queue=Promise.resolve()
-    async function finish(error='') {
+    async function finish(error='',showInComposer=false) {
       if(run!==turn || turn.ending)return
       turn.ending=true
       clearRequests()
       if(turn.stopping)error='Turn stopped.'
       trace('chat.finish',{error},turn.id)
-      if(error)put({id:turn.id+':error',kind:'notice',text:error})
+      if(error && showInComposer)status.textContent=error
+      else if(error)put({id:turn.id+':error',kind:'notice',text:error})
       for(const item of entries.values())if(item.id.startsWith(turn.id+':') && toolIsRunning(item))put({...item,state:error?'Interrupted':'Ended'})
       try {await call('stop_harness',{runId:turn.id})}
       catch(e){status.textContent=String(e)}
@@ -395,7 +413,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       protocol.interrupt()
       setTimeout(()=>finish('Turn stopped.'),800)
     }
-    menu.hidden=true
+    commandsDismissed=true;menu.hidden=true
     const channel=event=>{
       if(run!==turn || turn.ending)return
       try {
@@ -444,7 +462,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     try {
       await call('start',{harness:record.harness,runId:turn.id,resume:remote,events:channel})
       if(turn.ending || run!==turn){await call('stop_harness',{runId:turn.id});return}
-      if(!record.external)commitSubmission()
+      if(!record.external && record.harness!=='claude')commitSubmission()
       await protocol.start()
     } catch(e) {
       trace('chat.start_failed',{error:String(e)},turn.id)
@@ -478,7 +496,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       insertReference(editor,reference.number)
       return reference
     },
-    submit,stop(){run?.stop()},
+    submit,refreshCommands,stop(){run?.stop()},
+    commandScopeChanged(){commands=[];refreshCommands()},
     async restore() {
       const interrupted=browserMode && sessionStorage.getItem(reloadKey)
       const saved=interrupted || await call('read_chat')

@@ -280,7 +280,7 @@ function makeView(record) {
       if (path) {
         setMenu(false)
         trace('ui.folder_selected',{source:sourceId?'recent':'picker'})
-        record.folder=path;save();bound=true;await artifact.bind(path);drawSidebar()
+        record.folder=path;save();bound=true;await artifact.bind(path);drawSidebar();chat.commandScopeChanged()
         status.textContent=''
       }
     } catch(error) {
@@ -365,7 +365,7 @@ function makeView(record) {
     prompt.focus()
   }
   el('harness').value=record.harness
-  el('harness').onchange=e=>{record.harness=e.target.value;save()}
+  el('harness').onchange=e=>{record.harness=e.target.value;save();status.textContent='';chat.commandScopeChanged()}
   mountExistingSessions(root,{
     call,attach:attachExistingSession,
     scope:()=>bound && !initializing && !choosing && !chat.busy ? {
@@ -403,7 +403,7 @@ function makeView(record) {
     if(record.started)await chat.restore()
     if (record.folder) {
       const path=await call('use_folder',{sourceId:record.id})
-      bound=true;await artifact.bind(path)
+      bound=true;await artifact.bind(path);chat.refreshCommands()
     }
   }
   restore().catch(error=>{status.textContent=String(error)}).finally(()=>{

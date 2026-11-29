@@ -46,6 +46,7 @@ async function workspace(t, withArtifact=true) {
     }
     if(cmd==='save_chat') {state.chats.set(sessionId,data.data);return}
     if(cmd==='read_chat') return state.chats.get(sessionId) || null
+    if(cmd==='list_claude_commands') return state.claudeCommands?.(state.bindings.get(sessionId)) || []
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
     if(cmd==='read_external_session') return state.readExternal?.(data)
     if(cmd==='stop_harness') return
@@ -304,12 +305,13 @@ test('two running chats route input to separate agents in different folders',asy
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Explore mobile sync')
   await page.locator('#start').click()
-  await page.locator('.session-row').filter({hasText:'Explore mobile sync'}).waitFor()
+  await page.waitForFunction(()=>window.testLaunches?.length===2)
   const launches=await page.evaluate(()=>window.testLaunches.map(({sessionId,harness})=>({sessionId,harness})))
   assert.deepEqual(launches.map(l=>l.harness),['codex','claude'])
   assert.notEqual(...launches.map(l=>state.bindings.get(l.sessionId)))
   await page.evaluate(()=>window.testLaunches[1].events.onmessage({message:{type:'assistant',message:{id:'a1',content:[{type:'text',text:'Mobile response'}]}}}))
   await page.getByText('Mobile response').waitFor()
+  await page.locator('.session-row').filter({hasText:'Explore mobile sync'}).waitFor()
   await page.locator('.session-row').filter({hasText:'Review delivery retries'}).click()
   assert.equal(await page.getByText('Mobile response').count(),0)
   assert.equal(await page.locator('#repo').innerText(),state.bindings.get(launches[0].sessionId).split('/').pop())
@@ -414,7 +416,7 @@ test('Claude tool results update the same collapsed activity group',async t=>{
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Read the files')
   await page.locator('#start').click()
-  await page.locator('.user').waitFor()
+  await page.waitForFunction(()=>window.testLaunches?.length===1)
   await page.evaluate(()=>{
     const emit=message=>window.testLaunches[0].events.onmessage({message})
     emit({type:'assistant',message:{id:'reply',content:[
@@ -482,7 +484,7 @@ test('a Claude permission request requires a click and keeps the multiline draft
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Review the route')
   await page.locator('#start').click()
-  await page.locator('.user').waitFor()
+  await page.waitForFunction(()=>window.testLaunches?.length===1)
   await page.locator('#prompt').fill('First')
   await page.locator('#prompt').press('Shift+Enter')
   await page.keyboard.insertText('Second')
@@ -496,6 +498,68 @@ test('a Claude permission request requires a click and keeps the multiline draft
   await page.getByRole('button',{name:'Stop response'}).click()
   await page.getByText('Turn stopped.').waitFor()
   assert.equal(await page.locator('.xterm').count(),0)
+})
+
+test('Claude project commands appear before launching a chat',async t=>{
+  const {page,state}=await workspace(t,false)
+  const folders=[]
+  state.claudeCommands=folder=>{
+    folders.push(folder)
+    return [{name:'review-route'},{name:'review-retries'}]
+  }
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await page.locator('#harness').selectOption('claude')
+  await prompt.fill('/review-')
+  const command=page.getByRole('button',{name:'/review-route',exact:true})
+  await command.waitFor()
+  const [composer,menu]=await Promise.all([page.locator('.composer').boundingBox(),page.locator('#commands').boundingBox()])
+  assert.ok(menu.y>=composer.y+composer.height)
+  await prompt.press('Escape')
+  await command.waitFor({state:'hidden'})
+  await prompt.fill('/review-rou')
+  await prompt.press('ArrowDown')
+  await command.press('Enter')
+  assert.equal(await prompt.inputValue(),'/review-route ')
+  assert.deepEqual(folders,[state.folder])
+  assert.equal(await page.evaluate(()=>window.testLaunches?.length || 0),0)
+})
+
+test('a signed-out Claude Code turn gives one sign-in message and retries the original draft',async t=>{
+  const {page}=await workspace(t,false)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const send=page.getByRole('button',{name:'Send message',exact:true})
+  const draft='Review the route.\nCheck delivery retries too.'
+  await page.locator('#harness').selectOption('claude')
+  await prompt.fill(draft)
+  await send.click()
+  await page.waitForFunction(()=>window.testLaunches?.length===1)
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    const error='Not logged in · Please run /login'
+    emit({type:'system',subtype:'init',session_id:'signed-out'})
+    emit({type:'assistant',error:'authentication_failed',is_api_error_message:true,
+      message:{id:'synthetic',content:[{type:'text',text:error}]}})
+    emit({type:'result',subtype:'success',is_error:true,result:error})
+  })
+  const login=page.getByText(/Run claude auth login in a terminal/)
+  await login.waitFor()
+  await send.waitFor()
+  assert.equal(await login.count(),1)
+  assert.equal(await page.locator('#messages .chat-item').count(),0)
+  assert.equal(await prompt.inputValue(),draft)
+  await send.click()
+  await page.waitForFunction(()=>window.testLaunches?.length===2)
+  assert.equal(await page.evaluate(()=>window.testLaunches[1].resume),null)
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[1].events.onmessage({message})
+    emit({type:'system',subtype:'init',session_id:'authorized'})
+    emit({type:'assistant',message:{id:'reply',content:[{type:'text',text:'Review complete.'}]}})
+    emit({type:'result',is_error:false})
+  })
+  await page.getByText('Review complete.',{exact:true}).waitFor()
+  await login.waitFor({state:'hidden'})
+  assert.equal(await page.locator('.user .message-body').textContent(),draft)
+  assert.equal(await prompt.inputValue(),'')
 })
 
 test('old screen snapshots reopen as archived text with a native composer',async t=>{
@@ -518,7 +582,7 @@ test('a background chat retains a streamed response and exposes a harness comman
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Check each event')
   await page.locator('#start').click()
-  await page.locator('.user').waitFor()
+  await page.waitForFunction(()=>window.testLaunches?.length===1)
   await page.locator('#new-session').click()
   await page.evaluate(()=>{
     const emit=message=>window.testLaunches[0].events.onmessage({message})

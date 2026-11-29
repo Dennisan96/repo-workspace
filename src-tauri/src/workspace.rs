@@ -244,6 +244,7 @@ pub enum Command {
     ListSavedChats {},
     ReadChat {},
     ReadScreen {},
+    ListClaudeCommands {},
     ListExternalSessions {
         harness: String,
         cursor: Option<String>,
@@ -312,52 +313,76 @@ pub enum Command {
     },
 }
 
-pub struct ExternalSessionRequest {
+pub struct ProviderRequest {
     folder: PathBuf,
-    harness: String,
-    upstream_id: Option<String>,
-    cursor: Option<String>,
+    kind: ProviderQuery,
 }
 
-impl ExternalSessionRequest {
+enum ProviderQuery {
+    ClaudeCommands,
+    ExternalSessions {
+        harness: String,
+        upstream_id: Option<String>,
+        cursor: Option<String>,
+    },
+}
+
+impl ProviderRequest {
     pub fn run(self) -> Result<Value, String> {
         let folder = &self.folder;
-        let cursor = self.cursor.as_deref();
-        let result = (|| match (self.harness.as_str(), self.upstream_id.as_deref()) {
-            ("codex", None) => crate::codex_sessions::list(&binary("codex")?, folder, cursor),
-            ("codex", Some(id)) => {
-                crate::codex_sessions::read(&binary("codex")?, folder, id, cursor)
+        let result = (|| match self.kind {
+            ProviderQuery::ClaudeCommands => {
+                crate::claude_commands::list(&binary("claude")?, folder)
             }
-            ("claude", None) => crate::claude_sessions::list(folder, cursor),
-            ("claude", Some(id)) => crate::claude_sessions::read(folder, id, cursor),
-            _ => Err(anyhow!("Unknown harness")),
+            ProviderQuery::ExternalSessions {
+                harness,
+                upstream_id,
+                cursor,
+            } => {
+                let cursor = cursor.as_deref();
+                match (harness.as_str(), upstream_id.as_deref()) {
+                    ("codex", None) => {
+                        crate::codex_sessions::list(&binary("codex")?, folder, cursor)
+                    }
+                    ("codex", Some(id)) => {
+                        crate::codex_sessions::read(&binary("codex")?, folder, id, cursor)
+                    }
+                    ("claude", None) => crate::claude_sessions::list(folder, cursor),
+                    ("claude", Some(id)) => crate::claude_sessions::read(folder, id, cursor),
+                    _ => Err(anyhow!("Unknown harness")),
+                }
+            }
         })();
         result.map_err(|err| err.to_string())
     }
 }
 
-pub fn external_session_request(
+pub fn provider_request(
     state: &Shared,
     session_id: &str,
     command: &Command,
-) -> Option<Result<ExternalSessionRequest, String>> {
-    let (harness, upstream_id, cursor) = match command {
-        Command::ListExternalSessions { harness, cursor } => (harness, None, cursor),
+) -> Option<Result<ProviderRequest, String>> {
+    let kind = match command {
+        Command::ListClaudeCommands {} => ProviderQuery::ClaudeCommands,
+        Command::ListExternalSessions { harness, cursor } => ProviderQuery::ExternalSessions {
+            harness: harness.clone(),
+            upstream_id: None,
+            cursor: cursor.clone(),
+        },
         Command::ReadExternalSession {
             harness,
             upstream_id,
             cursor,
-        } => (harness, Some(upstream_id.clone()), cursor),
+        } => ProviderQuery::ExternalSessions {
+            harness: harness.clone(),
+            upstream_id: Some(upstream_id.clone()),
+            cursor: cursor.clone(),
+        },
         _ => return None,
     };
     Some(with(state, session_id, |w| {
         let folder = w.repo.as_ref().context("Choose a folder first")?.clone();
-        Ok(ExternalSessionRequest {
-            folder,
-            harness: harness.clone(),
-            upstream_id,
-            cursor: cursor.clone(),
-        })
+        Ok(ProviderRequest { folder, kind })
     }))
 }
 
@@ -369,9 +394,11 @@ pub fn dispatch(
     emit: impl Fn(Value) -> Result<()> + Send + 'static,
 ) -> Result<Value, String> {
     with(state, session_id, |w| match request {
-        Command::ListExternalSessions { .. } | Command::ReadExternalSession { .. } => Err(anyhow!(
-            "Session discovery requires an external session reader"
-        )),
+        Command::ListExternalSessions { .. }
+        | Command::ReadExternalSession { .. }
+        | Command::ListClaudeCommands {} => {
+            Err(anyhow!("Provider discovery requires a provider reader"))
+        }
         Command::ListFolders { path } => list_folders(&path),
         Command::BindFolder { path } => Ok(json!(bind_folder(w, root, session_id, &path)?)),
         Command::UseFolder { source_id } => {
