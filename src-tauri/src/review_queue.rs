@@ -1,0 +1,665 @@
+use anyhow::{bail, ensure, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+use crate::store::Edit;
+
+#[derive(Clone)]
+struct Change {
+    target: String,
+    range: Range<usize>,
+    proposed_start: usize,
+    before: Value,
+    after: Value,
+}
+
+struct Proposal {
+    id: i64,
+    author: String,
+    base: i64,
+    original: Value,
+    changes: Vec<Change>,
+}
+
+type LineEdit<'a> = (Range<usize>, Vec<&'a str>);
+
+fn line_edits<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<LineEdit<'a>> {
+    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(after[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old = &before[prefix..before.len() - suffix];
+    let new = &after[prefix..after.len() - suffix];
+    if old.is_empty() && new.is_empty() {
+        return vec![];
+    }
+    let width = new.len() + 1;
+    // Bound memory and time when a proposal replaces a very large section.
+    if old.is_empty() || new.is_empty() || (old.len() + 1).saturating_mul(width) > 1_000_000 {
+        return vec![(prefix..prefix + old.len(), new.to_vec())];
+    }
+    let mut common = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i * width + j] = if old[i] == new[j] {
+                1 + common[(i + 1) * width + j + 1]
+            } else {
+                common[(i + 1) * width + j].max(common[i * width + j + 1])
+            };
+        }
+    }
+    let mut changes = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (start, insert) = (i, j);
+        while i < old.len() || j < new.len() {
+            if i < old.len() && j < new.len() && old[i] == new[j] {
+                break;
+            }
+            if j == new.len()
+                || (i < old.len() && common[(i + 1) * width + j] >= common[i * width + j + 1])
+            {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        changes.push((prefix + start..prefix + i, new[insert..j].to_vec()));
+    }
+    changes
+}
+
+fn snapshot(db: &Connection, id: i64) -> Result<Value> {
+    let encoded: String = db.query_row("SELECT doc FROM versions WHERE id=?", [id], |row| {
+        row.get(0)
+    })?;
+    Ok(serde_json::from_str(&encoded)?)
+}
+
+fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
+    let mut changes = Vec::new();
+    for Edit { target, value } in edits {
+        let before = &original[&target];
+        if before == &value {
+            continue;
+        }
+        if let (Some(old), Some(new)) = (before.as_str(), value.as_str()) {
+            if target == "body" && !old.is_empty() {
+                let lines = old.split_inclusive('\n').collect::<Vec<_>>();
+                let replacement = new.split_inclusive('\n').collect::<Vec<_>>();
+                let mut removed = 0;
+                let mut added = 0;
+                for (range, insert) in line_edits(&lines, &replacement) {
+                    let proposed_start = range.start - removed + added;
+                    removed += range.len();
+                    added += insert.len();
+                    changes.push(Change {
+                        target: target.clone(),
+                        before: json!(lines[range.clone()].concat()),
+                        after: json!(insert.concat()),
+                        range,
+                        proposed_start,
+                    });
+                }
+                continue;
+            }
+        }
+        changes.push(Change {
+            target,
+            range: 0..0,
+            proposed_start: 0,
+            before: before.clone(),
+            after: value,
+        });
+    }
+    changes
+}
+
+fn pending(db: &Connection) -> Result<Vec<Proposal>> {
+    let mut stmt = db.prepare(
+        "SELECT id,author,base,edits FROM proposals WHERE committed IS NULL
+        AND id NOT IN (SELECT proposal_id FROM dismissed) ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut proposals = Vec::new();
+    for row in rows {
+        let (id, author, base, edits) = row?;
+        let original = snapshot(db, base)?;
+        let changes = changes(&original, serde_json::from_str(&edits)?);
+        proposals.push(Proposal {
+            id,
+            author,
+            base,
+            original,
+            changes,
+        });
+    }
+    Ok(proposals)
+}
+
+fn patches_overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+    if a.is_empty() || b.is_empty() {
+        let (insertion, other) = if a.is_empty() { (a, b) } else { (b, a) };
+        other.start <= insertion.start && insertion.start <= other.end
+    } else {
+        a.start < b.end && b.start < a.end
+    }
+}
+
+enum Review {
+    Ready(Change),
+    Replace(Change),
+    Applied(usize),
+    Conflict,
+}
+
+fn resolve(change: &Change, original: &Value, current: &Value) -> Review {
+    let old = &original[&change.target];
+    let head = &current[&change.target];
+    if old == head {
+        return Review::Ready(change.clone());
+    }
+    let mut resolved = change.clone();
+    if change.target != "body" || old == "" {
+        if head == &change.after {
+            return Review::Applied(0);
+        }
+        resolved.before = head.clone();
+        if change.target == "body" {
+            resolved.range = 0..head.as_str().unwrap().split_inclusive('\n').count();
+        }
+        return Review::Replace(resolved);
+    }
+    let (old, head) = (old.as_str().unwrap(), head.as_str().unwrap());
+    let before = old.split_inclusive('\n').collect::<Vec<_>>();
+    let after = head.split_inclusive('\n').collect::<Vec<_>>();
+    let mut start = change.range.start;
+    let mut len = change.range.len();
+    let mut overlaps = false;
+    for (range, insert) in line_edits(&before, &after) {
+        if patches_overlap(&range, &change.range) {
+            // A larger current edit may include text outside this proposal.
+            if range.start < change.range.start || range.end > change.range.end {
+                return Review::Conflict;
+            }
+            len = len + insert.len() - range.len();
+            overlaps = true;
+        } else if range.end <= change.range.start {
+            start = start + insert.len() - range.len();
+        }
+    }
+    resolved.range = start..start + len;
+    if !overlaps {
+        return Review::Ready(resolved);
+    }
+    resolved.before = json!(after[resolved.range.clone()].concat());
+    if resolved.before == resolved.after {
+        return Review::Applied(resolved.range.start);
+    }
+    Review::Replace(resolved)
+}
+
+pub fn list(db: &Connection) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let head: Option<i64> = tx.query_row("SELECT max(id) FROM versions", [], |row| row.get(0))?;
+    let Some(head) = head else {
+        return Ok(json!({"head":null,"changes":[]}));
+    };
+    let current = snapshot(&tx, head)?;
+    let mut rows = Vec::new();
+    for proposal in pending(&tx)? {
+        for (index, change) in proposal.changes.iter().enumerate() {
+            let (status, resolved, start) = match resolve(change, &proposal.original, &current) {
+                Review::Ready(edit) => ("ready", Some(edit), change.range.start),
+                Review::Replace(edit) => ("replace", Some(edit), change.range.start),
+                Review::Applied(start) => ("applied", None, start),
+                Review::Conflict => ("conflict", None, change.range.start),
+            };
+            let mut row = json!({
+                "proposal":proposal.id,"index":index,"author":proposal.author,"target":change.target,
+                "line":(change.target=="body").then(|| resolved.as_ref().map_or(start, |edit| edit.range.start)+1),
+                "proposed_start":(change.target=="body").then_some(change.proposed_start),
+                "base_version":proposal.base,
+                "range":resolved.as_ref().filter(|_| change.target=="body" && current["body"]!="")
+                    .map(|change|[change.range.start,change.range.end]),
+                "status":status,
+                "initial":current["title"]=="" && current["body"]=="",
+            });
+            if status != "applied" {
+                row["before"] = resolved.as_ref().unwrap_or(change).before.clone();
+                row["after"] = change.after.clone();
+            }
+            rows.push(row);
+        }
+    }
+    Ok(json!({"head":head,"changes":rows}))
+}
+
+fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
+    let mut fields = BTreeMap::<String, Vec<Change>>::new();
+    for change in changes {
+        fields
+            .entry(change.target.clone())
+            .or_default()
+            .push(change);
+    }
+    for (target, mut changes) in fields {
+        if target != "body" || current[&target] == "" {
+            ensure!(
+                changes.len() == 1,
+                "Accepted changes overlap on {target}. Select one change."
+            );
+            current[&target] = changes.pop().unwrap().after;
+            continue;
+        }
+        changes.sort_by_key(|change| change.range.start);
+        for pair in changes.windows(2) {
+            ensure!(
+                !patches_overlap(&pair[0].range, &pair[1].range),
+                "Accepted text changes overlap. Select one change in that section."
+            );
+        }
+        let mut lines = current[&target]
+            .as_str()
+            .unwrap()
+            .split_inclusive('\n')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for change in changes.into_iter().rev() {
+            ensure!(lines.get(change.range.clone()).is_some_and(|text|json!(text.concat())==change.before),
+                "The text changed while you were reviewing. Review the current version before committing.");
+            lines.splice(
+                change.range,
+                change
+                    .after
+                    .as_str()
+                    .unwrap()
+                    .split_inclusive('\n')
+                    .map(str::to_owned),
+            );
+        }
+        current[&target] = json!(lines.concat());
+    }
+    let limit = if current.get("title").is_some() {
+        512_000
+    } else {
+        16_000
+    };
+    ensure!(
+        current["body"]
+            .as_str()
+            .is_some_and(|body| !body.trim().is_empty() && body.len() <= limit),
+        "Expected nonempty document text up to {limit} bytes."
+    );
+    if current.get("title").is_some() {
+        ensure!(
+            current["title"]
+                .as_str()
+                .is_some_and(|title| !title.trim().is_empty()),
+            "Accept the document title before committing."
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct Pick {
+    proposal: i64,
+    index: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replace: bool,
+}
+
+pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>) -> Result<i64> {
+    ensure!(!picks.is_empty(), "Accept at least one change.");
+    ensure!(
+        !operation.is_empty() && operation.len() <= 200,
+        "Supply a commit operation ID."
+    );
+    let encoded = serde_json::to_string(&picks)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some((base, edits, version)) = tx
+        .query_row(
+            "SELECT base,picks,version FROM review_commits WHERE operation=?",
+            [operation],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        ensure!(
+            base == head && edits == encoded,
+            "Commit operation ID already used."
+        );
+        return Ok(version);
+    }
+    let current: i64 = tx.query_row("SELECT max(id) FROM versions", [], |row| row.get(0))?;
+    ensure!(
+        current == head,
+        "The document version changed. Review the current diff before committing."
+    );
+    let mut document = snapshot(&tx, head)?;
+    let mut selected = BTreeMap::new();
+    for pick in picks {
+        ensure!(
+            selected
+                .insert((pick.proposal, pick.index), pick.replace)
+                .is_none(),
+            "A change was selected more than once."
+        );
+    }
+    let mut applying = Vec::new();
+    let mut remainder = Vec::new();
+    for proposal in pending(&tx)? {
+        let mut touched = false;
+        let mut rest = Vec::new();
+        for (index, change) in proposal.changes.into_iter().enumerate() {
+            if let Some(replace) = selected.remove(&(proposal.id, index)) {
+                touched = true;
+                let change = match resolve(&change, &proposal.original, &document) {
+                    Review::Ready(change) if !replace => change,
+                    Review::Replace(change) if replace => change,
+                    _ => bail!("This diff changed. Review the current changes before committing."),
+                };
+                applying.push(change);
+            } else {
+                rest.push(change);
+            }
+        }
+        if touched {
+            remainder.push((
+                proposal.id,
+                proposal.author,
+                proposal.base,
+                proposal.original,
+                rest,
+            ));
+        }
+    }
+    ensure!(
+        selected.is_empty(),
+        "Some selected changes are no longer pending."
+    );
+    apply_changes(&mut document, applying)?;
+    tx.execute(
+        "INSERT INTO versions(doc) VALUES(?)",
+        [document.to_string()],
+    )?;
+    let version = tx.last_insert_rowid();
+    for (id, author, base, original, rest) in remainder {
+        tx.execute(
+            "UPDATE proposals SET committed=? WHERE id=?",
+            params![version, id],
+        )?;
+        retain_unreviewed(
+            &tx,
+            version,
+            PendingRemainder {
+                id,
+                author,
+                base,
+                original,
+                changes: rest,
+            },
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO review_commits(operation,base,picks,version) VALUES(?,?,?,?)",
+        params![operation, head, encoded, version],
+    )?;
+    tx.commit()?;
+    Ok(version)
+}
+
+struct PendingRemainder {
+    id: i64,
+    author: String,
+    base: i64,
+    original: Value,
+    changes: Vec<Change>,
+}
+
+fn retain_unreviewed(tx: &Transaction, version: i64, remainder: PendingRemainder) -> Result<()> {
+    let PendingRemainder {
+        id,
+        author,
+        base,
+        original,
+        changes,
+    } = remainder;
+    if changes.is_empty() {
+        crate::store::publish_replies(tx, id, version)?;
+        return Ok(());
+    }
+    let targets = changes
+        .iter()
+        .map(|change| change.target.clone())
+        .collect::<BTreeSet<_>>();
+    let latest = snapshot(tx, version)?;
+    if changes
+        .iter()
+        .all(|change| matches!(resolve(change, &original, &latest), Review::Applied(_)))
+    {
+        crate::store::publish_replies(tx, id, version)?;
+        return Ok(());
+    }
+    let rebased = changes
+        .iter()
+        .map(|change| match resolve(change, &original, &latest) {
+            Review::Ready(change) => Some(change),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    // Keep conflicting leftovers intact so the queue can explain the overlap.
+    let (base, mut fields, changes) = match rebased {
+        Some(changes) => (version, latest, changes),
+        None => (base, original, changes),
+    };
+    apply_changes(&mut fields, changes)?;
+    let edits = targets
+        .into_iter()
+        .map(|target| Edit {
+            value: fields[&target].clone(),
+            target,
+        })
+        .collect::<Vec<_>>();
+    tx.execute(
+        "INSERT INTO proposals(author,op,base,edits) VALUES(?,?,?,?)",
+        params![
+            author,
+            format!("workspace-review-remainder:{id}:{version}"),
+            base,
+            serde_json::to_string(&edits)?
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO proposal_replies(proposal_id,comment_id,reply)
+         SELECT ?,comment_id,reply FROM proposal_replies WHERE proposal_id=?",
+        params![tx.last_insert_rowid(), id],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+
+    fn edit(target: &str, value: &str) -> Edit {
+        Edit {
+            target: target.to_owned(),
+            value: json!(value),
+        }
+    }
+
+    #[test]
+    fn partial_review_leaves_other_hunks_pending_and_commit_is_idempotent() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let receipt =
+            store::create_document(&mut db, "codex", "create", "Delivery", "one\nkeep\nthree\n")?;
+        let id = receipt["proposal_id"].as_i64().unwrap();
+        assert_eq!(store::apply(&mut db, 1, &[id])?, 2);
+        let receipt = store::propose(
+            &mut db,
+            "codex",
+            "two-edits",
+            2,
+            vec![edit("body", "first\nkeep\nthird\n")],
+        )?;
+        let id = receipt["proposal_id"].as_i64().unwrap();
+        assert_eq!(list(&db)?["changes"].as_array().unwrap().len(), 2);
+        let picks = vec![Pick {
+            proposal: id,
+            index: 0,
+            replace: false,
+        }];
+        assert_eq!(commit(&mut db, 2, "commit-first", picks.clone())?, 3);
+        assert_eq!(commit(&mut db, 2, "commit-first", picks)?, 3);
+        assert_eq!(snapshot(&db, 3)?["body"], "first\nkeep\nthree\n");
+        let pending = list(&db)?;
+        let remainder = pending["changes"].as_array().unwrap();
+        assert_eq!(remainder.len(), 1);
+        assert_eq!(remainder[0]["after"], "third\n");
+        let after_partial = store::snapshot(&db)?;
+        assert_eq!(after_partial["pending"][0]["base"], 3);
+        assert_eq!(
+            after_partial["pending"][0]["edits"][0]["value"],
+            "first\nkeep\nthird\n"
+        );
+        let proposal = remainder[0]["proposal"].as_i64().unwrap();
+        assert_eq!(
+            commit(
+                &mut db,
+                3,
+                "commit-rest",
+                vec![Pick {
+                    proposal,
+                    index: 0,
+                    replace: false
+                }]
+            )?,
+            4
+        );
+        assert_eq!(snapshot(&db, 4)?["body"], "first\nkeep\nthird\n");
+        assert_eq!(store::committed_versions(&db)?, vec![4, 3, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_proposals_do_not_overwrite_or_advance_history() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let receipt =
+            store::create_document(&mut db, "codex", "create", "Delivery", "one\nkeep\nthree\n")?;
+        store::apply(&mut db, 1, &[receipt["proposal_id"].as_i64().unwrap()])?;
+        let left = store::propose(
+            &mut db,
+            "codex",
+            "left",
+            2,
+            vec![edit("body", "first\nkeep\nthree\n")],
+        )?;
+        let right = store::propose(
+            &mut db,
+            "claude",
+            "right",
+            2,
+            vec![edit("body", "initial\nkeep\nthree\n")],
+        )?;
+        let picks = [left, right]
+            .iter()
+            .map(|receipt| Pick {
+                proposal: receipt["proposal_id"].as_i64().unwrap(),
+                index: 0,
+                replace: false,
+            })
+            .collect();
+        assert!(commit(&mut db, 2, "overlap", picks).is_err());
+        assert_eq!(store::committed_versions(&db)?, vec![2]);
+        assert_eq!(list(&db)?["changes"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_replacement_requires_an_explicit_choice_and_cannot_replace_nearby_text() -> Result<()>
+    {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let receipt = store::create_document(
+            &mut db,
+            "codex",
+            "create",
+            "Delivery",
+            "one\ntwo\nkeep\nthree\n",
+        )?;
+        store::apply(&mut db, 1, &[receipt["proposal_id"].as_i64().unwrap()])?;
+        let older = store::propose(
+            &mut db,
+            "codex",
+            "older",
+            2,
+            vec![edit("body", "first\ntwo\nkeep\nthird\n")],
+        )?;
+        let newer = store::propose(
+            &mut db,
+            "claude",
+            "newer",
+            2,
+            vec![edit("body", "combined\nkeep\ncurrent\n")],
+        )?;
+        store::apply(&mut db, 2, &[newer["proposal_id"].as_i64().unwrap()])?;
+        let proposal = older["proposal_id"].as_i64().unwrap();
+        let queue = list(&db)?;
+        assert_eq!(queue["changes"][0]["status"], "conflict");
+        assert_eq!(queue["changes"][1]["status"], "replace");
+        assert!(commit(
+            &mut db,
+            3,
+            "no-explicit-choice",
+            vec![Pick {
+                proposal,
+                index: 1,
+                replace: false
+            }]
+        )
+        .is_err());
+        assert!(commit(
+            &mut db,
+            3,
+            "would-replace-nearby",
+            vec![Pick {
+                proposal,
+                index: 0,
+                replace: true
+            }]
+        )
+        .is_err());
+        assert_eq!(store::committed_versions(&db)?, vec![3, 2]);
+        Ok(())
+    }
+
+    use std::path::Path;
+}

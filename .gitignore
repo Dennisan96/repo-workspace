@@ -1,0 +1,8 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Local document exports from the invoice review session.
+/invoice-scanning-design.md
+/invoice-processing-flow.png

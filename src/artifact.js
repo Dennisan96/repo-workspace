@@ -1,0 +1,1313 @@
+import { documentMarkdown, markdown } from './markdown.js'
+import { graphIcon } from './icons.js'
+import { mountChangeQueue } from './change-queue.js'
+import { mountReferenceHighlights, referenceAnchor, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
+
+export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn) {
+  const $ = id => root.querySelector('#'+id)
+  const svg=$('graph')
+  let repo, doc, target='body', selected=new Set(), base, refreshSequence=0
+  let loaded=false
+  let historical=null, historyRequest=0, liveScrollTop=0
+  const historyButton=$('document-history'), historyMenu=$('history-menu')
+  let editingRequests=0, feedbackRequests=0, savingText=false, applying=false
+  const toolbar=$('selection-actions'), review=$('selection-review'), reviewText=$('selection-review-text')
+  const referencePicker=$('selection-reference')
+  const highlightReferences=mountReferenceHighlights(reviewText,chat.draftReferences)
+  const scroll=root.querySelector('.scroll')
+  const referenceLayer=root.querySelector('.document-reference-layer')
+  const changesButton=$('document-changes')
+  const commentsButton=$('document-comments'), commentPanel=$('comment-panel')
+  const commentFeedback=$('comment-status')
+  const changeQueue=mountChangeQueue($('change-queue'),{
+    invoke,sessionId,refresh,getDocument:()=>doc,onClose:()=>closeChanges(),onCommit:showCommittedVersion,changed:controls,
+  })
+  let referenceFrame
+  let anchor, reviewDraft, renderedMarkdown, savingReview=false
+  const report=e=>{ $('feedback').textContent=String(e);trace('artifact.error',{error:String(e)}) }
+  function controls() {
+    $('suggest').disabled=savingText || !!historical
+    $('apply').disabled=applying || !selected.size || !!historical
+    historyButton.disabled=editingRequests>0 || changeQueue.busy
+    changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
+    changesButton.disabled=editingRequests>0 || changeQueue.busy
+    changesButton.setAttribute('aria-expanded',String(changeQueue.open))
+    commentsButton.hidden=!doc || !chat.commentThreads().length
+    commentsButton.disabled=editingRequests>0 || changeQueue.busy
+    commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
+    const previewed=Number(localStorage.getItem(previewKey()))
+    $('apply-preview').hidden=!!historical || changeQueue.open || selected.size!==1 || !selected.has(previewed)
+    $('apply-preview').disabled=$('apply').disabled
+    $('apply-preview').title=doc ? 'Apply as version '+(doc.version+1) : ''
+    changed()
+  }
+  function draftKey(key=target) { return JSON.stringify([sessionId,repo,key]) }
+  const previewKey=()=>JSON.stringify(['previewed-document-update',sessionId,repo])
+  const feedbackPreviewsKey=()=>JSON.stringify(['previewed-feedback',sessionId,repo])
+  function rememberFeedbackPreviews() {
+    localStorage.setItem(feedbackPreviewsKey(),JSON.stringify([...selected].filter(id=>
+      chat.pendingFeedback().some(item=>item.suggestion?.id===id))))
+  }
+  function hasAgentChanges() {
+    return doc?.pending.some(item=>item.id!==doc.initial_proposal_id &&
+      (item.author==='codex' || item.author==='claude')) || false
+  }
+  function bodyChange(before,after) {
+    const previous=before.split('\n'), next=after.split('\n')
+    let start=0
+    while (start<next.length && previous[start]===next[start]) start++
+    let oldEnd=previous.length, newEnd=next.length
+    while (oldEnd>start && newEnd>start && previous[oldEnd-1]===next[newEnd-1]) {oldEnd--;newEnd--}
+    return {start,before:previous.slice(start,oldEnd).join('\n'),after:next.slice(start,newEnd).join('\n')}
+  }
+  function openChanges() {
+    if (editingRequests || drag || !doc) return
+    closeComments(false)
+    closeHistoryMenu()
+    if (historical) showVersion(null)
+    hideToolbar()
+    review.hidden=true
+    root.classList.add('reviewing-changes')
+    changeQueue.show()
+    controls()
+    trace('artifact.changes_opened',{version:doc.version})
+  }
+  function closeChanges(focusTarget) {
+    changeQueue.hide()
+    root.classList.remove('reviewing-changes')
+    review.hidden=!!historical || !reviewDraft
+    controls()
+    const focus=focusTarget || (changesButton.hidden ? historyButton : changesButton)
+    focus.focus({preventScroll:true})
+    scheduleReferenceHighlights()
+  }
+  async function showCommittedVersion(version) {
+    const hadPreview=selected.size>0
+    selected.clear()
+    localStorage.removeItem(previewKey())
+    localStorage.removeItem(feedbackPreviewsKey())
+    await refresh()
+    if (hadPreview) render()
+    $('document-update-status').textContent='Version '+version+' saved.'
+    if (changeQueue.open) closeChanges($('doc-title'))
+    trace('artifact.changes_commit_view',{version})
+  }
+  changesButton.onclick=()=>changeQueue.open ? closeChanges() : openChanges()
+  function commentThreads() {
+    const version=historical?.version ?? doc?.version
+    const replies=new Map()
+    for (const item of doc?.addressed_comments || []) {
+      if (item.version>version) continue
+      const entries=replies.get(item.comment_id) || []
+      entries.push(item)
+      replies.set(item.comment_id,entries)
+    }
+    return chat.commentThreads().filter(({reference})=>{
+      const base=reference.version ?? Number(reference.label.match(/, version (\d+)/)?.[1])
+      return !base || base<=version
+    }).map(thread=>{
+      const addresses=replies.get(thread.reference.id) || []
+      return {...thread,addresses,resolution:addresses.find(item=>!item.author)}
+    })
+  }
+  function openComments(id) {
+    if (!doc || changeQueue.busy) return
+    if (changeQueue.open) closeChanges()
+    closeHistoryMenu()
+    hideToolbar()
+    review.hidden=true
+    commentFeedback.textContent=''
+    root.classList.add('reviewing-comments')
+    commentPanel.hidden=false
+    renderComments(Boolean(id))
+    controls()
+    const card=[...commentPanel.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===id)
+    const focus=card || $('comment-heading')
+    focus.focus()
+    trace('artifact.comments_opened',{version:historical?.version ?? doc.version})
+  }
+  function closeComments(focus=true) {
+    if (commentPanel.hidden) return
+    commentPanel.hidden=true
+    root.classList.remove('reviewing-comments')
+    review.hidden=!!historical || !reviewDraft
+    controls()
+    if (focus) commentsButton.focus({preventScroll:true})
+    scheduleReferenceHighlights()
+  }
+  commentsButton.onclick=()=>commentPanel.hidden ? openComments() : closeComments()
+  $('close-comments').onclick=()=>closeComments()
+  commentPanel.addEventListener('click',event=>{
+    const link=event.target.closest('a')
+    if (!link) return
+    event.preventDefault()
+    if (/^https?:\/\//i.test(link.getAttribute('href'))) {
+      invoke('open_link',{url:link.href}).catch(error=>{commentFeedback.textContent=String(error)})
+    }
+  })
+
+  function renderComments(expandResolved) {
+    if (commentPanel.hidden) return
+    const threads=commentThreads()
+    const list=$('comment-threads')
+    const previousSummary=list.querySelector('summary')
+    const restoreSummaryFocus=previousSummary && document.activeElement===previousSummary
+    const resolvedOpen=expandResolved ?? previousSummary?.parentElement.open ?? false
+    list.replaceChildren()
+    for (const addressed of [false,true]) {
+      const group=threads.filter(thread=>Boolean(thread.addresses.length)===addressed)
+      if (!group.length) {
+        if (!addressed) list.append(part('p','comment-empty',threads.length?'No open comments.':'No comments on this version.'))
+        continue
+      }
+      const section=part(addressed?'details':'section','comment-group','')
+      if (addressed) {
+        section.open=resolvedOpen
+        const summary=part('summary','comment-resolved','Resolved')
+        summary.append(part('span','comment-resolved-count',String(group.length)))
+        section.append(summary)
+      } else section.append(part('h3','','Open'))
+      for (const {reference,addresses,resolution,reply,turnId} of group.reverse()) {
+        const card=part('div','comment-card','')
+        card.dataset.commentId=reference.id
+        card.tabIndex=-1
+        const anchor=referenceAnchor(reference)
+        const attached=Boolean(referenceTarget(anchor))
+        const context=part('div','comment-context','')
+        if (reference.excerpt) context.append(part('blockquote','',reference.excerpt))
+        if (!attached) context.append(part('span','',anchor?'Original text changed':'Document comment'))
+        card.append(context,part('p','comment-text',reference.comment))
+        for (const entry of addresses.filter(entry=>entry.reply)) {
+          const response=part('div','comment-reply','')
+          response.append(part('strong','',(entry.author==='claude'?'Claude Code':'Codex')+' · Version '+entry.version))
+          const content=part('div','comment-reply-text','')
+          content.innerHTML=markdown.render(entry.reply)
+          response.append(content)
+          card.append(response)
+        }
+        if (resolution && reply && !addresses.some(entry=>entry.reply)) {
+          const response=part('div','comment-reply','')
+          response.append(part('strong','','Agent reply in chat'))
+          const content=part('div','comment-reply-text','')
+          content.innerHTML=markdown.render(reply)
+          response.append(content)
+          card.append(response)
+        }
+        if (resolution) card.append(part('p','comment-resolution','Resolved in Version '+resolution.version))
+        const actions=part('div','comment-actions','')
+        if (attached) {
+          const reveal=part('button','quiet','Show in document')
+          reveal.onclick=()=>{closeComments(false);locateAnchor(anchor)}
+          actions.append(reveal)
+        }
+        const origin=part('button','quiet','View in chat')
+        origin.onclick=()=>{closeComments(false);showChatTurn(turnId)}
+        actions.append(origin)
+        if (!resolution && !historical) {
+          const resolve=part('button','quiet','Resolve')
+          resolve.disabled=editingRequests>0
+          resolve.onclick=()=>resolveComment(reference.id)
+          actions.append(resolve)
+        }
+        card.append(actions)
+        section.append(card)
+      }
+      list.append(section)
+    }
+    if (restoreSummaryFocus) list.querySelector('summary')?.focus({preventScroll:true})
+  }
+  async function resolveComment(id) {
+    if (editingRequests || historical) return
+    editingRequests++
+    renderComments()
+    controls()
+    try {
+      await invoke('resolve_comment',{commentId:id,version:doc.version})
+      await refresh()
+      commentFeedback.textContent='Comment resolved.'
+      trace('artifact.comment_resolved',{version:doc.version})
+    } catch (error) {
+      commentFeedback.textContent=error.message || String(error)
+    } finally {
+      editingRequests--
+      renderComments()
+      controls()
+      const card=[...commentPanel.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===id)
+      const collapsed=card?.closest('details:not([open])')
+      const focus=collapsed ? collapsed.querySelector('summary') : card
+      focus?.focus({preventScroll:true})
+    }
+  }
+  function closeHistoryMenu() {
+    historyRequest++
+    historyMenu.hidden=true
+    historyButton.setAttribute('aria-expanded','false')
+  }
+  async function openHistoryMenu() {
+    if (!doc || historyButton.disabled) return
+    const request=++historyRequest
+    historyMenu.hidden=false
+    historyButton.setAttribute('aria-expanded','true')
+    $('history-versions').replaceChildren()
+    $('history-feedback').textContent='Loading versions…'
+    try {
+      const versions=await invoke('list_versions')
+      if (request!==historyRequest) return
+      $('history-feedback').textContent=versions.length ? '' : 'Applied versions appear here.'
+      for (const [index,version] of versions.entries()) {
+        const item=document.createElement('li')
+        const button=part('button','history-version','')
+        button.type='button'
+        const current=version===(historical?.version ?? doc.version)
+        if (current) button.setAttribute('aria-current','true')
+        button.append(part('span','', 'Version '+version))
+        const status=index===0 ? 'Latest' : current ? 'Viewing' : ''
+        if (status) button.append(part('span','history-version-status',status))
+        button.onclick=index===0 ? returnToLatest : ()=>readPastVersion(version)
+        item.append(button)
+        $('history-versions').append(item)
+      }
+      if (document.activeElement===historyButton || document.activeElement===document.body) {
+        $('history-versions').querySelector('[aria-current]')?.focus()
+      }
+      trace('artifact.history_opened',{versions:versions.length})
+    } catch(e) {
+      if (request===historyRequest) $('history-feedback').textContent='Could not load version history. '+(e.message || String(e))
+    }
+  }
+  async function readPastVersion(version) {
+    if (editingRequests || drag) return
+    const request=++historyRequest
+    $('history-feedback').textContent='Loading version '+version+'…'
+    try {
+      const snapshot=await invoke('read_version',{version})
+      if (request!==historyRequest) return
+      if (editingRequests || drag) {
+        $('history-feedback').textContent='Finish editing before opening a version.'
+        return
+      }
+      closeHistoryMenu()
+      showVersion(snapshot)
+      $('artifact-title').focus({preventScroll:true})
+      trace('artifact.history_version',{version})
+    } catch(e) {
+      if (request===historyRequest) $('history-feedback').textContent='Could not open version '+version+'. '+(e.message || String(e))
+    }
+  }
+  function showVersion(snapshot) {
+    if (changeQueue.open) closeChanges()
+    closeComments(false)
+    if (!historical && snapshot) liveScrollTop=scroll.scrollTop
+    historical=snapshot
+    root.classList.toggle('viewing-history',!!historical)
+    $('history-banner').hidden=!historical
+    $('history-status').textContent=historical ? 'Viewing version '+historical.version+' · Read-only' : ''
+    $('editor').hidden=$('review').hidden=$('document-update-status').hidden=!!historical
+    review.hidden=!!historical || !reviewDraft
+    hideToolbar()
+    if (doc) render()
+    scroll.scrollTop=historical ? 0 : liveScrollTop
+  }
+  historyButton.onclick=()=>historyMenu.hidden ? openHistoryMenu() : closeHistoryMenu()
+  function returnToLatest() {
+    closeHistoryMenu()
+    if (changeQueue.open) closeChanges()
+    if (historical) showVersion(null)
+    historyButton.focus({preventScroll:true})
+    trace('artifact.history_latest',{version:doc?.version})
+  }
+  $('history-latest').onclick=returnToLatest
+  root.addEventListener('pointerdown',event=>{
+    if (!historyMenu.hidden && !event.target.closest('.history-control')) closeHistoryMenu()
+  })
+  function previewValue(key) {
+    let value = doc.fields[key]
+    for (const proposal of doc.pending) {
+      if (!selected.has(proposal.id)) continue
+      for (const edit of proposal.edits) {
+        if (edit.target === key) value = edit.value
+      }
+    }
+    return value
+  }
+  function selectField(key) {
+    if(target!==key)trace('artifact.selection',{target:key,version:doc.version})
+    target = key
+    const general=doc.artifact_id==='document'
+    const oldKey=JSON.stringify([repo,target])
+    if (!localStorage.getItem(draftKey()) && localStorage.getItem(oldKey)) {
+      localStorage.setItem(draftKey(),localStorage.getItem(oldKey))
+      localStorage.removeItem(oldKey)
+    }
+    const draft = JSON.parse(localStorage.getItem(draftKey()) || 'null')
+    base = draft?.base ?? doc.version
+    $('selection-kind').textContent = general ? 'Document' : key === 'body' ? 'Paragraph' : key.endsWith('_path') ? 'Edge label' : 'Node label'
+    $('label').textContent = general ? (key==='title'?'Title':'Body') : key === 'body' ? 'Overview' : doc.fields[key]
+    $('value').rows = key === 'body' ? (general?4:2) : 1
+    $('value').value = draft?.text ?? previewValue(key)
+    for (const button of svg.querySelectorAll('[data-target]')) {
+      button.setAttribute('aria-pressed',String(button.dataset.target === key))
+    }
+  }
+  $('value').oninput = () => localStorage.setItem(draftKey(),JSON.stringify({base,text:$('value').value}))
+  async function refresh() {
+    const seq = ++refreshSequence
+    // Unsaved editor cards from earlier releases may reference the old sample.
+    const hasLocalDraft=['body','title','router','email','webhook','email_path','webhook_path'].some(key=>
+      localStorage.getItem(JSON.stringify([sessionId,repo,key])) !== null ||
+      localStorage.getItem(JSON.stringify([repo,key])) !== null)
+    const result = await invoke('snapshot',{hasLocalDraft})
+    if (seq !== refreshSequence || (loaded && JSON.stringify(result) === JSON.stringify(doc))) return
+    loaded=true
+    trace('artifact.snapshot',{artifact:result?.artifact_id || null,version:result?.version,pending:result?.pending.map(p=>p.id)})
+    const firstSnapshot = !doc
+    doc = result
+    if (!doc) { selected.clear(); closeHistoryMenu(); hideToolbar(); closeReview(); changed(); return }
+    selected = new Set([...selected].filter(id => doc.pending.some(p => p.id === id)))
+    if (firstSnapshot) {
+      const previewed=Number(localStorage.getItem(previewKey()))
+      if (doc.pending.some(item=>item.id===previewed)) selected.add(previewed)
+      else if (doc.initial_proposal_id) selected.add(doc.initial_proposal_id)
+      for (const id of JSON.parse(localStorage.getItem(feedbackPreviewsKey()) || '[]')) {
+        if (doc.pending.some(item=>item.id===id && item.author==='You')) selected.add(id)
+      }
+    }
+    if (firstSnapshot || !localStorage.getItem(draftKey())) selectField(target)
+    render()
+    changeQueue.sync()
+  }
+  function initialDocument() {
+    if (doc.artifact_id !== 'document' || !doc.initial_proposal_id) return null
+    return {title:previewValue('title'),body:previewValue('body')}
+  }
+  async function stage(key, value, version, options={}) {
+    if (!repo) throw new Error('Finish opening the repository before saving.')
+    if (historical) throw new Error('Return to the latest version before editing.')
+    const {initial, previous, feedbackId, makeReference, operation=crypto.randomUUID()}=options
+    editingRequests++
+    feedbackRequests++
+    controls()
+    try {
+      const edits=previous ? previous.edits.map(edit=>edit.target===key ? {target:key,value} : edit)
+        : initial
+        ? Object.entries({...initial,[key]:value}).map(([target,value])=>({target,value}))
+        : [{target:key,value}]
+      const result = await invoke('suggest', {base:version,op:operation,edits,...(previous?{replaces:previous.id}:{})})
+      if (previous) selected.delete(previous.id)
+      else for (const pending of doc.pending) {
+        if (initial || (pending.edits.length === 1 && pending.edits[0].target === key)) selected.delete(pending.id)
+      }
+      selected.add(result.proposal_id)
+      const proposal={id:result.proposal_id,base:version,edits}
+      chat.saveFeedback(makeReference ? makeReference(proposal) : suggestionReference(proposal),feedbackId)
+      rememberFeedbackPreviews()
+      try { await refresh() } catch(error) { report(error);return }
+      $('feedback').textContent = 'Suggestion ready for review.'
+    } finally {
+      editingRequests--
+      feedbackRequests--
+      controls()
+    }
+  }
+  async function saveField(key,value,version,options={}) {
+    const storageKey=draftKey(key)
+    const submittedDraft=localStorage.getItem(storageKey)
+    const context=reference({key})
+    const makeReference=options.makeReference || (proposal=>suggestionReference(proposal,'',undefined,context.anchor,{key,mode:'field'}))
+    await stage(key,value,version,{...options,makeReference})
+    if (localStorage.getItem(storageKey)===submittedDraft) {
+      localStorage.removeItem(storageKey)
+      if (target===key) selectField(key)
+    }
+  }
+  $('suggest').onclick = async () => {
+    if (savingText) return
+    savingText = true
+    try {
+      await saveField(target,$('value').value,base,{initial:initialDocument()})
+    } catch(e) { report(e) }
+    finally { savingText = false; controls() }
+  }
+  function reference({key,quote,visual,range,element}) {
+    let location=visual ? 'image '+visual.index : key
+    let anchor={key,artifact:doc.artifact_id}
+    if (visual) {
+      anchor={...anchor,image:visual.index,text:visual.alt}
+    } else if (quote && element) {
+      const source=key==='body' ? $('body') : $('artifact-title')
+      const prefix=document.createRange()
+      prefix.selectNodeContents(source)
+      if (range) prefix.setEnd(range.startContainer,range.startOffset)
+      else if (element!==source) prefix.setEndBefore(element)
+      else prefix.collapse(true)
+      const start=prefix.toString().length
+      if (key==='body') location+=' at rendered text offset '+start
+      anchor={...anchor,start,text:range?.toString() || element.textContent}
+    } else if (doc.artifact_id!=='document' || key==='title') {
+      anchor.text=previewValue(key)
+    } else {
+      anchor=null
+    }
+    const kind=doc.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
+    const preview=selected.size ? ', previewing suggestions '+[...selected].join(', ') : ''
+    const excerpt=visual ? visual.alt : quote || (key==='body' ? '' : previewValue(key))
+    return {label:kind+' ('+location+', version '+doc.version+preview+')',excerpt,anchor,version:doc.version}
+  }
+  function suggestionReference(proposal,excerpt='',replacement,sourceAnchor,editable) {
+    const kind=doc?.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
+    const names={body:kind==='Document'?'Document body':'Overview',title:'Title',
+      router:'Router',email:'Email worker',webhook:'Webhook worker',email_path:'Email path',webhook_path:'Webhook path'}
+    const detail=replacement!==undefined
+      ? (replacement ? 'Replace the quoted text with '+JSON.stringify(replacement) : 'Delete the quoted text.')
+      : proposal.edits.map(({target,value})=>{
+        const text=typeof value==='string' ? value : JSON.stringify(value)
+        return text.length<=600 ? target+' → '+text : target+' → '+text.slice(0,600)+'… (read the pending suggestion for the full edit)'
+      }).join('\n')
+    const key=proposal.edits.find(edit=>edit.target!=='title')?.target.replace(/_pos$/,'') || 'title'
+    const anchor=sourceAnchor || (key==='body' ? null : {key,artifact:doc?.artifact_id})
+    const fields=proposal.edits.map(({target})=>{
+      const field=target.replace(/_pos$/,'')
+      return (names[field] || field)+(target.endsWith('_pos')?' position':'')
+    })
+    return {
+      label:kind+' (suggestion '+proposal.id+', base version '+proposal.base+')',
+      excerpt,
+      anchor,
+      suggestion:{id:proposal.id,label:'Suggestion '+proposal.id+' · '+fields.join(', '),detail,
+        ...(editable?{editable}:{})},
+    }
+  }
+  $('point').onclick = () => attachReference(reference({key:target}))
+  function hideToolbar() {
+    anchor=null
+    toolbar.hidden=true
+  }
+  function positionToolbar() {
+    if (historical || !anchor || root.hidden) return
+    if (!anchor.element.isConnected) {hideToolbar();return}
+    const rect=anchor.range?.getBoundingClientRect() || anchor.element.getBoundingClientRect()
+    const panel=root.getBoundingClientRect(), visible=scroll.getBoundingClientRect()
+    toolbar.hidden=rect.bottom<visible.top || rect.top>visible.bottom
+    if (toolbar.hidden) return
+    const left=Math.max(panel.left+8,Math.min(rect.left,panel.right-toolbar.offsetWidth-8))
+    const above=rect.top-toolbar.offsetHeight-6
+    toolbar.style.left=left+'px'
+    toolbar.style.top=(above>=visible.top ? above : Math.min(rect.bottom+6,visible.bottom-toolbar.offsetHeight))+'px'
+  }
+  function anchorRect({element,range}) {
+    return range?.getBoundingClientRect() || element.getBoundingClientRect()
+  }
+  function positionEditor() {
+    if (historical || review.hidden || root.hidden || !reviewDraft) return
+    const panel=scroll.getBoundingClientRect()
+    const {element,range}=reviewDraft.anchor
+    const saved=reviewDraft.anchorOffset
+    const validAnchor=element.isConnected && (!range || !range.collapsed)
+    const rect=validAnchor ? anchorRect(reviewDraft.anchor)
+      : new DOMRect(panel.left+saved.x,panel.top+saved.y-scroll.scrollTop,saved.width,saved.height)
+    const gap=10
+    const right=rect.right+gap, left=rect.left-review.offsetWidth-gap
+    const besideRight=right+review.offsetWidth<=panel.right-gap
+    const besideLeft=left>=panel.left+gap
+    const x=besideRight ? right : besideLeft ? left : panel.right-review.offsetWidth-gap
+    const above=rect.top-review.offsetHeight-gap
+    const y=besideRight || besideLeft ? rect.top
+      : rect.bottom+gap+review.offsetHeight<=panel.bottom ? rect.bottom+gap : above
+    review.style.left=Math.max(panel.left+gap,x)+'px'
+    review.style.top=Math.max(panel.top+gap,Math.min(y,panel.bottom-review.offsetHeight-gap))+'px'
+  }
+  function proseSelection() {
+    const selection=window.getSelection()
+    if (selection.isCollapsed || !selection.rangeCount) return null
+    const range=selection.getRangeAt(0)
+    for (const key of ['body','title']) {
+      const element=$(key==='body'?'body':'artifact-title')
+      if (element.contains(range.startContainer) && element.contains(range.endContainer)) {
+        const quote=selection.toString()
+        if (quote.trim()) return {element,key,range:range.cloneRange(),quote}
+      }
+    }
+    return null
+  }
+  function openToolbar(item) {
+    anchor=item
+    $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
+    positionToolbar()
+  }
+  function openProseToolbar(key,clicked) {
+    const element=$(key==='body'?'body':'artifact-title')
+    const image=clicked?.closest('img')
+    if (image) {
+      const index=[...element.querySelectorAll('img')].indexOf(image)+1
+      openToolbar({key,element:image,visual:{type:'image',index,alt:image.alt}})
+      return
+    }
+    const block=clicked?.closest('p,h1,h2,h3,h4,h5,h6,li,pre,td,th') || element
+    const quote=block!==$('body') ? block.innerText?.trim() : undefined
+    openToolbar(proseSelection() || {key,element:block,quote})
+  }
+  $('selection-add').onclick=()=>{
+    if (!anchor) return
+    const context=reference(anchor)
+    hideToolbar()
+    if (reviewDraft?.mode==='comment') {
+      attachReference(context,reviewText)
+      showReferencePicker()
+    } else attachReference(context)
+  }
+  document.addEventListener('selectionchange',()=>{
+    if (historical || root.hidden || !root.isConnected || doc?.artifact_id!=='document') return
+    const selection=proseSelection()
+    if (selection) openToolbar(selection)
+    else if (anchor?.range) hideToolbar()
+  })
+  root.addEventListener('pointerdown',event=>{
+    if (!toolbar.contains(event.target) && !event.target.closest('#body,#artifact-title')) hideToolbar()
+  })
+  function positionReviewControls() {
+    positionToolbar()
+    positionEditor()
+    scheduleReferenceHighlights()
+  }
+  function referenceTarget(anchor) {
+    if (!doc || !anchor || anchor.artifact!==doc.artifact_id) return null
+    if (anchor.image) {
+      const img=$('body').querySelectorAll('img')[anchor.image-1]
+      return img?.alt===anchor.text ? img : null
+    }
+    if (doc.artifact_id!=='document' && anchor.key!=='body') {
+      const node=svg.querySelector('[data-target="'+anchor.key+'"]')
+      return node && (!anchor.text || node.getAttribute('aria-label')===anchor.text) ? node : null
+    }
+    const source=anchor.key==='title' ? $('artifact-title') : $('body')
+    if (!anchor.text) return source
+    const text=source.textContent
+    let start=anchor.start ?? 0
+    if (text.slice(start,start+anchor.text.length)!==anchor.text) {
+      start=text.indexOf(anchor.text)
+      if (start<0 || text.indexOf(anchor.text,start+1)!==-1) return null
+    }
+    const end=start+anchor.text.length
+    const nodes=document.createTreeWalker(source,NodeFilter.SHOW_TEXT)
+    const range=document.createRange()
+    let offset=0, found=false
+    for (let node=nodes.nextNode();node;node=nodes.nextNode()) {
+      const next=offset+node.length
+      if (!found && start<next) {
+        range.setStart(node,start-offset)
+        found=true
+      }
+      if (found && end<=next) {
+        range.setEnd(node,end-offset)
+        return range
+      }
+      offset=next
+    }
+    return null
+  }
+  function feedbackTarget(reference) {
+    const anchor=referenceAnchor(reference)
+    const edit=reference.suggestion?.editable
+    if (anchor && edit?.mode==='suggest' && selected.has(reference.suggestion.id)) {
+      return edit.replacement ? referenceTarget({...anchor,text:edit.replacement}) : null
+    }
+    const original=referenceTarget(anchor)
+    if (original || !edit) return original
+    if (anchor && edit.mode==='suggest' && edit.replacement) {
+      return referenceTarget({...anchor,text:edit.replacement})
+    }
+    if (doc.artifact_id!=='document') return svg.querySelector('[data-target="'+edit.key+'"]')
+    return null
+  }
+  function targetRects(target) {
+    if (!target) return []
+    return target instanceof Range ? [...target.getClientRects()] : [target.getBoundingClientRect()]
+  }
+  function editFeedbackAt(event) {
+    if (event.detail!==1 || !window.getSelection().isCollapsed) return false
+    const hit=chat.pendingFeedback().find(reference=>
+      (reference.comment || reference.suggestion?.editable) && targetRects(feedbackTarget(reference)).some(rect=>
+        event.clientX>=rect.left && event.clientX<=rect.right && event.clientY>=rect.top && event.clientY<=rect.bottom))
+    if (!hit) return false
+    editFeedback(hit)
+    return true
+  }
+  function highlightReferencesOnDocument() {
+    referenceFrame=null
+    const focusedComment=referenceLayer.contains(document.activeElement) ? document.activeElement.dataset.referenceId : null
+    referenceLayer.replaceChildren()
+    if (!root.isConnected || root.hidden || !doc || !commentPanel.hidden || changeQueue.open) return
+    const panel=scroll.getBoundingClientRect()
+    const anchors=new Map()
+    const addressed=new Set(doc.addressed_comments?.map(item=>item.comment_id))
+    const pending=new Set(chat.pendingFeedback().map(reference=>reference.id))
+    for (const reference of historical ? [] : chat.visibleReferences()) {
+      if (reference.comment && addressed.has(reference.id)) continue
+      const anchor=referenceAnchor(reference)
+      if (!anchor) continue
+      const draft=pending.has(reference.id) && (reference.comment || reference.suggestion?.editable)
+      const key=JSON.stringify(anchor)
+      if (!anchors.has(key)) anchors.set(key,{target:draft?feedbackTarget(reference):referenceTarget(anchor),references:[]})
+      const group=anchors.get(key)
+      if (!group.target && draft) group.target=feedbackTarget(reference)
+      group.references.push({reference,draft})
+    }
+    for (const {target,references} of anchors.values()) {
+      const boxes=targetRects(target).filter(rect=>rect.width>0 && rect.height>0)
+      if (!boxes.length) continue
+      for (const box of boxes) {
+        const mark=part('span','document-reference-highlight','')
+        mark.setAttribute('aria-hidden','true')
+        mark.style.left=box.left-panel.left+scroll.scrollLeft+'px'
+        mark.style.top=box.top-panel.top+scroll.scrollTop+'px'
+        mark.style.width=box.width+'px'
+        mark.style.height=box.height+'px'
+        referenceLayer.append(mark)
+      }
+      const box=boxes[0]
+      let right=box.right-panel.left+scroll.scrollLeft-5
+      for (const {reference,draft} of references) {
+        const badge=part(draft?'button':'span','document-reference-badge'+(draft?' document-feedback-badge':''),String(reference.number))
+        if (draft) {
+          badge.type='button'
+          badge.dataset.referenceId=reference.id
+          badge.title=reference.comment?'Edit unsent comment':'Edit unsent suggestion'
+          badge.setAttribute('aria-label',badge.title+' ['+reference.number+']'+(reference.excerpt?' on '+reference.excerpt:''))
+          badge.onclick=()=>editFeedback(reference)
+        } else badge.setAttribute('aria-hidden','true')
+        referenceLayer.append(badge)
+        badge.style.left=Math.max(2,Math.min(right,scroll.clientWidth-badge.offsetWidth-4))+'px'
+        badge.style.top=box.top-panel.top+scroll.scrollTop-9+'px'
+        right+=badge.offsetWidth+2
+        if (focusedComment===reference.id && draft) badge.focus({preventScroll:true})
+      }
+    }
+    const placed=new Set()
+    for (const {reference,addresses,resolution} of commentThreads().reverse()) {
+      if (resolution || !addresses.some(item=>item.reply && item.version===(historical?.version ?? doc.version))) continue
+      const anchor=referenceAnchor(reference)
+      const key=JSON.stringify(anchor)
+      if (placed.has(key)) continue
+      const rect=referenceTarget(anchor)?.getBoundingClientRect()
+      if (!rect?.width || !rect.height) continue
+      placed.add(key)
+      const marker=part('button','document-comment-marker','')
+      marker.type='button'
+      marker.dataset.referenceId=reference.id
+      marker.title='Read addressed comment'
+      marker.setAttribute('aria-label','Read addressed comment on '+(reference.excerpt || 'document'))
+      marker.append(graphIcon('chat'))
+      marker.style.left=Math.max(2,Math.min(rect.right-panel.left+scroll.scrollLeft+6,scroll.clientWidth-26))+'px'
+      marker.style.top=rect.top-panel.top+scroll.scrollTop-4+'px'
+      marker.onclick=()=>openComments(reference.id)
+      referenceLayer.append(marker)
+      if (focusedComment===reference.id) marker.focus({preventScroll:true})
+    }
+  }
+  function scheduleReferenceHighlights() {
+    if (referenceFrame==null) referenceFrame=requestAnimationFrame(highlightReferencesOnDocument)
+  }
+  const resizeReview=new ResizeObserver(positionReviewControls)
+  resizeReview.observe(root)
+  resizeReview.observe(review)
+  resizeReview.observe(root.querySelector('article'))
+  scroll.addEventListener('scroll',positionReviewControls)
+  toolbar.addEventListener('mousedown',event=>event.preventDefault())
+  function feedbackEditDirty() {
+    if (!reviewDraft?.feedbackId) return false
+    const pending=chat.pendingFeedback().find(item=>item.id===reviewDraft.feedbackId)
+    if (!pending) return false
+    return reviewDraft.mode==='comment' ? reviewText.value.trim()!==pending.comment
+      : reviewText.value!==reviewDraft.originalValue
+  }
+  function focusFeedbackEdit() {
+    if (!reviewDraft?.feedbackId) return
+    if (changeQueue.open) closeChanges()
+    closeComments(false)
+    if (historical) showVersion(null)
+    review.hidden=false
+    positionEditor()
+    reviewText.focus({preventScroll:true})
+  }
+  function closeReview() {
+    const editingFeedback=Boolean(reviewDraft?.feedbackId)
+    reviewDraft=null
+    review.hidden=true
+    $('selection-add').lastChild.textContent='Add to chat'
+    if (editingFeedback) changed()
+  }
+  function showReferencePicker() {
+    const items=chat.pickerReferences().filter(item=>item.id!==reviewDraft?.feedbackId)
+    const numbers=new Map(chat.draftReferences().map(item=>[item.id,item.number]))
+    referencePicker.replaceChildren(new Option('Insert reference…',''),...items.map(item=>
+      new Option((numbers.has(item.id) ? tokenFor(numbers.get(item.id)) : 'Earlier ·')+' '+referenceLabel(item).replace(/\s+/g,' ').slice(0,86),item.id)
+    ))
+    referencePicker.hidden=reviewDraft?.mode!=='comment' || !items.length
+  }
+  referencePicker.onchange=()=>{
+    if (referencePicker.value) chat.useReference(referencePicker.value,reviewText)
+    referencePicker.value=''
+  }
+  function openReview(mode,deleting=false) {
+    if (!anchor || savingReview) return
+    if (feedbackEditDirty()) {focusFeedbackEdit();return}
+    const reviewAnchor=anchor
+    const {key,quote,range}=anchor
+    const context=reference(anchor)
+    const source=previewValue(key)
+    const initial=initialDocument()
+    const start=quote ? source.indexOf(quote) : -1
+    const markup=range?.commonAncestorContainer.parentElement?.closest('strong,em,s,code,a')
+    const unique=start>=0 && source.indexOf(quote,start+1)===-1
+    const replaceable=range && unique && !markup
+    if (mode==='suggest' && !replaceable) mode='field'
+    const field=mode==='field'
+    const markdown=key==='body' && doc.artifact_id==='document'
+    if (field) selectField(key)
+    const value=field ? $('value').value : mode==='suggest' && !deleting ? quote : ''
+    showReview({mode,key,quote,source,start,version:field?base:doc.version,initial,context,anchor:reviewAnchor},value)
+    if (field && markdown && unique && reviewText.value===source) reviewText.setSelectionRange(start,start+quote.length)
+    else if (mode==='suggest' || (field && !markdown)) reviewText.select()
+  }
+  function showReview(draft,value) {
+    const {mode,key,quote,feedbackId}=draft
+    const field=mode==='field'
+    const markdown=key==='body' && doc.artifact_id==='document'
+    const rect=anchorRect(draft.anchor)
+    const panel=scroll.getBoundingClientRect()
+    draft.anchorOffset={x:rect.left-panel.left,y:rect.top-panel.top+scroll.scrollTop,width:rect.width,height:rect.height}
+    hideToolbar()
+    reviewDraft={...draft,originalValue:value}
+    $('selection-review-label').textContent=mode==='comment'?(feedbackId?'Edit unsent comment':'Comment for the agent')
+      : field ? (markdown?'Edit Markdown':key==='title'?'Edit title':key==='body'?'Edit overview':'Edit label') : 'Replacement text'
+    $('selection-save').textContent=feedbackId?'Save changes':mode==='comment'?'Save comment':'Save suggestion'
+    $('selection-cancel').textContent='Cancel'
+    $('selection-quote').textContent=quote || ''
+    $('selection-quote').hidden=!quote
+    $('selection-feedback').textContent=''
+    reviewText.rows=field && markdown?5:2
+    reviewText.value=value
+    $('selection-review-input').hidden=false
+    $('selection-save').disabled=mode==='comment' && !value.trim()
+    review.hidden=false
+    showReferencePicker()
+    highlightReferences()
+    positionEditor()
+    reviewText.focus({preventScroll:true})
+  }
+  function editFeedback(reference) {
+    if (!doc || savingReview || !chat.canEditFeedback(reference.id)) return
+    if (feedbackEditDirty()) {focusFeedbackEdit();return}
+    if (changeQueue.open) closeChanges()
+    closeComments(false)
+    if (historical) showVersion(null)
+    if (reviewDraft?.feedbackId===reference.id && !review.hidden) {
+      reviewText.focus({preventScroll:true})
+      return
+    }
+    const resolved=feedbackTarget(reference)
+    const range=resolved instanceof Range ? resolved : null
+    const element=range ? range.startContainer.parentElement : resolved || $('doc-title')
+    const key=referenceAnchor(reference)?.key || 'body'
+    if (resolved) {
+      const rect=resolved.getBoundingClientRect(), panel=scroll.getBoundingClientRect()
+      if (rect.bottom>panel.bottom || rect.top<panel.top) scroll.scrollTop+=rect.top-panel.top-panel.height/3
+    }
+    const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range},context:reference}
+    if (reference.comment) {
+      showReview({...common,mode:'comment',key},reference.comment)
+      return
+    }
+    const {suggestion}=reference
+    const previous=doc.pending.find(proposal=>proposal.id===suggestion?.id && proposal.author==='You')
+    const edit=suggestion?.editable
+    if (!previous || !edit) {
+      $('document-update-status').textContent='This suggestion is no longer available to edit.'
+      return
+    }
+    const source=previous.edits.find(entry=>entry.target===edit.key)?.value
+    if (typeof source!=='string') return
+    const {mode,start,replacement}=edit
+    showReview({...common,mode,key:edit.key,start,source,previous,version:previous.base,
+      replaceLength:replacement?.length},mode==='suggest'?replacement:source)
+  }
+  $('selection-comment').onclick=()=>openReview('comment')
+  $('selection-suggest').onclick=()=>openReview('suggest')
+  reviewText.oninput=()=>{
+    if (!reviewDraft) return
+    const {mode,key,version,feedbackId}=reviewDraft
+    if (mode==='comment') {
+      $('selection-save').disabled=!reviewText.value.trim()
+      $('selection-feedback').textContent=''
+    }
+    if (mode==='field' && !feedbackId) {
+      localStorage.setItem(draftKey(key),JSON.stringify({base:version,text:reviewText.value}))
+      if (target===key) $('value').value=reviewText.value
+    }
+    if (feedbackId) changed()
+  }
+  $('selection-cancel').onclick=()=>{
+    if (!reviewDraft) return
+    const {element}=reviewDraft.anchor
+    closeReview()
+    element.closest('[tabindex]')?.focus({preventScroll:true})
+  }
+  $('selection-save').onclick=async()=>{
+    if (!reviewDraft || savingReview) return
+    const draft=reviewDraft
+    const {mode,key,quote,source,start,version,initial,context,feedbackId,previous}=draft
+    const value=reviewText.value
+    if (mode==='comment') {
+      if (!value.trim()) {reviewText.focus();return}
+      const missing=referenceNumbers(value).find(number=>!chat.draftReferences().some(item=>item.number===number))
+      if (missing!==undefined) {
+        $('selection-feedback').textContent='Reference '+tokenFor(missing)+' is unavailable. Remove it or choose a reference to insert.'
+        return
+      }
+      try {
+        chat.saveFeedback({...context,comment:value.trim()},feedbackId)
+        closeReview()
+        window.getSelection().removeAllRanges()
+        draft.anchor.element.closest('[tabindex]')?.focus({preventScroll:true})
+      } catch(error) { $('selection-feedback').textContent=error.message || String(error) }
+      return
+    }
+    savingReview=true
+    reviewText.disabled=$('selection-save').disabled=$('selection-cancel').disabled=true
+    const scrollTop=scroll.scrollTop
+    try {
+      if (draft.request?.value!==value) draft.request={value,op:crypto.randomUUID()}
+      const editable=mode==='field' ? {key,mode} : {key,mode,start,replacement:value}
+      const options={initial,previous,feedbackId,operation:draft.request.op,
+        makeReference:proposal=>suggestionReference(proposal,quote,mode==='suggest'?value:undefined,context.anchor,editable)}
+      if (mode==='field' && !previous) await saveField(key,value,version,options)
+      else {
+        const replacement=mode==='suggest' ? source.slice(0,start)+value+source.slice(start+(draft.replaceLength ?? quote.length)) : value
+        await stage(key,replacement,version,options)
+      }
+      trace('artifact.selection_suggestion',{target:key,version,deleted:value===''})
+      if (reviewDraft===draft) {
+        closeReview()
+        window.getSelection().removeAllRanges()
+        scroll.scrollTop=scrollTop
+        const focus=key==='body'?$('body'):key==='title'?$('artifact-title'):svg.querySelector('[data-target="'+key+'"]')
+        focus?.focus({preventScroll:true})
+      }
+    } catch(error) {
+      $('selection-feedback').textContent=error.message || String(error)
+    } finally {
+      savingReview=false
+      reviewText.disabled=$('selection-save').disabled=$('selection-cancel').disabled=false
+      controls()
+    }
+  }
+  async function applySelected(fromHeader) {
+    if (historical || applying) return
+    applying = true
+    editingRequests++
+    $('document-update-status').textContent=''
+    controls()
+    try {
+      const v = await invoke('apply',{head:doc.version,ids:[...selected]})
+      localStorage.removeItem(previewKey())
+      localStorage.removeItem(feedbackPreviewsKey())
+      await refresh()
+      $('feedback').textContent = 'Applied as version ' + v + '.'
+      if (fromHeader) $('document-update-status').textContent='Version '+v+' saved.'
+    } catch(e) {
+      report(e)
+      if (fromHeader) $('document-update-status').textContent=e.message || String(e)
+      await refresh()
+    }
+    finally { applying = false; editingRequests--; controls() }
+  }
+  $('apply').onclick=()=>applySelected(false)
+  $('apply-preview').onclick=()=>applySelected(true)
+  $('artifact-title').onclick=e=>{
+    if (!historical && doc?.artifact_id==='document' && !editFeedbackAt(e)) {
+      selectField('title')
+      openProseToolbar('title')
+    }
+  }
+  $('artifact-title').onkeydown=e=>{
+    if(!historical && e.key==='Enter'){$('artifact-title').click();$('selection-comment').focus()}
+  }
+  $('body').onclick = e => {
+    if (!historical && editFeedbackAt(e)) {e.preventDefault();return}
+    const link=e.target.closest('a')
+    if(link){e.preventDefault();if(/^https?:\/\//i.test(link.getAttribute('href')))invoke('open_link',{url:link.href}).catch(report);return}
+    if (historical) return
+    selectField('body')
+    if (doc?.artifact_id==='document') openProseToolbar('body',e.target)
+  }
+  $('body').onkeydown = e => {
+    if (historical || e.key!=='Enter' || e.target.closest('a')) return
+    selectField('body')
+    if (doc?.artifact_id==='document') {
+      openProseToolbar('body',e.target)
+      $('selection-comment').focus()
+    }
+  }
+  root.addEventListener('keydown',e=>{
+    if (e.key==='Escape') {
+      hideToolbar()
+      if (!historyMenu.hidden) {closeHistoryMenu();historyButton.focus()}
+      if (!commentPanel.hidden) closeComments()
+    }
+    if (historical) return
+    if (e.key!=='Backspace' || e.defaultPrevented || (e.target!==$('body') && e.target!==$('artifact-title'))) return
+    if (doc?.artifact_id!=='document') return
+    e.preventDefault()
+    openProseToolbar(e.target===$('body')?'body':'title')
+    openReview('suggest',true)
+  })
+  function part(tag, className, text) {
+    const node=document.createElement(tag)
+    node.className=className
+    node.textContent=text
+    return node
+  }
+  function reviewChange(edit) {
+    const field=edit.target.replace(/_pos$/, '')
+    const edge=field.endsWith('_path')
+    const destination=edge ? field.slice(0,-5) : field
+    const location=doc.artifact_id==='document' ? (field==='title'?'Title':'Document body') : field==='body' ? 'Overview' : edge ? doc.fields.router+' → '+doc.fields[destination] : doc.fields[field]
+    const anchor=part('button','review-anchor',location)
+    anchor.title='Go to '+location
+    anchor.onclick=()=>{
+      selectField(field)
+      const source=field==='body' ? $('body') : field==='title' ? $('artifact-title') : svg.querySelector('[data-target="'+field+'"]')
+      source?.focus()
+    }
+    const change=part('div','change','')
+    const format=value=>Array.isArray(value) ? '('+value.join(', ')+')' : value
+    let before=format(doc.fields[edit.target]), after=format(edit.value)
+    if (doc.artifact_id==='document' && edit.target==='body') {
+      const delta=bodyChange(before,after)
+      const summarize=text=>shortLabel(text.replace(/!\[([^\]]*)\]\(data:image\/[^)]*\)/g,
+        (_,alt)=>alt ? '[Image] '+alt : '[Image]'),800)
+      before=summarize(delta.before)
+      after=summarize(delta.after)
+    }
+    if (before) change.append(anchor,part('del','before',before))
+    else change.append(anchor)
+    if (after) change.append(part('ins','after',after))
+    return change
+  }
+  function render() {
+    const fields = {...doc.fields}
+    $('pending').replaceChildren()
+    $('suggestion-count').textContent=String(doc.pending.length)
+    for (const [index,p] of doc.pending.entries()) {
+      const row = document.createElement('label'), check = document.createElement('input')
+      check.type = 'checkbox'; check.checked = selected.has(p.id)
+      check.onchange = () => {
+        trace('artifact.preview',{proposal:p.id,selected:check.checked})
+        if(check.checked) {
+          selected.add(p.id)
+          if (p.author==='codex' || p.author==='claude') localStorage.setItem(previewKey(),String(p.id))
+        }
+        else {
+          selected.delete(p.id)
+          if (Number(localStorage.getItem(previewKey()))===p.id) localStorage.removeItem(previewKey())
+        }
+        if (p.author==='You') rememberFeedbackPreviews()
+        render()
+      }
+      const author=p.author === 'codex' ? 'Codex' : p.author === 'claude' ? 'Claude Code' : p.author
+      row.append(part('span','annotation-number',String(index+1)),part('strong','author',author),part('small','base-version','v'+p.base),check)
+      check.setAttribute('aria-label','Preview suggestion '+p.id)
+      const discard = document.createElement('button')
+      discard.textContent = 'Dismiss'
+      discard.setAttribute('aria-label', 'Dismiss suggestion ' + p.id)
+      discard.onclick = async () => {
+        if (!repo) return
+        discard.disabled = true
+        editingRequests++
+        controls()
+        try {
+          await invoke('dismiss', {id:p.id})
+          await refresh()
+          $('feedback').textContent = 'Suggestion dismissed.'
+        } catch(e) { report(e); discard.disabled = false }
+        finally { editingRequests--; controls() }
+      }
+      const item = document.createElement('div')
+      item.className = 'suggestion'
+      item.append(row)
+      if(doc.artifact_id==='document' && p.id===doc.initial_proposal_id)item.append(part('div','change','Create document'))
+      else item.append(...p.edits.map(reviewChange))
+      const actions=part('div','suggestion-actions','')
+      const queue=part('button','quiet','')
+      queue.type='button'
+      queue.dataset.feedbackProposal=p.id
+      queue.onclick=()=>{
+        const queued=chat.pendingFeedback().find(reference=>reference.suggestion?.id===p.id)
+        if (queued) editFeedback(queued)
+        else attachReference(suggestionReference(p))
+      }
+      actions.append(discard,queue)
+      item.append(actions)
+      $('pending').append(item)
+      if (check.checked) for (const e of p.edits) fields[e.target] = e.value
+    }
+    if (!doc.pending.length) $('pending').textContent = 'No pending changes.'
+    if (!localStorage.getItem(draftKey())) $('value').value = fields[target]
+    controls()
+    renderDocument(historical || doc,historical?.fields || fields)
+    renderComments()
+    updateSuggestionActions()
+  }
+  function updateSuggestionActions() {
+    const queued=new Map(chat.pendingFeedback().filter(reference=>reference.suggestion)
+      .map(reference=>[String(reference.suggestion.id),reference.suggestion]))
+    for (const button of $('pending').querySelectorAll('[data-feedback-proposal]')) {
+      const id=button.dataset.feedbackProposal
+      const suggestion=queued.get(id)
+      button.hidden=Boolean(suggestion && !suggestion.editable)
+      button.textContent=suggestion?'Edit unsent suggestion':'Reference in chat'
+      button.setAttribute('aria-label',suggestion?'Edit unsent suggestion '+id:'Reference suggestion '+id+' in chat')
+    }
+  }
+  function renderDocument(snapshot,fields) {
+    const general=snapshot.artifact_id==='document'
+    root.classList.toggle('markdown-document',general)
+    const title=general ? fields.title || 'Untitled document' : 'Event delivery'
+    if ($('artifact-title').textContent!==title) {
+      if (anchor?.key==='title') hideToolbar()
+      $('artifact-title').textContent=title
+    }
+    $('artifact-title').tabIndex=general && !historical?0:-1
+    $('body').tabIndex=historical?-1:0
+    if (historical) {
+      $('body').removeAttribute('role')
+      $('body').removeAttribute('title')
+    } else {
+      $('body').setAttribute('role','button')
+      $('body').setAttribute('title','Suggest an edit')
+    }
+    $('architecture').hidden=general
+    root.querySelector('.board-hint').hidden=!!historical
+    $('overview').querySelector('h2').hidden=general
+    $('body').classList.toggle('message-body',general)
+    if(general){
+      if (renderedMarkdown!==fields.body) {
+        if (anchor?.key==='body') hideToolbar()
+        renderedMarkdown=fields.body
+        const tokens=documentMarkdown.parse(fields.body,{})
+        for (const token of tokens) {
+          if (token.map && token.tag && token.nesting>=0) token.attrSet('data-source-line',String(token.map[0]))
+        }
+        $('body').innerHTML=documentMarkdown.renderer.render(tokens,documentMarkdown.options,{})
+      }
+      for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0
+    } else {
+      renderedMarkdown=undefined
+      $('body').textContent=fields.body
+    }
+    $('version').textContent = 'Version '+snapshot.version+(!historical && selected.size ? ' · Preview' : '')
+    if(!general)draw(fields)
+    scheduleReferenceHighlights()
+  }
+  function element(name,attrs,text='') {
+    const el = document.createElementNS('http://www.w3.org/2000/svg',name)
+    for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v)
+    el.textContent = text
+    return el
+  }
+  function diagramButton(key, label) {
+    if (historical) return element('g',{role:'img','aria-label':label,'data-target':key})
+    const button = element('g', {
+      role:'button', tabindex:0, 'data-target':key, 'aria-label':label,
+      'aria-pressed':String(target === key)
+    })
+    button.onkeydown = event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        selectField(key)
+        openToolbar({key,element:button})
+        $('selection-comment').focus()
+      }
+    }
+    return button
+  }
+  function shortLabel(value,limit) {
+    const chars=Array.from(value)
+    return chars.length <= limit ? value : chars.slice(0,limit-1).join('')+'…'
+  }
+  let drag = null
+  // Map the stored positions onto the usable canvas while keeping labels at reading size.
+  function layout() {
+    const width = Math.max(380, svg.clientWidth)
+    const height = Math.max(150, svg.clientHeight)
+    return {width,height,marginX:76,marginY:28}
+  }
+  function canvasPosition(position, frame) {
+    return [
+      frame.marginX + (position[0]-75)/410 * (frame.width-2*frame.marginX),
+      frame.marginY + (position[1]-25)/220 * (frame.height-2*frame.marginY)
+    ]
+  }
+  function draw(fields) {
+    const frame = layout()
+    svg.setAttribute('viewBox', '0 0 '+frame.width+' '+frame.height)
+    svg.replaceChildren()
+    const defs = element('defs',{})
+    svg.append(defs)
+    const colors = {email:'#7357b3', webhook:'#44796a', router:'#586781'}
+    for (const name of ['email','webhook']) {
+      const color = colors[name]
+      const marker = element('marker',{id:'arrow-'+name,orient:'auto',markerUnits:'userSpaceOnUse',viewBox:'0 0 7 7',markerWidth:10,markerHeight:10,refX:6,refY:3.5})
+      marker.append(element('path',{d:'M1 1 L5.8 3.5 L1 6',fill:'none',stroke:color,'stroke-width':1.3}))
+      defs.append(marker)
+      const [x,y] = canvasPosition(fields.router_pos,frame)
+      const [u,v] = canvasPosition(fields[name+'_pos'],frame)
+      const side = u >= x ? 1 : -1, x1=x+side*71,x2=u-side*73
+      const group = diagramButton(name+'_path',fields[name+'_path'])
+      group.style.setProperty('--wire',color)
+      const d='M '+x1+' '+y+' C '+(x1+x2)/2+' '+y+' '+(x1+x2)/2+' '+v+' '+x2+' '+v
+      const label=fields[name+'_path']
+      const labelText=shortLabel(label,20)
+      const labelWidth=labelText.length*6.7+16
+      const labelX=(x1+x2)/2, labelY=(y+v)/2
+      group.append(
+        element('title',{},label),
+        element('path',{d,fill:'none',stroke:'transparent','stroke-width':22}),
+        element('path',{d,class:'wire','marker-end':'url(#arrow-'+name+')'}),
+        element('rect',{x:labelX-labelWidth/2,y:labelY-10,width:labelWidth,height:20,rx:5,class:'wire-tag'}),
+        element('text',{x:labelX,y:labelY+4,class:'wire-label'},labelText)
+      )
+      const note=historical ? -1 : doc.pending.findIndex(p=>p.edits.some(e=>e.target===name+'_path'))
+      if (note!==-1) {
+        const badgeX=labelX+labelWidth/2+3, badgeY=labelY-12
+        group.append(element('circle',{cx:badgeX,cy:badgeY,r:9,class:'annotation-pin'}),
+          element('text',{x:badgeX,y:badgeY+3.5,class:'pin-label'},String(note+1)))
+      }
+      if (!historical) group.onclick = () => {
+        selectField(name+'_path')
+        openToolbar({key:name+'_path',element:group})
+      }
+      svg.append(group)
+    }
+    for (const key of ['router','email','webhook']) {
+      const [x,y] = canvasPosition(fields[key+'_pos'],frame)
+      const g = diagramButton(key,fields[key])
+      g.classList.add('node')
+      g.style.setProperty('--wire',colors[key])
+      g.setAttribute('transform','translate('+x+' '+y+')')
+      const icon = graphIcon(key)
+      for (const [attr,val] of Object.entries({x:-62,y:-10,width:20,height:20,color:colors[key]})) icon.setAttribute(attr,val)
+      g.append(
+        element('title',{},fields[key]),
+        element('rect',{x:-71,y:-24,width:142,height:48,rx:8,class:'node-box'}),
+        element('rect',{x:-66,y:-14,width:28,height:28,rx:5,fill:colors[key],'fill-opacity':0.1}),
+        icon,element('text',{x:-31,y:-1,class:'node-title'},shortLabel(fields[key],14)),
+        element('text',{x:-31,y:13,class:'node-key'},key)
+      )
+      if (!historical) g.onpointerdown = e => {
+        if (e.button!==0) return
+        const p=point(e)
+        const [storedX,storedY]=fields[key+'_pos']
+        drag={key,version:doc.version,x:storedX,y:storedY,dx:p.x-storedX,dy:p.y-storedY,fields}
+        svg.setPointerCapture(e.pointerId)
+      }
+      svg.append(g)
+    }
+    scheduleReferenceHighlights()
+  }
+  function point(e) {
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse())
+    const {width,height,marginX,marginY}=layout()
+    return {x:75+(p.x-marginX)*410/(width-2*marginX), y:25+(p.y-marginY)*220/(height-2*marginY)}
+  }
+  function fitGraph() {
+    if (!doc || (historical || doc).artifact_id==='document' || drag || !svg.clientWidth) return
+    const frame=layout()
+    if (svg.getAttribute('viewBox')==='0 0 '+frame.width+' '+frame.height) return
+    const fields=historical?.fields || Object.fromEntries(Object.keys(doc.fields).map(key=>[key,previewValue(key)]))
+    draw(fields)
+  }
+  new ResizeObserver(fitGraph).observe(svg)
+  svg.onpointermove = e => {
+    if(!drag) return
+    const p=point(e)
+    drag.pos=[Math.max(75,Math.min(485,Math.round(p.x-drag.dx))),Math.max(25,Math.min(245,Math.round(p.y-drag.dy)))]
+    draw({...drag.fields,[drag.key+'_pos']:drag.pos})
+  }
+  svg.onpointerup = async () => {
+    if(historical || !drag) return
+    const {key,x,y,pos,version}=drag;drag=null
+    selectField(key)
+    if(pos && Math.hypot(pos[0]-x,pos[1]-y)>3) {
+      try {await stage(key+'_pos',pos,version)} catch(e) {report(e)}
+      render()
+    } else {
+      const element=svg.querySelector('[data-target="'+key+'"]')
+      openToolbar({key,element})
+    }
+  }
+  svg.onpointercancel = () => {if(drag){drag=null;render()}}
+  function locateAnchor(anchor) {
+    const target=referenceTarget(anchor)
+    if (!target) return false
+    const focus=target instanceof Range ? (anchor.key==='title' ? $('artifact-title') : $('body')) : target
+    focus.focus?.({preventScroll:true})
+    const rect=target.getBoundingClientRect()
+    const panel=scroll.getBoundingClientRect()
+    scroll.scrollTop+=rect.top-panel.top-panel.height/3
+    scheduleReferenceHighlights()
+    return true
+  }
+  return {
+    fitGraph,
+    get updates(){return hasAgentChanges()},
+    get reviewingChanges(){return changeQueue.open},
+    openChanges,
+    updateReferences(numbers) {
+      const edited=reviewDraft?.feedbackId
+      if (edited && !chat.pendingFeedback().some(item=>item.id===edited)) closeReview()
+      if (reviewDraft?.mode==='comment') {
+        if (numbers) reviewText.value=renumberReferences(reviewText.value,numbers)
+        reviewText.oninput()
+        showReferencePicker()
+        highlightReferences()
+      }
+      if (doc) {
+        renderComments()
+        updateSuggestionActions()
+        controls()
+      }
+      scheduleReferenceHighlights()
+    },
+    locateReference(reference) {
+      if (changeQueue.open) closeChanges()
+      closeComments(false)
+      if (historical) showVersion(null)
+      return locateAnchor(referenceAnchor(reference))
+    },
+    get loaded(){return loaded},
+    get exists() {return Boolean(doc)},
+    get busy() {return editingRequests>0 || changeQueue.busy},
+    get savingFeedback(){return feedbackRequests>0 || savingReview || savingText},
+    get feedbackEditDirty(){return feedbackEditDirty()},
+    focusFeedbackEdit,
+    editFeedback,
+    async bind(path) {
+      repo=path; loaded=false; doc=null; target='body'; selected.clear(); refreshSequence++
+      renderedMarkdown=undefined
+      changeQueue.reset()
+      closeComments(false)
+      root.classList.remove('reviewing-changes')
+      closeHistoryMenu()
+      liveScrollTop=0
+      showVersion(null)
+      closeReview()
+      hideToolbar()
+      changed()
+      $('feedback').textContent=''
+      $('document-update-status').textContent=''
+      await refresh()
+    },
+    poll() {if (repo && !drag && !changeQueue.busy && root.isConnected) refresh().catch(report)}
+  }
+}

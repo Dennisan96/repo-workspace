@@ -1,0 +1,38 @@
+// Only the icons used by the desktop interface enter the offline bundle.
+import plus from 'lucide-static/icons/plus.svg?raw'
+import sidebar from 'lucide-static/icons/panel-left.svg?raw'
+import close from 'lucide-static/icons/x.svg?raw'
+import send from 'lucide-static/icons/arrow-up.svg?raw'
+import chat from 'lucide-static/icons/message-square.svg?raw'
+import folder from 'lucide-static/icons/folder-closed.svg?raw'
+import file from 'lucide-static/icons/file-text.svg?raw'
+import book from 'lucide-static/icons/panels-top-left.svg?raw'
+import panel from 'lucide-static/icons/panel-right.svg?raw'
+import toggle from 'lucide-static/icons/chevrons-up-down.svg?raw'
+import layers from 'lucide-static/icons/layers-2.svg?raw'
+import drive from 'lucide-static/icons/hard-drive.svg?raw'
+import history from 'lucide-static/icons/history.svg?raw'
+import workflow from 'lucide-static/icons/workflow.svg?raw'
+import move from 'lucide-static/icons/move.svg?raw'
+import cursor from 'lucide-static/icons/mouse-pointer-2.svg?raw'
+import at from 'lucide-static/icons/at-sign.svg?raw'
+import check from 'lucide-static/icons/check.svg?raw'
+import terminal from 'lucide-static/icons/square-terminal.svg?raw'
+import down from 'lucide-static/icons/chevron-down.svg?raw'
+import arrow from 'lucide-static/icons/arrow-right.svg?raw'
+import mail from 'lucide-static/icons/mail.svg?raw'
+import webhook from 'lucide-static/icons/webhook.svg?raw'
+import router from 'lucide-static/icons/git-fork.svg?raw'
+
+const icons = {plus, sidebar, close, send, chat, folder, file, book, panel, switch:toggle, layers, drive, history, workflow,
+  move, cursor, at, check, terminal, down, arrow, email:mail, webhook, router}
+export function paintIcons(root) {
+ for (const slot of root.querySelectorAll('[data-icon]')) {
+  slot.innerHTML = icons[slot.dataset.icon]
+  slot.setAttribute('aria-hidden','true')
+}
+}
+export function graphIcon(name) {
+  const source = new DOMParser().parseFromString(icons[name], 'image/svg+xml').documentElement
+  return document.importNode(source, true)
+}

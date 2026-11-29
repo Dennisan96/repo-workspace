@@ -1,0 +1,40 @@
+"""Inspect Repo Workspace's local session records using only the Python standard library."""
+import argparse
+import datetime
+import json
+import sqlite3
+from pathlib import Path
+from uuid import UUID
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--data-dir", type=Path, default=Path.home() / "Library/Application Support/org.repo-workspace.desktop")
+parser.add_argument("--session", type=UUID, help="show this session's events; omit to list all sessions")
+parser.add_argument("--chat", action="store_true", help="also include the saved conversation for this session")
+args = parser.parse_args()
+root = args.data_dir.expanduser().resolve()
+registry = root / "session-folders.sqlite"
+db = sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True) if registry.is_file() else None
+logs = root / "session-events"
+if not args.session:
+    sessions = {f.stem for f in logs.glob("*.jsonl")}
+    if db:
+        sessions.update(row[0] for row in db.execute("SELECT session FROM bindings UNION SELECT session FROM chats UNION SELECT session FROM transcripts"))
+    for key in sorted(sessions):
+        folder = db.execute("SELECT folder FROM bindings WHERE session=?", (key,)).fetchone() if db else None
+        print(key, folder[0] if folder else "(no folder)", "traced" if (logs / (key + ".jsonl")).exists() else "no event trace", sep="\t")
+else:
+    key = str(args.session)
+    path = logs / (key + ".jsonl")
+    if path.exists():
+        with path.open() as events:
+            for line in events:
+                e = json.loads(line)
+                at = datetime.datetime.fromtimestamp(e["at_ms"]/1000, datetime.timezone.utc).isoformat(timespec="milliseconds")
+                print(at, e.get("run") or "-", e["event"], json.dumps(e["detail"], ensure_ascii=False), sep="\t")
+    else:
+        print("No event trace recorded for this session.")
+    if args.chat and db:
+        row = db.execute("SELECT data FROM chats WHERE session=?", (key,)).fetchone()
+        if row:
+            for item in json.loads(row[0]).get("items", []):
+                print(json.dumps(item, ensure_ascii=False))

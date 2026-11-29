@@ -1,0 +1,339 @@
+import { invoke, browserMode } from './transport.js'
+import { mountChat } from './chat.js'
+import './style.css'
+import { paintIcons, graphIcon } from './icons.js'
+import { mountArtifact } from './artifact.js'
+
+const $ = id => document.getElementById(id)
+const catalogKey = 'workspace.sessions.v1'
+const records = JSON.parse(localStorage.getItem(catalogKey) || '[]')
+const views = new Map()
+let current
+paintIcons(document)
+
+function save() { localStorage.setItem(catalogKey,JSON.stringify(records)) }
+function basename(path) { return path?.split(/[\\/]/).filter(Boolean).pop() || path }
+function drawSidebar() {
+  $('sessions').replaceChildren(...records.map(record=>{
+    const row=document.createElement('button')
+    row.className='session-row'
+    row.setAttribute('aria-current',String(record===current))
+    row.append(graphIcon('chat'))
+    const label=document.createElement('span')
+    label.textContent=record.started ? record.title : record.draft.trim().split('\n')[0] || 'New session'
+    row.append(label)
+    row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
+    if (views.get(record.id)?.running) {
+      const dot=document.createElement('i')
+      const attention=views.get(record.id).attention
+      dot.className=attention?'running-dot needs-input':'running-dot'; dot.title=attention?'Needs your input':'Working';dot.setAttribute('aria-label',dot.title)
+      row.append(dot)
+    }
+    row.onclick=()=>activate(record)
+    return row
+  }))
+  $('session-title').textContent=current?.title || ''
+}
+function activate(record) {
+  current=record
+  localStorage.setItem('workspace.activeSession',record.id)
+  let view=views.get(record.id)
+  if (!view) {view=makeView(record);views.set(record.id,view)}
+  $('workspace').replaceChildren(view.root)
+  $('header-actions').replaceChildren(view.artifactButton)
+  view.show()
+  drawSidebar()
+}
+function create() {
+  const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:'codex',draft:'',started:false}
+  records.unshift(record);save();activate(record)
+}
+function collapse(value) {
+  if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
+  document.body.classList.toggle('collapsed',value)
+  $('sidebar').hidden=value
+  $('compact-new').hidden=!value
+  const toggle=$('sidebar-toggle')
+  toggle.setAttribute('aria-expanded',String(!value))
+  toggle.title=value?'Show sessions':'Hide sessions'
+  toggle.setAttribute('aria-label',toggle.title)
+  localStorage.setItem('workspace.collapsed',String(value))
+}
+$('sidebar-toggle').onclick=()=>collapse(!$('sidebar').hidden)
+$('new-session').onclick=create
+$('compact-new').onclick=create
+collapse(localStorage.getItem('workspace.collapsed')==='true')
+
+function makeView(record) {
+  const root=$('session-template').content.firstElementChild.cloneNode(true)
+  paintIcons(root)
+  const el=id=>root.querySelector('#'+id)
+  const call=async(name,args={})=>{
+    const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
+    try {
+      const result=await invoke(name,{...args,sessionId:record.id})
+      if(saving)trace('artifact.'+name,{op:args.op,base:args.base,head:args.head,ids:args.ids || [args.id],targets:args.edits?.map(e=>e.target),result})
+      return result
+    } catch(e){if(saving)trace('artifact.'+name,{error:String(e)});throw e}
+  }
+  const docPane=root.querySelector('.document')
+  const prompt=el('prompt'), menu=el('folder-menu'), status=el('status')
+  const artifactButton=document.createElement('button')
+  const artifactUpdates=document.createElement('span')
+  artifactUpdates.className='document-updates'
+  artifactUpdates.setAttribute('aria-hidden','true')
+  artifactButton.className='document-button'
+  artifactButton.setAttribute('aria-label','Document')
+  artifactButton.append(graphIcon('file'),document.createTextNode('Document'),artifactUpdates)
+  let choosing=false, bound=false, initializing=true, pendingFeedbackId
+  const openingFeedback='Opening the document…'
+  const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
+  let hadArtifact=false
+  const panelKey=()=>JSON.stringify(['artifact-panel',record.id,record.folder])
+  function panel(open,reason){
+    docPane.hidden=!open
+    if(reason==='user')localStorage.setItem(panelKey(),open?'open':'closed')
+    trace('ui.artifact_panel',{open,reason})
+  }
+  function editFeedback(reference) {
+    if (initializing) {
+      pendingFeedbackId=reference.id
+      status.textContent=openingFeedback
+      return
+    }
+    if (!artifact.exists) {
+      status.textContent='The document for this feedback is unavailable.'
+      return
+    }
+    if (docPane.hidden) {panel(true,'edit_feedback');controls()}
+    artifact.editFeedback(reference)
+  }
+  function openPendingFeedback() {
+    if (initializing || !pendingFeedbackId || !root.isConnected) return
+    const reference=chat.pendingFeedback().find(item=>item.id===pendingFeedbackId)
+    pendingFeedbackId=null
+    if (status.textContent===openingFeedback) status.textContent=''
+    if (reference && (artifact.exists || !status.textContent)) editFeedback(reference)
+  }
+  const chat=mountChat({record,root,call,trace,saveRecord:save,changed(){controls();drawSidebar()},
+    referencesChanged(numbers){artifact.updateReferences(numbers)},
+    locateReference(reference){
+      if (docPane.hidden && artifact.exists) {panel(true,'locate_reference');controls()}
+      if (!artifact.locateReference(reference)) status.textContent='This reference points to content that has changed.'
+    },
+    editFeedback,
+  })
+  const artifact=mountArtifact(docPane,call,record.id,attachReference,chat,controls,trace,turnId=>{
+    root.classList.remove('review-focus')
+    if (matchMedia('(max-width: 800px)').matches) panel(false,'comment_chat')
+    controls()
+    chat.locateTurn(turnId)
+  })
+  function controls() {
+    const locked=record.started || chat.busy || choosing || initializing
+    el('open').disabled=locked || artifact.busy
+    el('harness').disabled=locked
+    const feedbackEditDirty=artifact.feedbackEditDirty
+    el('start').disabled=chat.busy || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    el('feedback-edit-status').hidden=!feedbackEditDirty
+    el('start').hidden=chat.busy
+    el('stop').hidden=!chat.busy
+    el('working').hidden=!chat.busy || chat.attention
+    el('repo').textContent=basename(record.folder) || 'Select folder'
+    const unsent=chat.pendingFeedback().length
+    el('document-unsent').hidden=!unsent
+    el('document-unsent').textContent=unsent+' unsent'
+    el('document-unsent').setAttribute('aria-label','Show '+unsent+' unsent feedback '+(unsent===1?'item':'items')+' in chat')
+    el('open').title=record.folder || 'Select folder'
+    artifactButton.hidden=!bound || !artifact.exists
+    artifactUpdates.hidden=!artifact.updates
+    artifactUpdates.textContent='Changes'
+    const description=artifact.updates ? 'Review incoming document changes' : ''
+    artifactButton.setAttribute('aria-description',description)
+    artifactButton.title=description
+    if (!artifact.exists) {
+      if(!docPane.hidden)panel(false,'artifact_unavailable')
+      if(artifact.loaded)localStorage.removeItem(panelKey())
+    } else if(!hadArtifact && localStorage.getItem(panelKey())!=='closed') {
+      panel(true,'artifact_available')
+    }
+    hadArtifact=artifact.exists
+    if (docPane.hidden) root.classList.remove('review-focus')
+    const expanded=root.classList.contains('review-focus')
+    el('expand-doc').setAttribute('aria-pressed',String(expanded))
+    el('expand-doc').lastElementChild.textContent=expanded ? 'Show chat' : 'Expand review'
+    artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
+    root.classList.toggle('has-history',record.started)
+    root.classList.toggle('has-document',!docPane.hidden)
+  }
+  let browseRequest=0
+  function setMenu(open) {
+    if(menu.hidden===open)trace('ui.folder_menu',{open})
+    menu.hidden=!open
+    el('open').setAttribute('aria-expanded',String(open))
+    browseRequest++
+    if (!open) return
+    const seen=new Set()
+    el('recent-folders').replaceChildren()
+    for (const other of records) {
+      if (!other.folder || seen.has(other.folder)) continue
+      seen.add(other.folder)
+      const button=document.createElement('button')
+      button.type='button';button.title=other.folder
+      button.append(graphIcon('folder'),document.createTextNode(basename(other.folder)))
+      if (record.folder===other.folder) button.append(graphIcon('check'))
+      button.onclick=()=>choose(other.id)
+      el('recent-folders').append(button)
+    }
+    const firstChoice=(el('recent-folders').firstChild || (browserMode ? el('folder-path') : el('browse')))
+    firstChoice.focus()
+  }
+  async function choose(sourceId, typedPath) {
+    if (record.started || choosing || chat.busy || artifact.busy) return
+    if(!typedPath)setMenu(false)
+    choosing=true;controls()
+    el('folder-feedback').textContent=''
+    try {
+      const path=sourceId ? await call('use_folder',{sourceId}) : browserMode
+        ? await call('bind_folder',{path:typedPath}) : await call('choose_repo')
+      if (path) {
+        setMenu(false)
+        trace('ui.folder_selected',{source:sourceId?'recent':'picker'})
+        record.folder=path;save();bound=true;await artifact.bind(path);drawSidebar()
+        status.textContent=''
+      }
+    } catch(error) {
+      const feedback=typedPath && !menu.hidden ? el('folder-feedback') : status
+      feedback.textContent=error.message || String(error)
+    } finally {
+      choosing=false;controls()
+      if(current===record)(menu.hidden ? prompt : el('folder-path')).focus()
+    }
+  }
+  el('open').onclick=()=>setMenu(menu.hidden)
+  el('browse').hidden=browserMode
+  el('web-folder').hidden=!browserMode
+  el('browse').onclick=()=>choose()
+  const folderPath=el('folder-path')
+  const folderEntries=el('folder-entries'), folderAction=el('bind-path'), folderFeedback=el('folder-feedback')
+  function updateFolderAction(){
+    folderAction.textContent=folderPath.value.trim()?'Open folder':'Browse folders…'
+  }
+  folderPath.oninput=()=>{
+    browseRequest++
+    folderEntries.replaceChildren()
+    folderFeedback.textContent=''
+    updateFolderAction()
+  }
+  async function browse(path){
+    const request=++browseRequest
+    folderFeedback.textContent='Loading folders…'
+    try {
+      const listing=await call('list_folders',{path})
+      if(request!==browseRequest)return
+      folderPath.value=listing.path
+      updateFolderAction()
+      folderEntries.replaceChildren()
+      function addFolder(label,nextPath,icon){
+        const button=document.createElement('button')
+        button.type='button'
+        button.append(graphIcon(icon),document.createTextNode(label))
+        button.onclick=()=>browse(nextPath)
+        folderEntries.append(button)
+      }
+      if(listing.parent)addFolder('Parent folder',listing.parent,'folder')
+      for(const name of listing.folders)addFolder(name,listing.path.replace(/\/$/,'')+'/'+name,'folder')
+      folderFeedback.textContent=listing.folders.length?'':'No subfolders'
+      folderAction.focus()
+    } catch(error) {
+      if(request===browseRequest)folderFeedback.textContent=error.message || String(error)
+    }
+  }
+  function openOrBrowse(){
+    const path=folderPath.value.trim()
+    if(path)void choose(null,path)
+    else void browse(record.folder || '.')
+  }
+  folderAction.onclick=openOrBrowse
+  folderPath.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();openOrBrowse()}}
+  root.addEventListener('focusout',e=>{
+    // WebKit can blur a menu button to no target between pointerdown and click.
+    if (!menu.hidden && e.relatedTarget && !root.querySelector('.folder-wrap').contains(e.relatedTarget)) setMenu(false)
+  })
+  root.addEventListener('keydown',e=>{
+    if (e.key==='Escape' && !menu.hidden) {setMenu(false);el('open').focus()}
+  })
+  root.addEventListener('pointerdown',e=>{
+    if (!menu.hidden && !e.target.closest('.folder-wrap')) setMenu(false)
+  })
+  artifactButton.onclick=()=>{
+    if (artifact.updates && !artifact.reviewingChanges) {
+      if (docPane.hidden) panel(true,'user')
+      artifact.openChanges()
+    } else panel(docPane.hidden,'user')
+    controls()
+    artifact.fitGraph()
+    artifact.poll()
+  }
+  el('expand-doc').onclick=()=>{const expanded=root.classList.toggle('review-focus');trace('ui.artifact_focus',{expanded});controls();artifact.fitGraph()}
+  el('close-doc').onclick=()=>{panel(false,'user');controls();artifactButton.focus()}
+  el('document-unsent').onclick=()=>{
+    root.classList.remove('review-focus')
+    if (matchMedia('(max-width: 800px)').matches) panel(false,'feedback_ready')
+    controls()
+    prompt.focus()
+  }
+  el('harness').value=record.harness
+  el('harness').onchange=e=>{record.harness=e.target.value;save()}
+  prompt.value=record.draft
+  chat.renderHighlights()
+  prompt.oninput=()=>{record.draft=prompt.value;save();drawSidebar()}
+  prompt.onkeydown=e=>{
+    if(e.key==='Enter' && !e.shiftKey && !e.isComposing && !e.defaultPrevented) {
+      e.preventDefault(); root.querySelector('form').requestSubmit()
+    }
+  }
+  function attachReference(reference,editor) {
+    if (editor) return chat.addReference(reference,editor)
+    root.classList.remove('review-focus')
+    if (matchMedia('(max-width: 800px)').matches && !docPane.hidden) panel(false,'chat_reference')
+    controls()
+    return chat.addReference(reference)
+  }
+  el('stop').onclick=()=>chat.stop()
+  root.querySelector('form').onsubmit=e=>{
+    e.preventDefault()
+    if(initializing || choosing || chat.busy || artifact.savingFeedback)return
+    if(artifact.feedbackEditDirty){
+      if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
+      artifact.focusFeedbackEdit()
+      return
+    }
+    if(!bound){setMenu(true);return}
+    void chat.submit()
+  }
+  async function restore() {
+    if(record.started)await chat.restore()
+    if (record.folder) {
+      const path=await call('use_folder',{sourceId:record.id})
+      bound=true;await artifact.bind(path)
+    }
+  }
+  restore().catch(error=>{status.textContent=String(error)}).finally(()=>{
+    initializing=false
+    controls()
+    openPendingFeedback()
+  })
+  controls()
+  return {root,artifactButton,trace,get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
+    trace('ui.session_selected')
+    if(chat.attention)root.classList.remove('review-focus')
+    setMenu(false);controls()
+    prompt.focus()
+    openPendingFeedback()
+  }}
+}
+const active=records.find(r=>r.id===localStorage.getItem('workspace.activeSession')) || records[0]
+if(active) activate(active)
+else create()
+setInterval(()=>views.get(current.id)?.poll(),900)

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Workspace</title></head>
+<body>
+  <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
+    <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong></div>
+    <div class="list-heading"><h2>Sessions</h2><button id="new-session" class="icon-button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span></button></div>
+    <nav id="sessions" aria-label="Sessions"></nav>
+  </aside>
+  <main class="main">
+    <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-title"></span><div id="header-actions"></div></header>
+    <div id="workspace"></div>
+  </main>
+  <template id="session-template">
+    <div class="workspace-view">
+      <section class="conversation" aria-label="Agent chat">
+        <div class="chat-center">
+          <div class="greeting"><h1>What are we working on?</h1></div>
+          <div id="messages" aria-label="Conversation history" tabindex="0"></div>
+          <div id="working" role="status" hidden>Working…</div>
+          <div id="requests" aria-live="polite"></div>
+          <form class="composer">
+            <div id="commands" class="command-menu" aria-label="Agent commands" hidden></div>
+            <div id="comment-mentions" class="command-menu comment-mention-menu" hidden>
+              <div class="comment-mention-heading">Document comments</div>
+              <div id="comment-mention-options" role="listbox" aria-label="Document comments"></div>
+              <div class="comment-mention-empty" role="status" hidden></div>
+            </div>
+            <ul id="chat-references" aria-label="Document references" hidden></ul>
+            <p id="chat-review-queue" role="status" hidden></p>
+            <p id="feedback-edit-status" role="status" hidden>Save changes or cancel the feedback edit before sending.</p>
+            <div class="reference-editor composer-message">
+              <div class="reference-backdrop" aria-hidden="true"></div>
+              <textarea id="prompt" rows="2" aria-label="Message" aria-autocomplete="list" aria-controls="comment-mention-options" placeholder="Ask a question, or describe a task…"></textarea>
+            </div>
+            <div class="composer-tools">
+              <div class="folder-wrap">
+                <button type="button" class="folder-trigger" id="open" aria-haspopup="dialog" aria-expanded="false" title="Select folder"><span data-icon="folder"></span><span id="repo">Select folder</span><span data-icon="down"></span></button>
+                <div id="folder-menu" class="folder-menu" role="dialog" aria-label="Session folder" hidden>
+                  <div class="menu-title">Session folder</div><div id="recent-folders"></div>
+                  <div id="web-folder" hidden><label for="folder-path">Local folder path</label><input id="folder-path" type="text" placeholder="/path/to/repository" autocomplete="off" spellcheck="false"><button type="button" id="bind-path">Browse folders…</button><span id="folder-feedback" role="status"></span><div id="folder-entries"></div></div>
+                  <button id="browse" type="button"><span data-icon="folder"></span>Choose folder…</button>
+                </div>
+              </div>
+              <label class="harness-choice"><select id="harness" aria-label="Coding agent"><option value="codex">Codex</option><option value="claude">Claude Code</option></select><span data-icon="down"></span></label>
+              <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
+              <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
+            </div>
+          </form>
+          <div id="status" role="status"></div>
+        </div>
+      </section>
+      <aside class="document" aria-label="Session document" hidden>
+        <header class="doc-toolbar"><strong><span data-icon="file"></span>Document</strong>
+          <button id="document-unsent" type="button" class="quiet" hidden></button>
+          <button id="document-changes" class="quiet" type="button" aria-expanded="false" aria-controls="change-queue" hidden>Changes</button><button id="document-comments" class="quiet" type="button" aria-label="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="chat"></span><span>Comments</span></button><button id="apply-preview" class="secondary" type="button" hidden>Apply update</button><button id="expand-doc" class="quiet" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button><div class="history-control">
+          <button type="button" class="icon-button" id="document-history" aria-label="Version history" title="Version history" aria-expanded="false" aria-controls="history-menu"><span data-icon="history"></span></button>
+          <section id="history-menu" aria-labelledby="history-heading" hidden>
+            <h2 id="history-heading">Version history</h2>
+            <ul id="history-versions"></ul>
+            <p id="history-feedback" role="status"></p>
+          </section>
+        </div><button class="icon-button" id="close-doc" aria-label="Close document" title="Close document"><span data-icon="close"></span></button></header>
+        <div id="history-banner" hidden>
+          <p id="history-status" role="status"></p>
+          <button type="button" class="quiet" id="history-latest">Back to latest</button>
+        </div>
+        <p id="document-update-status" role="status"></p>
+        <section id="change-queue" aria-labelledby="change-queue-heading" hidden>
+          <div class="change-queue-heading">
+            <h2 id="change-queue-heading" tabindex="-1">Review changes</h2>
+            <div class="change-heading-actions">
+              <button type="button" class="quiet change-source" aria-label="Markdown source" aria-pressed="false" hidden>Source</button>
+              <button type="button" class="quiet change-back">View document</button>
+            </div>
+          </div>
+          <div class="change-queue-items"></div>
+          <p class="change-queue-status" role="status"></p>
+          <div class="change-queue-footer">
+            <span class="change-queue-count"></span>
+            <button type="button" class="quiet change-accept-all">Accept all</button>
+            <button type="button" class="secondary change-commit">Commit version</button>
+          </div>
+        </section>
+        <section id="comment-panel" aria-labelledby="comment-heading" hidden>
+          <header class="change-queue-heading">
+            <h2 id="comment-heading" tabindex="-1">Comments</h2>
+            <button type="button" class="quiet change-back" id="close-comments"><span data-icon="arrow"></span>View document</button>
+          </header>
+          <div id="comment-threads"></div>
+          <p id="comment-status" role="status"></p>
+        </section>
+        <div class="scroll">      <article>
+        <header id="doc-title" tabindex="-1">
+          
+          <h1 id="artifact-title">Event delivery</h1>
+          <div class="metadata"><span data-icon="history"></span><span id="version"></span></div>
+        </header>
+        <section id="overview" tabindex="-1">
+          <h2>Overview</h2>
+          <div id="body" tabindex="0" role="button" title="Suggest an edit"></div>
+        </section>
+        <section id="architecture" tabindex="-1">
+          <h2>Delivery paths</h2>
+          <figure>
+            <figcaption><span><i data-icon="workflow"></i>System diagram</span><span class="board-hint"><i data-icon="move"></i>Drag to arrange</span></figcaption>
+            <div class="board"><svg id="graph" viewBox="-8 6 576 252" aria-label="Interactive delivery diagram"></svg></div>
+          </figure>
+        </section>
+        <section id="editor" aria-label="Edit selection">
+          <div class="editor-heading"><span class="selection-icon" data-icon="cursor"></span><span id="selection-kind">Paragraph</span><span class="divider"></span><label id="label" for="value">Overview</label></div>
+          <textarea id="value" rows="2" spellcheck="true"></textarea>
+          <div class="editor-actions"><button id="point" class="quiet"><span data-icon="at"></span>Reference in chat</button><button id="suggest" class="secondary">Save suggestion</button></div>
+        </section>
+        </article>
+        <section id="review" tabindex="-1" aria-label="Suggestions">
+          <div class="review-head"><h2>Suggestions</h2><span id="suggestion-count"></span></div>
+          <div id="pending"></div>
+          <button id="apply" class="secondary"><span data-icon="check"></span>Apply selected</button>
+          <p id="feedback" role="status"></p>
+        </section>
+        <div class="document-reference-layer"></div>
+        </div>
+        <section id="selection-review" aria-labelledby="selection-review-label" hidden>
+          <label id="selection-review-label" for="selection-review-text"></label>
+          <blockquote id="selection-quote" hidden></blockquote>
+          <div class="reference-editor review-message" id="selection-review-input">
+            <div class="reference-backdrop" aria-hidden="true"></div>
+            <textarea id="selection-review-text" rows="2"></textarea>
+          </div>
+          <select id="selection-reference" aria-label="Insert reference into comment" hidden>
+            <option value="">Insert reference…</option>
+          </select>
+          <div class="editor-actions">
+            <button type="button" id="selection-cancel" class="quiet">Cancel</button>
+            <button type="button" id="selection-save" class="secondary"></button>
+          </div>
+          <p id="selection-feedback" role="status"></p>
+        </section>
+        <div id="selection-actions" role="group" aria-label="Document review actions" hidden>
+          <button type="button" id="selection-comment"><span data-icon="chat"></span>Comment</button>
+          <button type="button" id="selection-suggest"><span data-icon="cursor"></span>Suggest edit</button>
+          <button type="button" id="selection-add"><span data-icon="at"></span>Add to chat</button>
+        </div>
+      </aside>
+    </div>
+  </template>
+  <script type="module" src="/src/main.js"></script>
+</body></html>

@@ -1,0 +1,1119 @@
+import { before, after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { chromium, webkit } from 'playwright-core'
+
+let browser
+before(async () => {
+  browser = process.env.TEST_BROWSER==='webkit' ? await webkit.launch() : await chromium.launch({channel:'chrome'})
+})
+after(async () => { await browser?.close() })
+
+async function workspace(t, withArtifact=true) {
+  const dir = await mkdtemp(join(tmpdir(), 'workspace-ui-'))
+  const db = join(dir, 'artifact.sqlite')
+  const page = await browser.newPage()
+  page.setDefaultTimeout(3500)
+  t.after(async () => { await page.close(); await rm(dir, {recursive:true,force:true}) })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  t.after(() => assert.deepEqual(errors, []))
+  const state = {beforeSuggest:undefined, folder:dir, bindings:new Map(), screens:new Map(), chats:new Map(), writes:[], events:[]}
+  const store = (cmd,args) => JSON.parse(execFileSync(resolve('src-tauri/target/debug/examples/test_host'),[db],{
+    input:JSON.stringify({cmd,args:args ?? {}}),encoding:'utf8'
+  }))
+  if (withArtifact) {
+    const creation=store('suggest',{base:0,op:'fixture',edits:[{target:'body',value:'The router dispatches delivery events.'}]})
+    store('apply',{head:1,ids:[creation.proposal_id]})
+  }
+  await page.route('https://workspace.test/**', route => {
+    const name = new URL(route.request().url()).pathname.slice(1) || 'index.html'
+    return route.fulfill({path:join(resolve('dist'), name)})
+  })
+  await page.exposeFunction('host', async (cmd,args) => {
+    const {sessionId, ...data}=args
+    if(cmd==='trace_ui'){state.events.push({sessionId,...data});return}
+    if(cmd==='choose_repo') {state.bindings.set(sessionId,state.folder);return state.folder}
+    if(cmd==='use_folder') {
+      await state.beforeUseFolder?.()
+      const path=state.bindings.get(args.sourceId)
+      assert.ok(path)
+      state.bindings.set(sessionId,path);return path
+    }
+    if(cmd==='save_chat') {state.chats.set(sessionId,data.data);return}
+    if(cmd==='read_chat') return state.chats.get(sessionId) || null
+    if(cmd==='stop_harness') return
+    if(cmd==='read_screen') return state.screens.get(sessionId) || null
+    if(cmd==='write_harness') {state.writes.push({sessionId,...data});state.onWrite?.(data.message);return}
+    if(cmd==='suggest') await state.beforeSuggest?.()
+    return store(cmd,data)
+  })
+  await page.addInitScript(() => {
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: (cmd,args) => {
+        if (cmd==='start') {
+          window.testLaunches ??= []
+          window.testLaunches.push(args)
+          return Promise.resolve()
+        }
+        if(cmd==='workspace_request')return window.host(args.request.command,{sessionId:args.sessionId,...args.request.args})
+        return window.host(cmd,args)
+      }
+    }
+  })
+  async function open() {
+    await page.goto('https://workspace.test')
+    if (!state.bindings.size) {
+      await page.locator('#open').click()
+      await page.locator('#browse').click()
+    }
+    if (withArtifact) {
+      await page.locator('.document-button').waitFor()
+      if(await page.locator('.document').isHidden())await page.locator('.document-button').click()
+      await page.getByRole('button',{name:'Email events',exact:true}).waitFor()
+    }
+  }
+  await open()
+  return {page,open,state,store}
+}
+
+test('reopening a repository restores the paragraph draft and its original base', async t => {
+  const {page,open,store}=await workspace(t)
+  await page.locator('#value').fill('Unsaved wording')
+  await open()
+  assert.equal(await page.locator('#value').inputValue(),'Unsaved wording')
+  await page.locator('#suggest').click()
+  await page.getByText('Suggestion ready for review.').waitFor()
+  assert.equal(store('snapshot').pending[0].base,2)
+})
+
+test('saving an edge preserves text typed into another field before the receipt arrives', async t=>{
+  const {page,state}=await workspace(t)
+  let resume, entered
+  const started=new Promise(r=>{entered=r})
+  state.beforeSuggest=()=>new Promise(r=>{resume=r;entered()})
+  await page.getByRole('button',{name:'Email events',exact:true}).click()
+  await page.locator('#value').fill('Queued email')
+  await page.locator('#suggest').click()
+  await started
+  await page.getByRole('button',{name:'Webhook events',exact:true}).click()
+  await page.locator('#value').fill('Keep my newer draft')
+  resume()
+  await page.getByText('Suggestion ready for review.').waitFor()
+  assert.equal(await page.locator('#value').inputValue(),'Keep my newer draft')
+})
+
+test('drag a worker and rename an edge, preview both and commit a single version',async t=>{
+  const {page,store}=await workspace(t)
+  const node=page.getByRole('button',{name:'Webhook worker',exact:true})
+  const box=await node.boundingBox()
+  const x=box.x+box.width/2,y=box.y+box.height/2
+  await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x-30,y-20,{steps:4});await page.mouse.up()
+  await page.locator('#pending input:checked').waitFor()
+  await page.getByRole('button',{name:'Email events',exact:true}).click()
+  await page.locator('#value').fill('Queued email')
+  await page.locator('#suggest').click()
+  await page.getByRole('button',{name:'Queued email',exact:true}).waitFor()
+  assert.equal(store('snapshot').version,2)
+  await page.locator('#apply').click()
+  await page.getByText('Applied as version 3.').waitFor()
+  const result=store('snapshot')
+  assert.equal(result.fields.email_path,'Queued email')
+  assert.notDeepEqual(result.fields.webhook_pos,[440,208])
+  assert.equal(result.pending.length,0)
+})
+
+test('a conflicting batch preserves both suggestions and the reviewer can dismiss one and apply the other',async t=>{
+  const {page,store}=await workspace(t)
+  for (const label of ['First proposal','Other proposal']) {
+    store('suggest',{base:2,op:label,edits:[{target:'email_path',value:label}]})
+  }
+  const checks=page.locator('#pending input')
+  await checks.nth(0).check()
+  await checks.nth(1).check()
+  await page.locator('#apply').click()
+  await page.getByText(/Conflicting changes on email_path/).waitFor()
+  const original=store('snapshot')
+  assert.equal(original.version,2)
+  assert.equal(original.pending.length,2)
+  await page.getByRole('button',{name:'Dismiss suggestion '+original.pending[1].id,exact:true}).click()
+  await page.getByText('Suggestion dismissed.').waitFor()
+  await page.locator('#apply').click()
+  await page.getByText('Applied as version 3.').waitFor()
+  assert.equal(store('snapshot').fields.email_path,'First proposal')
+})
+
+test('the selected arrow stays identifiable with mouse and keyboard',async t=>{
+  const {page}=await workspace(t)
+  const email=page.getByRole('button',{name:'Email events',exact:true})
+  const hook=page.getByRole('button',{name:'Webhook events',exact:true})
+  await email.click()
+  assert.equal(await email.getAttribute('aria-pressed'),'true')
+  await hook.focus()
+  await hook.press('Space')
+  assert.equal(await hook.getAttribute('aria-pressed'),'true')
+  assert.equal(await email.getAttribute('aria-pressed'),'false')
+  assert.equal(await page.locator('#value').inputValue(),'Webhook events')
+})
+
+test('editing a preview starts from the visible wording and selects the revision', async t=>{
+  const {page,store}=await workspace(t)
+  await page.getByRole('button',{name:'Email events',exact:true}).click()
+  await page.locator('#value').fill('Queued email')
+  await page.locator('#suggest').click()
+  await page.getByRole('button',{name:'Queued email',exact:true}).waitFor()
+  assert.equal(await page.locator('#value').inputValue(),'Queued email')
+  await page.locator('#value').fill('Email queued for retry')
+  await page.locator('#suggest').click()
+  await page.getByRole('button',{name:'Email queued for retry',exact:true}).waitFor()
+  assert.equal(await page.locator('#pending input:checked').count(),1)
+  await page.locator('#apply').click()
+  await page.getByText('Applied as version 3.').waitFor()
+  assert.equal(store('snapshot').fields.email_path,'Email queued for retry')
+})
+
+test('collapse the session list and create a new chat at the minimum window size',async t=>{
+  const {page}=await workspace(t)
+  await page.setViewportSize({width:900,height:580})
+  await page.locator('#close-doc').click()
+  await page.locator('#sidebar-toggle').click()
+  assert.equal(await page.locator('#sidebar').isVisible(),false)
+  await page.locator('#compact-new').click()
+  assert.equal(await page.locator('#repo').innerText(),'Select folder')
+  await page.locator('#sidebar-toggle').click()
+  assert.equal(await page.locator('.session-row').count(),2)
+  assert.equal(await page.evaluate(()=>document.body.scrollWidth<=innerWidth),true)
+})
+
+test('two running chats route input to separate agents in different folders',async t=>{
+  const {page,state}=await workspace(t)
+  await page.locator('#close-doc').click()
+  await page.locator('#prompt').fill('Review delivery retries')
+  await page.locator('#prompt').press('Enter')
+  await page.locator('.session-row').filter({hasText:'Review delivery retries'}).waitFor()
+  await page.locator('#new-session').click()
+  assert.equal(await page.locator('#repo').innerText(),'Select folder')
+  state.folder='/test/mobile-client'
+  await page.locator('#open').click()
+  await page.locator('#browse').click()
+  await page.locator('#harness').selectOption('claude')
+  await page.locator('#prompt').fill('Explore mobile sync')
+  await page.locator('#start').click()
+  await page.locator('.session-row').filter({hasText:'Explore mobile sync'}).waitFor()
+  const launches=await page.evaluate(()=>window.testLaunches.map(({sessionId,harness})=>({sessionId,harness})))
+  assert.deepEqual(launches.map(l=>l.harness),['codex','claude'])
+  assert.notEqual(...launches.map(l=>state.bindings.get(l.sessionId)))
+  await page.evaluate(()=>window.testLaunches[1].events.onmessage({message:{type:'assistant',message:{id:'a1',content:[{type:'text',text:'Mobile response'}]}}}))
+  await page.getByText('Mobile response').waitFor()
+  await page.locator('.session-row').filter({hasText:'Review delivery retries'}).click()
+  assert.equal(await page.getByText('Mobile response').count(),0)
+  assert.equal(await page.locator('#repo').innerText(),state.bindings.get(launches[0].sessionId).split('/').pop())
+
+})
+
+test('drafts, recent folder picks and the active chat survive reopening',async t=>{
+  const {page,state}=await workspace(t)
+  await page.locator('#close-doc').click()
+  await page.locator('#prompt').fill('First draft')
+  await page.locator('#new-session').click()
+  await page.locator('#open').click()
+  await page.locator('#recent-folders button').first().click()
+  assert.equal(state.bindings.size,2)
+  await page.locator('#prompt').fill('Second draft')
+  await page.reload()
+  assert.equal(await page.locator('#prompt').inputValue(),'Second draft')
+  await page.locator('.session-row').last().click()
+  assert.equal(await page.locator('#prompt').inputValue(),'First draft')
+})
+
+test('structured replies restore and a follow-up resumes the same agent conversation',async t=>{
+  const {page,state}=await workspace(t,false)
+  await page.locator('#prompt').fill('Trace queue latency')
+  await page.locator('#start').click()
+  await page.locator('.user').waitFor()
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'remote-thread'}}})
+    emit({method:'item/agentMessage/delta',params:{threadId:'remote-thread',itemId:'a',delta:'**Hello**'}})
+    emit({method:'item/completed',params:{threadId:'remote-thread',item:{type:'agentMessage',id:'a',text:'**Hello** world'}}})
+    emit({method:'turn/completed',params:{threadId:'remote-thread',turn:{status:'completed'}}})
+  })
+  await page.locator('.assistant strong').getByText('Hello').waitFor()
+  await page.locator('#stop').waitFor({state:'hidden'})
+  await page.reload()
+  await page.getByText('Hello', {exact:true}).waitFor()
+  await page.locator('#prompt').fill('Continue')
+  await page.locator('#start').click()
+  await page.getByText('Continue',{exact:true}).waitFor()
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{id:1,result:{}}}))
+  await page.waitForTimeout(70)
+  assert.ok(state.writes.some(w=>w.message.method==='thread/resume' && w.message.params.threadId==='remote-thread'))
+})
+
+test('tool calls share a collapsed history that updates in place and follows transcript order',async t=>{
+  const {page}=await workspace(t,false)
+  await page.locator('#prompt').fill('Check what changed')
+  await page.locator('#start').click()
+  await page.locator('.user').waitFor()
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    const item=(type,id,fields={})=>({id,type,...fields})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'tool-history'}}})
+    emit({method:'item/agentMessage/delta',params:{itemId:'intro',delta:'I’ll check the repository.'}})
+    emit({method:'item/started',params:{item:item('commandExecution','a',{command:'git status --short'})}})
+    emit({method:'item/started',params:{item:item('mcpToolCall','b',{tool:'read_artifact',server:'workspace'})}})
+  })
+
+  const groups=page.locator('#messages > .tool-history')
+  const first=groups.first()
+  await first.getByText('2 running',{exact:true}).waitFor()
+  assert.equal(await groups.count(),1)
+  assert.equal(await first.locator('.tool-history-row').first().isVisible(),false)
+  await first.locator('.tool-history-heading').press('Enter')
+  const command=first.locator('.tool-history-row').first()
+  await command.locator('summary').click()
+  await command.getByText('git status --short',{exact:true}).waitFor()
+
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({method:'item/completed',params:{item:{id:'a',type:'commandExecution',command:'git status --short',aggregatedOutput:' M src/theme.js'}}})
+    emit({method:'item/completed',params:{item:{id:'b',type:'mcpToolCall',tool:'read_artifact',server:'workspace',status:'failed'}}})
+    emit({method:'item/agentMessage/delta',params:{itemId:'middle',delta:'The theme changed. I’ll check the diff.'}})
+    emit({method:'item/started',params:{item:{id:'c',type:'commandExecution',command:'git diff --stat'}}})
+    emit({method:'item/completed',params:{item:{id:'c',type:'commandExecution',command:'git diff --stat',aggregatedOutput:'1 file changed'}}})
+    emit({method:'item/agentMessage/delta',params:{itemId:'end',delta:'One file changed.'}})
+    emit({method:'turn/completed',params:{turn:{status:'completed'}}})
+  })
+
+  await first.getByText('1 needs review',{exact:true}).waitFor()
+  await command.getByText('M src/theme.js',{exact:false}).waitFor()
+  assert.equal(await first.locator('.tool-history-row').count(),2)
+  assert.equal(await groups.count(),2)
+  assert.equal(await groups.last().locator('.tool-history-row').first().isVisible(),false)
+  const order=await page.locator('#messages > *').evaluateAll(elements=>elements.map(el=>
+    el.querySelector('.message-body, .tool-history-count').textContent.trim()))
+  assert.deepEqual(order,['Check what changed','I’ll check the repository.','2 tool calls',
+    'The theme changed. I’ll check the diff.','1 tool call','One file changed.'])
+
+  await page.locator('#stop').waitFor({state:'hidden'})
+  await page.reload()
+  await groups.first().getByText('1 needs review',{exact:true}).waitFor()
+  assert.equal(await groups.count(),2)
+  assert.equal(await groups.first().locator('.tool-history-row').first().isVisible(),false)
+})
+
+test('Claude tool results update the same collapsed activity group',async t=>{
+  const {page}=await workspace(t,false)
+  await page.locator('#harness').selectOption('claude')
+  await page.locator('#prompt').fill('Read the files')
+  await page.locator('#start').click()
+  await page.locator('.user').waitFor()
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({type:'assistant',message:{id:'reply',content:[
+      {type:'text',text:'I’ll read the files.'},
+      {type:'tool_use',id:'c1',name:'Read',input:{file_path:'README.md'}},
+      {type:'tool_use',id:'c2',name:'Read',input:{file_path:'package.json'}},
+    ]}})
+    emit({type:'user',message:{content:[
+      {type:'tool_result',tool_use_id:'c1',is_error:false},
+      {type:'tool_result',tool_use_id:'c2',is_error:false},
+    ]}})
+  })
+  const group=page.locator('.tool-history')
+  await group.getByText('2 tool calls',{exact:true}).waitFor()
+  assert.equal(await group.locator('.tool-history-status').textContent(),'Done')
+  assert.equal(await group.locator('.tool-history-row').first().isVisible(),false)
+  await group.locator('.tool-history-heading').click()
+  assert.deepEqual(await group.locator('.tool-history-row-title').allTextContents(),['Read','Read'])
+})
+
+test('empty chats stay chat-only until a proposal exists, and dismissing it restores chat-only mode',async t=>{
+  const {page,store}=await workspace(t,false)
+  const button=page.locator('.document-button'),pane=page.locator('.document')
+  assert.equal(store('snapshot'),null)
+  assert.equal(await button.isVisible(),false)
+  assert.equal(await pane.isVisible(),false)
+  await page.locator('#prompt').fill('Just a conversation')
+  await page.locator('#start').click()
+  await page.locator('.running-dot').waitFor()
+  assert.equal(await button.isVisible(),false)
+  const proposal=store('suggest',{base:0,op:'create',edits:[{target:'body',value:'Draft an event delivery plan.'}]})
+  await button.waitFor()
+  await pane.waitFor()
+  assert.equal(await page.locator('#body').textContent(),'Draft an event delivery plan.')
+  await page.getByRole('button',{name:'Dismiss suggestion '+proposal.proposal_id}).click()
+  await button.waitFor({state:'hidden'})
+  assert.equal(await pane.isVisible(),false)
+  assert.equal(await page.locator('#messages').isVisible(),true)
+})
+
+test('a Claude permission request requires a click and keeps the multiline draft intact',async t=>{
+  const {page,state}=await workspace(t,false)
+  await page.locator('#harness').selectOption('claude')
+  await page.locator('#prompt').fill('Review the route')
+  await page.locator('#start').click()
+  await page.locator('.user').waitFor()
+  await page.locator('#prompt').fill('First')
+  await page.locator('#prompt').press('Shift+Enter')
+  await page.keyboard.insertText('Second')
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{type:'control_request',request_id:'review',request:{subtype:'can_use_tool',tool_name:'Read',input:{file_path:'README.md'}}}}))
+  await page.getByText('Allow Read').waitFor()
+  assert.equal(state.writes.filter(w=>w.message.type==='control_response').length,0)
+  await page.getByRole('button',{name:'Allow once'}).click()
+  await page.waitForTimeout(70)
+  assert.equal(state.writes.at(-1).message.response.response.behavior,'allow')
+  assert.equal(await page.locator('#prompt').inputValue(),'First\nSecond')
+  await page.getByRole('button',{name:'Stop response'}).click()
+  await page.getByText('Turn stopped.').waitFor()
+  assert.equal(await page.locator('.xterm').count(),0)
+})
+
+test('old screen snapshots reopen as archived text with a native composer',async t=>{
+  const {page,state}=await workspace(t,false)
+  const id=await page.evaluate(()=>{
+    const sessions=JSON.parse(localStorage.getItem('workspace.sessions.v1'))
+    sessions[0].started=true;sessions[0].title='Archived design'
+    localStorage.setItem('workspace.sessions.v1',JSON.stringify(sessions))
+    return sessions[0].id
+  })
+  state.screens.set(id,'\x1b[32mEarlier response\x1b[0m')
+  await page.reload()
+  await page.locator('.archive .message-body').getByText('Earlier response').waitFor()
+  assert.equal(await page.locator('.xterm').count(),0)
+  assert.equal(await page.locator('#prompt').isVisible(),true)
+})
+
+test('a background chat retains a streamed response and exposes a harness command in its composer',async t=>{
+  const {page}=await workspace(t,false)
+  await page.locator('#harness').selectOption('claude')
+  await page.locator('#prompt').fill('Check each event')
+  await page.locator('#start').click()
+  await page.locator('.user').waitFor()
+  await page.locator('#new-session').click()
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({type:'system',subtype:'init',session_id:'test',slash_commands:['review-route']})
+    emit({type:'stream_event',event:{type:'message_start',message:{id:'answer'}}})
+    for(let i=0;i<1200;i++)emit({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text:i+' → 完了\n'}}})
+    emit({type:'result',is_error:false})
+  })
+  assert.equal(await page.locator('.assistant').count(),0)
+  await page.getByRole('button',{name:'Check each event'}).click()
+  assert.equal((await page.locator('.assistant .message-body').textContent()).match(/→ 完了/g).length,1200)
+  await page.locator('#prompt').fill('/rev')
+  await page.getByRole('button',{name:'/review-route'}).click()
+  assert.equal(await page.locator('#prompt').inputValue(),'/review-route ')
+})
+
+test('a generic design document opens once, renders Markdown and keeps a manual close',async t=>{
+  const {page,store,state}=await workspace(t,false)
+  store('create_document',{title:'Invoice scanner',markdown:'## Architecture\n\nQueue invoices before extraction.',op:'invoice'})
+  await page.locator('.document #body h2').getByText('Architecture').waitFor()
+  assert.equal(await page.locator('#artifact-title').textContent(),'Invoice scanner')
+  assert.equal(await page.locator('#graph').isVisible(),false)
+  await page.locator('#close-doc').click()
+  await page.reload()
+  await page.locator('.document-button').waitFor()
+  assert.equal(await page.locator('.document').isVisible(),false)
+  await page.locator('.document-button').click()
+  await page.locator('#apply').click()
+  await page.getByText('Applied as version 2.').waitFor()
+  assert.equal(store('snapshot').fields.title,'Invoice scanner')
+  const panels=state.events.filter(e=>e.event==='ui.artifact_panel').map(e=>e.detail)
+  assert.deepEqual(panels,[{open:true,reason:'artifact_available'},{open:false,reason:'user'},{open:true,reason:'user'}])
+})
+
+test('text selection offers comments, chat references and a reviewable Backspace deletion',{timeout:15000},async t=>{
+  const {page,store,state}=await workspace(t,false)
+  const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2QAAAAASUVORK5CYII='
+  const body='Queue invoices before extraction.\n\n**Important** items need review.\n\n![Invoice pipeline](data:image/png;base64,'+image+')'
+  const longBody=body+'\n\n'+Array.from({length:40},(_,i)=>'## Check '+(i+1)+'\n\nReview evidence before accepting each invoice.').join('\n\n')
+  store('create_document',{title:'Invoice scanner',markdown:longBody,op:'invoice-review'})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const paragraph=page.getByText('Queue invoices before extraction.',{exact:true})
+  const references=page.getByRole('list',{name:'Document references'})
+  const prompt=page.locator('#prompt')
+  const selectQueue=async()=>{
+    await paragraph.dblclick({position:{x:17,y:12}})
+    await actions.waitFor()
+    assert.equal(await page.evaluate(()=>getSelection().toString()),'Queue')
+  }
+
+  await prompt.fill('In this section can you clarify the design?')
+  await prompt.press('Home')
+  await prompt.evaluate(el=>el.setSelectionRange(16,16))
+  await selectQueue()
+  await actions.getByRole('button',{name:'Add to chat'}).click()
+  await references.getByText('Queue',{exact:true}).waitFor()
+  assert.match(await prompt.inputValue(),/^In this section \[@1\] can you clarify the design\?/)
+  assert.equal(await prompt.evaluate(el=>el===document.activeElement),true)
+
+  await selectQueue()
+  const scroll=page.locator('.document .scroll')
+  const beforeComment=await scroll.evaluate(el=>el.scrollTop)
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeComment)
+  const notePosition=await page.locator('#selection-review').boundingBox()
+  const passagePosition=await paragraph.boundingBox()
+  assert.ok(Math.abs(notePosition.y-passagePosition.y)<100)
+  await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain how the queue is monitored.')
+  await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+  await references.getByText('Explain how the queue is monitored.').waitFor()
+  await formattedComment()
+  async function formattedComment(){
+    await page.locator('#body strong').getByText('Important').click()
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    const followUp=page.getByRole('textbox',{name:'Comment for the agent'})
+    await followUp.fill('Related to ')
+    await page.getByRole('combobox',{name:'Insert reference into comment'}).selectOption({label:'[@2] Explain how the queue is monitored.'})
+    await page.keyboard.type('please explain this too.')
+    assert.equal(await followUp.inputValue(),'Related to [@2] please explain this too.')
+    assert.equal(await page.locator('.review-message mark').innerText(),'[@2]')
+    await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+    await references.getByText('Related to [@2] please explain this too.').waitFor()
+  }
+
+  await page.getByRole('img',{name:'Invoice pipeline'}).click()
+  await actions.getByRole('button',{name:'Add to chat'}).click()
+  await references.getByText('Invoice pipeline').waitFor()
+  await page.reload()
+  await references.getByText('Invoice pipeline').waitFor()
+  assert.match(await prompt.inputValue(),/\[@1\].*\[@4\]/)
+  await references.getByRole('button',{name:'Remove reference to Invoice pipeline'}).click()
+  assert.equal(await references.getByText('Invoice pipeline').count(),0)
+  assert.doesNotMatch(await prompt.inputValue(),/\[@4\]/)
+  assert.equal(await references.getByRole('button',{name:'Remove reference to Explain how the queue is monitored.'}).isDisabled(),true)
+
+  await selectQueue()
+  const beforeSuggestion=await scroll.evaluate(el=>el.scrollTop)
+  await actions.getByRole('button',{name:'Suggest edit'}).click()
+  assert.equal(await page.getByRole('textbox',{name:'Replacement text'}).inputValue(),'Queue')
+  assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeSuggestion)
+  assert.ok(Math.abs((await page.locator('#selection-review').boundingBox()).y-(await paragraph.boundingBox()).y)<130)
+  await page.locator('#selection-review').getByRole('button',{name:'Cancel'}).click()
+
+  const formatted=page.locator('#body strong').getByText('Important')
+  await formatted.dblclick()
+  const beforeMarkdown=await scroll.evaluate(el=>el.scrollTop)
+  await actions.getByRole('button',{name:'Suggest edit'}).click()
+  assert.match(await page.getByRole('textbox',{name:'Edit Markdown'}).inputValue(),/\*\*Important\*\*/)
+  assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeMarkdown)
+  await page.locator('#selection-review').getByRole('button',{name:'Cancel'}).click()
+
+  await selectQueue()
+  const beforeDeletion=await scroll.evaluate(el=>el.scrollTop)
+  await page.keyboard.press('Backspace')
+  assert.equal(await page.getByRole('textbox',{name:'Replacement text'}).inputValue(),'')
+  assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeDeletion)
+  assert.ok((await page.locator('#body').innerText()).startsWith('Queue invoices'))
+  await page.locator('#selection-review').getByRole('button',{name:'Save suggestion'}).click()
+  await page.getByText('Suggestion ready for review.',{exact:true}).waitFor()
+  assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeDeletion)
+  assert.ok((await page.locator('#body').innerText()).startsWith('invoices'))
+  await page.getByText('Unsent · 2 comments and 1 suggestion · Sends with your message',{exact:true}).waitFor()
+  await page.locator('#apply').click()
+  await page.getByText('Applied as version 2.').waitFor()
+  assert.equal(store('snapshot').fields.title,'Invoice scanner')
+  assert.match(store('snapshot').fields.body,/^ invoices/)
+  await references.getByText('Related to [@2] please explain this too.').waitFor()
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.locator('.user').waitFor()
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'thread'}}})
+  })
+  const sent=await new Promise(resolve=>{
+    const existing=state.writes.find(({message})=>message.method==='turn/start')
+    if(existing)resolve(existing.message.params.input[0].text)
+    else state.onWrite=message=>{if(message.method==='turn/start')resolve(message.params.input[0].text)}
+  })
+  assert.match(sent,/In this section \[@1\] can you clarify/)
+  assert.match(sent,/\[@2\] Comment on Document/)
+  assert.match(sent,/\[@3\] Comment on Document[\s\S]*Related to \[@2\] please explain/)
+  assert.match(sent,/\[@4\] Suggestion for Document/)
+  await page.locator('.sent-draft mark').getByText('[@1]',{exact:true}).waitFor()
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
+    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
+  }}))
+  await page.locator('#stop').waitFor({state:'hidden'})
+  await page.reload()
+  await page.locator('#body strong').getByText('Important').click()
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  await page.getByRole('textbox',{name:'Comment for the agent'}).fill('A follow-up to ')
+  await page.getByRole('combobox',{name:'Insert reference into comment'}).selectOption({label:'Earlier · Related to [@2] please explain this too.'})
+  await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.getByText('Review the queued items below.',{exact:true}).waitFor()
+  const followUpSent=new Promise(resolve=>{
+    state.onWrite=message=>{if(message.method==='turn/start')resolve(message.params.input[0].text)}
+  })
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'thread'}}})
+  })
+  const followUp=await followUpSent
+  assert.match(followUp,/A follow-up to \[@1\]/)
+  assert.match(followUp,/\[@1\] Comment on Document[\s\S]*Related to \[@2\]/)
+  assert.match(followUp,/\[@2\] Comment on Document/)
+})
+
+test('saved feedback can be edited in place, survives a reload, and sends with the message',async t=>{
+  const {page,store,state}=await workspace(t,false)
+  const created=store('create_document',{title:'Delivery',markdown:'## Intake\n\nValidate each image.\n\nKeep the source file.',op:'editable-feedback'})
+  await page.getByRole('heading',{name:'Intake',exact:true}).waitFor()
+  store('apply',{head:1,ids:[created.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+
+  const heading=page.getByRole('heading',{name:'Intake',exact:true})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const composer=page.getByRole('list',{name:'Document references'})
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const send=page.getByRole('button',{name:'Send message',exact:true})
+  const saveBeforeSend=page.getByText('Save changes or cancel the feedback edit before sending.',{exact:true})
+  await prompt.fill('Review this along with my notes.')
+  await heading.click()
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain image limits.')
+  await page.getByRole('button',{name:'Save comment',exact:true}).click()
+  const originalComment=composer.getByRole('button',{name:'Edit unsent comment: Explain image limits.',exact:true})
+  await originalComment.waitFor()
+  const commentId=await page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.sessions.v1'))[0].references[0].id)
+
+  const anchor=page.locator('.document-reference-highlight').first()
+  await anchor.waitFor()
+  const point=await heading.evaluate(element=>{
+    const selection=document.createRange()
+    selection.selectNodeContents(element)
+    const rect=selection.getBoundingClientRect()
+    return {x:rect.left+rect.width/2,y:rect.top+rect.height/2}
+  })
+  await page.mouse.click(point.x,point.y)
+  const commentEditor=page.getByRole('textbox',{name:'Edit unsent comment',exact:true})
+  assert.equal(await commentEditor.inputValue(),'Explain image limits.')
+  assert.equal(await send.isEnabled(),true)
+  await commentEditor.fill('Explain both image dimensions and byte limits.')
+  await saveBeforeSend.waitFor()
+  assert.equal(await send.isDisabled(),true)
+  await prompt.press('Enter')
+  assert.equal(await page.locator('.user').count(),0)
+  assert.equal(await commentEditor.evaluate(element=>element===document.activeElement),true)
+  await page.getByRole('button',{name:'Save changes',exact:true}).click()
+  await originalComment.waitFor({state:'detached'})
+  await saveBeforeSend.waitFor({state:'hidden'})
+  assert.equal(await send.isEnabled(),true)
+  assert.equal(await prompt.inputValue(),'Review this along with my notes.')
+
+  const prose=page.locator('#body p').first()
+  await prose.dblclick({position:{x:17,y:10}})
+  await actions.getByRole('button',{name:'Suggest edit',exact:true}).click()
+  await page.getByRole('textbox',{name:'Replacement text',exact:true}).fill('Verify')
+  await page.locator('#selection-review').getByRole('button',{name:'Save suggestion',exact:true}).click()
+  await page.locator('#body p').getByText('Verify each image.',{exact:true}).waitFor()
+  const originalSuggestion=store('snapshot').pending.at(-1)
+  const refs=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.sessions.v1'))[0].references)
+  const suggestionId=(await refs())[1].id
+  const queuedSuggestion=composer.getByRole('button',{name:/Edit unsent suggestion:/})
+  const replacement=page.getByRole('textbox',{name:'Replacement text',exact:true})
+  let finishBinding
+  const bindingGate=new Promise(resolve=>{finishBinding=resolve})
+  state.beforeUseFolder=()=>bindingGate
+  try {
+    await page.reload()
+    await queuedSuggestion.click()
+    await page.getByText('Opening the document…',{exact:true}).waitFor()
+    assert.equal(await replacement.isVisible(),false)
+  } finally {
+    finishBinding()
+  }
+  await replacement.waitFor()
+  await page.locator('#body p').getByText('Verify each image.',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),'Review this along with my notes.')
+  assert.equal(await replacement.inputValue(),'Verify')
+  await replacement.fill('Check')
+  await saveBeforeSend.waitFor()
+  assert.equal(await send.isDisabled(),true)
+  await page.getByRole('button',{name:'Cancel',exact:true}).click()
+  await saveBeforeSend.waitFor({state:'hidden'})
+  assert.equal(await send.isEnabled(),true)
+  await queuedSuggestion.click()
+  assert.equal(await replacement.inputValue(),'Verify')
+  await replacement.fill('Decode')
+  await page.getByRole('button',{name:'Save changes',exact:true}).click()
+  await page.locator('#body p').getByText('Decode each image.',{exact:true}).waitFor()
+  assert.deepEqual((await refs()).map(reference=>reference.id),[commentId,suggestionId])
+  assert.equal(store('snapshot').pending.length,1)
+  assert.notEqual(store('snapshot').pending[0].id,originalSuggestion.id)
+  await send.click()
+  await page.locator('.user').waitFor()
+  const sent=new Promise(resolve=>{state.onWrite=message=>{
+    if (message.method==='turn/start') resolve(message.params.input[0].text)
+  }})
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'thread'}}})
+  })
+  const outgoing=await sent
+  assert.match(outgoing,/Review this along with my notes\./)
+  assert.match(outgoing,/Explain both image dimensions and byte limits\./)
+  assert.match(outgoing,/Replace the quoted text with "Decode"/)
+  assert.doesNotMatch(outgoing,/Explain image limits\.|"Verify"/)
+  await page.locator('#chat-review-queue').waitFor({state:'hidden'})
+})
+
+test('the composer reopens an unsent whole-document suggestion without a text anchor',async t=>{
+  const {page,store}=await workspace(t,false)
+  const created=store('create_document',{title:'Delivery',markdown:'First draft.',op:'whole-document'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  await page.getByRole('heading',{name:'Delivery',exact:true}).waitFor()
+  await page.locator('#value').fill('Updated first draft.')
+  await page.locator('#suggest').click()
+  const draft=page.getByRole('button',{name:/^Edit unsent suggestion: Suggestion \d+ · Document body$/})
+  await draft.click()
+  const editor=page.getByRole('textbox',{name:'Edit Markdown',exact:true})
+  assert.equal(await editor.inputValue(),'Updated first draft.')
+  await editor.fill('Second update.')
+  await page.getByRole('button',{name:'Save changes',exact:true}).click()
+  await page.locator('#body').getByText('Second update.',{exact:true}).waitFor()
+  assert.equal(await draft.count(),1)
+})
+
+test('the @ picker mentions unsent and shared comments at the cursor',async t=>{
+  const {page,store,state}=await workspace(t,false)
+  const body='## Intake limits\n\nValidate every upload.\n\n## Retry policy\n\nRetry transient failures.'
+  const created=store('create_document',{title:'Delivery',markdown:body,op:'mention-fixture'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const picker=page.getByRole('listbox',{name:'Document comments'})
+  const send=page.getByRole('button',{name:'Send message'})
+  const refs=page.getByRole('list',{name:'Document references'})
+  const comment=async (heading,note)=>{
+    await page.getByRole('heading',{name:heading,exact:true}).click()
+    await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill(note)
+    await page.getByRole('button',{name:'Save comment',exact:true}).click()
+  }
+  const startTurn=async index=>{
+    const sent=new Promise(resolve=>{state.onWrite=message=>{
+      if (message.method==='turn/start') resolve(message.params.input[0].text)
+    }})
+    await page.evaluate(index=>{
+      const emit=message=>window.testLaunches[index].events.onmessage({message})
+      emit({id:1,result:{}})
+      emit({id:2,result:{thread:{id:'comment-thread'}}})
+    },index)
+    return sent
+  }
+  await comment('Intake limits','Clarify the maximum file size.')
+  await send.click()
+  await page.locator('.user').first().waitFor()
+  const first=await startTurn(0)
+  const sharedId=first.match(/Comment ID: ([^\n]+)/)[1]
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
+    method:'turn/completed',params:{threadId:'comment-thread',turn:{status:'completed'}}
+  }}))
+  await page.locator('#stop').waitFor({state:'hidden'})
+
+  await comment('Retry policy','Explain which failures we retry.')
+  await prompt.fill('Send to ops@example.com')
+  await picker.waitFor({state:'hidden'})
+  await prompt.fill('Compare  against the default.')
+  await prompt.evaluate(el=>el.setSelectionRange(8,8))
+  await page.keyboard.insertText('@')
+  await picker.getByRole('option',{name:/Clarify the maximum file size.*Shared/}).waitFor()
+  const unsent=picker.getByRole('option',{name:/Explain which failures we retry.*Unsent/})
+  await unsent.waitFor()
+  await prompt.press('ArrowDown')
+  assert.equal(await unsent.getAttribute('aria-selected'),'true')
+  await prompt.press('Enter')
+  await picker.waitFor({state:'hidden'})
+  assert.equal(await prompt.inputValue(),'Compare [@1] against the default.')
+  assert.equal(await page.locator('.user').count(),1)
+
+  await prompt.press('End')
+  await page.keyboard.insertText(' Then compare , too.')
+  await prompt.evaluate(el=>{
+    const cursor=el.value.indexOf(', too.')
+    el.setSelectionRange(cursor,cursor)
+  })
+  await page.keyboard.insertText('@intake lim')
+  const shared=picker.getByRole('option',{name:/Clarify the maximum file size.*Shared/})
+  await shared.waitFor()
+  assert.equal(await picker.getByRole('option').count(),1)
+  await shared.click()
+  assert.equal(await prompt.inputValue(),'Compare [@1] against the default. Then compare [@2], too.')
+  assert.equal(await prompt.evaluate(el=>el.selectionStart===el.value.indexOf(', too.')),true)
+  assert.equal(await refs.getByRole('listitem').count(),2)
+  assert.deepEqual(await page.locator('.composer-message mark').allTextContents(),['[@1]','[@2]'])
+
+  await prompt.press('End')
+  await page.keyboard.insertText(' Also see @maximum')
+  await shared.waitFor()
+  await prompt.press('Enter')
+  assert.ok((await prompt.inputValue()).endsWith(' Also see [@2] '))
+  assert.equal(await refs.getByRole('listitem').count(),2)
+
+  await prompt.press('End')
+  await page.keyboard.insertText(' @')
+  await picker.getByRole('option').first().waitFor()
+  await prompt.press('Escape')
+  await picker.waitFor({state:'hidden'})
+  assert.ok((await prompt.inputValue()).endsWith(' @'))
+  await prompt.press('Backspace')
+  await send.click()
+  await page.locator('.user').nth(1).waitFor()
+  const outgoing=await startTurn(1)
+  assert.match(outgoing,/^Compare \[@1\] against the default\. Then compare \[@2\], too\./)
+  assert.match(outgoing,/\[@1\] Comment on Document[^\n]*\n> Retry policy\n\nExplain which failures we retry\./)
+  assert.match(outgoing,new RegExp('\\[@2\\] Comment on Document[^\\n]*Comment ID: '+sharedId))
+  assert.equal((outgoing.match(/Comment ID:/g) || []).length,2)
+})
+
+test('a diagram edge can be added to the chat composer from its toolbar',{timeout:10000},async t=>{
+  const {page,state}=await workspace(t)
+  await page.setViewportSize({width:760,height:800})
+  await page.getByRole('button',{name:'Email events',exact:true}).click()
+  await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Suggest edit'}).click()
+  assert.equal(await page.getByRole('textbox',{name:'Edit label'}).inputValue(),'Email events')
+  await page.getByRole('textbox',{name:'Edit label'}).fill('Email queued')
+  await page.locator('#selection-review').getByRole('button',{name:'Save suggestion'}).click()
+  await page.getByText('Suggestion ready for review.',{exact:true}).waitFor()
+  await page.getByRole('button',{name:'Email queued',exact:true}).click()
+  await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat'}).click()
+  const references=page.getByRole('list',{name:'Document references'})
+  await references.getByText('Email queued',{exact:true}).waitFor()
+  await page.getByText('Unsent · 1 suggestion · Sends with your message',{exact:true}).waitFor()
+  assert.equal(await page.locator('.document').isVisible(),false)
+  await page.keyboard.type('Rename this edge.')
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.locator('.user').waitFor()
+  const sent=new Promise(resolve=>{
+    state.onWrite=message=>{if(message.method==='turn/start')resolve(message.params.input[0].text)}
+  })
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'thread'}}})
+  })
+  await references.waitFor({state:'hidden'})
+  assert.match(await sent,
+    /\[@2\] Rename this edge\.[\s\S]*\[@1\] Suggestion for Event delivery diagram \(suggestion \d+, base version 2\)[\s\S]*email_path → Email queued[\s\S]*\[@2\] Reference to Event delivery diagram \(email_path, version 2,[^\n]+\)\n> Email queued/)
+})
+
+test('removing the first reference renumbers the draft and the matching document highlights', async t=>{
+  const {page,store}=await workspace(t,false)
+  store('create_document',{title:'Delivery',markdown:'## Intake\n\nValidate invoices.\n\n## Extraction\n\nRead invoice text.',op:'delivery'})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const marks=page.locator('.document-reference-badge')
+  for (const heading of ['Intake','Extraction']) {
+    await page.getByRole('heading',{name:heading,exact:true}).click()
+    await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+  }
+  await marks.filter({hasText:/^2$/}).waitFor()
+  assert.deepEqual(await marks.allTextContents(),['1','2'])
+  await page.getByRole('button',{name:'Remove reference to Intake'}).click()
+  await page.waitForFunction(()=>document.querySelector('.document-reference-badge')?.textContent==='1' &&
+    document.querySelectorAll('.document-reference-badge').length===1)
+  assert.equal((await page.locator('#prompt').inputValue()).trim(),'[@1]')
+  await page.getByRole('button',{name:'Find [@1] in document',exact:true}).click()
+  await page.reload()
+  await marks.filter({hasText:/^1$/}).waitFor()
+  const heading=await page.getByRole('heading',{name:'Extraction',exact:true}).boundingBox()
+  const highlight=await page.locator('.document-reference-highlight').boundingBox()
+  assert.ok(Math.abs(highlight.y-heading.y)<14)
+})
+
+test('one changes queue collects agent edits and commits only accepted hunks',async t=>{
+  const {page,store}=await workspace(t,false)
+  const before='## Intake\n\nValidate invoices.\n\n## Extraction\n\nRead invoice text.'
+  const created=store('create_document',{title:'Delivery',markdown:before,op:'delivery'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  const tab=page.getByRole('button',{name:'Document',exact:true})
+  await page.getByRole('heading',{name:'Extraction',exact:true}).waitFor()
+  await page.getByRole('button',{name:'Close document',exact:true}).click()
+  store('suggest',{base:2,op:'body-changes',author:'codex',edits:[
+    {target:'body',value:before.replace('Validate invoices.','Validate each image.').replace('Read invoice text.','Run OCR.')}
+  ]})
+  await tab.getByText('Changes',{exact:true}).waitFor()
+  await page.reload()
+  await tab.getByText('Changes',{exact:true}).waitFor()
+  await tab.click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  const cards=queue.locator('.change-card')
+  await cards.filter({hasText:'Validate each image.'}).getByRole('button',{name:'Accept',exact:true}).click()
+  const positions=await cards.evaluateAll(elements=>elements.map(element=>element.getBoundingClientRect().toJSON()))
+  assert.ok(positions[0].bottom<=positions[1].top)
+  assert.equal(store('snapshot').version,2)
+  store('suggest',{base:2,op:'title-change',author:'claude',edits:[{target:'title',value:'Invoice delivery'}]})
+  await cards.filter({hasText:'Invoice delivery'}).waitFor()
+  assert.equal(await tab.getByText('Changes',{exact:true}).count(),1)
+  assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),1)
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.locator('#document-update-status').getByText('Version 3 saved.',{exact:true}).waitFor()
+  await queue.waitFor({state:'hidden'})
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  assert.equal(await page.locator('#doc-title').evaluate(el=>el===document.activeElement),true)
+  await page.locator('#body').getByText('Validate each image.',{exact:true}).waitFor()
+  assert.equal(await page.locator('#body').getByText('Run OCR.',{exact:true}).count(),0)
+  await page.getByRole('button',{name:'Changes',exact:true}).click()
+  await cards.filter({hasText:'Run OCR.'}).waitFor()
+  assert.equal(await cards.filter({hasText:'Validate each image.'}).count(),0)
+  assert.equal(store('snapshot').fields.body,before.replace('Validate invoices.','Validate each image.'))
+  assert.equal(store('snapshot').fields.title,'Delivery')
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),2)
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.locator('#document-update-status').getByText('Version 4 saved.',{exact:true}).waitFor()
+  await queue.waitFor({state:'hidden'})
+  await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+  await page.locator('#body').getByText('Run OCR.',{exact:true}).waitFor()
+  assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).count(),0)
+  assert.deepEqual(store('list_versions'),[4,3,2])
+})
+
+test('changes render Markdown with table and code context and let reviewers inspect the source',async t=>{
+  const {page,store}=await workspace(t,false)
+  const before=[
+    '## Delivery contract', '', '| Parameter | Required |', '| --- | --- |',
+    '| Retry key | No |', '', '- Record **failures**.', '', '### Example', '',
+    '```json', '{', '  "attempts": 1', '}', '```', '',
+  ].join('\n')
+  const created=store('create_document',{title:'Delivery',markdown:before,op:'markdown-diff'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  const after=before.replace('| No |','| Yes |').replace('**failures**','**each attempt**').replace(': 1',': 3')
+  store('suggest',{base:2,author:'codex',op:'markdown-change',edits:[{target:'body',value:after}]})
+  await page.getByRole('button',{name:'Changes',exact:true}).click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  const table=queue.locator('.added table')
+  await table.getByRole('columnheader',{name:'Parameter',exact:true}).waitFor()
+  await table.locator('.change-markdown-row').getByRole('cell',{name:'Yes',exact:true}).waitFor()
+  await queue.locator('.added li strong').getByText('each attempt',{exact:true}).waitFor()
+  const code=queue.locator('.added pre code.language-json')
+  await code.waitFor()
+  assert.match(await code.textContent(),/\{\s*"attempts": 3\s*\}/)
+  const source=queue.getByRole('button',{name:'Markdown source',exact:true})
+  await source.click()
+  await queue.getByText('| Retry key | Yes |',{exact:true}).waitFor()
+  await queue.getByText('- Record **each attempt**.',{exact:true}).waitFor()
+  assert.equal(await table.count(),0)
+  await source.click()
+  await table.waitFor()
+  const tableChange=queue.getByRole('article').filter({has:page.locator('.added table')})
+  await tableChange.getByRole('button',{name:'Accept',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  assert.equal(store('snapshot').fields.body,before.replace('| No |','| Yes |'))
+})
+
+test('reviewing stale edits distinguishes existing text from an explicit replacement',async t=>{
+  const {page,store}=await workspace(t,false)
+  const body='Old intro\n\nOld delivery\n\nOld footer\n\nEnd\n'
+  const created=store('create_document',{title:'Delivery',markdown:body,op:'create'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  const older=store('suggest',{author:'codex',base:2,op:'older',edits:[
+    {target:'body',value:'New intro\n\nProposed delivery\n\nOld footer\n\nEnd\n'}
+  ]})
+  store('suggest',{author:'claude',base:2,op:'footer',edits:[
+    {target:'body',value:body.replace('Old footer','New footer')}
+  ]})
+  const newer=store('suggest',{base:2,op:'newer',edits:[
+    {target:'body',value:'New intro\n\nCurrent delivery\n\nOld footer\n\nEnd\n'}
+  ]})
+  store('apply',{head:2,ids:[newer.proposal_id]})
+
+  const tab=page.getByRole('button',{name:'Document',exact:true})
+  await tab.getByText('Changes',{exact:true}).waitFor()
+  await tab.click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  const replacement=queue.getByRole('article').filter({hasText:'Proposed delivery'})
+  const accept=()=>replacement.getByRole('button',{name:'Use proposed change',exact:true})
+  await queue.getByText('Already in document',{exact:true}).waitFor()
+  await replacement.getByText('Current version',{exact:true}).waitFor()
+  await replacement.getByText('Current delivery',{exact:false}).waitFor()
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),1)
+  await accept().click()
+  await replacement.getByRole('button',{name:'Accepted',exact:true}).waitFor()
+  assert.equal(store('snapshot').version,3)
+  await queue.getByRole('button',{name:'Clear clean edits',exact:true}).click()
+  assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),1)
+  await page.reload()
+  const changes=tab.getByText('Changes',{exact:true})
+  await changes.waitFor()
+  if (await queue.isHidden()) await tab.click()
+  await replacement.getByRole('button',{name:'Accepted',exact:true}).waitFor()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.locator('#document-update-status').getByText('Version 4 saved.',{exact:true}).waitFor()
+  await queue.waitFor({state:'hidden'})
+  await page.locator('#body').getByText(/Proposed delivery/).waitFor()
+  assert.equal(store('snapshot').fields.body,'New intro\n\nProposed delivery\n\nOld footer\n\nEnd\n')
+  assert.equal(store('snapshot').pending.some(item=>item.id===older.proposal_id),false)
+  await page.getByRole('button',{name:'Changes',exact:true}).click()
+  await queue.getByRole('article').filter({hasText:'New footer'}).getByRole('button',{name:'Accept',exact:true}).waitFor()
+})
+
+test('comments leave the document on resolution and remain in the collapsed archive',async t=>{
+  const {page,store,state}=await workspace(t,false)
+  const body='## Delivery contract\n\nSend a retry key.\n\n## Older policy\n\nRecord delivery outcomes.\n\n## Logs\n\nKeep delivery history.'
+  const created=store('create_document',{title:'Delivery',markdown:body,op:'comment-fixture'})
+  const comments=[['Delivery contract','Specify the retry header.'],['Older policy','Clarify the retry policy.'],['Logs','Confirm log retention.']]
+  for (const [heading,comment] of comments) {
+    await page.getByRole('heading',{name:heading,exact:true}).click()
+    await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill(comment)
+    await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+  }
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.locator('.user').waitFor()
+  const sent=new Promise(resolve=>{state.onWrite=message=>{
+    if (message.method==='turn/start') resolve(message.params.input[0].text)
+  }})
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'thread'}}})
+  })
+  const ids=[...(await sent).matchAll(/Comment ID: ([a-f0-9-]{36})/g)].map(match=>match[1])
+  assert.equal(ids.length,3)
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
+    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
+  }}))
+  await page.locator('#stop').waitFor({state:'hidden'})
+  const panel=page.getByRole('region',{name:'Comments'})
+  const toolbar=page.getByRole('button',{name:'Comments',exact:true})
+  const resolved=panel.locator('details')
+  const summary=resolved.locator('summary')
+  await toolbar.click()
+  await panel.locator('.comment-card').filter({hasText:'Confirm log retention.'}).getByRole('button',{name:'Resolve',exact:true}).click()
+  await panel.getByText('Comment resolved.',{exact:true}).waitFor()
+  assert.equal(await resolved.getAttribute('open'),null)
+  assert.equal(await resolved.getByText('Confirm log retention.',{exact:true}).isVisible(),false)
+  assert.equal(await summary.evaluate(el=>el===document.activeElement),true)
+  assert.equal(store('snapshot').version,1)
+  await summary.press('Enter')
+  await resolved.getByText('Confirm log retention.',{exact:true}).waitFor()
+  await panel.getByRole('button',{name:'View document',exact:true}).click()
+  await page.waitForFunction(()=>[...document.querySelectorAll('.document-reference-badge')].map(el=>el.textContent).join(',')==='1,2')
+  store('apply',{head:1,ids:[created.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  const after=body.replace('Send a retry key.','Send an Idempotency-Key header.').replace('Older policy','Retry policy')
+  const args={base:2,op:'comment-replies',author:'codex',edits:[{target:'body',value:after}],comment_replies:[
+    {comment_id:ids[0],reply:'Named the required request header.'},
+    {comment_id:ids[1],reply:'Renamed the heading to Retry policy.'},
+  ]}
+  assert.deepEqual(store('suggest',args),store('suggest',args))
+  const changes=page.getByRole('button',{name:'Changes',exact:true})
+  await changes.click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  await queue.getByRole('article').filter({hasText:'Idempotency-Key'}).getByRole('button',{name:'Accept',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  assert.deepEqual(store('snapshot').addressed_comments.map(({comment_id})=>comment_id),[ids[2]])
+  await page.waitForFunction(()=>document.querySelectorAll('.document-reference-badge').length===2)
+  await changes.click()
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
+  const marker=page.getByRole('button',{name:'Read addressed comment on Delivery contract',exact:true})
+  await marker.waitFor()
+  assert.equal(await page.locator('.document-reference-badge').count(),0)
+  await marker.click()
+  await panel.getByText('Named the required request header.',{exact:true}).waitFor()
+  await panel.getByText('Renamed the heading to Retry policy.',{exact:true}).waitFor()
+  await panel.getByText('Original text changed',{exact:true}).waitFor()
+  assert.equal(await panel.getByRole('button',{name:'Show in document',exact:true}).count(),2)
+  await panel.locator('.comment-card').filter({hasText:'Specify the retry header.'}).getByRole('button',{name:'Resolve',exact:true}).click()
+  await panel.getByText('Resolved in Version 4',{exact:true}).waitFor()
+  await panel.getByRole('button',{name:'View document',exact:true}).click()
+  await marker.waitFor({state:'detached'})
+  assert.equal(store('snapshot').version,4)
+  assert.equal(store('snapshot').fields.body,after)
+  await page.reload()
+  await toolbar.click()
+  await summary.waitFor()
+  assert.match(await summary.textContent(),/^Resolved/)
+  assert.equal(await resolved.getAttribute('open'),null)
+  await summary.click()
+  assert.equal(await panel.getByText('Codex · Version 4',{exact:true}).count(),2)
+})
+
+test('version history keeps drafts and pending previews separate from committed document views',async t=>{
+  const {page,store}=await workspace(t,false)
+  const first=store('create_document',{title:'Incident review',markdown:'## Initial findings\n\nThe queue recovered automatically.',op:'history-initial'})
+  store('apply',{head:1,ids:[first.proposal_id]})
+  const revision=store('suggest',{base:2,op:'history-revision',edits:[{target:'body',value:'## Verified findings\n\nThe queue required a restart.'}]})
+  store('apply',{head:2,ids:[revision.proposal_id]})
+  const pending=store('suggest',{base:3,op:'history-pending',edits:[{target:'body',value:'## Working findings\n\nAdd the restart timeline.'}]})
+  const preview=page.getByRole('checkbox',{name:'Preview suggestion '+pending.proposal_id})
+  await preview.check()
+  await page.locator('#body').getByRole('heading',{name:'Working findings'}).waitFor()
+  await page.locator('#value').fill('Keep this unsaved draft')
+
+  const toggle=page.getByRole('button',{name:'Version history',exact:true})
+  const menu=page.locator('#history-menu')
+  const previous=menu.getByRole('button',{name:'Version 2',exact:true})
+  await toggle.click()
+  await menu.getByRole('button',{name:'Version 3 Latest',exact:true}).waitFor()
+  assert.equal(await menu.getByRole('button',{name:'Version 1',exact:true}).count(),0)
+  await previous.click()
+  await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+  await page.locator('#body').getByRole('heading',{name:'Initial findings'}).waitFor()
+  assert.equal(await page.locator('#editor').isVisible(),false)
+  assert.equal(await page.locator('#review').isVisible(),false)
+  assert.equal(await page.getByRole('button',{name:'Apply update'}).isVisible(),false)
+  await page.locator('#body').getByRole('heading',{name:'Initial findings'}).click()
+  assert.equal(await page.getByRole('group',{name:'Document review actions'}).isVisible(),false)
+  assert.equal(store('snapshot').version,3)
+
+  await toggle.click()
+  await menu.getByRole('button',{name:'Version 3 Latest',exact:true}).click()
+  await page.locator('#body').getByRole('heading',{name:'Working findings'}).waitFor()
+  assert.equal(await page.locator('#value').inputValue(),'Keep this unsaved draft')
+  assert.equal(await preview.isChecked(),true)
+
+  await toggle.click()
+  await previous.click()
+  await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+  const agentUpdate=store('suggest',{base:3,op:'history-agent',author:'codex',edits:[{target:'body',value:'## Agent findings\n\nCheck the retry policy.'}]})
+  const tab=page.getByRole('button',{name:'Document',exact:true})
+  await tab.getByText('Changes',{exact:true}).waitFor()
+  await page.locator('#body').getByRole('heading',{name:'Initial findings'}).waitFor()
+  await tab.click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  await queue.getByText(/Agent findings/).waitFor()
+  await queue.getByRole('button',{name:'View document',exact:true}).click()
+  await page.locator('#body').getByRole('heading',{name:'Working findings'}).waitFor()
+  assert.equal(await page.locator('#value').inputValue(),'Keep this unsaved draft')
+  assert.equal(await preview.isChecked(),true)
+  assert.equal(await page.getByRole('checkbox',{name:'Preview suggestion '+agentUpdate.proposal_id}).isChecked(),false)
+  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').fields.body,'## Verified findings\n\nThe queue required a restart.')
+})
+
+test('version history renders old diagram labels without interactive editing controls',async t=>{
+  const {page,store}=await workspace(t)
+  const edit=store('suggest',{base:2,op:'history-diagram',edits:[{target:'email_path',value:'Queued email'}]})
+  store('apply',{head:2,ids:[edit.proposal_id]})
+  await page.getByRole('button',{name:'Queued email',exact:true}).waitFor()
+  const toggle=page.getByRole('button',{name:'Version history',exact:true})
+  await toggle.click()
+  await page.locator('#history-menu').getByRole('button',{name:'Version 2',exact:true}).click()
+  await page.getByRole('img',{name:'Email events',exact:true}).waitFor()
+  assert.equal(await page.getByRole('button',{name:'Email events',exact:true}).count(),0)
+  assert.equal(await page.getByText('Drag to arrange',{exact:true}).isVisible(),false)
+  await page.setViewportSize({width:1600,height:800})
+  await page.getByRole('img',{name:'Email events',exact:true}).waitFor()
+  await page.getByRole('button',{name:'Back to latest',exact:true}).click()
+  await page.getByRole('button',{name:'Queued email',exact:true}).waitFor()
+  assert.equal(store('snapshot').version,3)
+})

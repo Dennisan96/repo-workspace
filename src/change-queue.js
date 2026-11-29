@@ -1,0 +1,375 @@
+import { graphIcon } from './icons.js'
+import { documentMarkdown } from './markdown.js'
+
+const action=(label,className='quiet')=>{
+  const button=document.createElement('button')
+  button.type='button'
+  button.className=className
+  button.textContent=label
+  return button
+}
+
+const labels={
+  title:'Title',body:'Document body',router:'Router label',email:'Email worker label',
+  webhook:'Webhook worker label',email_path:'Email delivery arrow',webhook_path:'Webhook delivery arrow',
+  router_pos:'Router position',email_pos:'Email worker position',webhook_pos:'Webhook worker position',
+}
+const keyFor=({proposal,index})=>proposal+':'+index
+const selectable=item=>item.status==='ready' || item.status==='replace'
+function overlap(a,b) {
+  if (a.target!==b.target || keyFor(a)===keyFor(b)) return false
+  if (!a.range || !b.range) return true
+  const [start,end]=a.range, [otherStart,otherEnd]=b.range
+  if (start===end) return otherStart<=start && start<=otherEnd
+  if (otherStart===otherEnd) return start<=otherStart && otherStart<=end
+  return start<otherEnd && otherStart<end
+}
+
+const linesOf=text=>text.match(/[^\n]*\n|[^\n]+$/g) || []
+
+function markdownExcerpt(text,source,start,cache) {
+  const fallback=()=>documentMarkdown.render(text)
+  if (typeof source!=='string' || !Number.isInteger(start)) return fallback()
+  if (!cache.has(source)) {
+    const env={}
+    const tokens=documentMarkdown.parse(source,env)
+    const blocks=[]
+    let container
+    for (const [index,token] of tokens.entries()) {
+      if (token.level!==0) continue
+      if (token.nesting===-1 && container) {
+        container.end=index+1
+        container=null
+      } else if (token.map) {
+        const block={lines:token.map,start:index,end:index+1}
+        blocks.push(block)
+        if (token.nesting===1) container=block
+      }
+    }
+    cache.set(source,{env,tokens,blocks,lines:linesOf(source)})
+  }
+  const {env,tokens,blocks,lines}=cache.get(source)
+  const end=start+linesOf(text).length
+  if (lines.slice(start,end).join('')!==text) return fallback()
+  const touches=([first,last])=>first<end && start<last
+  const excerpt=blocks.filter(block=>touches(block.lines)).flatMap(block=>tokens.slice(block.start,block.end))
+  if (!excerpt.length) return fallback()
+  // Include the surrounding table so a changed row renders with its headers.
+  const marked=excerpt.map(token=>token.type==='tr_open' && token.map && touches(token.map)
+    ? {...token,attrs:[...(token.attrs || []),['class','change-markdown-row']]} : token)
+  return documentMarkdown.renderer.render(marked,documentMarkdown.options,env)
+}
+
+function appendDiff(panel,value,kind,label,html) {
+  const row=document.createElement('div')
+  row.className='change-diff '+kind
+  row.setAttribute('role','group')
+  row.setAttribute('aria-label',label || (kind==='removed'?'Removed':'Added'))
+  const sign=document.createElement('span')
+  sign.className='change-sign'
+  sign.setAttribute('aria-hidden','true')
+  sign.textContent=kind==='removed'?'−':'+'
+  const excerpt=document.createElement('div')
+  excerpt.className='change-excerpt'
+  if (label) {
+    const caption=document.createElement('div')
+    caption.className='change-diff-caption'
+    caption.textContent=label
+    excerpt.append(caption)
+  }
+  const text=Array.isArray(value)?'('+value.join(', ')+')':String(value)
+  const content=document.createElement('div')
+  if (html) {
+    content.className='change-markdown'
+    content.innerHTML=html
+    for (const table of content.querySelectorAll('table')) {
+      const wrapper=document.createElement('div')
+      wrapper.className='change-markdown-table'
+      table.replaceWith(wrapper)
+      wrapper.append(table)
+    }
+  } else {
+    content.className='change-text'
+    content.textContent=text===''?'(Empty)':text
+  }
+  excerpt.append(content)
+  row.append(sign,excerpt)
+  panel.append(row)
+}
+
+export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onClose,onCommit,changed}) {
+  const heading=panel.querySelector('h2')
+  const list=panel.querySelector('.change-queue-items')
+  const feedback=panel.querySelector('.change-queue-status')
+  const count=panel.querySelector('.change-queue-count')
+  const acceptAll=panel.querySelector('.change-accept-all')
+  const commit=panel.querySelector('.change-commit')
+  const back=panel.querySelector('.change-back')
+  const sourceButton=panel.querySelector('.change-source')
+  const savedKey='workspace.change-review.'+sessionId
+  const olderBodies=new Map()
+  const parsed=new Map()
+  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null
+  let showSource=false
+
+  function bulkChanges() {
+    const ready=state?.changes.filter(item=>item.status==='ready') || []
+    const selectedReplacements=state?.changes.filter(item=>item.status==='replace' && accepted.has(keyFor(item))) || []
+    return ready.filter(item=>!selectedReplacements.some(other=>overlap(item,other)))
+  }
+
+  function controls() {
+    const available=bulkChanges()
+    count.textContent=accepted.size ? accepted.size+' accepted for this version'
+      : state?.changes.some(selectable) ? 'Select changes to commit' : ''
+    acceptAll.hidden=!available.length
+    acceptAll.disabled=busy
+    const all=available.length && available.every(item=>accepted.has(keyFor(item)))
+    acceptAll.textContent=all?(accepted.size>available.length?'Clear clean edits':'Clear selection'):'Accept all'
+    commit.disabled=busy || !accepted.size
+    commit.textContent=busy?'Committing…':'Commit version'
+  }
+
+  function remember() {
+    localStorage.setItem(savedKey,JSON.stringify({head:state?.head,accepted:[...accepted]}))
+  }
+
+  function select(item,checked) {
+    // Creation must still produce a complete first document.
+    const items=item.initial ? state.changes.filter(change=>change.proposal===item.proposal) : [item]
+    for (const change of items) {
+      if (checked) {
+        for (const other of state.changes) if (overlap(change,other)) accepted.delete(keyFor(other))
+        accepted.add(keyFor(change))
+      }
+      else accepted.delete(keyFor(change))
+    }
+    feedback.textContent=''
+    attempt=null
+    remember()
+    render()
+  }
+
+  function render() {
+    const focused=document.activeElement?.dataset.changeKey
+    const doc=getDocument()
+    const markdown=doc?.artifact_id==='document'
+    const proposals=new Map(doc?.pending.map(proposal=>[proposal.id,proposal]) || [])
+    sourceButton.hidden=!markdown || !state?.changes.some(item=>item.target==='body' && item.status!=='applied')
+    sourceButton.setAttribute('aria-pressed',String(showSource))
+    list.replaceChildren()
+    let group, groupId
+    for (const item of state?.changes || []) {
+      if (groupId!==item.proposal) {
+        groupId=item.proposal
+        group=document.createElement('section')
+        group.className='change-group'
+        const groupHeader=document.createElement('div')
+        groupHeader.className='change-group-heading'
+        const source=document.createElement('h3')
+        const author=item.author==='codex'?'Codex':item.author==='claude'?'Claude Code':item.author
+        source.textContent=author+' · Suggestion '+item.proposal
+        const dismiss=action('Dismiss suggestion')
+        dismiss.disabled=busy
+        dismiss.onclick=()=>dismissProposal(item.proposal)
+        groupHeader.append(source,dismiss)
+        group.append(groupHeader)
+        list.append(group)
+      }
+      const card=document.createElement('div')
+      card.className='change-card'
+      card.setAttribute('role','article')
+      card.dataset.changeCard=keyFor(item)
+      const header=document.createElement('header')
+      const title=document.createElement('h4')
+      title.textContent=(labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
+      header.append(title)
+      if (selectable(item)) {
+        const selected=accepted.has(keyFor(item))
+        const choose=action(selected?'Accepted':item.status==='replace'?'Use proposed change':'Accept','change-accept')
+        choose.dataset.changeKey=keyFor(item)
+        choose.setAttribute('aria-pressed',String(selected))
+        choose.disabled=busy
+        choose.onclick=()=>select(item,!selected)
+        header.append(choose)
+      } else {
+        const status=document.createElement('span')
+        status.className='change-state'
+        status.textContent=item.status==='applied'?'Already in document':'Needs revision'
+        header.append(status)
+      }
+      card.append(header)
+      if (item.status==='conflict') {
+        const conflict=document.createElement('p')
+        conflict.className='change-conflict'
+        conflict.textContent='The current version also changes nearby text. Ask the agent to update this suggestion against the latest version.'
+        card.append(conflict)
+      }
+      const diff=document.createElement('div')
+      diff.className='change-diff-lines'
+      let beforeHtml,afterHtml
+      if (markdown && !showSource && item.target==='body' && item.status!=='applied') {
+        const before=item.status==='conflict' && item.base_version!==doc.version
+          ? olderBodies.get(item.base_version) : doc.fields.body
+        const after=proposals.get(item.proposal)?.edits.find(edit=>edit.target==='body')?.value
+        beforeHtml=markdownExcerpt(item.before,before,item.line-1,parsed)
+        afterHtml=markdownExcerpt(item.after,after,item.proposed_start,parsed)
+      }
+      if (item.status==='replace') {
+        appendDiff(diff,item.before,'removed','Current version',beforeHtml)
+        appendDiff(diff,item.after,'added','Proposed change',afterHtml)
+      } else if (item.status!=='applied') {
+        if(item.before!=='')appendDiff(diff,item.before,'removed',null,beforeHtml)
+        if(item.after!=='')appendDiff(diff,item.after,'added',null,afterHtml)
+      }
+      card.append(diff)
+      group.append(card)
+    }
+    list.querySelector('[data-change-key="'+focused+'"]')?.focus({preventScroll:true})
+    controls()
+  }
+
+  async function dismissProposal(id) {
+    if (busy) return
+    busy=true
+    render()
+    changed()
+    try {
+      await invoke('dismiss',{id})
+      attempt=null
+      feedback.textContent=''
+      await refresh()
+      await load()
+      remember()
+    } catch(error) {
+      feedback.textContent=error.message || String(error)
+    } finally {
+      busy=false
+      render()
+      changed()
+    }
+  }
+
+  async function load() {
+    const sequence=++loading
+    try {
+      const latest=await invoke('list_changes')
+      if (sequence!==loading || panel.hidden) return
+      const doc=getDocument()
+      if (doc?.artifact_id==='document') {
+        const missing=new Set(latest.changes.filter(item=>item.target==='body' && item.status==='conflict'
+          && item.base_version && item.base_version!==doc.version && !olderBodies.has(item.base_version))
+          .map(item=>item.base_version))
+        const previous=await Promise.all([...missing].map(async version=>{
+          const body=await invoke('read_version',{version}).then(snapshot=>snapshot.fields.body).catch(()=>null)
+          return [version,body]
+        }))
+        if (sequence!==loading || panel.hidden) return
+        for (const [version,body] of previous) olderBodies.set(version,body)
+      }
+      if (!state || state.head!==latest.head) {
+        const saved=JSON.parse(localStorage.getItem(savedKey) || 'null')
+        accepted=new Set(saved?.head===latest.head?saved.accepted:[])
+        attempt=null
+      }
+      const available=new Set(latest.changes.filter(selectable).map(keyFor))
+      accepted=new Set([...accepted].filter(key=>available.has(key)))
+      state=latest
+      parsed.clear()
+      render()
+      if (!feedback.textContent || feedback.textContent==='Loading changes…' || feedback.textContent==='No incoming changes.') {
+        feedback.textContent=latest.changes.length ? '' : 'No incoming changes.'
+      }
+    } catch(error) {
+      if (sequence===loading && !panel.hidden) feedback.textContent=error.message || String(error)
+    }
+  }
+
+  sourceButton.onclick=()=>{
+    const top=list.getBoundingClientRect().top
+    const first=[...list.querySelectorAll('.change-card')].find(card=>card.getBoundingClientRect().bottom>top)
+    const offset=first?.getBoundingClientRect().top
+    showSource=!showSource
+    render()
+    if (first) {
+      const current=list.querySelector('[data-change-card="'+first.dataset.changeCard+'"]')
+      if (current) list.scrollTop+=current.getBoundingClientRect().top-offset
+    }
+  }
+  list.onclick=event=>{
+    const link=event.target.closest('a')
+    if (!link) return
+    event.preventDefault()
+    if (/^https?:\/\//i.test(link.getAttribute('href'))) {
+      invoke('open_link',{url:link.href}).catch(error=>{feedback.textContent=String(error)})
+    }
+  }
+  acceptAll.onclick=()=>{
+    const available=bulkChanges()
+    const all=available.every(item=>accepted.has(keyFor(item)))
+    const alternatives=available.filter(item=>available.some(other=>overlap(item,other)))
+    if (all) for (const item of available) accepted.delete(keyFor(item))
+    else {
+      for (const item of available) {
+        if (!alternatives.includes(item)) accepted.add(keyFor(item))
+      }
+      if (alternatives.length) feedback.textContent='Choose one edit in each overlapping section. Other changes are accepted.'
+    }
+    attempt=null
+    remember()
+    render()
+  }
+  commit.onclick=async()=>{
+    if(busy || !accepted.size)return
+    const picks=state.changes.filter(item=>accepted.has(keyFor(item))).map(({proposal,index,status})=>
+      status==='replace'?{proposal,index,replace:true}:{proposal,index})
+    attempt ||= {head:state.head,operation:crypto.randomUUID(),picks}
+    busy=true
+    feedback.textContent=''
+    render()
+    changed()
+    let version
+    try {
+      version=await invoke('commit_changes',attempt)
+      accepted.clear()
+      attempt=null
+      localStorage.removeItem(savedKey)
+      await onCommit(version)
+    } catch(error) {
+      const message=error.message || String(error)
+      feedback.textContent=version ? 'Version '+version+' saved. Could not reload the document. '+message : message
+      await load()
+    } finally {
+      busy=false
+      render()
+      changed()
+    }
+  }
+  back.onclick=onClose
+  back.prepend(graphIcon('arrow'))
+  return {
+    get open(){return !panel.hidden},
+    get busy(){return busy},
+    show(){
+      if (panel.hidden) feedback.textContent='Loading changes…'
+      panel.hidden=false
+      heading.focus({preventScroll:true})
+      void load()
+    },
+    hide(){panel.hidden=true;loading++},
+    reset(){
+      panel.hidden=true
+      loading++
+      accepted.clear()
+      attempt=null
+      state=null
+      showSource=false
+      olderBodies.clear()
+      parsed.clear()
+      list.replaceChildren()
+      feedback.textContent=''
+      controls()
+    },
+    sync(){if(!panel.hidden && !busy)void load()},
+  }
+}
