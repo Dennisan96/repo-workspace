@@ -75,6 +75,13 @@ createInterface({input:process.stdin}).on('line',line=>{
         message='Previewed the draft at '+width+' px.'
       } else if(params.input[0].text==='Check the layout at this width.'){
         message='Previewed the open document at '+preview('open_panel')+' px.'
+      } else if(params.input[0].text==='Clarify the delivery arrow.'){
+        const current=JSON.parse(artifact('read_artifact',{})[0].text)
+        artifact('suggest_diagram',{
+          base_version_id:current.version,operation_id:'web-arrow-label',
+          label_edit:{diagram_id:'delivery',element_kind:'edge',element_id:'dispatch',label:'Queue webhook delivery'}
+        })
+        message='The new arrow label is ready to review.'
       }
     } catch(error) {
       send({id,error:{code:-32603,message:error.message}})
@@ -143,14 +150,22 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#start').click()
     await page.getByText('Previewed the open document at '+narrowWidth+' px.',{exact:true}).waitFor()
 
+    await page.locator('#prompt').fill('Clarify the delivery arrow.')
+    await page.locator('#start').click()
+    await page.getByText('The new arrow label is ready to review.').waitFor()
+    await page.locator('#document-changes').click()
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
+
     const fresh=await browser.newPage()
     fresh.setDefaultTimeout(30000)
     await fresh.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await fresh.locator('#sessions').getByRole('button',{name:'Review delivery retries.',exact:true}).waitFor()
     await fresh.getByText('Create a design document.',{exact:true}).waitFor()
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
-    await fresh.locator('#version').getByText('Version 2',{exact:true}).waitFor()
-    await fresh.getByRole('button',{name:'Queue delivery',exact:true}).waitFor()
+    await fresh.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await fresh.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
   } finally {
     await browser?.close()
     await server?.close()

@@ -38,6 +38,8 @@ To pick up a saved local conversation, select its original folder and coding age
 
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 
+Both harnesses discover five tools on the session's `workspace_artifacts` server. `create_document` opens a draft, `read_artifact` reads the current document, and `suggest_changes` stages prose edits. `preview_diagram` checks a candidate, and `suggest_diagram` stages either a full graph or a single node or arrow label edit.
+
 During a live workspace turn, Codex and Claude Code can call `preview_diagram` with an unsaved candidate. The tool returns a PNG and observations about label truncation, clipping, horizontal overflow, and possible arrow crossings through boxes. It uses the open document's width or measures the space the panel will have when it opens. Agents can pass `scroll_x` or `scroll_y` to inspect another part of a large diagram and use the regular artifact tools to stage the result for review.
 
 Use `layout.main_path` with an ordered list of connected arrow IDs to align a diagram's primary flow. Use `layout.return_edges` with arrow IDs to route loops away from that flow. Both hints are optional. Keep complex stages in separate diagrams when readers need an overview and a detailed view.

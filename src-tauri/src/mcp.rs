@@ -13,7 +13,10 @@ fn tools(preview_available: bool) -> Value {
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
     let label = json!({"type":"string","maxLength":160});
     let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
-    let diagram = json!({"type":"object","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
+    let version = json!({"type":"integer","minimum":1,"description":"Copy version from read_artifact, or the version identified by the user's reference."});
+    let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact."});
+    let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
+    let diagram = json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
         "id":id,"title":label,
         "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label}}},
         "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}},
@@ -23,20 +26,20 @@ fn tools(preview_available: bool) -> Value {
         }}
     }});
     let mut list = json!([
-        {"name":"create_document","description":"Create the editable document in the workspace side panel. Use for a design doc, spec, plan, other requested document, or a standalone diagram when there is no existing document. Supply a title and the full Markdown body, without duplicating the title. Put editable diagrams in top-level workspace-diagram fences containing one compact JSON line with id, nodes, and edges. Use stable IDs on the diagram, nodes and edges so the user can select each shape or arrow. If a document exists, use read_artifact and suggest_changes or suggest_diagram instead.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":{"type":"string"}}}},
-        {"name":"list_artifacts","description":"List the open document and its accepted version.","inputSchema":empty},
-        {"name":"read_artifact","description":"Read the current artifact ID, accepted fields and pending proposals. Before first commit, initial_proposal_id identifies the initial preview; the proposal edits include its title and complete Markdown. A document has title and Markdown body, including structured workspace-diagram fences and their stable diagram, node and edge IDs. The legacy delivery diagram has node and edge fields.","inputSchema":empty},
-        {"name":"suggest_changes","description":"Stage updates to the current document or diagram for human review. Use artifact_id, field names and version from read_artifact. For an uncommitted first draft, also pass the base_proposal_id from the user reference or initial_proposal_id. When the edits address a document comment, include its exact Comment ID and a short reply in comment_replies. The reply appears on the version that completes the proposal. Keep unrelated edits in separate proposals. Use create_document to create a Markdown document. If the user explicitly requests the legacy event-delivery demo, create it with artifact ID event-delivery, a null base_version_id, and at least one edit. Reuse the operation_id when retrying the same batch.","inputSchema":{"type":"object","required":["artifact_id","base_version_id","operation_id","edits"],"properties":{
-            "artifact_id":{"enum":[ARTIFACT,"document"],"type":"string"},"base_version_id":{"type":["integer","null"],"minimum":1},"base_proposal_id":{"type":"integer","minimum":1},"operation_id":{"type":"string"},
+        {"name":"create_document","description":"Open a new editable document in the side panel. Supply its title and complete Markdown body. For a standalone diagram, include a workspace-diagram fence in the body.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":operation}}},
+        {"name":"read_artifact","description":"Read this chat's document, version, and pending proposals. Returns null before creation. Before the first commit, read the Markdown from the pending proposal identified by initial_proposal_id.","annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":empty},
+        {"name":"suggest_changes","description":"Stage edits to the title or Markdown body for review. Use the complete new value for each edited field. To insert a diagram at a specific place, include its workspace-diagram fence in the body.","inputSchema":{"type":"object","required":["base_version_id","operation_id","edits"],"properties":{
+            "artifact_id":{"enum":[ARTIFACT,"document"],"type":"string","description":"Defaults to the current artifact. Use event-delivery when explicitly creating the legacy demo."},
+            "base_version_id":{"type":["integer","null"],"minimum":1,"description":"Copy version from read_artifact. Null is only for creating the legacy event-delivery demo."},
+            "base_proposal_id":proposal,"operation_id":operation,
             "comment_replies":replies,
-            "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string"},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}},
-        {"name":"suggest_diagram","description":"Propose an editable diagram in the Markdown document. For an uncommitted first draft, also pass the base_proposal_id from the user reference or initial_proposal_id. Replaces the graph with the same ID while preserving its location, or appends a new one. Preserve the IDs of existing nodes and arrows that keep their meaning. Use suggest_changes with a workspace-diagram fence to insert a graph at a specific point in the prose or replace a static image.","inputSchema":{"type":"object","required":["base_version_id","operation_id","diagram"],"additionalProperties":false,"properties":{
-            "base_version_id":{"type":"integer","minimum":1},"base_proposal_id":{"type":"integer","minimum":1},"operation_id":{"type":"string"},"comment_replies":replies,
-            "diagram":diagram
-        }}},
-        {"name":"suggest_diagram_label","description":"Change the label of exactly one node or arrow in an editable document diagram. Use the diagram ID, element kind, and element ID from the user reference and the base version from read_artifact. For an uncommitted first draft, also pass the base_proposal_id from the user reference or initial_proposal_id. Include the exact Comment ID and a short reply when the edit addresses a comment.","inputSchema":{"type":"object","required":["base_version_id","operation_id","diagram_id","element_kind","element_id","label"],"additionalProperties":false,"properties":{
-            "base_version_id":{"type":"integer","minimum":1},"base_proposal_id":{"type":"integer","minimum":1},"operation_id":{"type":"string"},"comment_replies":replies,
-            "diagram_id":id,"element_kind":{"enum":["node","edge"]},"element_id":id,"label":label
+            "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string","description":"Use title or body for Markdown documents, or a field from an existing legacy diagram."},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}},
+        {"name":"suggest_diagram","description":"Stage a diagram edit for review. Supply exactly one of diagram or label_edit.","inputSchema":{"type":"object","required":["base_version_id","operation_id"],"additionalProperties":false,"properties":{
+            "base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
+            "diagram":diagram,
+            "label_edit":{"description":"Rename a single node or arrow. Copy its IDs and kind from the user's reference.","type":"object","required":["diagram_id","element_kind","element_id","label"],"additionalProperties":false,"properties":{
+                "diagram_id":id,"element_kind":{"enum":["node","edge"]},"element_id":id,"label":label
+            }}
         }}}
     ]);
     if preview_available {
@@ -62,6 +65,7 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             a["title"].as_str().unwrap_or(""),
             a["markdown"].as_str().unwrap_or(""),
         ),
+        // Older harness turns may still call these tools by name.
         Some("list_artifacts") => {
             let s = store::snapshot(db)?;
             if s.is_null() {
@@ -82,6 +86,16 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
         }
         Some("read_artifact") => store::snapshot(db),
         Some(name @ ("suggest_diagram" | "suggest_diagram_label")) => {
+            let graph = a.get("diagram");
+            let label = if name == "suggest_diagram_label" {
+                Some(a)
+            } else {
+                a.get("label_edit")
+            };
+            ensure!(
+                graph.is_some() ^ label.is_some(),
+                "Pass exactly one of diagram or label_edit."
+            );
             let base = a["base_version_id"]
                 .as_i64()
                 .filter(|version| *version > 0)
@@ -102,15 +116,16 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             let body = fields["body"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("The selected version has no Markdown body"))?;
-            let updated = if name == "suggest_diagram" {
-                diagram::upsert(body, serde_json::from_value(a["diagram"].clone())?)?
+            let updated = if let Some(graph) = graph {
+                diagram::upsert(body, serde_json::from_value(graph.clone())?)?
             } else {
+                let label = label.unwrap();
                 diagram::relabel(
                     body,
-                    a["diagram_id"].as_str().unwrap_or(""),
-                    serde_json::from_value(a["element_kind"].clone())?,
-                    a["element_id"].as_str().unwrap_or(""),
-                    a["label"]
+                    label["diagram_id"].as_str().unwrap_or(""),
+                    serde_json::from_value(label["element_kind"].clone())?,
+                    label["element_id"].as_str().unwrap_or(""),
+                    label["label"]
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("Supply a label"))?,
                 )?
@@ -136,7 +151,14 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             } else {
                 snapshot["artifact_id"].clone()
             };
-            ensure!(a["artifact_id"] == expected, "Unknown artifact");
+            if let Some(provided) = a.get("artifact_id") {
+                ensure!(*provided == expected, "Unknown artifact");
+            } else {
+                ensure!(
+                    !snapshot.is_null(),
+                    "Create a document with create_document first."
+                );
+            }
             let base = match a.get("base_version_id") {
                 Some(Value::Null) => 0,
                 Some(v) => v.as_i64().filter(|n| *n > 0).ok_or_else(|| {
@@ -144,6 +166,10 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
                 })?,
                 None => anyhow::bail!("Missing base_version_id"),
             };
+            ensure!(
+                base != 0 || a["artifact_id"] == ARTIFACT,
+                "A new Markdown document starts with create_document."
+            );
             let op = a["operation_id"].as_str().unwrap_or("");
             let edits = serde_json::from_value(a["edits"].clone())?;
             let replies = comment_replies(a)?;
@@ -267,6 +293,16 @@ mod tests {
             .iter()
             .any(|name| name == "preview_diagram"));
         let listed = tools(true);
+        assert_eq!(
+            names(&listed),
+            [
+                "create_document",
+                "read_artifact",
+                "suggest_changes",
+                "suggest_diagram",
+                "preview_diagram"
+            ]
+        );
         let locate = |name| {
             listed
                 .as_array()
@@ -404,10 +440,18 @@ mod tests {
             3
         );
 
-        let label = json!({"name":"suggest_diagram_label","arguments":{
-            "base_version_id":3,"operation_id":"rename","diagram_id":"delivery","element_kind":"edge",
-            "element_id":"second","label":"Retry","comment_replies":[{"comment_id":"diagram-comment","reply":"Renamed this arrow."}]
+        let label = json!({"name":"suggest_diagram","arguments":{
+            "base_version_id":3,"operation_id":"rename",
+            "label_edit":{"diagram_id":"delivery","element_kind":"edge","element_id":"second","label":"Retry"},
+            "comment_replies":[{"comment_id":"diagram-comment","reply":"Renamed this arrow."}]
         }});
+        let ambiguous = json!({"name":"suggest_diagram","arguments":{
+            "base_version_id":3,"operation_id":"ambiguous", "diagram":{}, "label_edit":{}
+        }});
+        assert_eq!(
+            call(&mut db, "codex", &ambiguous).unwrap_err().to_string(),
+            "Pass exactly one of diagram or label_edit."
+        );
         let receipt = call(&mut db, "codex", &label)?;
         assert_eq!(call(&mut db, "codex", &label)?, receipt);
         let proposal = receipt["proposal_id"].as_i64().unwrap();
@@ -436,7 +480,7 @@ mod tests {
         assert_eq!(call(&mut db, "codex", &label)?["status"], "applied");
 
         let mut missing = label;
-        missing["arguments"]["element_id"] = json!("unknown");
+        missing["arguments"]["label_edit"]["element_id"] = json!("unknown");
         assert!(call(&mut db, "codex", &missing)
             .unwrap_err()
             .to_string()
