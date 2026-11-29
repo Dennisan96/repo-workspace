@@ -1,4 +1,7 @@
-use crate::store::{self, ARTIFACT};
+use crate::{
+    diagram,
+    store::{self, ARTIFACT},
+};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::{
@@ -7,14 +10,29 @@ use std::{
 };
 fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
+    let label = json!({"type":"string","maxLength":160});
+    let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
     json!([
-        {"name":"create_document","description":"Create the editable document in the workspace side panel. Use for a design doc, spec, plan, or other requested document. Supply a title and the full Markdown body, without duplicating the title. If a document exists, use read_artifact and suggest_changes instead.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":{"type":"string"}}}},
+        {"name":"create_document","description":"Create the editable document in the workspace side panel. Use for a design doc, spec, plan, or other requested document. Supply a title and the full Markdown body, without duplicating the title. Put editable diagrams in top-level workspace-diagram fences containing one compact JSON line with id, nodes, and edges. Use stable IDs on the diagram, nodes and edges so the user can select each shape or arrow. If a document exists, use read_artifact and suggest_changes or suggest_diagram instead.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":{"type":"string"}}}},
         {"name":"list_artifacts","description":"List the open document and its accepted version.","inputSchema":empty},
-        {"name":"read_artifact","description":"Read the current artifact ID, accepted fields and pending proposals. A document has title and Markdown body. A delivery diagram also has node and edge fields.","inputSchema":empty},
+        {"name":"read_artifact","description":"Read the current artifact ID, accepted fields and pending proposals. A document has title and Markdown body, including structured workspace-diagram fences and their stable diagram, node and edge IDs. The legacy delivery diagram has node and edge fields.","inputSchema":empty},
         {"name":"suggest_changes","description":"Stage updates to the current document or diagram for human review. Use artifact_id, field names and version from read_artifact. When the edits address a document comment, include its exact Comment ID and a short reply in comment_replies. The reply appears on the version that completes the proposal. Keep unrelated edits in separate proposals. Use create_document to create a Markdown document. To create the event-delivery diagram, use event-delivery with a null base_version_id and at least one edit. Reuse the operation_id when retrying the same batch.","inputSchema":{"type":"object","required":["artifact_id","base_version_id","operation_id","edits"],"properties":{
             "artifact_id":{"enum":[ARTIFACT,"document"],"type":"string"},"base_version_id":{"type":["integer","null"],"minimum":1},"operation_id":{"type":"string"},
-            "comment_replies":{"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}},
-            "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string"},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}}
+            "comment_replies":replies,
+            "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string"},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}},
+        {"name":"suggest_diagram","description":"Propose an editable diagram in the accepted Markdown document. Replaces the graph with the same ID while preserving its location, or appends a new one. Preserve the IDs of existing nodes and arrows that keep their meaning. Use suggest_changes with a workspace-diagram fence to insert a graph at a specific point in the prose or replace a static image.","inputSchema":{"type":"object","required":["base_version_id","operation_id","diagram"],"additionalProperties":false,"properties":{
+            "base_version_id":{"type":"integer","minimum":1},"operation_id":{"type":"string"},"comment_replies":replies,
+            "diagram":{"type":"object","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
+                "id":id,"title":label,
+                "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label}}},
+                "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}}
+            }}
+        }}},
+        {"name":"suggest_diagram_label","description":"Change the label of exactly one node or arrow in an editable document diagram. Use the diagram ID, element kind, and element ID from the user reference and the base version from read_artifact. Include the exact Comment ID and a short reply when the edit addresses a comment.","inputSchema":{"type":"object","required":["base_version_id","operation_id","diagram_id","element_kind","element_id","label"],"additionalProperties":false,"properties":{
+            "base_version_id":{"type":"integer","minimum":1},"operation_id":{"type":"string"},"comment_replies":replies,
+            "diagram_id":id,"element_kind":{"enum":["node","edge"]},"element_id":id,"label":label
+        }}}
     ])
 }
 fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value> {
@@ -46,6 +64,34 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             Ok(json!([{"artifact_id":s["artifact_id"],"title":title,"version":s["version"]}]))
         }
         Some("read_artifact") => store::snapshot(db),
+        Some(name @ ("suggest_diagram" | "suggest_diagram_label")) => {
+            let base = a["base_version_id"]
+                .as_i64()
+                .filter(|version| *version > 0)
+                .ok_or_else(|| anyhow::anyhow!("Expected an accepted document version"))?;
+            let document = store::committed_version(db, base)?;
+            ensure!(
+                document["artifact_id"] == "document",
+                "Editable inline diagrams belong to a Markdown document."
+            );
+            let body = document["fields"]["body"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("The selected version has no Markdown body"))?;
+            let updated = if name == "suggest_diagram" {
+                diagram::upsert(body, serde_json::from_value(a["diagram"].clone())?)?
+            } else {
+                diagram::relabel(
+                    body,
+                    a["diagram_id"].as_str().unwrap_or(""),
+                    serde_json::from_value(a["element_kind"].clone())?,
+                    a["element_id"].as_str().unwrap_or(""),
+                    a["label"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("Supply a label"))?,
+                )?
+            };
+            propose_diagram(db, author, a, base, updated)
+        }
         Some("suggest_changes") => {
             let snapshot = store::snapshot(db)?;
             let expected = if snapshot.is_null() {
@@ -67,15 +113,40 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
                 a["operation_id"].as_str().unwrap_or(""),
                 base,
                 serde_json::from_value(a["edits"].clone())?,
-                a.get("comment_replies")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?
-                    .unwrap_or_default(),
+                comment_replies(a)?,
             )
         }
         _ => anyhow::bail!("Unknown tool"),
     }
+}
+
+fn comment_replies(arguments: &Value) -> Result<Vec<store::CommentReply>> {
+    Ok(arguments
+        .get("comment_replies")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn propose_diagram(
+    db: &mut rusqlite::Connection,
+    author: &str,
+    arguments: &Value,
+    base: i64,
+    body: String,
+) -> Result<Value> {
+    store::propose_with_replies(
+        db,
+        author,
+        arguments["operation_id"].as_str().unwrap_or(""),
+        base,
+        vec![store::Edit {
+            target: "body".into(),
+            value: json!(body),
+        }],
+        comment_replies(arguments)?,
+    )
 }
 pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> Result<()> {
     let mut db = store::open(path)?;
@@ -122,4 +193,77 @@ pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> 
         io::stdout().flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagram_tools_stage_reviewable_edits_and_publish_comment_replies() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created = call(
+            &mut db,
+            "codex",
+            &json!({"name":"create_document","arguments":{
+                "title":"Delivery","markdown":"Two dispatch paths.","operation_id":"create"
+            }}),
+        )?;
+        assert_eq!(
+            store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?,
+            2
+        );
+        let diagram = call(
+            &mut db,
+            "claude",
+            &json!({"name":"suggest_diagram","arguments":{
+                "base_version_id":2,"operation_id":"diagram",
+                "diagram":{"id":"delivery","nodes":[{"id":"a","label":"Router"},{"id":"b","label":"Worker"}],
+                    "edges":[{"id":"first","from":"a","to":"b","label":"Send"},{"id":"second","from":"a","to":"b","label":"Send"}]}
+            }}),
+        )?;
+        assert_eq!(
+            store::apply(&mut db, 2, &[diagram["proposal_id"].as_i64().unwrap()])?,
+            3
+        );
+
+        let label = json!({"name":"suggest_diagram_label","arguments":{
+            "base_version_id":3,"operation_id":"rename","diagram_id":"delivery","element_kind":"edge",
+            "element_id":"second","label":"Retry","comment_replies":[{"comment_id":"diagram-comment","reply":"Renamed this arrow."}]
+        }});
+        let receipt = call(&mut db, "codex", &label)?;
+        assert_eq!(call(&mut db, "codex", &label)?, receipt);
+        let proposal = receipt["proposal_id"].as_i64().unwrap();
+        let queued = crate::review_queue::list(&db)?;
+        let change = &queued["changes"][0];
+        assert_eq!(queued["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(change["range"], json!([2, 5]));
+        let proposed = change["after"].as_str().unwrap().lines().nth(1).unwrap();
+        let proposed: Value = serde_json::from_str(proposed)?;
+        assert_eq!(proposed["edges"][0]["label"], "Send");
+        assert_eq!(proposed["edges"][1]["label"], "Retry");
+        assert_eq!(store::snapshot(&db)?["addressed_comments"], json!([]));
+
+        let picks = serde_json::from_value(json!([{"proposal":proposal,"index":0}]))?;
+        assert_eq!(
+            crate::review_queue::commit(&mut db, 3, "review-rename", picks)?,
+            4
+        );
+        let read = call(&mut db, "codex", &json!({"name":"read_artifact"}))?;
+        assert_eq!(
+            read["addressed_comments"],
+            json!([{
+                "comment_id":"diagram-comment","version":4,"reply":"Renamed this arrow.","author":"codex"
+            }])
+        );
+        assert_eq!(call(&mut db, "codex", &label)?["status"], "applied");
+
+        let mut missing = label;
+        missing["arguments"]["element_id"] = json!("unknown");
+        assert!(call(&mut db, "codex", &missing)
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown edge"));
+        Ok(())
+    }
 }

@@ -82,6 +82,31 @@ fn line_edits<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<LineEdit<'a>> {
     changes
 }
 
+fn body_edits<'a>(before: &'a str, after: &'a str, markdown: bool) -> Vec<LineEdit<'a>> {
+    if !markdown {
+        return line_edits(
+            &before.split_inclusive('\n').collect::<Vec<_>>(),
+            &after.split_inclusive('\n').collect::<Vec<_>>(),
+        );
+    }
+    let before = crate::diagram::review_units(before);
+    let after = crate::diagram::review_units(after);
+    // The diff matches diagram blocks as units, but callers still address lines.
+    let mut offsets = Vec::with_capacity(before.len() + 1);
+    offsets.push(0);
+    for unit in &before {
+        offsets.push(offsets.last().unwrap() + line_count(unit));
+    }
+    line_edits(&before, &after)
+        .into_iter()
+        .map(|(range, insert)| (offsets[range.start]..offsets[range.end], insert))
+        .collect()
+}
+
+fn line_count(text: &str) -> usize {
+    text.split_inclusive('\n').count()
+}
+
 fn snapshot(db: &Connection, id: i64) -> Result<Value> {
     let encoded: String = db.query_row("SELECT doc FROM versions WHERE id=?", [id], |row| {
         row.get(0)
@@ -99,13 +124,12 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
         if let (Some(old), Some(new)) = (before.as_str(), value.as_str()) {
             if target == "body" && !old.is_empty() {
                 let lines = old.split_inclusive('\n').collect::<Vec<_>>();
-                let replacement = new.split_inclusive('\n').collect::<Vec<_>>();
                 let mut removed = 0;
                 let mut added = 0;
-                for (range, insert) in line_edits(&lines, &replacement) {
+                for (range, insert) in body_edits(old, new, original.get("title").is_some()) {
                     let proposed_start = range.start - removed + added;
                     removed += range.len();
-                    added += insert.len();
+                    added += insert.iter().map(|unit| line_count(unit)).sum::<usize>();
                     changes.push(Change {
                         target: target.clone(),
                         before: json!(lines[range.clone()].concat()),
@@ -191,21 +215,21 @@ fn resolve(change: &Change, original: &Value, current: &Value) -> Review {
         return Review::Replace(resolved);
     }
     let (old, head) = (old.as_str().unwrap(), head.as_str().unwrap());
-    let before = old.split_inclusive('\n').collect::<Vec<_>>();
     let after = head.split_inclusive('\n').collect::<Vec<_>>();
     let mut start = change.range.start;
     let mut len = change.range.len();
     let mut overlaps = false;
-    for (range, insert) in line_edits(&before, &after) {
+    for (range, insert) in body_edits(old, head, current.get("title").is_some()) {
+        let inserted = insert.iter().map(|unit| line_count(unit)).sum::<usize>();
         if patches_overlap(&range, &change.range) {
             // A larger current edit may include text outside this proposal.
             if range.start < change.range.start || range.end > change.range.end {
                 return Review::Conflict;
             }
-            len = len + insert.len() - range.len();
+            len = len + inserted - range.len();
             overlaps = true;
         } else if range.end <= change.range.start {
-            start = start + insert.len() - range.len();
+            start = start + inserted - range.len();
         }
     }
     resolved.range = start..start + len;
@@ -318,6 +342,7 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
                 .is_some_and(|title| !title.trim().is_empty()),
             "Accept the document title before committing."
         );
+        crate::diagram::validate_body(current["body"].as_str().unwrap())?;
     }
     Ok(())
 }
@@ -567,6 +592,62 @@ mod tests {
         );
         assert_eq!(snapshot(&db, 4)?["body"], "first\nkeep\nthird\n");
         assert_eq!(store::committed_versions(&db)?, vec![4, 3, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn diagrams_are_atomic_and_duplicate_projected_ids_roll_back() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let body = "Intro.\n\nMiddle.\n\nEnd.\n";
+        let graph = "```workspace-diagram\n{\"id\":\"flow\",\"nodes\":[{\"id\":\"a\",\"label\":\"Start\"}],\"edges\":[]}\n```\n";
+        let created = store::create_document(&mut db, "codex", "create", "Delivery", body)?;
+        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        let first = store::propose(
+            &mut db,
+            "codex",
+            "first",
+            2,
+            vec![edit(
+                "body",
+                &format!("Intro.\n\n{graph}\nMiddle.\n\nFinish.\n"),
+            )],
+        )?;
+        let second = store::propose(
+            &mut db,
+            "claude",
+            "second",
+            2,
+            vec![edit("body", &format!("{body}\n{graph}"))],
+        )?;
+        let pick_first = Pick {
+            proposal: first["proposal_id"].as_i64().unwrap(),
+            index: 0,
+            replace: false,
+        };
+        let pick_second = Pick {
+            proposal: second["proposal_id"].as_i64().unwrap(),
+            index: 0,
+            replace: false,
+        };
+        let queued = list(&db)?;
+        assert_eq!(queued["changes"].as_array().unwrap().len(), 3);
+        assert_eq!(queued["changes"][0]["after"], format!("{graph}\n"));
+        assert_eq!(queued["changes"][1]["proposed_start"], 8);
+        let error = commit(&mut db, 2, "both", vec![pick_first, pick_second]).unwrap_err();
+        assert!(error.to_string().contains("Duplicate workspace-diagram ID"));
+        assert_eq!(list(&db)?, queued);
+        assert_eq!(store::committed_versions(&db)?, vec![2]);
+
+        assert_eq!(commit(&mut db, 2, "first-only", vec![pick_first])?, 3);
+        assert_eq!(
+            snapshot(&db, 3)?["body"],
+            format!("Intro.\n\n{graph}\nMiddle.\n\nEnd.\n")
+        );
+        assert!(list(&db)?["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["after"] == "Finish.\n"));
         Ok(())
     }
 

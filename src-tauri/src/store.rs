@@ -336,7 +336,10 @@ fn propose_with_template(
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty() && s.len() <= limit),
                 "Expected nonempty text up to {limit} bytes"
-            )
+            );
+            if e.target == "body" && doc.get("title").is_some() {
+                crate::diagram::validate_body(e.value.as_str().unwrap())?;
+            }
         } else {
             let p = e
                 .value
@@ -485,6 +488,9 @@ pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
             params![head + 1, id],
         )?;
         publish_replies(&tx, *id, head + 1)?;
+    }
+    if doc.get("title").is_some() {
+        crate::diagram::validate_body(doc["body"].as_str().unwrap())?;
     }
     tx.execute(
         "INSERT INTO versions VALUES(?,?)",

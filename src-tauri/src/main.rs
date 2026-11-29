@@ -1,5 +1,6 @@
 mod claude_sessions;
 mod codex_sessions;
+mod diagram;
 mod harness;
 mod mcp;
 mod review_queue;

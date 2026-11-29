@@ -1,5 +1,8 @@
 // Browser integration tests use the production store in a temporary database.
 // Its --harness mode exercises the production stdio transport with a test project.
+#[allow(dead_code)]
+#[path = "../src/diagram.rs"]
+mod diagram;
 #[path = "../src/harness.rs"]
 mod harness;
 #[path = "../src/review_queue.rs"]
