@@ -174,7 +174,17 @@ pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> 
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools":tools()}),
             Some("tools/call") => match call(&mut db, author, &m["params"]) {
-                Ok(v) => json!({"content":[{"type":"text","text":v.to_string()}]}),
+                Ok(mut receipt) => {
+                    if receipt["status"] == "pending" && receipt["proposal_id"].is_i64() {
+                        let location = if m["params"]["name"] == "create_document" {
+                            "Document"
+                        } else {
+                            "Document → Changes"
+                        };
+                        receipt["review_location"] = json!(location);
+                    }
+                    json!({"content":[{"type":"text","text":receipt.to_string()}]})
+                }
                 Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
             },
             _ => {
