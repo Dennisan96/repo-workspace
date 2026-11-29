@@ -1467,6 +1467,30 @@ test('a webhook diagram exposes overflow, clear ports and full selected labels',
   const outgoingPorts=await figure.locator('[data-diagram-element="send"],[data-diagram-element="exhaust"]').evaluateAll(elements=>
     elements.map(el=>el.querySelector('.workspace-diagram-wire').getAttribute('d').match(/^M [^ ]+ [^ ]+/)[0]))
   assert.equal(new Set(outgoingPorts).size,2)
+  const crossing=await figure.evaluate(element=>{
+    const visible=element.querySelector('.workspace-diagram-stage').getBoundingClientRect()
+    const edges=[...element.querySelectorAll('[data-diagram-kind="edge"]')]
+    for (const [index,edge] of edges.entries()) {
+      const badge=edge.querySelector('[data-diagram-anchor]').getBoundingClientRect()
+      for (const other of edges.slice(index+1)) {
+        const wire=other.querySelector('.workspace-diagram-wire')
+        const transform=wire.getScreenCTM()
+        const length=wire.getTotalLength()
+        for (let distance=0;distance<length;distance+=2) {
+          const {x,y}=wire.getPointAtLength(distance).matrixTransform(transform)
+          if (x>Math.max(badge.left+6,visible.left) && x<Math.min(badge.right-6,visible.right)
+            && y>Math.max(badge.top+5,visible.top) && y<Math.min(badge.bottom-5,visible.bottom,innerHeight)) {
+            return {x,y,id:edge.dataset.diagramElement}
+          }
+        }
+      }
+    }
+    return null
+  })
+  assert.ok(crossing,'The fixture must cross a previously drawn edge badge')
+  await page.mouse.click(crossing.x,crossing.y)
+  const crossedBadge=figure.locator('[data-diagram-element="'+crossing.id+'"]')
+  assert.equal(await crossedBadge.getAttribute('aria-pressed'),'true')
   const exhausted=figure.getByRole('button',{name:long,exact:true})
   assert.equal(await exhausted.getAttribute('data-diagram-truncated'),'')
   await exhausted.press('Enter')

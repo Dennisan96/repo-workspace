@@ -8,6 +8,7 @@ const NODE_HEIGHT=56
 const COLUMN_GAP=52
 const ROW_GAP=106
 const GUTTER=30
+const BADGE_RADIUS=5
 let nextMarker=0
 
 function validId(value) {
@@ -259,6 +260,15 @@ function badgePosition(candidates,width,height,occupied) {
   return {x:candidates[0].x,y,width,height,anchor:candidates[0]}
 }
 
+function badgeCutout({x,y,width,height}) {
+  const padding=1
+  const r=BADGE_RADIUS+padding
+  const w=width+padding*2-r*2, h=height+padding*2-r*2
+  return `M ${x-width/2-padding+r} ${y-height/2-padding}
+    h ${w} a ${r} ${r} 0 0 1 ${r} ${r} v ${h} a ${r} ${r} 0 0 1 ${-r} ${r}
+    h ${-w} a ${r} ${r} 0 0 1 ${-r} ${-r} v ${-h} a ${r} ${r} 0 0 1 ${r} ${-r} Z`
+}
+
 export function renderDiagram(diagram,{interactive=true}={}) {
   const {positions,width,height}=layout(diagram)
   const figure=document.createElement('figure')
@@ -273,6 +283,9 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   stage.className='workspace-diagram-stage'
   const svg=svgElement('svg',{class:'workspace-diagram-svg',role:interactive?'group':'img','aria-label':diagram.title?.trim() || 'Diagram'})
   const markerId='workspace-diagram-arrow-'+(++nextMarker)
+  const clipId=markerId+'-badge-cutouts'
+  const clipUrl=`url(#${clipId})`
+  const cutouts=[]
   const defs=svgElement('defs')
   const marker=svgElement('marker',{id:markerId,viewBox:'0 0 8 8',markerWidth:8,markerHeight:8,
     refX:7,refY:4,orient:'auto',markerUnits:'userSpaceOnUse'})
@@ -301,17 +314,18 @@ export function renderDiagram(diagram,{interactive=true}={}) {
     const lines=labelLines(name,146)
     const badge=badgePosition(candidates,Math.max(...lines.map(textWidth))+16,lines.length===1?22:36,occupied)
     occupied.push(badge)
+    cutouts.push(badgeCutout(badge))
     bounds.push(...pathBounds,{x:badge.x-badge.width/2-8,y:badge.y-badge.height/2-8},
       {x:badge.x+badge.width/2+8,y:badge.y+badge.height/2+8})
-    if (interactive) element.append(svgElement('path',{d:path,class:'workspace-diagram-edge-hit'}))
+    if (interactive) element.append(svgElement('path',{d:path,class:'workspace-diagram-edge-hit','clip-path':clipUrl}))
     if (Math.abs(badge.x-badge.anchor.x)>badge.width/2 || Math.abs(badge.y-badge.anchor.y)>badge.height/2) {
       element.append(svgElement('path',{
-        d:`M ${point(badge.anchor)} L ${point(badge)}`,class:'workspace-diagram-badge-leader',
+        d:`M ${point(badge.anchor)} L ${point(badge)}`,class:'workspace-diagram-badge-leader','clip-path':clipUrl,
       }))
     }
     element.append(
-      svgElement('path',{d:path,class:'workspace-diagram-wire','marker-end':`url(#${markerId})`}),
-      svgElement('rect',{x:badge.x-badge.width/2,y:badge.y-badge.height/2,width:badge.width,height:badge.height,rx:5,
+      svgElement('path',{d:path,class:'workspace-diagram-wire','marker-end':`url(#${markerId})`,'clip-path':clipUrl}),
+      svgElement('rect',{x:badge.x-badge.width/2,y:badge.y-badge.height/2,width:badge.width,height:badge.height,rx:BADGE_RADIUS,
         class:'workspace-diagram-edge-badge','data-diagram-anchor':''}),
     )
     drawLabel(element,lines,badge.x,badge.y,13,'workspace-diagram-edge-label')
@@ -328,6 +342,14 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   const left=Math.floor(Math.min(...bounds.map(item=>item.x))),top=Math.floor(Math.min(...bounds.map(item=>item.y)))
   const viewWidth=Math.ceil(Math.max(...bounds.map(item=>item.x)))-left
   const viewHeight=Math.ceil(Math.max(...bounds.map(item=>item.y)))-top
+  if (cutouts.length) {
+    // Invisible hit strokes use the same gaps as the visible wires, so a badge
+    // retains priority even when another edge is drawn after it.
+    const clip=svgElement('clipPath',{id:clipId})
+    const outer=`M ${left} ${top} h ${viewWidth} v ${viewHeight} h ${-viewWidth} Z`
+    clip.append(svgElement('path',{d:[outer,...cutouts].join(' '),'clip-rule':'evenodd'}))
+    defs.append(clip)
+  }
   svg.setAttribute('viewBox',`${left} ${top} ${viewWidth} ${viewHeight}`)
   svg.setAttribute('width',viewWidth)
   svg.setAttribute('height',viewHeight)
