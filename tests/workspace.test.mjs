@@ -13,10 +13,10 @@ before(async () => {
 })
 after(async () => { await browser?.close() })
 
-async function workspace(t, withArtifact=true) {
+async function workspace(t, withArtifact=true, pageOptions) {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-ui-'))
   const db = join(dir, 'artifact.sqlite')
-  const page = await browser.newPage()
+  const page = await browser.newPage(pageOptions)
   page.setDefaultTimeout(3500)
   t.after(async () => { await page.close(); await rm(dir, {recursive:true,force:true}) })
   const errors = []
@@ -113,6 +113,129 @@ test('the desktop document action copies the committed delivery board and its po
   await page.keyboard.press('Escape')
   await copy.waitFor({state:'hidden'})
   assert.equal(await page.locator('#document-copy').evaluate(button=>button===document.activeElement),true)
+})
+
+test('a crowded document toolbar keeps all controls and review overlays reachable', async t=>{
+  const {page,store,state}=await workspace(t,false,{hasTouch:true})
+  const markdown='## Shared review anchor\n\nKeep the dispatch record.\n\n## Private review anchor\n\nRecord the fallback.'
+  const initial=store('create_document',{title:'Delivery retry design',markdown,op:'toolbar-design'})
+  store('apply',{head:1,ids:[initial.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+
+  const addComment=async (heading,text)=>{
+    await page.getByRole('heading',{name:heading,exact:true}).click()
+    await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill(text)
+    await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+  }
+  await addComment('Shared review anchor','Shared review note about dispatch.')
+  const sent=new Promise(resolve=>{state.onWrite=message=>{
+    if (message.method==='turn/start') resolve(message.params.input[0].text)
+  }})
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.waitForFunction(()=>window.testLaunches?.length===1)
+  await page.evaluate(()=>{
+    const emit=message=>window.testLaunches[0].events.onmessage({message})
+    emit({id:1,result:{}})
+    emit({id:2,result:{thread:{id:'toolbar-thread'}}})
+  })
+  const sharedId=(await sent).match(/Comment ID: ([a-f0-9-]{36})/)?.[1]
+  assert.ok(sharedId)
+  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
+    method:'turn/completed',params:{threadId:'toolbar-thread',turn:{status:'completed'}}
+  }}))
+  await page.locator('#stop').waitFor({state:'hidden'})
+  const next=store('suggest',{base:2,op:'toolbar-design-revised',author:'codex',
+    edits:[{target:'body',value:markdown+'\n\nReview on Fridays.'}],
+    comment_replies:[{comment_id:sharedId,reply:'The dispatch record is part of the delivery review.'}]})
+  store('apply',{head:2,ids:[next.proposal_id]})
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  await addComment('Private review anchor','Private review note about fallback.')
+  const pending=store('suggest',{base:3,op:'pending-toolbar-proposal',author:'codex',
+    edits:[{target:'body',value:markdown.replace('the fallback','the fallback and its result')+'\n\nReview on Fridays.'}]})
+  const button=(name)=>page.getByRole('button',{name,exact:true})
+  const history=button('Version history'), exportButton=button('Export to Google Docs')
+  const toolbar=page.locator('.doc-toolbar')
+  await button('Changes').waitFor()
+  await button('Comments').waitFor()
+  await button('Show 1 unsent feedback item in chat').waitFor()
+
+  const ids=['document-unsent','document-changes','document-comments','expand-doc',
+    'document-copy','document-history','close-doc']
+  const assertToolbarFits=async (width,expectedIds)=>{
+    await page.setViewportSize({width,height:740})
+    // Measure before any click or focus can scroll an offscreen target into view.
+    const layout=await toolbar.evaluate(toolbar=>{
+      const bounds=toolbar.getBoundingClientRect()
+      const buttons=[...toolbar.querySelectorAll('button:not(#history-menu button)')].filter(button=>button.offsetWidth)
+      return {scroll:scrollX,ids:buttons.map(button=>button.id),labels:buttons.map(button=>button.innerText),
+        fit:buttons.every(button=>{
+          const box=button.getBoundingClientRect()
+          const hit=ratio=>document.elementFromPoint(box.left+ratio*box.width,box.top+box.height/2)?.closest('button')
+          return box.left>=Math.max(0,bounds.left) && box.right<=Math.min(innerWidth,bounds.right)
+            && box.top>=bounds.top && box.bottom<=bounds.bottom && box.width>=32 && box.height>=32
+            && [.1,.5,.9].every(ratio=>hit(ratio)===button)
+        })}
+    })
+    assert.equal(layout.scroll,0,'horizontal scroll at '+width)
+    assert.deepEqual(layout.ids,expectedIds)
+    assert.equal(layout.labels[layout.ids.indexOf('document-copy')],'Export')
+    assert.ok(layout.fit,'all targets fit at viewport '+width)
+  }
+  for (const width of [1280,900,390,360,320]) await assertToolbarFits(width,ids)
+
+  await page.setViewportSize({width:1280,height:740})
+  await page.getByRole('checkbox',{name:'Preview suggestion '+pending.proposal_id}).check()
+  const previewIds=[...ids.slice(0,3),'apply-preview',...ids.slice(3)]
+  for (const width of [900,320]) await assertToolbarFits(width,previewIds)
+
+  await page.setViewportSize({width:900,height:740})
+  await exportButton.click()
+  const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
+  await copy.getByText('Delivery retry design · Version 3',{exact:true}).waitFor()
+  await page.keyboard.press('Escape')
+  await copy.waitFor({state:'hidden'})
+  assert.equal(await exportButton.evaluate(button=>button===document.activeElement),true)
+  await page.keyboard.press('Tab')
+  assert.equal(await history.evaluate(button=>button===document.activeElement),true)
+  await history.press('Enter')
+  const older=button('Version 2')
+  await older.waitFor()
+  const historyBounds=await page.locator('#history-menu').boundingBox()
+  const toolbarBounds=await toolbar.boundingBox()
+  assert.ok(historyBounds.x>=toolbarBounds.x && historyBounds.x+historyBounds.width<=toolbarBounds.x+toolbarBounds.width)
+  await older.click()
+  await page.getByText('Viewing version 2',{exact:false}).waitFor()
+  await button('Back to latest').click()
+  await button('Expand review').click()
+  await button('Show chat').click()
+
+  await page.setViewportSize({width:390,height:740})
+  const marker=button('Read addressed comment on Shared review anchor')
+  await marker.tap()
+  const peek=page.getByRole('dialog',{name:'Comment thread'})
+  await peek.getByText('Shared review note about dispatch.',{exact:true}).waitFor()
+  const peekBounds=await peek.boundingBox()
+  const scrollBounds=await page.locator('.document .scroll').boundingBox()
+  assert.ok(peekBounds.x>=scrollBounds.x && peekBounds.y>=scrollBounds.y)
+  assert.ok(peekBounds.x+peekBounds.width<=390)
+  await button('Close comment preview').tap()
+  await button('Show 1 unsent feedback item in chat').tap()
+  await page.locator('.document').waitFor({state:'hidden'})
+  await page.locator('.document-button').tap()
+  const changes=page.getByRole('region',{name:'Review changes'})
+  await changes.getByRole('button',{name:'View document'}).tap()
+
+  await page.setViewportSize({width:320,height:650})
+  await button('Changes').tap()
+  await changes.getByRole('button',{name:'View document'}).tap()
+  await button('Comments').tap()
+  const comments=page.getByRole('region',{name:'Comments'})
+  await comments.getByText('Shared review note about dispatch.',{exact:true}).waitFor()
+  await comments.getByRole('button',{name:'View document'}).tap()
+  await button('Close document').tap()
+  await page.locator('.document').waitFor({state:'hidden'})
+  assert.equal(await page.locator('.document-button').evaluate(button=>button===document.activeElement),true)
 })
 
 test('saved sessions preview without launching an agent and continue by their original provider ID', async t=>{

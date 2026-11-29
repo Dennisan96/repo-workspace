@@ -248,8 +248,11 @@ function makeView(record) {
     hadArtifact=artifact.exists
     if (docPane.hidden) root.classList.remove('review-focus')
     const expanded=root.classList.contains('review-focus')
-    el('expand-doc').setAttribute('aria-pressed',String(expanded))
-    el('expand-doc').lastElementChild.textContent=expanded ? 'Show chat' : 'Expand review'
+    const expand=el('expand-doc')
+    expand.setAttribute('aria-pressed',String(expanded))
+    const expandLabel=expanded ? 'Show chat' : 'Expand review'
+    expand.title=expandLabel
+    expand.lastElementChild.textContent=expandLabel
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
     root.classList.toggle('has-history',record.started)
     root.classList.toggle('has-document',!docPane.hidden)

@@ -106,16 +106,28 @@
         </footer>
       </dialog>
       <aside class="document" aria-label="Session document" hidden>
-        <header class="doc-toolbar"><strong><span data-icon="file"></span>Document</strong>
-          <button id="document-unsent" type="button" class="quiet" hidden></button>
-          <button id="document-changes" class="quiet" type="button" aria-expanded="false" aria-controls="change-queue" hidden>Changes</button><button id="document-comments" class="quiet" type="button" aria-label="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="chat"></span><span>Comments</span></button><button id="apply-preview" class="secondary" type="button" hidden>Apply update</button><button id="expand-doc" class="quiet" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button><button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button><div class="history-control">
-          <button type="button" class="icon-button" id="document-history" aria-label="Version history" title="Version history" aria-expanded="false" aria-controls="history-menu"><span data-icon="history"></span></button>
-          <section id="history-menu" aria-labelledby="history-heading" hidden>
-            <h2 id="history-heading">Version history</h2>
-            <ul id="history-versions"></ul>
-            <p id="history-feedback" role="status"></p>
-          </section>
-        </div><button class="icon-button" id="close-doc" aria-label="Close document" title="Close document"><span data-icon="close"></span></button></header>
+        <header class="doc-toolbar">
+          <strong><span data-icon="file"></span>Document</strong>
+          <div class="doc-feedback-actions">
+            <button id="document-unsent" type="button" class="quiet" hidden></button>
+            <button id="document-changes" class="quiet" type="button" aria-expanded="false" aria-controls="change-queue" hidden>Changes</button>
+            <button id="document-comments" class="quiet" type="button" aria-label="Comments" title="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="chat"></span><span>Comments</span></button>
+          </div>
+          <div class="doc-view-actions">
+            <button id="apply-preview" class="secondary" type="button" hidden>Apply update</button>
+            <button id="expand-doc" class="quiet" type="button" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button>
+            <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button>
+            <div class="history-control">
+              <button type="button" class="icon-button" id="document-history" aria-label="Version history" title="Version history" aria-expanded="false" aria-controls="history-menu"><span data-icon="history"></span></button>
+              <section id="history-menu" aria-labelledby="history-heading" hidden>
+                <h2 id="history-heading">Version history</h2>
+                <ul id="history-versions"></ul>
+                <p id="history-feedback" role="status"></p>
+              </section>
+            </div>
+            <button type="button" class="icon-button" id="close-doc" aria-label="Close document" title="Close document"><span data-icon="close"></span></button>
+          </div>
+        </header>
         <div id="history-banner" hidden>
           <p id="history-status" role="status"></p>
           <button type="button" class="quiet" id="history-latest">Back to latest</button>
