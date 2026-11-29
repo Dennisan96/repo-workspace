@@ -50,6 +50,7 @@ async function workspace(t, withArtifact=true) {
     if(cmd==='stop_harness') return
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
     if(cmd==='write_harness') {state.writes.push({sessionId,...data});state.onWrite?.(data.message);return}
+    if(cmd==='take_diagram_preview') return null
     if(cmd==='suggest') await state.beforeSuggest?.()
     return store(cmd,data)
   })

@@ -4,6 +4,7 @@ import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
 import { mountExistingSessions } from './existing-sessions.js'
+import { renderDiagramPreview } from './diagram-preview.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
@@ -14,6 +15,35 @@ paintIcons(document)
 
 function save() { localStorage.setItem(catalogKey,JSON.stringify(records)) }
 function basename(path) { return path?.split(/[\\/]/).filter(Boolean).pop() || path }
+function documentPreviewSize(root) {
+  const width=root.querySelector('#body').clientWidth
+  if (width) return {width,source:'open_panel'}
+  // Reuse the document layout when a draft is still chat-only or the session
+  // is in the background. Measuring a hidden panel would give zero.
+  const area=$('workspace')
+  const probe=document.createElement('div')
+  probe.className='workspace-view has-document'
+  probe.classList.toggle('review-focus',root.classList.contains('review-focus'))
+  probe.inert=true
+  probe.setAttribute('aria-hidden','true')
+  Object.assign(probe.style,{position:'fixed',visibility:'hidden',pointerEvents:'none',
+    left:'0',top:'0',width:area.clientWidth+'px',height:area.clientHeight+'px'})
+  const chatPane=document.createElement('section')
+  chatPane.className='conversation'
+  const panel=document.createElement('aside')
+  panel.className='document'
+  const scroll=document.createElement('div')
+  scroll.className='scroll'
+  const article=document.createElement('article')
+  const content=document.createElement('div')
+  article.append(content)
+  scroll.append(article)
+  panel.append(scroll)
+  probe.append(chatPane,panel)
+  document.body.append(probe)
+  try {return {width:content.clientWidth,source:'expected_panel'}}
+  finally {probe.remove()}
+}
 function drawSidebar() {
   $('sessions').replaceChildren(...records.map(record=>{
     const row=document.createElement('button')
@@ -148,6 +178,29 @@ function makeView(record) {
     },
     editFeedback,
   })
+  let renderingPreview=false
+  async function pollDiagramPreview() {
+    const runId=chat.runId
+    if (!bound || !runId || renderingPreview) return
+    renderingPreview=true
+    try {
+      const request=await call('take_diagram_preview',{runId})
+      if (!request || chat.runId!==runId) return
+      let result
+      try {
+        const {width:panelWidth,source}=documentPreviewSize(root)
+        const {diagram,scrollX,scrollY}=request
+        const preview=await renderDiagramPreview(diagram,{panelWidth,scrollX,scrollY})
+        preview.report.widthSource=source
+        result={preview}
+      } catch(error) {
+        result={error:String(error.message || error).slice(0,400)}
+      }
+      if (chat.runId===runId) await call('finish_diagram_preview',{runId,id:request.id,...result})
+    } catch(error) {
+      if (chat.runId===runId) console.warn('Diagram preview request failed',error)
+    } finally {renderingPreview=false}
+  }
   const artifact=mountArtifact(docPane,call,record.id,attachReference,chat,controls,trace,turnId=>{
     root.classList.remove('review-focus')
     if (matchMedia('(max-width: 800px)').matches) panel(false,'comment_chat')
@@ -358,7 +411,7 @@ function makeView(record) {
     openPendingFeedback()
   })
   controls()
-  return {root,artifactButton,trace,get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
+  return {root,artifactButton,trace,pollDiagramPreview,get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
     trace('ui.session_selected')
     if(chat.attention)root.classList.remove('review-focus')
     setMenu(false);controls()
@@ -383,3 +436,4 @@ if(browserMode) {
   })
 } else if (!active) create()
 setInterval(()=>views.get(current?.id)?.poll(),900)
+setInterval(()=>{for (const view of views.values()) void view.pollDiagramPreview()},300)

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { createServer } from 'vite'
 import { chromium } from 'playwright-core'
 
-test('browser reload resumes a partial turn and a fresh browser can recover the saved chat and document', async () => {
+test('the browser bridge resumes a chat, previews an unsaved diagram, and recovers the saved document', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-web-test-'))
   const repo = join(dir, 'delivery-service')
   const oldPath = process.env.PATH
@@ -27,6 +27,31 @@ const config=key=>{
   const prefix='mcp_servers.workspace_artifacts.'+key+'='
   return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
 }
+const artifact=(name,args)=>{
+  const request={id:1,jsonrpc:'2.0',method:'tools/call',params:{name,arguments:args}}
+  const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\\n',encoding:'utf8'})
+  if (child.status!==0) throw Error(child.stderr || 'Artifact tool failed.')
+  const result=JSON.parse(child.stdout).result
+  if (result.isError) throw Error(result.content[0].text)
+  return result.content
+}
+const diagram={id:'delivery',title:'Delivery flow',
+  nodes:[{id:'api',label:'Events API'},{id:'worker',label:'Delivery worker'}],
+  edges:[{id:'dispatch',from:'api',to:'worker',label:'Queue delivery'}]}
+
+function preview(source){
+  const content=artifact('preview_diagram',{diagram})
+  const report=JSON.parse(content.find(item=>item.type==='text').text)
+  const image=content.find(item=>item.type==='image')
+  if (report.diagramId!==diagram.id || report.widthSource!==source || image?.mimeType!=='image/png'){
+    throw Error('Missing diagram report, panel width source, or PNG.')
+  }
+  const png=Buffer.from(image.data,'base64')
+  if (png.readUInt32BE(0)!==0x89504e47 || png.readUInt32BE(16)!==report.image.width ||
+    png.readUInt32BE(20)!==report.image.height) throw Error('PNG dimensions differ from the render report.')
+  return report.panelWidth
+}
+
 createInterface({input:process.stdin}).on('line',line=>{
   const {id,method,params}=JSON.parse(line)
   if(method==='initialize')send({id,result:{}})
@@ -36,17 +61,26 @@ createInterface({input:process.stdin}).on('line',line=>{
     send({id,result:{thread:{id:thread}}})
   }
   if(method==='turn/start'){
-    if(params.input[0].text==='Create a design document.'){
-      const request={id:1,jsonrpc:'2.0',method:'tools/call',params:{name:'create_document',arguments:{
-        title:'Delivery retry design',markdown:'Keep one dispatch record per delivery.',operation_id:'web-recovery-doc'}}}
-      const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\\n',encoding:'utf8'})
-      if(child.status!==0||JSON.parse(child.stdout).result.isError){
-        send({id,error:{code:-32603,message:'Could not create the fixture document.'}})
-        return
+    let message=resumed?'Resumed after reload.':'Streaming the first turn.'
+    try {
+      if(params.input[0].text==='Create a design document.'){
+        const width=preview('expected_panel')
+        if (JSON.parse(artifact('read_artifact',{})[0].text)!==null) throw Error('Preview staged a document.')
+        const fence=String.fromCharCode(96).repeat(3)
+        artifact('create_document',{
+          title:'Delivery retry design',
+          markdown:'Keep one dispatch record per delivery.\\n\\n'+fence+'workspace-diagram\\n'+JSON.stringify(diagram)+'\\n'+fence,
+          operation_id:'web-recovery-doc'})
+        message='Previewed the draft at '+width+' px.'
+      } else if(params.input[0].text==='Check the layout at this width.'){
+        message='Previewed the open document at '+preview('open_panel')+' px.'
       }
+    } catch(error) {
+      send({id,error:{code:-32603,message:error.message}})
+      return
     }
     send({id,result:{turn:{id:'turn'}}})
-    send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:resumed?'Resumed after reload.':'Streaming the first turn.'}})
+    send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:message}})
     if(resumed)send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
   }
 })
@@ -94,10 +128,19 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#prompt').fill('Create a design document.')
     await page.locator('#start').click()
     await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
+    const body=page.locator('#body')
+    const draftWidth=await body.evaluate(element=>element.clientWidth)
+    await page.getByText('Previewed the draft at '+draftWidth+' px.',{exact:true}).waitFor()
     await page.locator('#document-changes').click()
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await page.setViewportSize({width:1000,height:800})
+    const narrowWidth=await body.evaluate(element=>element.clientWidth)
+    assert.ok(narrowWidth<draftWidth)
+    await page.locator('#prompt').fill('Check the layout at this width.')
+    await page.locator('#start').click()
+    await page.getByText('Previewed the open document at '+narrowWidth+' px.',{exact:true}).waitFor()
 
     const fresh=await browser.newPage()
     fresh.setDefaultTimeout(30000)

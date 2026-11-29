@@ -452,7 +452,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     }
   }
   return {
-    get busy(){return Boolean(run)},get attention(){return requests.size>0},
+    get busy(){return Boolean(run)},get attention(){return requests.size>0},get runId(){return run?.id},
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
     pendingFeedback,saveFeedback,reconcileSuggestions,commentReferences,
     canEditFeedback(id){return !sending(id) && pendingFeedback().some(item=>item.id===id)},
