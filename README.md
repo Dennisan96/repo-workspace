@@ -38,7 +38,7 @@ To pick up a saved local conversation, select its original folder and coding age
 
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 
-Both harnesses discover five tools on the session's `workspace_artifacts` server. `create_document` opens a draft, `read_artifact` reads the current document, and `suggest_changes` stages prose edits. `preview_diagram` checks a candidate, and `suggest_diagram` stages either a full graph or a single node or arrow label edit.
+Both harnesses discover document tools on the session's `workspace_artifacts` server. `create_document` opens a draft, `read_artifact` reads the current document, and `suggest_changes` stages prose edits. `preview_diagram` checks a candidate, and `suggest_diagram` stages either a full graph or a single node or arrow label edit.
 
 During a live workspace turn, Codex and Claude Code can call `preview_diagram` with an unsaved candidate. The tool returns a PNG and observations about label truncation, clipping, horizontal overflow, and possible arrow crossings through boxes. It uses the open document's width or measures the space the panel will have when it opens. Agents can pass `scroll_x` or `scroll_y` to inspect another part of a large diagram and use the regular artifact tools to stage the result for review.
 
@@ -47,6 +47,12 @@ Use `layout.main_path` with an ordered list of connected arrow IDs to align a di
 New sessions start as chat only. An artifact proposal makes **Document** available in that chat. Dismissing the only proposal before applying any edits returns the workspace to chat only. Earlier edited documents stay available in their original sessions. SQLite holds accepted versions and proposals under the app's local data directory. Both harnesses get a session-specific artifact MCP server. A design document uses a title and Markdown body, and its first proposal opens the side panel. The delivery diagram also supports node labels, edge labels, and node positions. A conflicting Apply preserves the original drafts. Each chat has its own working folder and harness conversation ID. Follow-up turns resume the same conversation. SQLite stores the native messages. Older terminal sessions open as read-only text and the next message starts a fresh harness conversation. Quitting stops active processes.
 
 Select document text or click an image, diagram node, or edge to open its review toolbar. **Add to chat** inserts a reference at the cursor. **Comment** lets you write a note beside the selection and insert references to other comments, suggestions, or passages. **Suggest edit** opens an editor. Press Backspace on a plain-text selection to draft a deletion. Saving a comment or suggestion queues it for the next message. To edit unsent feedback, click its highlight, numbered marker, or entry in the composer. Type `@` in the composer to find an unsent or shared comment and insert its reference at the cursor. The composer shows what will go with your message, and **Send message** also works when you have feedback and no message text. Use **Apply selected** to commit the suggestions you choose.
+
+## Cite repository code
+
+After selecting the session folder, choose **Attach code evidence** in the composer and inspect a file by its path relative to that folder. Leave the line fields empty to attach the whole file, enter a line range, or choose a matching line for a symbol. **Add to question** inserts an attachment at the cursor. Ask the agent to cite that evidence in the document.
+
+The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Open the citation in the chat's Document panel to see the captured lines. If the original file, Git revision, or session folder becomes unavailable, the citation shows the saved code.
 
 ## Design principle
 

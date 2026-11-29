@@ -43,6 +43,7 @@
               </div>
               <label class="harness-choice"><select id="harness" aria-label="Coding agent"><option value="codex">Codex</option><option value="claude">Claude Code</option></select><span data-icon="down"></span></label>
               <button id="open-existing-session" type="button" class="quiet existing-session-trigger" aria-label="Open existing session" title="Open existing session" aria-haspopup="dialog" hidden><span data-icon="history"></span><span>Open existing session</span></button>
+              <button id="attach-code" type="button" class="quiet icon-button" aria-label="Attach code evidence" title="Attach code evidence" aria-haspopup="dialog" hidden><span data-icon="code"></span></button>
               <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
               <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
             </div>
@@ -50,6 +51,34 @@
           <div id="status" role="status"></div>
         </div>
       </section>
+      <dialog id="code-evidence-dialog" class="code-evidence-dialog" aria-labelledby="code-evidence-heading">
+        <header class="existing-session-header">
+          <div class="existing-session-heading-group">
+            <h2 id="code-evidence-heading" tabindex="-1">Attach code evidence</h2>
+            <p id="code-evidence-location"></p>
+          </div>
+          <button id="close-code-evidence" type="button" class="icon-button" aria-label="Close code evidence"><span data-icon="close"></span></button>
+        </header>
+        <form id="inspect-code-form" class="code-evidence-form">
+          <label for="code-path">File relative to session folder</label>
+          <div class="code-evidence-fields">
+            <input id="code-path" type="text" list="code-path-options" placeholder="src/worker.js" spellcheck="false" autocomplete="off" required>
+            <datalist id="code-path-options"></datalist>
+            <button id="inspect-code" class="secondary" type="submit">Inspect file</button>
+          </div>
+        </form>
+        <div id="code-evidence-preview" class="code-evidence-preview" role="region" aria-label="Source preview" tabindex="0" hidden></div>
+        <form id="capture-code-form" class="code-evidence-form" hidden>
+          <div class="code-evidence-fields code-evidence-range">
+            <label for="code-start">First line<input id="code-start" type="number" min="1" step="1"></label>
+            <label for="code-end">Last line<input id="code-end" type="number" min="1" step="1"></label>
+            <label for="code-symbol">Symbol <span>(optional)</span><input id="code-symbol" type="text" maxlength="120" spellcheck="false" autocomplete="off" placeholder="retryDelivery"></label>
+            <label id="code-symbol-matches" for="code-symbol-line" hidden>Matching line<select id="code-symbol-line"></select></label>
+          </div>
+          <footer class="code-evidence-actions"><button id="capture-code" class="secondary" type="submit">Add to question</button></footer>
+        </form>
+        <p id="code-evidence-status" role="status" hidden></p>
+      </dialog>
       <dialog id="existing-session-dialog" class="existing-session-dialog" aria-labelledby="existing-session-heading">
         <header class="existing-session-header">
           <div class="existing-session-heading-group">

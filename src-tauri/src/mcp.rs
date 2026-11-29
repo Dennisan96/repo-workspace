@@ -1,5 +1,5 @@
 use crate::{
-    diagram, diagram_preview,
+    code_evidence, diagram, diagram_preview,
     store::{self, ARTIFACT},
 };
 use anyhow::{ensure, Result};
@@ -8,7 +8,7 @@ use std::{
     io::{self, BufRead, Write},
     path::Path,
 };
-fn tools(preview_available: bool) -> Value {
+fn tools(workspace_available: bool) -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
     let label = json!({"type":"string","maxLength":160});
@@ -42,7 +42,16 @@ fn tools(preview_available: bool) -> Value {
             }}
         }}}
     ]);
-    if preview_available {
+    if workspace_available {
+        list.as_array_mut().unwrap().push(json!({
+            "name":"inspect_code_evidence",
+            "description":"Inspect immutable source attached in this chat and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
+            "annotations":{"readOnlyHint":true,"openWorldHint":false},
+            "inputSchema":{"type":"object","required":["id"],"additionalProperties":false,"properties":{
+                "id":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"The exact Code evidence ID from the user's reference."},
+                "from_line":{"type":"integer","minimum":1,"description":"Omit for the first page of the captured range."}
+            }}
+        }));
         let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
         list.as_array_mut().unwrap().push(json!({
             "name":"preview_diagram",
@@ -200,6 +209,23 @@ fn tool_result(
     params: &Value,
     session_run: Option<(&str, &str)>,
 ) -> Result<Value> {
+    if params["name"] == "inspect_code_evidence" {
+        ensure!(
+            session_run.is_some(),
+            "Code evidence needs a bound Repo Workspace chat."
+        );
+        let arguments = &params["arguments"];
+        let id = arguments["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Supply the Code evidence ID."))?;
+        let from_line = arguments
+            .get("from_line")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let evidence = code_evidence::for_agent(db, id, from_line)?;
+        return Ok(json!({"content":[{"type":"text","text":evidence.to_string()}]}));
+    }
     if params["name"] == "preview_diagram" {
         let (session, run) = session_run.ok_or_else(|| {
             anyhow::anyhow!(
@@ -300,6 +326,7 @@ mod tests {
                 "read_artifact",
                 "suggest_changes",
                 "suggest_diagram",
+                "inspect_code_evidence",
                 "preview_diagram"
             ]
         );

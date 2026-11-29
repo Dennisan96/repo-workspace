@@ -8,11 +8,12 @@ import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, 
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
 
-function formatReference({id,number,label,excerpt,comment,suggestion,baseProposalId}, includeId=false) {
+function formatReference({id,number,label,excerpt,comment,suggestion,baseProposalId,codeEvidenceId}, includeId=false) {
   const quote=excerpt ? '\n'+excerpt.split('\n').map(line=>'> '+line).join('\n') : ''
-  const kind=comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
+  const kind=codeEvidenceId ? 'Code evidence for ' : comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
-  const ids=includeId?(comment?' · Comment ID: '+id:'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:''):''
+  const ids=includeId?(comment?' · Comment ID: '+id:'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
+    (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:''):''
   return tokenFor(number)+' '+kind+label+ids+quote+(detail ? '\n\n'+detail : '')
 }
 
@@ -99,6 +100,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   function renderReferences() {
     referenceList.replaceChildren()
     referenceList.hidden=!record.references?.length
+    referenceList.setAttribute('aria-label',record.references.some(item=>item.codeEvidenceId) ? 'Chat references' : 'Document references')
     const pending=pendingFeedback()
     const counts=[[pending.filter(item=>item.comment).length,'comment'],[pending.filter(item=>item.suggestion).length,'suggestion']]
     const summary=counts.filter(([count])=>count).map(([count,name])=>count+' '+name+(count===1?'':'s')).join(' and ')
@@ -115,11 +117,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       insert.setAttribute('aria-label',canEdit
         ? 'Edit unsent '+(reference.comment?'comment':'suggestion')+': '+label
         : 'Insert '+tokenFor(reference.number)+' for '+label+' at the cursor')
-      const icon=reference.comment ? 'chat' : reference.suggestion ? 'cursor' : 'file'
+      const icon=reference.codeEvidenceId ? 'code' : reference.comment ? 'chat' : reference.suggestion ? 'cursor' : 'file'
       const badge=node('button','reference-token reference-locate',tokenFor(reference.number))
       badge.type='button'
-      badge.setAttribute('aria-label','Find '+tokenFor(reference.number)+' in document')
-      badge.disabled=!referenceAnchor(reference)
+      badge.setAttribute('aria-label',reference.codeEvidenceId ? 'Open code for '+tokenFor(reference.number) : 'Find '+tokenFor(reference.number)+' in document')
+      badge.disabled=!(reference.codeEvidenceId || referenceAnchor(reference))
       badge.onclick=()=>locateReference(reference)
       insert.append(graphIcon(icon),node('span','reference-label',label))
       insert.disabled=Boolean(canEdit && sending(reference.id))
@@ -252,14 +254,22 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         body.append(...referenceFragments(item.displayText,item.references))
         const details=node('details','sent-references')
         const count=item.references.length
-        details.append(node('summary','',count+' document '+(count===1?'reference':'references')))
+        const hasCode=item.references.some(reference=>reference.codeEvidenceId)
+        details.append(node('summary','',count+(hasCode?' attached ':' document ')+(count===1?'reference':'references')))
         for (const reference of item.references) {
           const row=node('div','sent-reference')
           const reuse=node('button','reference-token',tokenFor(reference.number))
           reuse.type='button'
           reuse.setAttribute('aria-label','Insert '+tokenFor(reference.number)+' into your draft')
           reuse.onclick=()=>useReference(reference.id)
-          row.append(reuse,node('span','',referenceLabel(reference)))
+          row.append(reuse)
+          if (reference.codeEvidenceId) {
+            const source=node('button','code-evidence-chat-source',referenceLabel(reference))
+            source.type='button'
+            source.setAttribute('aria-label','Open code evidence '+referenceLabel(reference))
+            source.onclick=()=>locateReference(reference)
+            row.append(source)
+          } else row.append(node('span','',referenceLabel(reference)))
           details.append(row)
         }
         card.lastChild.replaceChildren(body,details)
@@ -371,7 +381,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const contextItems=references.map(item=>({...item,links:Object.fromEntries(
       referenceNumbers(item.comment || '').filter(number=>ids.has(number)).map(number=>[number,ids.get(number)])
     )}))
-    const context=contextItems.length ? 'Document context (reference numbers apply to this message)\n\n'+
+    const contextTitle=contextItems.some(item=>item.codeEvidenceId) ? 'Attached context' : 'Document context'
+    const context=contextItems.length ? contextTitle+' (reference numbers apply to this message)\n\n'+
       contextItems.map(item=>formatReference(item,true)).join('\n\n') : ''
     const value=[instruction,context].filter(Boolean).join('\n\n')
     const turn={id:crypto.randomUUID(),ending:false,submitting:new Set(references.map(reference=>reference.id))}
@@ -482,7 +493,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         return feedback
       }
       const existing=record.references || []
-      const match=existing.find(item=>!isReviewItem(item) && item.label===reference.label && item.excerpt===reference.excerpt)
+      const match=existing.find(item=>!isReviewItem(item) && (reference.codeEvidenceId ? item.codeEvidenceId===reference.codeEvidenceId :
+        !item.codeEvidenceId && item.label===reference.label && item.excerpt===reference.excerpt))
       if (match) reference=match
       else {
         reference.number=existing.length+1

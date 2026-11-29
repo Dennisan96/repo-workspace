@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    diagram_preview,
+    code_evidence, diagram_preview,
     harness::{self, Session},
     store, trace,
 };
@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{BufRead, BufReader, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -20,6 +21,7 @@ use std::{
 #[derive(Default)]
 pub struct Workspace {
     repo: Option<PathBuf>,
+    folder_identity: Option<String>,
     db: Option<PathBuf>,
     session: Option<Session>,
 }
@@ -47,6 +49,7 @@ fn folders(dir: &Path) -> Result<rusqlite::Connection> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS chats(session TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS bindings(session TEXT PRIMARY KEY, folder TEXT NOT NULL); CREATE TABLE IF NOT EXISTS transcripts(session TEXT PRIMARY KEY, screen TEXT NOT NULL); CREATE TABLE IF NOT EXISTS artifact_paths(session TEXT,folder TEXT,db TEXT NOT NULL,PRIMARY KEY(session,folder))",
     )?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS folder_identities(session TEXT PRIMARY KEY, identity TEXT NOT NULL)")?;
     Ok(db)
 }
 
@@ -121,6 +124,24 @@ fn resolve_folder(path: &Path) -> Result<PathBuf> {
     Ok(folder)
 }
 
+fn folder_identity(path: &Path) -> Result<String> {
+    ensure!(
+        path.canonicalize()? == path,
+        "The session folder has moved."
+    );
+    let metadata = path.metadata()?;
+    ensure!(metadata.is_dir(), "The session folder is unavailable.");
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+fn require_folder(path: &Path, identity: &str) -> Result<()> {
+    ensure!(
+        folder_identity(path).is_ok_and(|actual| actual == identity),
+        "The session folder is unavailable or has changed."
+    );
+    Ok(())
+}
+
 fn list_folders(path: &Path) -> Result<Value> {
     let folder = resolve_folder(path)?;
     let mut names = Vec::new();
@@ -136,9 +157,20 @@ fn list_folders(path: &Path) -> Result<Value> {
     Ok(json!({"path": folder, "parent": folder.parent(), "folders": names}))
 }
 
-fn bind_folder(w: &mut Workspace, root: &Path, id: &str, folder: &Path) -> Result<String> {
+fn bind_folder(
+    w: &mut Workspace,
+    root: &Path,
+    id: &str,
+    folder: &Path,
+    expected: Option<&str>,
+) -> Result<String> {
     ensure!(!w.running()?, "This session is running");
     let repo = resolve_folder(folder)?;
+    let identity = folder_identity(&repo)?;
+    ensure!(
+        expected.is_none_or(|value| repo == folder && identity == value),
+        "The session folder is unavailable or has changed."
+    );
     let mut registry = folders(root)?;
     let path = repo
         .to_str()
@@ -150,9 +182,14 @@ fn bind_folder(w: &mut Workspace, root: &Path, id: &str, folder: &Path) -> Resul
     let db = root.join(filename);
     diagram_preview::initialize(&store::open(&db)?)?;
     tx.execute("INSERT OR REPLACE INTO bindings VALUES (?,?)", [id, &path])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO folder_identities VALUES (?,?)",
+        [id, &identity],
+    )?;
     tx.commit()?;
     w.db = Some(db);
     w.repo = Some(repo);
+    w.folder_identity = Some(identity);
     Ok(path)
 }
 // Old releases kept one database per repository. An existing binding retains
@@ -189,6 +226,16 @@ fn artifact_file(
     Ok(filename)
 }
 impl Workspace {
+    fn folder(&self) -> Result<&Path> {
+        let folder = self.repo.as_deref().context("Choose a folder first")?;
+        let identity = self
+            .folder_identity
+            .as_deref()
+            .context("The session folder is unavailable or has changed.")?;
+        require_folder(folder, identity)?;
+        Ok(folder)
+    }
+
     fn db(&self) -> Result<rusqlite::Connection> {
         store::connect(
             self.db
@@ -237,6 +284,20 @@ pub enum Command {
     },
     UseFolder {
         source_id: String,
+    },
+    ListCodeFiles {},
+    InspectCodeFile {
+        path: String,
+    },
+    CaptureCodeEvidence {
+        path: String,
+        revision: code_evidence::Revision,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        symbol: Option<String>,
+    },
+    OpenCodeEvidence {
+        id: String,
     },
     SaveChat {
         data: String,
@@ -319,6 +380,7 @@ pub enum Command {
 
 pub struct ProviderRequest {
     folder: PathBuf,
+    identity: String,
     kind: ProviderQuery,
 }
 
@@ -334,6 +396,7 @@ enum ProviderQuery {
 impl ProviderRequest {
     pub fn run(self) -> Result<Value, String> {
         let folder = &self.folder;
+        require_folder(folder, &self.identity).map_err(|err| err.to_string())?;
         let result = (|| match self.kind {
             ProviderQuery::ClaudeCommands => {
                 crate::claude_commands::list(&binary("claude")?, folder)
@@ -385,8 +448,13 @@ pub fn provider_request(
         _ => return None,
     };
     Some(with(state, session_id, |w| {
-        let folder = w.repo.as_ref().context("Choose a folder first")?.clone();
-        Ok(ProviderRequest { folder, kind })
+        let folder = w.folder()?.to_owned();
+        let identity = w.folder_identity.clone().unwrap();
+        Ok(ProviderRequest {
+            folder,
+            identity,
+            kind,
+        })
     }))
 }
 
@@ -404,15 +472,68 @@ pub fn dispatch(
             Err(anyhow!("Provider discovery requires a provider reader"))
         }
         Command::ListFolders { path } => list_folders(&path),
-        Command::BindFolder { path } => Ok(json!(bind_folder(w, root, session_id, &path)?)),
+        Command::BindFolder { path } => Ok(json!(bind_folder(w, root, session_id, &path, None)?)),
         Command::UseFolder { source_id } => {
-            let path: String = folders(root)?.query_row(
-                "SELECT folder FROM bindings WHERE session=?",
-                [source_id],
-                |r| r.get(0),
+            let registry = folders(root)?;
+            let (path, identity): (String, Option<String>) = registry.query_row(
+                "SELECT folder, identity FROM bindings LEFT JOIN folder_identities USING(session) WHERE session=?",
+                [&source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            Ok(json!(bind_folder(w, root, session_id, Path::new(&path))?))
+            let folder = Path::new(&path);
+            let current = folder_identity(folder)
+                .ok()
+                .filter(|actual| identity.as_ref().is_none_or(|expected| expected == actual));
+            if let Some(current) = current {
+                return Ok(json!(bind_folder(
+                    w,
+                    root,
+                    session_id,
+                    folder,
+                    Some(&current)
+                )?));
+            }
+            ensure!(
+                source_id == session_id,
+                "The selected folder is unavailable or has changed."
+            );
+            ensure!(!w.running()?, "This session is running");
+            let filename: String = registry
+                .query_row(
+                    "SELECT db FROM artifact_paths WHERE session=? AND folder=?",
+                    [session_id, &path],
+                    |row| row.get(0),
+                )
+                .context("The session folder is unavailable.")?;
+            let db = root.join(filename);
+            ensure!(
+                db.is_file(),
+                "The session folder and its saved document are unavailable."
+            );
+            diagram_preview::initialize(&store::open(&db)?)?;
+            w.db = Some(db);
+            w.repo = Some(folder.to_owned());
+            w.folder_identity = None;
+            Ok(json!({"folder":path,"available":false}))
         }
+        Command::ListCodeFiles {} => Ok(json!(code_evidence::list_files(w.folder()?)?)),
+        Command::InspectCodeFile { path } => Ok(json!(code_evidence::inspect(w.folder()?, &path)?)),
+        Command::CaptureCodeEvidence {
+            path,
+            revision,
+            start_line,
+            end_line,
+            symbol,
+        } => code_evidence::capture(
+            &w.db()?,
+            w.folder()?,
+            &path,
+            &revision,
+            start_line,
+            end_line,
+            symbol,
+        ),
+        Command::OpenCodeEvidence { id } => code_evidence::open(&w.db()?, w.folder().ok(), &id),
         Command::SaveChat { data } => {
             folders(root)?.execute(
                 "INSERT OR REPLACE INTO chats VALUES (?,?)",
@@ -533,6 +654,7 @@ pub fn dispatch(
                 }
             }
             ensure!(!w.running()?, "Another turn is active in this chat");
+            let folder = w.folder()?;
             let db =
                 w.db.as_ref()
                     .ok_or_else(|| anyhow!("Choose a folder first"))?;
@@ -544,7 +666,7 @@ pub fn dispatch(
             );
             w.session = Some(harness::launch(
                 &binary(&harness)?,
-                w.repo.as_ref().unwrap(),
+                folder,
                 &app,
                 db,
                 &harness,
