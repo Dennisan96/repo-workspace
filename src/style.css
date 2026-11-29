@@ -117,7 +117,7 @@ h1,h2,h3,p,figure {margin:0}
 .existing-session-row-content small,.existing-session-message > strong {font-size:11px;color:var(--muted)}
 .existing-session-snippet {color:#595750;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .existing-session-preview-header {display:grid;gap:4px;align-items:start;justify-items:start;padding:0 4px 9px}
-.existing-session-preview-header button > svg {transform:rotate(180deg)}
+.existing-session-preview-header button svg {transform:rotate(180deg)}
 .existing-session-preview-header h3 {font-size:15px;font-weight:580;overflow-wrap:anywhere}
 .existing-session-message {padding:10px;border-radius:9px;margin:4px 0 8px;overflow-wrap:anywhere}
 .existing-session-message.user {background:#f5f4f2;white-space:pre-wrap}
