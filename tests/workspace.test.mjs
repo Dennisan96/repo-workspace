@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { chromium, webkit } from 'playwright-core'
+import { invoiceDiagram, scoreInvoiceDiagram } from './fixtures/invoice-diagram.mjs'
 
 let browser
 before(async () => {
@@ -1332,6 +1333,52 @@ test('version history renders old diagram labels without interactive editing con
 })
 
 const diagramFence=graph=>['```workspace-diagram',JSON.stringify(graph),'```'].join('\n')
+
+test('invoice diagram benchmark preserves the review loop and remains selectable at both widths',async t=>{
+  const {page,store}=await workspace(t,false)
+  const bypass={...invoiceDiagram,edges:[...invoiceDiagram.edges,
+    {id:'bypass',from:'clerk',to:'publish',label:'Publish corrected fields'}]}
+  const failures=graph=>Object.entries(scoreInvoiceDiagram(graph)).filter(([,passed])=>!passed).map(([fact])=>fact)
+  assert.deepEqual(failures(invoiceDiagram),[])
+  assert.deepEqual(failures(bypass),['Validation gates every route to publication from upload or review'])
+
+  await page.setViewportSize({width:1320,height:920})
+  store('create_document',{title:'Invoice benchmark',markdown:diagramFence(invoiceDiagram),op:'invoice-benchmark'})
+  const figure=page.locator('#body [data-diagram-id="invoice-workflow"]')
+  const edge=figure.getByRole('button',{name:'Corrected fields',exact:true})
+  const stage=figure.locator('.workspace-diagram-stage')
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const overlaps=await figure.evaluate(element=>{
+    const shapes=[...element.querySelectorAll('.workspace-diagram-node-box,.workspace-diagram-edge-badge')]
+      .map(shape=>({bounds:shape.getBBox(),label:shape.parentElement.dataset.diagramLabel}))
+    return shapes.flatMap(({bounds:a,label},index)=>shapes.slice(index+1)
+      .filter(({bounds:b})=>a.x<b.x+b.width && b.x<a.x+a.width && a.y<b.y+b.height && b.y<a.y+a.height)
+      .map(other=>label+' / '+other.label))
+  })
+  assert.deepEqual(overlaps,[],'Diagram boxes and edge labels have distinct space')
+  const shaft=await edge.locator('.workspace-diagram-edge-hit').evaluate(path=>{
+    const matrix=path.getScreenCTM(), length=path.getTotalLength()
+    for (let distance=12;distance<length-12;distance+=4) {
+      const point=path.getPointAtLength(distance).matrixTransform(matrix)
+      if (document.elementFromPoint(point.x,point.y)===path) return {x:point.x,y:point.y}
+    }
+    return null
+  })
+  assert.ok(shaft,'An exposed portion of the return edge is clickable')
+  await page.mouse.click(shaft.x,shaft.y)
+  await actions.getByRole('button',{name:'Comment',exact:true}).waitFor()
+  assert.equal(await edge.getAttribute('aria-pressed'),'true')
+
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({width:360,height:850})
+  assert.ok(await stage.evaluate(element=>element.scrollWidth>element.clientWidth))
+  await figure.getByText('Scroll sideways to see the full diagram',{exact:true}).waitFor()
+  await figure.getByRole('button',{name:'Scroll diagram right',exact:true}).click()
+  await page.waitForFunction(()=>document.querySelector('#body .workspace-diagram-stage').scrollLeft>0)
+  await edge.press('Enter')
+  await actions.getByRole('button',{name:'Comment',exact:true}).waitFor()
+  assert.equal(await edge.getAttribute('aria-pressed'),'true')
+})
 
 test('diagram layout hints align the main path and keep declared returns selectable', async t=>{
   const {page,store}=await workspace(t,false)
