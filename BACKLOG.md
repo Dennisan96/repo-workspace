@@ -54,6 +54,18 @@ The central agent maintains the assignment log in the primary checkout of `main`
 - 2026-11-29 · Submitted `9cfdd81`. Reviewed the Git snapshot and working-copy behavior, including the requested fix for a moved session folder. The branch passed all 72 tests and an authenticated Codex citation check.
 - 2026-11-29 · Integrated as `38e0a9e`. Independent Chrome QA reopened the inspected Git lines and working-copy capture after two subsequent commits and after moving the repository. The exported design kept the source path, symbol, line range, and revision readable. All 74 combined tests passed.
 
+### DOC-02 · In progress
+
+- Owner: `repo_markdown`. Reviewer: primary agent.
+- Branch: `codex/doc-02-repo-markdown` in `/private/tmp/repo-workspace-doc-02`. Base: `181772c`.
+- 2026-11-29 · Approved and assigned repository Markdown discovery, open, explicit save, external-edit reconciliation, and fresh-chat reopen.
+
+### DOC-04 · In progress
+
+- Owner: `inline_edit`. Reviewer: primary agent.
+- Branch: `codex/doc-04-inline-edit` in `/private/tmp/repo-workspace-doc-04`. Base: `181772c`.
+- 2026-11-29 · Approved and assigned direct prose and diagram label editing, undo, and overlapping suggestion review.
+
 ```text
 <task ID> · <status>
 Owner / reviewer:
