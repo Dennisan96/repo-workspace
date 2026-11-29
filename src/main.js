@@ -62,7 +62,7 @@ async function attachExistingSession(scope,session,messages) {
     }))
     known=candidates.find(record=>record.upstreamId===session.id)
   }
-  if (known) return ()=>{ save();activate(known) }
+  if (known) return ()=>{ known.external=true;save();activate(known) }
   const id=crypto.randomUUID()
   const folder=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId})
   if (folder!==session.folder) throw new Error('The selected folder changed. Reopen the session picker to continue.')

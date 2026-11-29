@@ -71,7 +71,7 @@ export function mountExistingSessions(root,{call,attach,scope}) {
         const content=element('span','existing-session-row-content')
         content.append(element('strong','',item.title || 'Untitled session'))
         const meta=[]
-        if (sources[item.source]) meta.push(sources[item.source])
+        if (Object.hasOwn(sources,item.source)) meta.push(sources[item.source])
         if (Number.isFinite(item.updatedAt) && item.updatedAt>0 && item.updatedAt<8.64e12) {
           meta.push(sessionDate.format(new Date(item.updatedAt*1000)))
         }
