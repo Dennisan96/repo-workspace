@@ -108,7 +108,7 @@
       <aside class="document" aria-label="Session document" hidden>
         <header class="doc-toolbar"><strong><span data-icon="file"></span>Document</strong>
           <button id="document-unsent" type="button" class="quiet" hidden></button>
-          <button id="document-changes" class="quiet" type="button" aria-expanded="false" aria-controls="change-queue" hidden>Changes</button><button id="document-comments" class="quiet" type="button" aria-label="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="chat"></span><span>Comments</span></button><button id="apply-preview" class="secondary" type="button" hidden>Apply update</button><button id="expand-doc" class="quiet" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button><div class="history-control">
+          <button id="document-changes" class="quiet" type="button" aria-expanded="false" aria-controls="change-queue" hidden>Changes</button><button id="document-comments" class="quiet" type="button" aria-label="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="chat"></span><span>Comments</span></button><button id="apply-preview" class="secondary" type="button" hidden>Apply update</button><button id="expand-doc" class="quiet" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button><button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button><div class="history-control">
           <button type="button" class="icon-button" id="document-history" aria-label="Version history" title="Version history" aria-expanded="false" aria-controls="history-menu"><span data-icon="history"></span></button>
           <section id="history-menu" aria-labelledby="history-heading" hidden>
             <h2 id="history-heading">Version history</h2>
@@ -121,6 +121,28 @@
           <button type="button" class="quiet" id="history-latest">Back to latest</button>
         </div>
         <p id="document-update-status" role="status"></p>
+        <dialog id="document-copy-dialog" aria-labelledby="document-copy-heading">
+          <header>
+            <h2 id="document-copy-heading">Copy for Google Docs</h2>
+            <button type="button" class="icon-button" id="close-document-copy" aria-label="Close copy dialog" autofocus><span data-icon="close"></span></button>
+          </header>
+          <div class="document-copy-body">
+            <p id="document-copy-info"></p>
+            <p class="document-copy-description">Copy this committed version, then paste into a new Google Doc to share for review.</p>
+            <div class="document-copy-actions">
+              <button type="button" id="copy-committed-version" class="secondary" disabled>Copy version</button>
+              <p id="document-copy-status" role="status"></p>
+            </div>
+            <div id="document-copy-next" hidden>
+              <a id="new-google-doc" target="_blank" rel="noopener noreferrer">Open a new Google Doc <span aria-hidden="true">↗</span></a>
+              <details id="document-copy-image-help" hidden>
+                <summary>Copy a diagram image separately</summary>
+                <p>If an image is missing after paste, copy it here and paste it below its caption.</p>
+                <ul id="document-copy-images"></ul>
+              </details>
+            </div>
+          </div>
+        </dialog>
         <section id="change-queue" aria-labelledby="change-queue-heading" hidden>
           <div class="change-queue-heading">
             <h2 id="change-queue-heading" tabindex="-1">Review changes</h2>

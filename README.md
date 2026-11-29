@@ -54,11 +54,17 @@ After selecting the session folder, choose **Attach code evidence** in the compo
 
 The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Open the citation in the chat's Document panel to see the captured lines. If the original file, Git revision, or session folder becomes unavailable, the citation shows the saved code.
 
+## Copy a document to Google Docs
+
+Commit the changes you want a teammate to review. In **Document**, use **Version history** to choose an older committed version, or stay on the latest. Select **Export** in the document toolbar, then choose **Copy version** in **Copy for Google Docs**. Open a new Google Doc and paste with `⌘V`. The pasted document includes its source version and revision ID.
+
+Use **Share** in Google Docs and give your teammate **Commenter** access to request feedback. For each later revision, paste into another new Google Doc so the earlier review and comments stay in place. If Google Docs omits an inline image, return to Repo Workspace and use **Copy a diagram image separately** to paste the PNG below its caption. The workspace uses your local clipboard and requires no Google credentials.
+
 ## Design principle
 
 References are first-class objects. A reference has a stable identity and points to a specific passage, visual element, comment, or suggestion. Its visible number belongs to the current draft or sent message. Draft numbers close up when a reference is removed. Keep the chat and comment editors pleasant to write in. People should be able to type naturally around several references, reuse them across messages, and follow matching highlights on the document. Send the visible numbers and enough context for the agent to resolve each one, including references inside comments.
 
-The approved design also calls for structural diagram operations, richer document history and Google Docs export. Those are later milestones.
+The approved design also calls for structural diagram operations, and richer document history as later milestones.
 
 ## Verify
 

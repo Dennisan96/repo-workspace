@@ -253,6 +253,29 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 #pending,#feedback { color: var(--muted); font-size: 12px; margin-top: 8px }
 #feedback { color: #514587 }
 
+#document-copy {flex:none;padding-inline:8px;color:#4b4651}
+#document-copy:hover:enabled {background:var(--wash)}
+#document-copy-dialog {width:min(428px,calc(100vw - 24px));max-height:calc(100dvh - 32px);padding:0;border:1px solid #deddda;border-radius:14px;background:#fff;color:var(--ink);box-shadow:0 20px 80px #26241f30}
+#document-copy-dialog::backdrop {background:#22211c52}
+#document-copy-dialog > header {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 13px 10px 17px;border-bottom:1px solid var(--line)}
+#document-copy-heading {font-size:16px;font-weight:610}
+.document-copy-body {padding:15px 17px 16px}
+#document-copy-info {font-weight:590;overflow-wrap:anywhere}
+.document-copy-description {margin-top:4px;color:var(--muted);font-size:13px}
+.document-copy-actions {display:flex;align-items:center;gap:10px;margin-top:14px}
+#copy-committed-version {flex:none;background:#3b3740;border-color:#3b3740;color:#fff}
+#copy-committed-version:hover:enabled {background:#28252c}
+#document-copy-status {font-size:12px;color:#554368}
+#document-copy-status.copy-error {color:#883d32}
+#document-copy-next {margin-top:14px;border-top:1px solid var(--line);padding-top:11px;font-size:13px}
+#new-google-doc {color:#5d447c;text-underline-offset:3px}
+#document-copy-image-help {margin-top:12px;color:#5a535e;font-size:12px}
+#document-copy-image-help summary {width:fit-content;cursor:pointer}
+#document-copy-image-help p {margin-top:6px;color:var(--muted)}
+#document-copy-images {list-style:none;padding:0;margin:6px 0 0}
+#document-copy-images li {display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:6px;overflow-wrap:anywhere}
+#document-copy-images button {flex:none}
+
 /* Version browsing stays beside the document's existing controls. */
 .history-control {position:relative;flex:none}
 #document-history[aria-expanded="true"] {background:#ece9ef;color:#5d447c}

@@ -40,6 +40,9 @@ enum Request {
     ReadVersion {
         version: i64,
     },
+    ReadCopyVersion {
+        version: i64,
+    },
     ResolveComment {
         #[serde(rename = "commentId")]
         comment_id: String,
@@ -117,6 +120,7 @@ fn main() -> Result<()> {
             picks,
         } => json!(review_queue::commit(&mut db, head, &operation, picks)?),
         Request::ReadVersion { version } => store::committed_version(&db, version)?,
+        Request::ReadCopyVersion { version } => store::revision_for_copy(&db, version)?,
         Request::ResolveComment {
             comment_id,
             version,

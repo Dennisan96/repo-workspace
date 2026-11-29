@@ -38,6 +38,7 @@ async function workspace(t, withArtifact=true) {
     const {sessionId, ...data}=args
     if(cmd==='trace_ui'){state.events.push({sessionId,...data});return}
     if(cmd==='choose_repo') {state.bindings.set(sessionId,state.folder);return state.folder}
+    if(cmd==='copy_review') return state.copyReview?.(data.content)
     if(cmd==='use_folder') {
       await state.beforeUseFolder?.()
       const path=state.bindings.get(args.sourceId)
@@ -86,6 +87,33 @@ async function workspace(t, withArtifact=true) {
   await open()
   return {page,open,state,store}
 }
+
+test('the desktop document action copies the committed delivery board and its portable image', async t=>{
+  const {page,state,store}=await workspace(t)
+  const received=[]
+  state.copyReview=content=>{received.push(content)}
+  const pending='Pending route outside the export'
+  store('suggest',{base:2,op:'pending-route',edits:[{target:'email_path',value:pending}]})
+  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
+  await copy.getByText('Event delivery · Version 2',{exact:true}).waitFor()
+  await copy.getByRole('button',{name:'Copy version',exact:true}).click()
+  await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
+  assert.equal(received[0].kind,'document')
+  assert.match(received[0].html,/data:image\/png;base64,iVBORw0KGgo/)
+  assert.match(received[0].text,/Event router → Email worker \(Email events\)/)
+  assert.ok(!received[0].text.includes(pending))
+  await copy.getByText('Copy a diagram image separately',{exact:true}).click()
+  await copy.getByRole('button',{name:'Copy image: Delivery routes'}).click()
+  await copy.getByText('Image copied.',{exact:false}).waitFor()
+  assert.equal(received[1].kind,'image')
+  const png=Buffer.from(received[1].png,'base64')
+  assert.equal(png.readUInt32BE(0),0x89504e47)
+  assert.equal(png.readUInt32BE(16),1120)
+  await page.keyboard.press('Escape')
+  await copy.waitFor({state:'hidden'})
+  assert.equal(await page.locator('#document-copy').evaluate(button=>button===document.activeElement),true)
+})
 
 test('saved sessions preview without launching an agent and continue by their original provider ID', async t=>{
   const {page,state}=await workspace(t)

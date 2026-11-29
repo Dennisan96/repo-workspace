@@ -2,6 +2,7 @@ import { diagramElement, documentDiagram, documentMarkdown, hydrateDocumentDiagr
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
+import { mountDocumentCopy } from './document-copy.js'
 import { mountReferenceHighlights, referenceAnchor, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn) {
@@ -28,11 +29,21 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let referenceFrame
   let selectedDiagramParts=new Set()
   let anchor, reviewDraft, renderedMarkdown, renderedInteractive, savingReview=false
+  const documentCopy=mountDocumentCopy(root,invoke,{
+    getVersion:()=>historical?.version ?? doc?.version,
+    drawLegacy(fields) {
+      const graph=element('svg',{style:'font-family:Geist,sans-serif'})
+      draw(fields,{graph,interactive:false})
+      return graph
+    },
+  })
   const report=e=>{ $('feedback').textContent=String(e);trace('artifact.error',{error:String(e)}) }
   function controls() {
     $('suggest').disabled=savingText || !!historical
     $('apply').disabled=applying || !selected.size || !!historical
     historyButton.disabled=editingRequests>0 || changeQueue.busy
+    documentCopy.button.hidden=!(historical || doc?.version>1)
+    documentCopy.button.disabled=changeQueue.busy
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
     changesButton.setAttribute('aria-expanded',String(changeQueue.open))
@@ -1400,8 +1411,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     el.textContent = text
     return el
   }
-  function diagramButton(key, label) {
-    if (historical) return element('g',{role:'img','aria-label':label,'data-target':key})
+  function diagramButton(key, label, interactive) {
+    if (!interactive) return element('g',{role:'img','aria-label':label,'data-target':key})
     const button = element('g', {
       role:'button', tabindex:0, 'data-target':key, 'aria-label':label,
       'aria-pressed':String(target === key)
@@ -1433,22 +1444,23 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       frame.marginY + (position[1]-25)/220 * (frame.height-2*frame.marginY)
     ]
   }
-  function draw(fields) {
-    const frame = layout()
-    svg.setAttribute('viewBox', '0 0 '+frame.width+' '+frame.height)
-    svg.replaceChildren()
+  function draw(fields,{graph=svg,interactive=!historical}={}) {
+    const frame = graph===svg ? layout() : {width:560,height:190,marginX:76,marginY:28}
+    graph.setAttribute('viewBox', '0 0 '+frame.width+' '+frame.height)
+    graph.replaceChildren()
     const defs = element('defs',{})
-    svg.append(defs)
+    graph.append(defs)
     const colors = {email:'#7357b3', webhook:'#44796a', router:'#586781'}
     for (const name of ['email','webhook']) {
       const color = colors[name]
-      const marker = element('marker',{id:'arrow-'+name,orient:'auto',markerUnits:'userSpaceOnUse',viewBox:'0 0 7 7',markerWidth:10,markerHeight:10,refX:6,refY:3.5})
+      const markerId=(graph===svg?'arrow-':'copied-arrow-')+name
+      const marker = element('marker',{id:markerId,orient:'auto',markerUnits:'userSpaceOnUse',viewBox:'0 0 7 7',markerWidth:10,markerHeight:10,refX:6,refY:3.5})
       marker.append(element('path',{d:'M1 1 L5.8 3.5 L1 6',fill:'none',stroke:color,'stroke-width':1.3}))
       defs.append(marker)
       const [x,y] = canvasPosition(fields.router_pos,frame)
       const [u,v] = canvasPosition(fields[name+'_pos'],frame)
       const side = u >= x ? 1 : -1, x1=x+side*71,x2=u-side*73
-      const group = diagramButton(name+'_path',fields[name+'_path'])
+      const group = diagramButton(name+'_path',fields[name+'_path'],interactive)
       group.style.setProperty('--wire',color)
       const d='M '+x1+' '+y+' C '+(x1+x2)/2+' '+y+' '+(x1+x2)/2+' '+v+' '+x2+' '+v
       const label=fields[name+'_path']
@@ -1458,25 +1470,25 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       group.append(
         element('title',{},label),
         element('path',{d,fill:'none',stroke:'transparent','stroke-width':22}),
-        element('path',{d,class:'wire','marker-end':'url(#arrow-'+name+')'}),
+        element('path',{d,class:'wire','marker-end':'url(#'+markerId+')'}),
         element('rect',{x:labelX-labelWidth/2,y:labelY-10,width:labelWidth,height:20,rx:5,class:'wire-tag'}),
         element('text',{x:labelX,y:labelY+4,class:'wire-label'},labelText)
       )
-      const note=historical ? -1 : doc.pending.findIndex(p=>p.edits.some(e=>e.target===name+'_path'))
+      const note=!interactive ? -1 : doc.pending.findIndex(p=>p.edits.some(e=>e.target===name+'_path'))
       if (note!==-1) {
         const badgeX=labelX+labelWidth/2+3, badgeY=labelY-12
         group.append(element('circle',{cx:badgeX,cy:badgeY,r:9,class:'annotation-pin'}),
           element('text',{x:badgeX,y:badgeY+3.5,class:'pin-label'},String(note+1)))
       }
-      if (!historical) group.onclick = () => {
+      if (interactive) group.onclick = () => {
         selectField(name+'_path')
         openToolbar({key:name+'_path',element:group})
       }
-      svg.append(group)
+      graph.append(group)
     }
     for (const key of ['router','email','webhook']) {
       const [x,y] = canvasPosition(fields[key+'_pos'],frame)
-      const g = diagramButton(key,fields[key])
+      const g = diagramButton(key,fields[key],interactive)
       g.classList.add('node')
       g.style.setProperty('--wire',colors[key])
       g.setAttribute('transform','translate('+x+' '+y+')')
@@ -1489,16 +1501,16 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         icon,element('text',{x:-31,y:-1,class:'node-title'},shortLabel(fields[key],14)),
         element('text',{x:-31,y:13,class:'node-key'},key)
       )
-      if (!historical) g.onpointerdown = e => {
+      if (interactive) g.onpointerdown = e => {
         if (e.button!==0) return
         const p=point(e)
         const [storedX,storedY]=fields[key+'_pos']
         drag={key,version:doc.version,x:storedX,y:storedY,dx:p.x-storedX,dy:p.y-storedY,fields}
         svg.setPointerCapture(e.pointerId)
       }
-      svg.append(g)
+      graph.append(g)
     }
-    scheduleReferenceHighlights()
+    if (graph===svg) scheduleReferenceHighlights()
   }
   function point(e) {
     const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse())
@@ -1586,6 +1598,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     focusFeedbackEdit,
     editFeedback,
     async bind(path) {
+      documentCopy.close()
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); refreshSequence++
       renderedMarkdown=undefined
       changeQueue.reset()

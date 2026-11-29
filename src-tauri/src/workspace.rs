@@ -337,6 +337,9 @@ pub enum Command {
     ReadVersion {
         version: i64,
     },
+    ReadCopyVersion {
+        version: i64,
+    },
     ResolveComment {
         comment_id: String,
         version: i64,
@@ -592,6 +595,7 @@ pub fn dispatch(
             picks
         )?)),
         Command::ReadVersion { version } => store::committed_version(&w.db()?, version),
+        Command::ReadCopyVersion { version } => store::revision_for_copy(&w.db()?, version),
         Command::ResolveComment {
             comment_id,
             version,

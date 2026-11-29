@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'vite'
@@ -35,10 +35,8 @@ const artifact=(name,args)=>{
   if (result.isError) throw Error(result.content[0].text)
   return result.content
 }
-const diagram={id:'delivery',title:'Delivery flow',
-  nodes:[{id:'api',label:'Events API'},{id:'worker',label:'Delivery worker'}],
-  edges:[{id:'dispatch',from:'api',to:'worker',label:'Queue delivery'}],
-  layout:{main_path:['dispatch']}}
+const draft=${JSON.stringify(await readFile(new URL('./fixtures/google-docs-review.md',import.meta.url),'utf8'))}
+const diagram=JSON.parse(draft.split('workspace-diagram\\n')[1].split('\\n')[0])
 
 function preview(source){
   const content=artifact('preview_diagram',{diagram})
@@ -67,10 +65,9 @@ createInterface({input:process.stdin}).on('line',line=>{
       if(params.input[0].text==='Create a design document.'){
         const width=preview('expected_panel')
         if (JSON.parse(artifact('read_artifact',{})[0].text)!==null) throw Error('Preview staged a document.')
-        const fence=String.fromCharCode(96).repeat(3)
         artifact('create_document',{
           title:'Delivery retry design',
-          markdown:'Keep one dispatch record per delivery.\\n\\n'+fence+'workspace-diagram\\n'+JSON.stringify(diagram)+'\\n'+fence,
+          markdown:draft,
           operation_id:'web-recovery-doc'})
         message='Previewed the draft at '+width+' px.'
       } else if(params.input[0].text==='Check the layout at this width.'){
@@ -98,7 +95,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     server = await createServer({configFile:'vite.web.config.js',server:{port:5174,strictPort:false},logLevel:'error'})
     await server.listen()
     browser = await chromium.launch({channel:'chrome'})
-    const page = await browser.newPage()
+    const browserContext = await browser.newContext()
+    const page = await browserContext.newPage()
     page.setDefaultTimeout(30000)
     page.on('dialog', dialog => dialog.accept())
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
@@ -136,6 +134,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#prompt').fill('Create a design document.')
     await page.locator('#start').click()
     await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
+    const copyTrigger=page.getByRole('button',{name:'Export to Google Docs',exact:true})
+    assert.equal(await copyTrigger.isVisible(),false)
     const body=page.locator('#body')
     const draftWidth=await body.evaluate(element=>element.clientWidth)
     await page.getByText('Previewed the draft at '+draftWidth+' px.',{exact:true}).waitFor()
@@ -153,10 +153,132 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#prompt').fill('Clarify the delivery arrow.')
     await page.locator('#start').click()
     await page.getByText('The new arrow label is ready to review.').waitFor()
+    await page.getByRole('button',{name:'Changes',exact:true}).waitFor()
+    assert.equal(await copyTrigger.innerText(),'Export')
+    const versionHistory=page.getByRole('button',{name:'Version history',exact:true})
+    for (const [width,height,size] of [[1280,830,'normal'],[900,650,'narrow'],[390,740,'compact-browser']]) {
+      await page.setViewportSize({width,height})
+      await versionHistory.click()
+      await page.getByRole('button',{name:/^Version 2/}).waitFor()
+      const layout=await page.locator('.doc-toolbar').evaluate(toolbar=>{
+        const measure=node=>{const {left,right,top,bottom}=node.getBoundingClientRect();return {left,right,top,bottom}}
+        return {toolbar:measure(toolbar),buttons:[...toolbar.querySelectorAll('button')]
+          .filter(button=>button.offsetWidth && !button.closest('#history-menu')).map(measure),
+          menu:measure(toolbar.querySelector('#history-menu'))}
+      })
+      assert.ok(layout.buttons.length>=5)
+      assert.ok(layout.buttons.every((button,index,buttons)=>
+        button.left>=layout.toolbar.left && button.right<=layout.toolbar.right &&
+        button.top>=layout.toolbar.top && button.bottom<=layout.toolbar.bottom &&
+        (index===0 || button.left>=buttons[index-1].right)))
+      assert.ok(layout.menu.left>=layout.toolbar.left && layout.menu.right<=layout.toolbar.right)
+      if (process.env.DOC01_SCREENSHOT_DIR) {
+        await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'export-toolbar-'+size+'.png')})
+      }
+      await versionHistory.click()
+    }
+    await page.setViewportSize({width:1000,height:800})
+    const receiver=await browserContext.newPage()
+    await receiver.route('https://review-paste.test/',route=>route.fulfill({
+      contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><title>Paste verification</title>
+        <style>body{margin:30px;font:15px/1.5 system-ui;color:#262425}h2{margin-top:18px}
+        section{padding:16px 22px;max-width:680px;border:1px solid #ddd;border-radius:10px}img{max-width:100%}</style>
+        <section id="review" contenteditable="true" aria-label="Review document"></section>
+        <script>review.addEventListener('paste',event=>{
+          window.pasted={text:event.clipboardData.getData('text/plain'),html:event.clipboardData.getData('text/html'),
+            files:Array.from(event.clipboardData.files,file=>({type:file.type,size:file.size}))}
+        })</script>`,
+    }))
+    await receiver.goto('https://review-paste.test/')
+    const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
+    const copyVersion=copy.getByRole('button',{name:'Copy version',exact:true})
+    const openCopy=async version=>{
+      await page.bringToFront()
+      await copyTrigger.click()
+      await copy.getByText('Delivery retry design · Version '+version,{exact:true}).waitFor()
+    }
+    async function pasteRevision(version,expectedLabel) {
+      await copyVersion.click()
+      await copy.getByText('Version '+version+' copied.',{exact:true}).waitFor()
+      assert.equal(await copy.getByRole('link',{name:'Open a new Google Doc'}).getAttribute('href'),
+        'https://docs.google.com/document/create')
+      if (process.env.DOC01_SCREENSHOT_DIR && version===2) {
+        await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'copy-committed-version.png')})
+      }
+      await receiver.bringToFront()
+      const review=receiver.locator('#review')
+      await review.evaluate(node=>{node.replaceChildren();window.pasted=null})
+      await review.click()
+      await receiver.keyboard.press(process.platform==='darwin'?'Meta+v':'Control+v')
+      await review.getByRole('heading',{name:'Retry policy'}).waitFor()
+      assert.equal(await review.locator('ol li').count(),3)
+      assert.equal(await review.locator('table tbody tr').count(),2)
+      assert.match(await review.locator('pre').textContent(),/const key = `delivery:\$\{id\}`;\n  queue.send\(key\);/)
+      assert.equal(await review.getByText('Delivery record (local evidence)',{exact:false}).count(),1)
+      assert.equal(await review.getByRole('link',{name:'Public reference'}).getAttribute('href'),'https://example.com/review')
+      assert.equal(await review.locator('a[href^="repo-evidence:"]').count(),0)
+      assert.equal(await review.getByText('Delivery flow',{exact:true}).count(),1)
+      await receiver.waitForFunction(()=>document.querySelector('#review img')?.naturalWidth>=640)
+      assert.equal(await review.getByRole('img',{name:'Delivery flow'}).count(),1)
+      await review.getByText('Events API → Delivery worker ('+expectedLabel+')',{exact:true}).waitFor()
+      const {text,html}=await receiver.evaluate(()=>window.pasted)
+      const revision=text.match(new RegExp('Repo Workspace · Version '+version+' · ([0-9a-f]{16})'))?.[1]
+      assert.ok(revision)
+      assert.match(text,/1\. Record a delivery attempt\./)
+      assert.match(text,/Timeout \| Retry after 30 seconds/)
+      assert.match(text,/Delivery record \(local evidence\)/)
+      assert.match(html,/data:image\/png;base64,iVBORw0KGgo/)
+      assert.equal(text.includes('Queue webhook delivery'),version===3)
+      if (process.env.DOC01_SCREENSHOT_DIR && version===2) {
+        await review.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'ordinary-chrome-paste.png')})
+      }
+      await page.bringToFront()
+      return revision
+    }
+
+    await openCopy(2)
+    await page.evaluate(()=>{
+      const write=navigator.clipboard.write.bind(navigator.clipboard)
+      navigator.clipboard.write=items=>{
+        navigator.clipboard.write=write
+        return Promise.reject(new DOMException('Clipboard access denied','NotAllowedError'))
+      }
+    })
+    await copyVersion.click()
+    await copy.getByText('Clipboard access was blocked.',{exact:false}).waitFor()
+    if (process.env.DOC01_SCREENSHOT_DIR) {
+      await copy.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'copy-clipboard-denied.png')})
+    }
+    const firstRevision=await pasteRevision(2,'Queue delivery')
+    await copy.getByText('Copy a diagram image separately',{exact:true}).click()
+    await copy.getByRole('button',{name:'Copy image: Delivery flow'}).click()
+    await copy.getByText('Image copied.',{exact:false}).waitFor()
+    await receiver.bringToFront()
+    const review=receiver.locator('#review')
+    await review.evaluate(node=>{node.replaceChildren();window.pasted=null})
+    await review.click()
+    await receiver.keyboard.press(process.platform==='darwin'?'Meta+v':'Control+v')
+    await receiver.waitForFunction(()=>document.querySelector('#review img')?.naturalWidth>=640)
+    const files=await receiver.evaluate(()=>window.pasted.files)
+    assert.equal(files[0]?.type,'image/png')
+    assert.ok(files[0]?.size>1000)
+    await page.bringToFront()
+    await copy.getByRole('button',{name:'Close copy dialog'}).click()
+
     await page.locator('#document-changes').click()
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
+    await openCopy(3)
+    assert.notEqual(await pasteRevision(3,'Queue webhook delivery'),firstRevision)
+    await copy.getByRole('button',{name:'Close copy dialog'}).click()
+    await page.getByRole('button',{name:'Version history'}).click()
+    await page.getByRole('button',{name:'Version 2',exact:true}).click()
+    await page.getByText('Viewing version 2',{exact:false}).waitFor()
+    await openCopy(2)
+    assert.equal(await pasteRevision(2,'Queue delivery'),firstRevision)
+    await copy.getByRole('button',{name:'Close copy dialog'}).click()
+    await receiver.close()
 
     const fresh=await browser.newPage()
     fresh.setDefaultTimeout(30000)
