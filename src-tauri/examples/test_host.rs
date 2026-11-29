@@ -45,6 +45,12 @@ enum Request {
         comment_id: String,
         version: i64,
     },
+    ReopenComment {
+        #[serde(rename = "commentId")]
+        comment_id: String,
+        #[serde(rename = "resolvedVersion")]
+        resolved_version: i64,
+    },
     Dismiss {
         id: i64,
     },
@@ -116,6 +122,13 @@ fn main() -> Result<()> {
             version,
         } => {
             store::resolve_comment(&db, &comment_id, version)?;
+            Value::Null
+        }
+        Request::ReopenComment {
+            comment_id,
+            resolved_version,
+        } => {
+            store::reopen_comment(&mut db, &comment_id, resolved_version)?;
             Value::Null
         }
         Request::Dismiss { id } => {

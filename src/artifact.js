@@ -39,7 +39,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     commentsButton.hidden=!doc || !chat.commentThreads().length
     commentsButton.disabled=editingRequests>0 || changeQueue.busy
     commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
-    for (const button of root.querySelectorAll('.comment-resolve')) button.disabled=commentsButton.disabled
+    for (const button of root.querySelectorAll('.comment-status-action')) button.disabled=commentsButton.disabled
     const previewed=Number(localStorage.getItem(previewKey()))
     $('apply-preview').hidden=!!historical || changeQueue.open || selected.size!==1 || !selected.has(previewed)
     $('apply-preview').disabled=$('apply').disabled
@@ -113,7 +113,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       return !base || base<=version
     }).map(thread=>{
       const addresses=replies.get(thread.reference.id) || []
-      return {...thread,addresses,resolution:addresses.find(item=>!item.author)}
+      const reopenedVersion=doc?.reopened_comments?.[thread.reference.id]
+      return {...thread,addresses,resolution:addresses.find(item=>!item.author),
+        answered:addresses.some(item=>item.reply),reopened:reopenedVersion!=null && reopenedVersion<=version}
     })
   }
   function openComments(id) {
@@ -155,7 +157,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     })
   }
 
-  function commentCard({reference,addresses,resolution,reply},attached) {
+  function commentCard({reference,addresses,resolution,reopened,reply},attached) {
     const card=part('div','comment-card','')
     card.dataset.commentId=reference.id
     card.tabIndex=-1
@@ -168,7 +170,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     card.append(context,part('p','comment-text',reference.comment))
     const responses=addresses.filter(entry=>entry.reply)
       .map(entry=>[(entry.author==='claude'?'Claude Code':'Codex')+' · Version '+entry.version,entry.reply])
-    if (resolution && reply && !responses.length) responses.push(['Agent reply in chat',reply])
+    if ((resolution || reopened) && reply && !responses.length) responses.push(['Agent reply in chat',reply])
     for (const [label,text] of responses) {
       const response=part('div','comment-reply','')
       const content=part('div','comment-reply-text','')
@@ -180,19 +182,19 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return card
   }
 
-  function commentResolveButton(id) {
-    const button=part('button','quiet comment-resolve','Resolve')
+  function commentStatusButton({reference,resolution}) {
+    const button=part('button','quiet comment-status-action',resolution?'Reopen':'Resolve')
     button.type='button'
     button.disabled=editingRequests>0 || changeQueue.busy
-    const icon=graphIcon('check')
+    const icon=graphIcon(resolution?'reopen':'check')
     icon.setAttribute('aria-hidden','true')
     button.prepend(icon)
-    button.onclick=()=>resolveComment(id,button)
+    button.onclick=()=>updateCommentStatus(reference.id,button,resolution)
     return button
   }
 
   function inlineCommentThreads() {
-    return commentThreads().filter(thread=>!thread.resolution && thread.addresses.some(entry=>entry.reply))
+    return commentThreads().filter(thread=>!thread.resolution && (thread.answered || thread.reopened))
   }
 
   function commentMarker(key) {
@@ -240,7 +242,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         const card=commentCard(thread,true)
         if (!historical) {
           const actions=part('div','comment-actions','')
-          actions.append(commentResolveButton(thread.reference.id))
+          actions.append(commentStatusButton(thread))
           card.append(actions)
         }
         return card
@@ -274,7 +276,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         section.append(summary)
       } else section.append(part('h3','','Open'))
       for (const thread of group.reverse()) {
-        const {reference,resolution,turnId}=thread
+        const {reference,turnId}=thread
         const anchor=referenceAnchor(reference)
         const attached=Boolean(referenceTarget(anchor))
         const card=commentCard(thread,attached)
@@ -287,7 +289,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         const origin=part('button','quiet','View in chat')
         origin.onclick=()=>{closeComments(false);showChatTurn(turnId)}
         actions.append(origin)
-        if (!resolution && !historical) actions.append(commentResolveButton(reference.id))
+        if (!historical) actions.append(commentStatusButton(thread))
         card.append(actions)
         section.append(card)
       }
@@ -295,24 +297,26 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     if (restoreSummaryFocus) list.querySelector('summary')?.focus({preventScroll:true})
   }
-  async function resolveComment(id,button) {
+  async function updateCommentStatus(id,button,resolution) {
     if (editingRequests || historical || changeQueue.busy) return
     const source=commentPeek.contains(button) ? peekAnchor : null
     const status=source ? peekStatus : commentFeedback
-    let resolved=false
+    let saved=false
     let restorePeekFocus=false
     let message
     status.textContent=''
     editingRequests++
     controls()
     try {
-      await invoke('resolve_comment',{commentId:id,version:doc.version})
+      if (resolution) await invoke('reopen_comment',{commentId:id,resolvedVersion:resolution.version})
+      else await invoke('resolve_comment',{commentId:id,version:doc.version})
       const focused=document.activeElement
       restorePeekFocus=source && peekAnchor===source && (focused===document.body || commentPeek.contains(focused))
       await refresh()
-      resolved=true
-      message='Comment resolved.'
-      trace('artifact.comment_resolved',{version:doc.version})
+      saved=true
+      message=resolution ? 'Comment reopened.' : 'Comment resolved.'
+      if (resolution) $('document-update-status').textContent=message
+      trace(resolution?'artifact.comment_reopened':'artifact.comment_resolved',{version:doc.version})
     } catch (error) {
       message=error.message || String(error)
     } finally {
@@ -321,12 +325,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       feedback.textContent=message
       controls()
       if (source) {
-        if (peekAnchor===source) (resolved || !button.isConnected ? $('comment-peek-title') : button).focus({preventScroll:true})
-        else if (resolved && !peekAnchor && restorePeekFocus) commentsButton.focus({preventScroll:true})
+        if (peekAnchor===source) (saved || !button.isConnected ? $('comment-peek-title') : button).focus({preventScroll:true})
+        else if (saved && !peekAnchor && restorePeekFocus) commentsButton.focus({preventScroll:true})
       } else if (!commentPanel.hidden) {
         const card=[...commentPanel.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===id)
         const collapsed=card?.closest('details:not([open])')
-        const focus=collapsed ? collapsed.querySelector('summary') : card
+        const focus=!saved && button.isConnected ? button : collapsed ? collapsed.querySelector('summary') : card
         focus?.focus({preventScroll:true})
       }
     }
@@ -851,10 +855,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const panel=scroll.getBoundingClientRect()
     const anchors=new Map()
     const peekKey=peekAnchor && highlightKey(peekAnchor)
-    const addressed=new Set(doc.addressed_comments?.map(item=>item.comment_id))
+    const markedComments=new Set([
+      ...(doc.addressed_comments || []).map(item=>item.comment_id),
+      ...Object.keys(doc.reopened_comments || {}),
+    ])
     const pending=new Set(chat.pendingFeedback().map(reference=>reference.id))
     for (const reference of historical ? [] : chat.visibleReferences()) {
-      if (reference.comment && addressed.has(reference.id)) continue
+      if (reference.comment && markedComments.has(reference.id)) continue
       const anchor=referenceAnchor(reference)
       if (!anchor) continue
       const draft=pending.has(reference.id) && (reference.comment || reference.suggestion?.editable)
@@ -898,19 +905,21 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       }
     }
     const markers=new Map()
-    for (const {reference} of inlineCommentThreads()) {
+    for (const {reference,answered} of inlineCommentThreads()) {
       const anchor=referenceAnchor(reference)
       if (!anchor) continue
       const key=highlightKey(anchor)
-      markers.set(key,{anchor,reference,count:(markers.get(key)?.count || 0)+1})
+      const group=markers.get(key)
+      markers.set(key,{anchor,reference,count:(group?.count || 0)+1,answered:answered && (group?.answered ?? true)})
     }
-    for (const [key,{anchor,reference,count}] of markers) {
+    for (const [key,{anchor,reference,count,answered}] of markers) {
       const rect=targetRect(referenceTarget(anchor))
       if (!rect?.width || !rect.height) continue
       const marker=previousMarkers.get(key) || part('button','document-comment-marker','')
       previousMarkers.delete(key)
       marker.dataset.referenceId=reference.id
-      marker.title=count===1?'Read addressed comment':'Read '+count+' addressed comments'
+      const label=answered?'addressed comment':'comment'
+      marker.title=count===1?'Read '+label:'Read '+count+' '+label+'s'
       marker.setAttribute('aria-label',marker.title+' on '+(reference.excerpt || 'document'))
       marker.setAttribute('aria-expanded',String(peekKey===key))
       marker.onclick=()=>openCommentPeek(anchor)

@@ -280,6 +280,10 @@ pub enum Command {
         comment_id: String,
         version: i64,
     },
+    ReopenComment {
+        comment_id: String,
+        resolved_version: i64,
+    },
     Suggest {
         base: i64,
         op: String,
@@ -472,6 +476,13 @@ pub fn dispatch(
             version,
         } => {
             store::resolve_comment(&w.db()?, &comment_id, version)?;
+            Ok(Value::Null)
+        }
+        Command::ReopenComment {
+            comment_id,
+            resolved_version,
+        } => {
+            store::reopen_comment(&mut w.db()?, &comment_id, resolved_version)?;
             Ok(Value::Null)
         }
         Command::Suggest {

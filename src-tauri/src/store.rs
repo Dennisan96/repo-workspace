@@ -2,7 +2,11 @@ use anyhow::{bail, ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 pub const ARTIFACT: &str = "event-delivery";
 pub fn connect(path: &Path) -> Result<Connection> {
@@ -19,7 +23,8 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS proposal_replacements(proposal_id INTEGER PRIMARY KEY, previous_id INTEGER NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS review_commits(operation TEXT PRIMARY KEY, base INTEGER NOT NULL, picks TEXT NOT NULL, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS proposal_replies(proposal_id INTEGER NOT NULL, comment_id TEXT NOT NULL, reply TEXT NOT NULL, version INTEGER, PRIMARY KEY(proposal_id,comment_id));
-        CREATE TABLE IF NOT EXISTS resolved_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);")?;
+        CREATE TABLE IF NOT EXISTS resolved_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS reopened_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);")?;
     Ok(db)
 }
 
@@ -109,6 +114,44 @@ pub fn resolve_comment(db: &Connection, comment_id: &str, version: i64) -> Resul
     Ok(())
 }
 
+pub fn reopen_comment(db: &mut Connection, comment_id: &str, resolved_version: i64) -> Result<()> {
+    ensure!(valid_comment_id(comment_id), "Invalid comment ID");
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let removed = tx.execute(
+        "DELETE FROM resolved_comments WHERE comment_id=? AND version=?",
+        params![comment_id, resolved_version],
+    )?;
+    if removed == 0 {
+        let still_resolved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resolved_comments WHERE comment_id=?)",
+            [comment_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !still_resolved,
+            "This comment changed. Refresh and try again."
+        );
+    } else {
+        tx.execute(
+            "INSERT OR REPLACE INTO reopened_comments
+             SELECT ?, max(id) FROM versions",
+            [comment_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn reopened_comments(db: &Connection) -> Result<Value> {
+    let mut stmt =
+        db.prepare("SELECT comment_id,version FROM reopened_comments ORDER BY comment_id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let comments = rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    Ok(json!(comments))
+}
+
 fn addressed_comments(db: &Connection) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT comment_id,version,reply,author FROM proposal_replies JOIN proposals ON proposals.id=proposal_replies.proposal_id WHERE version IS NOT NULL
@@ -188,7 +231,7 @@ pub fn snapshot_with_draft(db: &Connection, has_local_draft: bool) -> Result<Val
     };
     Ok(
         json!({"artifact_id":if generic {"document"} else {ARTIFACT},"version":head,"fields":fields,"pending":pending,"initial_proposal_id":initial,
-            "addressed_comments":addressed_comments(&tx)?}),
+            "addressed_comments":addressed_comments(&tx)?,"reopened_comments":reopened_comments(&tx)?}),
     )
 }
 pub fn draft_parent(db: &Connection, id: i64) -> Result<Option<i64>> {
@@ -705,6 +748,27 @@ mod tests {
             .query_row("SELECT count(*) FROM versions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn reopening_a_comment_is_retryable_and_checks_the_resolution_version() -> Result<()> {
+        let mut db = open(Path::new(":memory:"))?;
+        let draft = create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
+        apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+        resolve_comment(&db, "retry-comment", 2)?;
+
+        assert!(reopen_comment(&mut db, "retry-comment", 1).is_err());
+        let resolved = snapshot(&db)?;
+        assert_eq!(resolved["addressed_comments"][0]["version"], 2);
+        assert_eq!(resolved["reopened_comments"], json!({}));
+
+        reopen_comment(&mut db, "retry-comment", 2)?;
+        reopen_comment(&mut db, "retry-comment", 2)?;
+        let reopened = snapshot(&db)?;
+        assert_eq!(reopened["addressed_comments"], json!([]));
+        assert_eq!(reopened["reopened_comments"], json!({"retry-comment":2}));
+        assert_eq!(committed_versions(&db)?, vec![2]);
+        Ok(())
     }
 
     #[test]
