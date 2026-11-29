@@ -23,6 +23,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     invoke,sessionId,refresh,getDocument:()=>doc,onClose:()=>closeChanges(),onCommit:showCommittedVersion,changed:controls,
   })
   let referenceFrame
+  let selectedDiagramParts=new Set()
   let anchor, reviewDraft, renderedMarkdown, renderedInteractive, savingReview=false
   const report=e=>{ $('feedback').textContent=String(e);trace('artifact.error',{error:String(e)}) }
   function controls() {
@@ -506,11 +507,27 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   const diagramFocusRect=element=>element.matches('[data-diagram-element]')
     ? element.querySelector('[data-diagram-anchor]') || element : element
+  function syncDiagramSelection() {
+    const parts=new Set()
+    if (anchor?.diagram && anchor.element.isConnected) parts.add(anchor.element)
+    const draftAnchor=reviewDraft?.context.anchor
+    if (!review.hidden && !changeQueue.open && commentPanel.hidden && draftAnchor?.diagramId) {
+      const element=referenceTarget(draftAnchor)
+      if (element) parts.add(element)
+    }
+    for (const part of selectedDiagramParts) {
+      if (!parts.has(part)) part.setAttribute('aria-pressed','false')
+    }
+    for (const part of parts) {
+      if (!selectedDiagramParts.has(part)) part.setAttribute('aria-pressed','true')
+    }
+    selectedDiagramParts=parts
+  }
   $('point').onclick = () => attachReference(reference({key:target}))
   function hideToolbar() {
-    if (anchor?.diagram) anchor.element.setAttribute('aria-pressed','false')
     anchor=null
     toolbar.hidden=true
+    syncDiagramSelection()
   }
   function positionToolbar() {
     if (historical || !anchor || root.hidden) return
@@ -531,6 +548,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return targetRect(range || element)
   }
   function positionEditor() {
+    syncDiagramSelection()
     if (historical || review.hidden || root.hidden || !reviewDraft) return
     const panel=scroll.getBoundingClientRect()
     const {element,range}=reviewDraft.anchor
@@ -564,9 +582,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return null
   }
   function openToolbar(item) {
-    if (anchor?.diagram && anchor.element!==item.element) anchor.element.setAttribute('aria-pressed','false')
     anchor=item
-    if (item.diagram) item.element.setAttribute('aria-pressed','true')
+    syncDiagramSelection()
     $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
     positionToolbar()
   }
@@ -690,6 +707,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function highlightReferencesOnDocument() {
     referenceFrame=null
+    syncDiagramSelection()
     const focusedComment=referenceLayer.contains(document.activeElement) ? document.activeElement.dataset.referenceId : null
     referenceLayer.replaceChildren()
     if (!root.isConnected || root.hidden || !doc || !commentPanel.hidden || changeQueue.open) return
@@ -790,6 +808,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const editingFeedback=Boolean(reviewDraft?.feedbackId)
     reviewDraft=null
     review.hidden=true
+    syncDiagramSelection()
     $('selection-add').lastChild.textContent='Add to chat'
     if (editingFeedback) changed()
   }
