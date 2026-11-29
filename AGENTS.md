@@ -2,6 +2,8 @@
 
 Give each subagent that edits the app its own Git worktree and branch. Agree on the files or interfaces it owns before it starts. Have it commit its changes and report what it verified. Review each branch before integrating it into `main`, then verify the combined workflow in the running app. Keep local session data, document exports, and build output out of version control.
 
+Include the expected workflow and relevant checks from the testing section below in each subagent assignment. Ask for the commit, exact commands and outcomes, the workflow exercised, and any coverage gaps. For a UI change, ask for a screenshot or a description of what they inspected on screen. Confirm the evidence covers the diff before integrating it.
+
 # Complete the user workflow
 
 Design and verify the full workflow around each feature. Start at the user's normal entry point and follow the task through the outcome they came for. After a key action, show the result in context, confirm what happened, and make any remaining work easy to find. Include recovery when an action fails or only partially completes. Discuss the intended workflow with the user when an important decision about how it should work is unclear.
@@ -9,6 +11,34 @@ Design and verify the full workflow around each feature. Start at the user's nor
 # Verify before finishing
 
 Before reporting work complete, test every added or changed feature through the same entry point the user will use. Interact with the running app and visually inspect the result on screen or in a screenshot. Check that the result is visible and usable in the layout where the user encounters it. Run the relevant regression tests, fix failures, and repeat the check. In the handoff, state what you verified and disclose anything you could not exercise.
+
+## Test from your worktree
+
+Run commands from the app checkout root. Install frontend dependencies in that checkout with `npm ci` when needed. The browser suites use installed Google Chrome and deterministic fixtures. They can run without a model account.
+
+| Command | What it exercises |
+| --- | --- |
+| `npm run test:ui` | The built UI in Chrome with the Rust store and a simulated harness transport |
+| `npm run test:web` | Chrome through the real local WebSocket and Rust bridge with a deterministic harness |
+| `cargo test --manifest-path src-tauri/Cargo.toml` | Rust store, review, and provider adapter tests |
+| `npm test` | All three suites, in order |
+
+For a focused UI regression, build the frontend and test host, then filter by test name.
+
+```sh
+npm run build
+cargo build --manifest-path src-tauri/Cargo.toml --example test_host
+node --test --test-name-pattern='saved sessions' tests/workspace.test.mjs
+```
+
+For a visual check, start a dev server from your worktree on a free port with disposable data. This example uses port 5188.
+
+```sh
+review_data=$(mktemp -d "${TMPDIR:-/tmp}/repo-workspace-review.XXXXXX")
+REPO_WORKSPACE_WEB_DATA="$review_data" npm run web -- --port 5188
+```
+
+Open the URL Vite prints, select a test folder, and exercise the workflow with a test session. Use fixture transcripts when checking session discovery. Reload the page after Rust changes. Keep the user's live sessions out of verification. Record which checks used a fixture and which used an installed harness.
 
 # Match the app's design
 

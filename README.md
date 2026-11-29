@@ -49,11 +49,10 @@ The approved design also calls for structural diagram operations, richer documen
 ## Verify
 
 ```sh
-npm run build
-cargo test --manifest-path src-tauri/Cargo.toml
+npm test
 ```
 
-For the browser regression suite, install Google Chrome and run `npm run test:ui`. It opens the built frontend in headless Chrome and exercises the production Rust store in temporary databases. The tests cover draft recovery, saves that finish during another edit, selecting and dragging diagram elements, and resolving conflicting proposals.
+Install Google Chrome for the browser suites. See [testing from a worktree](AGENTS.md#test-from-your-worktree) for focused tests and an isolated browser session for visual checks.
 
 ## Session diagnostics
 

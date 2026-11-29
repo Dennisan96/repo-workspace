@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'vite'
@@ -13,6 +13,7 @@ test('browser reload preserves a partial turn and resumes the saved conversation
   const oldData = process.env.REPO_WORKSPACE_WEB_DATA
   let server, browser
   try {
+    const checkout = await realpath('.')
     await mkdir(repo)
     // Deterministic harness peer. The real Rust launcher, store, stdio bridge
     // and browser transport all run, with no model account required.
@@ -52,7 +53,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByRole('button',{name:'Parent folder'}).click()
     await page.getByRole('button',{name:'src-tauri',exact:true}).waitFor()
     await page.getByRole('button',{name:'Open folder',exact:true}).click()
-    await page.locator('#repo').getByText('repo-workspace',{exact:true}).waitFor()
+    await page.locator('#repo').getByText(basename(checkout),{exact:true}).waitFor()
     await page.reload()
     await page.locator('#open:enabled').click()
     await page.locator('#folder-path').fill(join(dir,'missing'))
