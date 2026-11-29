@@ -1,5 +1,45 @@
 # Product backlog
 
-| Status | Item | Acceptance criteria |
-| --- | --- | --- |
-| Planned | Make subagents discoverable from a parent chat | Match the behavior verified in Codex Desktop. A child has a visible name and running or completed state. Selecting it opens its transcript, and the user can return to the parent without losing their place. Show when a child needs input while the user is reviewing an artifact. Verify with Codex and Claude Code. |
+The first release should let an engineer investigate a repository, draft and revise a technical proposal, and send a committed version to a teammate for review. **DOC-01, publish to Google Docs, is the first priority.** Independent items can proceed in parallel.
+
+## Feature queue
+
+An item is **Ready** when its dependencies are Done and it has no assignment. A dash means it can start independently. The assignment log below records ownership and progress. Keep task IDs stable so worktrees, reviews, and follow-ups can refer to them.
+
+| ID | Deliverable | Depends on | Acceptance |
+| --- | --- | --- | --- |
+| DOC-01 | Publish a committed version to Google Docs | — | Export a chosen committed revision and open the resulting link as a teammate. Headings, lists, tables, code, and captioned diagrams remain readable. The teammate can comment using Google Docs. Identify the source revision and verify a later export preserves the earlier document and its review comments. Pending edits stay local. |
+| DOC-02 | Open, save, and find repository Markdown documents | — | Open an existing `docs/*.md`, propose and commit edits, and explicitly save the result back to its path. Reopen by filename or title from a fresh session. Preserve editable diagram IDs. If Git or another editor changes the file, show both versions and let the author reconcile them before saving. |
+| DOC-03 | Attach code evidence to design claims | — | Attach a file, line range, or symbol to a question and cite it from a document. A reviewer can open the relevant code at the revision the agent inspected even after the branch advances. Distinguish working-copy evidence, verified current behavior, and proposed changes. If a source is unavailable, show what was cited. |
+| DOC-04 | Edit prose and diagram labels in place | — | Select a sentence and type its replacement, or rename a box or arrow where it appears. Undo the local edit and review the result as a suggestion. When human and agent edits overlap, retain both drafts and let the author choose what to commit. |
+| DOC-05 | Move nodes in authored diagrams | — | Drag a node in an ordinary document diagram, preview or undo the move, then commit and reopen it. Edges follow the node, and existing comment anchors keep their identity. Verify a human move alongside an agent label change and an overlapping layout change. |
+| AGENT-01 | Show effective session settings and turn state | — | See the repository, harness, active model, and native permission mode. Change a supported mode from the composer and show the value the harness confirms. During a turn, distinguish running, awaiting the author, failed, and ready for document review. Exercise native approval and denial on both harnesses. |
+| AGENT-02 | Recover interrupted work and retry safely | — | Exercise stop, approval, denial, sign-in failure, disconnection, and retry during a document session. Reopen with the draft, queued references, and staged edits intact. Resume the intended conversation and verify that retrying a tool call cannot apply the same proposal twice. |
+| AGENT-03 | Continue in the original harness and return | DOC-02 | From the app, continue the saved provider conversation in the selected repo using a supported native action or resume command. Make the committed design available by file path. Reopen the same conversation in the app and verify its identity. Explain recovery when the provider cannot resume it or another client still owns it. |
+| AGENT-04 | Make subagents discoverable from the parent chat | — | Show each child’s name, task, running or completed state, and need for input, including while the author reads the document. Selecting a child opens its transcript and returning preserves the author’s place. Verify with Codex and Claude Code. Prioritize status and attention first, then transcript navigation. |
+| REL-01 | Install, upgrade, and recover on a clean Mac | — | Install the packaged app on a clean machine, select a repository, and diagnose a missing or signed-out harness. Upgrade an installation containing a document, pending suggestions, and chat history. Verify recovery after interruption and exercise signing and notarization for the distributable build. |
+| REL-02 | Qualify the pilot on both real harnesses | DOC-01 through DOC-05, AGENT-01 through AGENT-03, REL-01 | Using authenticated Codex and Claude Code separately, draft a cited design with a diagram, make concurrent human and agent edits, interrupt and resume, export, have a reviewer comment, and reopen the design the next day. Record app and harness versions, results, and outstanding gaps. Authenticated Claude generation is an open release check. |
+| DOC-06 | Review a draft against the team’s design template | After the pilot (REL-02) | Select the team’s template and run a review on a draft with a missing tradeoff or rollout decision. Each finding points to the requirement and a relevant passage or insertion point. The author can discuss, dismiss, or address it through the existing review flow. |
+
+## How agents take work
+
+The central agent maintains the assignment log in the primary checkout of `main`. Agents in linked worktrees consult that copy for current ownership. Use `git worktree list` to locate it.
+
+1. **Claim one Ready item.** Send the central agent the task ID, agent or chat identifier, intended file or interface scope, proposed branch, and absolute worktree path. The central agent checks dependencies and overlapping assignments, records one owner as **Claimed**, and acknowledges the claim. If two agents request the same task, only the recorded owner starts it.
+2. **Work in a task worktree.** Create it from the agreed base, for example `git worktree add -b codex/doc-01 /tmp/repo-workspace-doc-01 main`. Report the actual path, branch, and base SHA. Mark the task **In progress**. Send updates at a meaningful milestone or when blocked. Include what works, evidence so far, and the next step or decision needed. The central agent records dated updates below. A **Blocked** task keeps its owner until explicitly released or reassigned.
+3. **Hand off one exact commit for review.** The worker commits the changes on the task branch and reports the head SHA, relevant diff, checks run and outcomes, visual evidence for UI work, and gaps. The central agent records **In review** and a reviewer. Follow the [repository verification instructions](AGENTS.md#verify-before-finishing).
+4. **Integrate through the central agent.** Review the diff from the recorded base to the submitted SHA against the acceptance criteria. For **Changes requested**, record the findings and return the task to its owner. Review the revised SHA before integrating. Only the central agent applies the approved changes to `main`, verifies the combined workflow, records the integrated SHA and checks, and marks the task **Done**. If verification fails, record the failure and reopen the assignment.
+
+## Assignment log
+
+No roadmap items have been claimed yet. When claiming an item, replace this line with a record using the format below. Keep completed records so later agents can find the review and integrated commit.
+
+```text
+<task ID> · <status>
+Owner / reviewer:
+Branch / absolute worktree:
+Base SHA / submitted SHA / integrated SHA:
+Scope:
+YYYY-MM-DD · <agent> · <progress, evidence, and next step or blocker>
+YYYY-MM-DD · <reviewer> · <decision, reviewed SHA, verification, and remaining gaps>
+```
