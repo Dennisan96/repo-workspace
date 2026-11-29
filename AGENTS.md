@@ -1,3 +1,9 @@
+# Think through the goal before coding
+
+Start with the user's goal and the outcome that would make the work complete. Before editing, trace the current behavior, identify the cause, and decide how you will verify the full workflow. Let that outcome guide what you build and when the work is done.
+
+Look for ways to simplify the code you touch. Reuse existing behavior and remove duplication when you can preserve current behavior and guard against regressions. Keep unrelated refactors outside the task.
+
 # Coordinate parallel work in Git
 
 Give each subagent that edits the app its own Git worktree and branch. Agree on the files or interfaces it owns before it starts. Have it commit its changes and report what it verified. Review each branch before integrating it into `main`, then verify the combined workflow in the running app. Keep local session data, document exports, and build output out of version control.
