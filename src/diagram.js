@@ -188,9 +188,16 @@ function route(from,to,ports,lane,sideLanes,width) {
   const d={x:to.x+ports.to,y:to.y-direction*NODE_HEIGHT/2}
   const b={x,y:a.y+direction*34}
   const c={x,y:d.y-direction*34}
+  // Join the horizontal approach to the vertical lane without a tangent break.
+  const radius=20
+  const shoulderX=x-side*radius
+  const laneStart={x,y:b.y+direction*radius}
+  const laneEnd={x,y:c.y-direction*radius}
   return {
-    path:`M ${point(a)} Q ${a.x} ${b.y} ${point(b)} L ${point(c)} Q ${d.x} ${c.y} ${point(d)}`,
-    candidates:[.5,.3,.7,.15,.85].map(t=>between(b,c,t)),
+    path:`M ${point(a)} Q ${a.x} ${b.y} ${shoulderX} ${b.y}`
+      +` Q ${point(b)} ${point(laneStart)} L ${point(laneEnd)}`
+      +` Q ${point(c)} ${shoulderX} ${c.y} Q ${d.x} ${c.y} ${point(d)}`,
+    candidates:[.5,.3,.7,.15,.85].map(t=>between(laneStart,laneEnd,t)),
     bounds:[a,b,c,d],
   }
 }

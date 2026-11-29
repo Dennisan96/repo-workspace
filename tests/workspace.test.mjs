@@ -1592,6 +1592,21 @@ test('a webhook diagram exposes overflow, clear ports and full selected labels',
   const outgoingPorts=await figure.locator('[data-diagram-element="send"],[data-diagram-element="exhaust"]').evaluateAll(elements=>
     elements.map(el=>el.querySelector('.workspace-diagram-wire').getAttribute('d').match(/^M [^ ]+ [^ ]+/)[0]))
   assert.equal(new Set(outgoingPorts).size,2)
+  const sharpestTurn=await figure.locator('[data-diagram-element="replay"] .workspace-diagram-wire').evaluate(wire=>{
+    let largest=0
+    const length=wire.getTotalLength()
+    for (let distance=2;distance<length-2;distance+=2) {
+      const before=wire.getPointAtLength(distance-2)
+      const at=wire.getPointAtLength(distance)
+      const after=wire.getPointAtLength(distance+2)
+      const incoming=Math.atan2(at.y-before.y,at.x-before.x)
+      const outgoing=Math.atan2(after.y-at.y,after.x-at.x)
+      const difference=outgoing-incoming
+      largest=Math.max(largest,Math.abs(Math.atan2(Math.sin(difference),Math.cos(difference))))
+    }
+    return largest
+  })
+  assert.ok(sharpestTurn<Math.PI/6,'The replay edge turns gradually into and out of the outside lane')
   const crossing=await figure.evaluate(element=>{
     const visible=element.querySelector('.workspace-diagram-stage').getBoundingClientRect()
     const edges=[...element.querySelectorAll('[data-diagram-kind="edge"]')]
