@@ -6,6 +6,7 @@ import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {chromium} from 'playwright-core'
 import {createServer} from 'vite'
+import { chooseWorkspacePath } from './fixtures/workspace-picker.mjs'
 
 const harness=String.raw`#!/usr/bin/env node
 const assert=require('node:assert/strict')
@@ -114,9 +115,7 @@ test('a question and document keep captured code when Git advances or the source
       await modal.getByRole('button',{name:'Inspect file'}).click()
     }
     await page.goto(url)
-    await page.locator('#open').click()
-    await page.locator('#folder-path').fill(folder)
-    await page.locator('#folder-path').press('Enter')
+    await chooseWorkspacePath(page,folder)
     await page.locator('#repo').getByText('delivery-service',{exact:true}).waitFor()
     const prompt=page.getByRole('textbox',{name:'Message'})
     await prompt.fill('Write a retry design using')

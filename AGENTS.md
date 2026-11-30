@@ -10,6 +10,8 @@ The primary agent acts as the engineering manager. The live backlog, dependencie
 
 Give each subagent that edits the app its own Git worktree and branch. Agree on the files or interfaces it owns before it starts, update the issue to `status:in-progress`, and record the owner, branch, worktree path, base SHA, and owned scope as an issue comment (do not commit live coordination logs to `main`). Have the subagent commit its changes and report what it verified. Review each branch (`status:in-review` / `status:changes-requested`) before integrating it into `main`, verify the combined workflow in the running app, then close the issue with the integrated SHA and verification summary. Keep local session data, document exports, and build output out of version control.
 
+When agents work in parallel, fetch the latest `origin/main` before merging and review overlapping changes. After the merge, check for unmerged paths, run the relevant tests on the integrated commit, and check `git status`. Preserve and identify any unrelated work in the checkout. Record the verified SHA in the GitHub issue.
+
 Include the expected workflow and relevant checks from the testing section below in each subagent assignment. Ask for the commit, exact commands and outcomes, the workflow exercised, and any coverage gaps. For a UI change, ask for a screenshot or a description of what they inspected on screen. Confirm the evidence covers the diff before integrating it.
 
 # Complete the user workflow

@@ -1,11 +1,143 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, readFile, realpath, watch, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rename, watch, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { createServer } from 'vite'
 import { chromium } from 'playwright-core'
+import { chooseWorkspacePath, openWorkspaceChooser } from './fixtures/workspace-picker.mjs'
+
+test('the browser workspace picker browses by keyboard and recovers from a stale recent', {timeout:90_000}, async () => {
+  const dir=await mkdtemp(join(tmpdir(),'workspace-picker-'))
+  const fixtures=join(dir,'teams-and-projects','customer-platform')
+  const north=join(fixtures,'north','api'), south=join(fixtures,'south','api')
+  const oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const screenshots=process.env.WORKSPACE_PICKER_SCREENSHOT_DIR
+  let server,browser
+  try {
+    for (const folder of [north,south]) {
+      await mkdir(folder,{recursive:true})
+      execFileSync('git',['init','--quiet',folder])
+    }
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5268,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:840}})
+    let holdHome
+    await page.routeWebSocket('**/api/workspace',socket=>{
+      const upstream=socket.connectToServer()
+      let homeRequest
+      socket.onMessage(message=>{
+        const {id,request}=JSON.parse(message)
+        if (holdHome && request.command==='list_folders' && request.args.path==='~') homeRequest=id
+        upstream.send(message)
+      })
+      upstream.onMessage(message=>{
+        if (holdHome && JSON.parse(message).id===homeRequest) {
+          holdHome(()=>socket.send(message))
+          holdHome=undefined
+        } else socket.send(message)
+      })
+    })
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    const trigger=page.getByRole('button',{name:'Select workspace',exact:true})
+    const prompt=page.getByRole('textbox',{name:'Message'})
+    const draft='Trace where the API retries requests.'
+    const switcher=page.getByRole('dialog',{name:'Recent workspaces'})
+    await prompt.fill(draft)
+    // Sending a new draft also opens the picker without submitting or binding it.
+    await prompt.press('Enter')
+    const chooser=page.getByRole('dialog',{name:'Open folder',exact:true})
+    const field=chooser.getByRole('textbox',{name:'Folder path'})
+    await chooser.waitFor()
+    const home=await realpath(homedir())
+    const waitForHome=()=>page.waitForFunction(folder=>document.querySelector('#folder-path').title===folder,home)
+    await waitForHome()
+    assert.equal(await field.inputValue(),home)
+    assert.equal(await switcher.count(),0)
+    await page.keyboard.press('Escape')
+    await chooser.waitFor({state:'hidden'})
+    await page.locator('#open:focus').waitFor()
+    assert.equal(await prompt.inputValue(),draft)
+    assert.equal(await trigger.isVisible(),true)
+
+    // Deliver Home after the path is focused and selected, just before a fast paste.
+    const pendingHome=new Promise(resolve=>{holdHome=resolve})
+    await trigger.click()
+    await field.selectText()
+    const deliverHome=await pendingHome
+    deliverHome()
+    await waitForHome()
+    await page.keyboard.insertText(fixtures)
+    assert.equal(await field.inputValue(),fixtures)
+    await field.press('Enter')
+    const northRow=chooser.getByRole('button',{name:'north',exact:true})
+    await northRow.waitFor()
+    await northRow.focus()
+    assert.equal(await field.inputValue(),await realpath(fixtures))
+    if (screenshots) await page.screenshot({path:join(screenshots,'desktop-browser-folder-chooser.png')})
+    await page.setViewportSize({width:390,height:844})
+    await northRow.press('ArrowDown')
+    await chooser.locator('button:focus').getByText('south',{exact:true}).waitFor()
+    await page.keyboard.press('ArrowUp')
+    await page.keyboard.press('Enter')
+    await chooser.locator('button:focus').getByText('api',{exact:true}).waitFor()
+    await page.keyboard.press('Enter')
+    await chooser.getByText('No subfolders',{exact:true}).waitFor()
+    assert.equal(await chooser.locator('#folder-target').innerText(),'api')
+    if (screenshots) await page.screenshot({path:join(screenshots,'mobile-browser-choose-folder.png')})
+    await page.keyboard.press('Enter')
+    await chooser.waitFor({state:'hidden'})
+    await page.locator('#prompt:focus').waitFor()
+    assert.equal(await prompt.inputValue(),draft)
+    assert.equal(await page.locator('#open').getAttribute('title'),await realpath(north))
+
+    await page.getByRole('button',{name:'New agent session',exact:true}).click()
+    assert.equal(await trigger.isVisible(),true)
+    const compact=trigger.getByText('Workspace',{exact:true})
+    assert.equal(await compact.isVisible(),true)
+    assert.equal(await compact.evaluate(label=>label.scrollWidth<=label.clientWidth),true)
+    if (screenshots) await page.screenshot({path:join(screenshots,'mobile-composer.png')})
+    await chooseWorkspacePath(page,south)
+    await page.locator('#open').click()
+    const northRecent=switcher.getByRole('button',{name:/api .*\/north$/})
+    const southRecent=switcher.getByRole('button',{name:/api .*\/south$/})
+    await northRecent.waitFor()
+    assert.equal(await southRecent.getAttribute('aria-current'),'true')
+    if (screenshots) await page.screenshot({path:join(screenshots,'mobile-recent-workspaces.png')})
+    await page.keyboard.press('Escape')
+    await switcher.waitFor({state:'hidden'})
+
+    await page.getByRole('button',{name:'New agent session',exact:true}).click()
+    await prompt.fill('Check the south implementation.')
+    await rename(north,join(fixtures,'north','moved-api'))
+    await trigger.click()
+    await northRecent.click()
+    await switcher.getByRole('status').getByText('Could not open folder',{exact:false}).waitFor()
+    assert.equal(await trigger.getAttribute('title'),'Select workspace')
+    if (screenshots) await page.screenshot({path:join(screenshots,'mobile-stale-recent.png')})
+    await mkdir(north)
+    await northRecent.click()
+    await switcher.getByRole('status').getByText('The session folder is unavailable or has changed.',{exact:true}).waitFor()
+    assert.equal(await trigger.getAttribute('title'),'Select workspace')
+    await southRecent.click()
+    await switcher.waitFor({state:'hidden'})
+    assert.equal(await page.locator('#open').getAttribute('title'),await realpath(south))
+    assert.equal(await prompt.inputValue(),'Check the south implementation.')
+    await page.reload()
+    await page.locator('#open:enabled').waitFor()
+    assert.equal(await page.locator('#open').getAttribute('title'),await realpath(south))
+    assert.equal(await prompt.inputValue(),'Check the south implementation.')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
 
 test('the browser bridge resumes a chat, previews an unsaved diagram, and recovers the saved document', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-web-test-'))
@@ -141,25 +273,32 @@ createInterface({input:process.stdin}).on('line',line=>{
       })
     })
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
-    await page.locator('#open').click()
-    await page.getByRole('button',{name:'Browse folders…'}).click()
+    const chooser=await openWorkspaceChooser(page)
+    await chooser.getByRole('button',{name:'Working folder',exact:true}).click()
     await page.getByRole('button',{name:'src-tauri',exact:true}).click()
     await page.getByRole('button',{name:'examples',exact:true}).waitFor()
     await page.getByRole('button',{name:'Parent folder'}).click()
     await page.getByRole('button',{name:'src-tauri',exact:true}).waitFor()
-    await page.getByRole('button',{name:'Open folder',exact:true}).click()
+    await chooser.getByRole('button',{name:'Choose folder',exact:true}).click()
     await page.locator('#repo').getByText(basename(checkout),{exact:true}).waitFor()
     await page.reload()
-    await page.locator('#open:enabled').click()
+    await openWorkspaceChooser(page)
     await page.locator('#folder-path').fill(join(dir,'missing'))
-    await page.getByRole('button',{name:'Open folder',exact:true}).click()
+    await chooser.getByRole('button',{name:'Go',exact:true}).click()
     await page.getByText('Could not open folder',{exact:false}).waitFor()
+    assert.equal(await chooser.getByRole('button',{name:'Choose folder',exact:true}).isDisabled(),true)
     const staleFolderTab=await browserContext.newPage()
     await staleFolderTab.goto(page.url())
     await staleFolderTab.locator('#repo').getByText(basename(checkout),{exact:true}).waitFor()
     await page.locator('#folder-path').fill(repo)
     await page.locator('#folder-path').press('Enter')
-    await page.getByText(basename(repo),{exact:true}).waitFor()
+    await chooser.getByRole('button',{name:'Choose folder',exact:true}).click()
+    await chooser.waitFor({state:'hidden'})
+    await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+    await staleFolderTab.locator('#open').click()
+    await staleFolderTab.locator('#recent-folders button[aria-current="true"]').click()
+    await staleFolderTab.getByText('The selected folder changed. Choose the folder again.',{exact:true}).waitFor()
+    await staleFolderTab.keyboard.press('Escape')
     const staleDraft=staleFolderTab.getByRole('textbox',{name:'Message',exact:true})
     await staleDraft.fill('Draft for the old folder')
     await staleFolderTab.getByRole('button',{name:'Send message'}).click()
@@ -183,6 +322,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#prompt').fill('Review delivery retries.')
     await page.locator('#start').click()
     await page.getByText('Streaming the first turn.').waitFor()
+    assert.equal(await page.locator('#open').isDisabled(),true)
     await page.reload()
     const allow=page.getByRole('button',{name:'Allow once',exact:true})
     await allow.waitFor()
@@ -439,9 +579,7 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     browser = await chromium.launch({channel:'chrome'})
     const page = await browser.newPage()
     await page.goto('http://127.0.0.1:'+port)
-    await page.locator('#open').click()
-    await page.locator('#folder-path').fill(repo)
-    await page.locator('#folder-path').press('Enter')
+    await chooseWorkspacePath(page,repo)
     await page.locator('#harness').selectOption('claude')
     await page.locator('#prompt').fill('Prepare the delivery decision.')
     await page.getByRole('button',{name:'Send message',exact:true}).click()
@@ -480,6 +618,242 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH = oldPath
+    if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA = oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('patch_document stages targeted multi-hunk edits through MCP and commits selectively in the browser', {timeout:120_000}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workspace-patch-document-'))
+  const repo = join(dir, 'delivery-spec')
+  const oldPath = process.env.PATH
+  const oldData = process.env.REPO_WORKSPACE_WEB_DATA
+  let server, browser
+  try {
+    await mkdir(repo)
+    await writeFile(join(dir, 'codex'), `#!/usr/bin/env node
+const assert=require('node:assert/strict')
+const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
+const thread='22222222-2222-2222-2222-222222222222'
+const send=msg=>console.log(JSON.stringify(msg))
+const config=key=>{
+  const prefix='mcp_servers.workspace_artifacts.'+key+'='
+  return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
+}
+const mcp=(method,params={})=>{
+  const request={id:1,jsonrpc:'2.0',method,params}
+  const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\\n',encoding:'utf8'})
+  if (child.status!==0) throw Error(child.stderr || 'MCP process failed.')
+  return JSON.parse(child.stdout).result
+}
+const call=(name,args={})=>{
+  const result=mcp('tools/call',{name,arguments:args})
+  if (result.isError) throw Error(result.content[0].text)
+  return JSON.parse(result.content[0].text)
+}
+const callError=(name,args={})=>{
+  const result=mcp('tools/call',{name,arguments:args})
+  assert.equal(result.isError,true,'Expected error from '+name)
+  return result.content[0].text
+}
+const initialBody=[
+  '# Delivery Spec',
+  '',
+  'Retry three times before dead-lettering.',
+  '',
+  '## Architecture',
+  '',
+  '\`\`\`workspace-diagram',
+  '{"id":"delivery","nodes":[{"id":"router","label":"Router"},{"id":"worker","label":"Worker"}],"edges":[{"id":"send","from":"router","to":"worker","label":"Send"}]}',
+  '\`\`\`',
+  '',
+  '### Router',
+  '',
+  'Routes incoming events.',
+  '',
+  '## Rollout',
+  '',
+  '### Router',
+  '',
+  'Start at 5% traffic.',
+  '',
+  '## Risks',
+  '',
+  'Queue backlog.',
+  '',
+].join('\\n')
+
+createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method,params}=JSON.parse(line)
+  if(method==='initialize')send({id,result:{}})
+  if(method==='skills/list')send({id,result:{data:[]}})
+  if(method==='thread/start'||method==='thread/resume')send({id,result:{thread:{id:thread}}})
+  if(method==='turn/start'){
+    try {
+      const text=params.input[0].text
+      let reply=''
+      if(text==='Draft and refine the delivery spec.'){
+        const init=mcp('initialize',{protocolVersion:'2025-11-25'})
+        assert.match(init.instructions,/patch_document/)
+        const listed=mcp('tools/list',{})
+        assert.ok(listed.tools.some(tool=>tool.name==='patch_document'))
+        const created=call('create_document',{
+          title:'Delivery Spec',
+          markdown:initialBody,
+          operation_id:'spec-create',
+        })
+        const draftPatchArgs={
+          base_version_id:1,
+          base_proposal_id:created.proposal_id,
+          operation_id:'spec-draft-patch',
+          comment_replies:[{comment_id:'draft-note',reply:'Clarified router ownership in the draft.'}],
+          patches:[
+            {kind:'section',heading:'Architecture > Router',mode:'replace_body',content:'Routes signed incoming events.'}
+          ],
+        }
+        const draftPatched=call('patch_document',draftPatchArgs)
+        assert.equal(draftPatched.status,'pending')
+        assert.equal(draftPatched.review_location,'Document → Changes')
+        assert.deepEqual(call('patch_document',draftPatchArgs),draftPatched)
+        reply='Draft spec refined with patch_document.'
+      } else if(text==='Apply targeted multi-hunk revisions.'){
+        const current=call('read_artifact',{})
+        assert.equal(current.version,2)
+        assert.match(
+          callError('patch_document',{
+            base_version_id:2,operation_id:'bad-ambiguous-anchor',
+            patches:[{kind:'anchor',find:'### Router',replace:'### Edge Router'}],
+          }),
+          /Ambiguous anchor text matched 2 locations/
+        )
+        assert.match(
+          callError('patch_document',{
+            base_version_id:2,operation_id:'bad-ambiguous-section',
+            patches:[{kind:'section',heading:'Router',mode:'replace_body',content:'Ambiguous.'}],
+          }),
+          /Ambiguous section heading/
+        )
+        assert.match(
+          callError('patch_document',{
+            base_version_id:2,operation_id:'bad-diagram-slice',
+            patches:[{kind:'line_range',start_line:7,end_line:8,mode:'replace',content:'Corrupted.'}],
+          }),
+          /partially overlaps a workspace-diagram fence/
+        )
+        const multiArgs={
+          base_version_id:2,
+          operation_id:'spec-multi-hunk',
+          comment_replies:[{comment_id:'review-42',reply:'Updated retry budget, canary rollout, and risk mitigation.'}],
+          patches:[
+            {kind:'anchor',find:'Retry three times',replace:'Retry five times'},
+            {kind:'section',heading:'Rollout > Router',mode:'replace_body',content:'Start at 15% canary traffic.'},
+            {kind:'line_range',start_line:23,mode:'insert_after',content:'Alert if backlog exceeds 1,000 events.'},
+          ],
+        }
+        const staged=call('patch_document',multiArgs)
+        assert.equal(staged.status,'pending')
+        assert.equal(staged.review_location,'Document → Changes')
+        assert.deepEqual(call('patch_document',multiArgs),staged)
+        reply='Staged three targeted hunks for review.'
+      } else if(text==='Verify committed patches and retries.'){
+        const current=call('read_artifact',{})
+        assert.equal(current.version,4)
+        assert.ok(current.fields.body.includes('Retry five times before dead-lettering.'))
+        assert.ok(current.fields.body.includes('Start at 15% canary traffic.'))
+        assert.ok(current.fields.body.includes('Alert if backlog exceeds 1,000 events.'))
+        assert.ok(current.fields.body.includes('"id":"delivery"'))
+        assert.ok(current.addressed_comments.some(c=>c.comment_id==='review-42' && c.version===4))
+        const retried=call('patch_document',{
+          base_version_id:2,
+          operation_id:'spec-multi-hunk',
+          comment_replies:[{comment_id:'review-42',reply:'Updated retry budget, canary rollout, and risk mitigation.'}],
+          patches:[
+            {kind:'anchor',find:'Retry three times',replace:'Retry five times'},
+            {kind:'section',heading:'Rollout > Router',mode:'replace_body',content:'Start at 15% canary traffic.'},
+            {kind:'line_range',start_line:23,mode:'insert_after',content:'Alert if backlog exceeds 1,000 events.'},
+          ],
+        })
+        assert.equal(retried.status,'applied')
+        assert.match(
+          callError('patch_document',{
+            base_version_id:4,operation_id:'stale-anchor-v4',
+            patches:[{kind:'anchor',find:'Retry three times',replace:'Retry seven times'}],
+          }),
+          /Anchor text not found/
+        )
+        reply='Verified committed patches, retries, and stale anchor rejection.'
+      }
+      send({id,result:{turn:{id:'turn'}}})
+      send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply-'+Date.now(),delta:reply}})
+      send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
+    } catch(error){
+      send({id,error:{code:-32603,message:error.stack || error.message}})
+    }
+  }
+})
+`, {mode:0o700})
+    process.env.PATH = dir + ':' + oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA = join(dir, 'data')
+    server = await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false},logLevel:'error'})
+    await server.listen()
+    browser = await chromium.launch({channel:'chrome'})
+    const page = await browser.newPage()
+    page.setDefaultTimeout(30000)
+    await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
+    await page.locator('#open').click()
+    await page.locator('#folder-path').fill(repo)
+    await page.locator('#folder-path').press('Enter')
+    await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+
+    // Turn 1: draft creation + chained draft patch_document
+    await page.locator('#prompt').fill('Draft and refine the delivery spec.')
+    await page.locator('#start').click()
+    await page.getByText('Draft spec refined with patch_document.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+    await page.locator('#document-changes').click()
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Routes signed incoming events.',{exact:true}).waitFor()
+
+    // Turn 2: multi-hunk patch_document + selective commit across two versions
+    await page.locator('#prompt').fill('Apply targeted multi-hunk revisions.')
+    await page.locator('#start').click()
+    await page.getByText('Staged three targeted hunks for review.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+    await page.locator('#document-changes').click()
+    const queue = page.locator('#change-queue')
+    const acceptButtons = queue.locator('.change-accept')
+    await queue.getByText('Retry five times', {exact:false}).waitFor()
+    assert.equal(await acceptButtons.count(), 3)
+    // Accept only the first hunk and commit Version 3.
+    await acceptButtons.first().click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Retry five times before dead-lettering.',{exact:true}).waitFor()
+
+    // Remaining two hunks stay queued and cleanly rebased on Version 3.
+    await page.locator('#document-changes').click()
+    await queue.getByText('Retry five times', {exact:false}).waitFor({state:'detached'})
+    await queue.getByText('Start at 15% canary traffic.', {exact:false}).waitFor()
+    assert.equal(await acceptButtons.count(), 2)
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Start at 15% canary traffic.',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Alert if backlog exceeds 1,000 events.',{exact:false}).waitFor()
+
+    // Turn 3: verify read_artifact, published comment reply, idempotent retry, and stale anchor rejection
+    await page.locator('#prompt').fill('Verify committed patches and retries.')
+    await page.locator('#start').click()
+    await page.getByText('Verified committed patches, retries, and stale anchor rejection.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
   } finally {
     await browser?.close()
     await server?.close()

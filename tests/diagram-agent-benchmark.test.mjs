@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 import { invoiceBrief, scoreInvoiceDiagram } from './fixtures/invoice-diagram.mjs'
+import { chooseWorkspacePath } from './fixtures/workspace-picker.mjs'
 
 const enabled=process.env.RUN_LIVE_DIAGRAM_BENCHMARK==='1'
 
@@ -31,10 +32,8 @@ test('live Codex produces an invoice diagram that agrees with the brief',{skip:!
       try {
         await page.goto(url)
         await page.getByRole('button',{name:'New agent session',exact:true}).click()
-        await page.locator('#open').click()
         const existing=new Set(await readdir(data))
-        await page.locator('#folder-path').fill(repo)
-        await page.locator('#folder-path').press('Enter')
+        await chooseWorkspacePath(page,repo)
         await page.locator('#repo').getByText('run-'+run,{exact:true}).waitFor()
         await page.locator('#prompt').fill(invoiceBrief)
         await page.getByRole('button',{name:'Send message',exact:true}).click()
