@@ -6,7 +6,7 @@ fn launcher_scopes_artifact_tools_to_the_session_and_run() {
         let provider = Provider::new(
             kind,
             PathBuf::from("/repo"),
-            Some("existing".into()),
+            Some(CLAUDE_SESSION.into()),
             Value::Null,
         )
         .unwrap();
@@ -40,8 +40,473 @@ fn launcher_scopes_artifact_tools_to_the_session_and_run() {
                     config["mcpServers"]["workspace_artifacts"]["args"],
                     expected
                 );
-                assert!(args.windows(2).any(|args| args == ["--resume", "existing"]));
+                assert!(args
+                    .windows(2)
+                    .any(|args| args == ["--resume", CLAUDE_SESSION]));
             }
         }
     }
+}
+
+const CODEX_THREAD: &str = "fixture-thread";
+const CLAUDE_SESSION: &str = "12345678-1234-4234-8234-123456789abc";
+
+fn adapter(kind: ProviderKind, resume: Option<&str>, mode: Option<&str>) -> Provider {
+    Provider::new(
+        kind,
+        PathBuf::from("/repo"),
+        resume.map(str::to_owned),
+        json!({"permissionMode":mode}),
+    )
+    .unwrap()
+}
+
+fn fixture(source: &str) -> Vec<Value> {
+    source
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn write(actions: &[Action]) -> &Value {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Write(value) => Some(value),
+            _ => None,
+        })
+        .expect("native write")
+}
+
+fn request(actions: &[Action]) -> &Value {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Request(value) => Some(value),
+            _ => None,
+        })
+        .expect("native request")
+}
+
+fn settings(actions: &[Action]) -> &Value {
+    actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::Settings(value) => Some(value),
+            _ => None,
+        })
+        .expect("native settings receipt")
+}
+
+fn error(actions: &[Action]) -> &str {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Finished { error: Some(error) } => Some(error.as_str()),
+            _ => None,
+        })
+        .expect("terminal failure")
+}
+
+fn item<'a>(actions: &'a [Action], id: &str) -> (&'a Value, bool) {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Item { item, append } if item["id"] == id => Some((item, *append)),
+            _ => None,
+        })
+        .expect("normalized item")
+}
+
+fn codex_initialized(adapter: &mut Provider) {
+    assert_eq!(
+        write(&adapter.start("Inspect the design").unwrap())["method"],
+        "initialize"
+    );
+    adapter.receive(json!({"id":1,"result":{"userAgent":"codex/0.166.0"}}));
+}
+
+#[test]
+fn codex_replays_skill_selection_confirmed_settings_approvals_questions_and_completion() {
+    let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), Some("untrusted"));
+    let replay = fixture(include_str!("fixtures/codex.ndjson"));
+    assert_eq!(
+        write(&provider.start("/review delivery").unwrap())["method"],
+        "initialize"
+    );
+    let init = provider.receive(replay[0].clone());
+    let resume = init
+        .iter()
+        .find_map(|a| match a {
+            Action::Write(msg) if msg["method"] == "thread/resume" => Some(msg),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(resume["params"]["threadId"], CODEX_THREAD);
+    assert_eq!(resume["params"]["approvalPolicy"], "untrusted");
+    assert!(!resume["params"]["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    let requirements = provider.receive(replay[1].clone());
+    assert_eq!(
+        settings(&requirements)["permissionOptions"],
+        json!([{"value":"untrusted","label":"Ask for untrusted actions"}])
+    );
+    assert_eq!(settings(&requirements)["model"], Value::Null);
+    let native_config = provider.receive(replay[2].clone());
+    assert!(native_config.contains(&Action::Identity(CODEX_THREAD.into())));
+    assert!(!native_config.contains(&Action::Delivery));
+    assert_eq!(settings(&native_config)["model"], "gpt-6.1-sol");
+    assert_eq!(settings(&native_config)["sandbox"], "workspaceWrite");
+    assert_eq!(settings(&native_config)["permissionMode"], "untrusted");
+    let deliver = provider.receive(replay[3].clone());
+    assert_eq!(deliver[1], Action::Delivery);
+    assert_eq!(
+        write(&deliver)["params"]["input"][1]["path"],
+        "/repo/.agents/skills/review/SKILL.md"
+    );
+    assert!(provider.receive(replay[4].clone()).is_empty());
+    assert!(provider.receive(replay[5].clone()).is_empty());
+    let first = provider.receive(replay[6].clone());
+    assert_eq!(first[0], Action::Accepted);
+    assert_eq!(first.len(), 2);
+    assert_eq!(item(&first, "answer").0["text"], "Reviewing ");
+    assert!(item(&first, "answer").1);
+
+    let approval = provider.receive(replay[7].clone());
+    let id = request(&approval)["id"].as_str().unwrap();
+    assert_eq!(request(&approval)["allow"], false);
+    assert!(provider.answer(id, json!(true)).is_err());
+    assert_eq!(
+        write(&provider.answer(id, json!(false)).unwrap()),
+        &json!({"id":12,"result":{"decision":"decline"}})
+    );
+    assert!(provider.answer(id, json!(false)).is_err());
+    assert!(provider.receive(replay[7].clone()).is_empty());
+
+    let approval = provider.receive(replay[8].clone());
+    let id = request(&approval)["id"].as_str().unwrap();
+    assert_eq!(
+        write(&provider.answer(id, json!(true)).unwrap()),
+        &json!({"id":"approve-files","result":{"decision":"accept"}})
+    );
+    let permission = provider.receive(replay[9].clone());
+    let id = request(&permission)["id"].as_str().unwrap();
+    assert_eq!(
+        write(&provider.answer(id, json!(false)).unwrap())["result"],
+        json!({"permissions":{},"scope":"turn"})
+    );
+
+    let question = provider.receive(replay[10].clone());
+    let id = request(&question)["id"].as_str().unwrap();
+    assert_eq!(request(&question)["kind"], "question");
+    assert!(provider
+        .answer(id, json!({"focus":"Invalid option"}))
+        .is_err());
+    assert_eq!(
+        write(
+            &provider
+                .answer(id, json!({"focus":"Architecture"}))
+                .unwrap()
+        ),
+        &json!({"id":"requirements-question","result":{"answers":{"focus":{"answers":["Architecture"]}}}})
+    );
+
+    for frame in &replay[11..13] {
+        assert_eq!(
+            item(&provider.receive(frame.clone()), "tool-command").0["state"],
+            "Declined"
+        );
+    }
+    let full_text = provider.receive(replay[13].clone());
+    assert_eq!(
+        item(&full_text, "answer").0["text"],
+        "Reviewing the architecture."
+    );
+    assert!(!item(&full_text, "answer").1);
+    assert!(provider.receive(replay[14].clone()).is_empty());
+    assert_eq!(
+        item(
+            &provider.receive(replay[15].clone()),
+            "subagent-child-thread"
+        )
+        .0["state"],
+        "Working"
+    );
+    assert_eq!(
+        item(
+            &provider.receive(replay[16].clone()),
+            "subagent-child-thread"
+        )
+        .0["state"],
+        "Done"
+    );
+    assert_eq!(
+        provider.receive(replay[17].clone()),
+        vec![Action::Finished { error: None }]
+    );
+    assert!(provider.receive(replay[17].clone()).is_empty());
+}
+
+#[test]
+fn codex_rejects_the_wrong_or_busy_thread_and_unconfirmed_overrides_before_delivery() {
+    for (thread, mode, message) in [
+        (json!({"id":"replacement"}), "untrusted", "different thread"),
+        (
+            json!({"id":CODEX_THREAD,"status":{"type":"active"}}),
+            "untrusted",
+            "already running",
+        ),
+        (json!({"id":CODEX_THREAD}), "on-request", "did not confirm"),
+    ] {
+        let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), Some("untrusted"));
+        codex_initialized(&mut provider);
+        let actions =
+            provider.receive(json!({"id":2,"result":{"thread":thread,"approvalPolicy":mode}}));
+        assert!(error(&actions).contains(message));
+        assert!(!actions.contains(&Action::Delivery));
+        assert!(!actions.contains(&Action::Accepted));
+    }
+}
+
+#[test]
+fn codex_rejects_before_acceptance_and_handles_absent_or_unknown_native_fields() {
+    let mut provider = adapter(ProviderKind::Codex, None, None);
+    codex_initialized(&mut provider);
+    assert!(provider
+        .receive(json!({"id":6,"error":{"code":-32601,"message":"Method not found"}}))
+        .is_empty());
+    let opened = provider.receive(json!({"id":2,"result":{"thread":{"id":CODEX_THREAD}}}));
+    assert_eq!(settings(&opened)["model"], Value::Null);
+    assert_eq!(settings(&opened)["permissionMode"], Value::Null);
+    assert_eq!(settings(&opened)["permissionOptions"], json!([]));
+    assert!(opened.contains(&Action::Delivery));
+    let failed = provider.receive(json!({"id":3,"error":{"code":401,"message":"Not logged in"}}));
+    assert!(error(&failed).contains("codex login"));
+    assert!(!failed.contains(&Action::Accepted));
+    assert!(provider
+        .receive(json!({"id":3,"result":{"turn":{"id":"unexpected"}}}))
+        .is_empty());
+}
+
+#[test]
+fn codex_interrupts_with_the_accepted_turn_id_even_when_stop_arrives_before_ack() {
+    let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), None);
+    codex_initialized(&mut provider);
+    provider.receive(json!({"id":2,"result":{"thread":{"id":CODEX_THREAD}}}));
+    assert!(provider.interrupt().unwrap().is_empty());
+    let accepted = provider
+        .receive(json!({"id":3,"result":{"turn":{"id":"turn-to-stop","status":"inProgress"}}}));
+    assert!(accepted.contains(&Action::Accepted));
+    assert_eq!(
+        write(&accepted),
+        &json!({"id":5,"method":"turn/interrupt","params":{"threadId":CODEX_THREAD,"turnId":"turn-to-stop"}})
+    );
+    assert!(provider.receive(json!({"id":5,"result":{}})).is_empty());
+    let finished = provider.receive(json!({"method":"turn/completed","params":{"threadId":CODEX_THREAD,"turn":{"id":"turn-to-stop","status":"interrupted"}}}));
+    assert_eq!(error(&finished), "Turn stopped.");
+
+    let mut resumed = adapter(ProviderKind::Codex, Some(CODEX_THREAD), None);
+    codex_initialized(&mut resumed);
+    let confirmed = resumed.receive(json!({"id":2,"result":{"thread":{"id":CODEX_THREAD}}}));
+    assert!(confirmed.contains(&Action::Identity(CODEX_THREAD.into())));
+    assert_eq!(write(&confirmed)["params"]["threadId"], CODEX_THREAD);
+}
+
+#[test]
+fn claude_replays_streaming_tools_questions_request_cancellation_and_task_updates() {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), Some("plan"));
+    let launch = provider.launch(
+        Path::new("/claude"),
+        Path::new("/app"),
+        Path::new("/db"),
+        "chat",
+        "run",
+    );
+    assert!(launch
+        .get_args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|args| args == ["--permission-mode", "plan"]));
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    let delivery = provider.start("Review the design").unwrap();
+    assert_eq!(delivery[0], Action::Delivery);
+    assert_eq!(write(&delivery)["message"]["content"], "Review the design");
+    assert!(provider.receive(replay[0].clone()).is_empty());
+    let initialized = provider.receive(replay[1].clone());
+    assert_eq!(settings(&initialized)["permissionMode"], "plan");
+    assert_eq!(settings(&initialized)["model"], "claude-sonnet-fixture");
+    assert_eq!(
+        settings(&initialized)["permissionOptions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(initialized.contains(&Action::Commands(
+        json!([{"name":"review"},{"name":"compact"}])
+    )));
+    assert_eq!(
+        initialized[initialized.len() - 2..],
+        [Action::Identity(CLAUDE_SESSION.into()), Action::Accepted]
+    );
+    assert!(item(&provider.receive(replay[2].clone()), "msg_01:0").1);
+
+    let approval = provider.receive(replay[3].clone());
+    let id = request(&approval)["id"].as_str().unwrap();
+    let answer = provider.answer(id, json!(true)).unwrap();
+    assert_eq!(
+        write(&answer),
+        &json!({"type":"control_response","response":{"subtype":"success","request_id":"request-read","response":{"behavior":"allow","updatedInput":{"file_path":"/repo/README.md"}}}})
+    );
+    let denial = provider.receive(replay[4].clone());
+    let id = request(&denial)["id"].as_str().unwrap();
+    let answer = provider.answer(id, json!(false)).unwrap();
+    assert_eq!(write(&answer)["response"]["response"]["behavior"], "deny");
+
+    let question = provider.receive(replay[5].clone());
+    let id = request(&question)["id"].as_str().unwrap();
+    assert_eq!(request(&question)["questions"][0]["multiSelect"], true);
+    let answer = provider
+        .answer(id, json!({"1":["Architecture","Rollout"]}))
+        .unwrap();
+    assert_eq!(
+        write(&answer)["response"]["response"]["updatedInput"]["answers"],
+        json!({"Which sections should I review?":"Architecture, Rollout"})
+    );
+
+    for frame in &replay[6..8] {
+        assert_eq!(
+            item(&provider.receive(frame.clone()), "tool-edit").0["state"],
+            "Failed"
+        );
+    }
+    assert_eq!(
+        item(&provider.receive(replay[8].clone()), "tool-agent").0["state"],
+        "Working"
+    );
+    assert_eq!(
+        item(&provider.receive(replay[9].clone()), "tool-agent").0["state"],
+        "Done"
+    );
+    let cancelled = provider.receive(replay[10].clone());
+    let id = request(&cancelled)["id"].as_str().unwrap();
+    assert_eq!(
+        provider.receive(replay[11].clone()),
+        vec![Action::RequestClosed(id.into())]
+    );
+    assert!(provider.answer(id, json!(true)).is_err());
+    assert_eq!(
+        provider.receive(replay[12].clone()),
+        vec![Action::Finished { error: None }]
+    );
+}
+
+#[test]
+fn claude_sign_in_rejection_does_not_accept_or_save_the_draft_session() {
+    let mut provider = adapter(ProviderKind::Claude, None, None);
+    provider.start("Review the design").unwrap();
+    let init =
+        provider.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION}));
+    assert_eq!(settings(&init)["permissionMode"], Value::Null);
+    assert!(!init.contains(&Action::Accepted));
+    assert!(!init.contains(&Action::Identity(CLAUDE_SESSION.into())));
+    let sign_in = provider.receive(json!({"type":"assistant","is_api_error_message":true,
+        "error":"authentication_failed","session_id":CLAUDE_SESSION,"message":{"content":[
+            {"type":"text","text":"Not logged in · Please run /login"}]}}));
+    assert!(error(&sign_in).contains("claude auth login"));
+    assert_eq!(sign_in.len(), 1);
+    assert!(provider
+        .receive(json!({"type":"result","subtype":"error_during_execution","is_error":true}))
+        .is_empty());
+}
+
+#[test]
+fn claude_rejects_identity_mismatch_and_missing_native_confirmation() {
+    let mut wrong_id = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    wrong_id.start("Review the design").unwrap();
+    let rejection = wrong_id.receive(json!({"type":"system","subtype":"init","session_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}));
+    assert!(error(&rejection).contains("different session"));
+    assert!(!rejection.contains(&Action::Accepted));
+
+    let mut wrong_mode = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), Some("plan"));
+    wrong_mode.start("Review the design").unwrap();
+    let rejection = wrong_mode.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION,"permissionMode":"default"}));
+    assert_eq!(settings(&rejection)["permissionMode"], "default");
+    assert!(error(&rejection).contains("did not confirm"));
+    assert!(!rejection.contains(&Action::Accepted));
+
+    let mut missing = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    missing.start("Review the design").unwrap();
+    let rejection = missing.receive(json!({"type":"result","subtype":"success","is_error":false}));
+    assert!(error(&rejection).contains("did not confirm a session identity"));
+}
+
+#[test]
+fn claude_waits_for_terminal_result_after_interrupt_and_resumes_the_same_identity() {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), Some("plan"));
+    provider.start("Review the design").unwrap();
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    let started = provider.receive(replay[1].clone());
+    assert!(!started.contains(&Action::Accepted));
+    let approval = provider.receive(replay[3].clone());
+    assert!(approval.contains(&Action::Accepted));
+    let id = request(&approval)["id"].as_str().unwrap();
+    let actions = provider.interrupt().unwrap();
+    assert!(actions.contains(&Action::RequestClosed(id.into())));
+    assert_eq!(write(&actions)["request"]["subtype"], "interrupt");
+    let request_id = write(&actions)["request_id"].clone();
+    assert!(provider.receive(json!({"type":"control_response","response":{"subtype":"success","request_id":request_id}})).is_empty());
+    assert_eq!(
+        error(&provider.receive(replay[12].clone())),
+        "Turn stopped."
+    );
+    let mut resumed = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    resumed.start("Continue the design").unwrap();
+    resumed.receive(replay[1].clone());
+    let accepted = resumed.receive(replay[12].clone());
+    assert_eq!(
+        accepted[..2],
+        [Action::Identity(CLAUDE_SESSION.into()), Action::Accepted]
+    );
+}
+
+#[test]
+fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery() {
+    assert_eq!(
+        catalog(),
+        json!([
+            {"id":"codex","label":"Codex","canDiscoverCommands":false,"canListSessions":true},
+            {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true}
+        ])
+    );
+    assert_eq!(
+        ProviderKind::all()
+            .map(ProviderKind::as_str)
+            .collect::<Vec<_>>(),
+        vec!["codex", "claude"]
+    );
+    assert!(ProviderKind::Codex.valid_resume_id(&"a".repeat(256)));
+    assert!(!ProviderKind::Codex.valid_resume_id(&"a".repeat(257)));
+    assert!(!ProviderKind::Codex.valid_resume_id("session\nid"));
+    assert!(ProviderKind::Claude.valid_resume_id(CLAUDE_SESSION));
+    assert!(!ProviderKind::Claude.valid_resume_id("12345678-1234-4234-8234-123456789ab-"));
+    let avoid_binary = |_| panic!("This operation must not resolve a binary");
+    assert!(ProviderKind::Codex
+        .discover_commands(Path::new("/repo"), avoid_binary)
+        .is_err());
+    let missing_project = ProviderKind::Claude
+        .discover_sessions(
+            Path::new("/nonexistent-fixture-repo"),
+            None,
+            None,
+            avoid_binary,
+        )
+        .unwrap_err();
+    assert!(missing_project.to_string().contains("selected folder"));
+    assert!(ProviderKind::Codex
+        .discover_sessions(Path::new("/repo"), Some(""), None, avoid_binary)
+        .is_err());
 }

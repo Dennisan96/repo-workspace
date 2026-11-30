@@ -5,6 +5,8 @@ const SIGN_IN: &str =
     "Run claude auth login in a terminal to sign in to Claude Code, then send your message again.";
 const EARLY_LIMIT: usize = 256;
 
+pub(super) use crate::claude_sessions::valid_id as valid_resume_id;
+
 #[derive(Default)]
 pub(super) struct Claude {
     session_id: Option<String>,
@@ -82,7 +84,10 @@ impl Claude {
             if string(&m["permissionMode"]).is_none() {
                 cx.settings(out);
             }
-            if cx.requested_mode.is_some() && cx.requested_mode != cx.settings.mode {
+            if cx.phase != Phase::Accepted
+                && cx.requested_mode.is_some()
+                && cx.requested_mode != cx.settings.mode
+            {
                 cx.finish(
                     Some("Claude Code did not confirm the requested permission mode.".into()),
                     out,
@@ -133,7 +138,10 @@ impl Claude {
     }
 
     fn accept(&self, cx: &mut Context, out: &mut Vec<Action>) -> bool {
-        if cx.requested_mode.is_some() && cx.requested_mode != cx.settings.mode {
+        if cx.phase != Phase::Accepted
+            && cx.requested_mode.is_some()
+            && cx.requested_mode != cx.settings.mode
+        {
             cx.finish(
                 Some("Claude Code did not confirm the requested permission mode.".into()),
                 out,
@@ -309,10 +317,10 @@ fn failure(m: &Value, root: bool) -> Option<String> {
         } else {
             &errors
         };
-        if signed_out(message) {
-            return Some(SIGN_IN.into());
-        }
-        if m["is_error"] == true || subtype.starts_with("error") || m["is_error"] != false {
+        if m["is_error"] != false || !matches!(subtype, "" | "success") {
+            if signed_out(message) {
+                return Some(SIGN_IN.into());
+            }
             return Some(if message.is_empty() {
                 "Claude Code could not finish the turn.".into()
             } else {

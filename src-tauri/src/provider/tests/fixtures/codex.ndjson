@@ -1,0 +1,18 @@
+{"id":1,"result":{"userAgent":"codex/0.166.0","codexHome":"/tmp/fixture-codex"}}
+{"id":6,"result":{"requirements":{"allowedApprovalPolicies":["untrusted","never"]}}}
+{"id":2,"result":{"thread":{"id":"fixture-thread","status":{"type":"idle"}},"model":"gpt-6.1-sol","approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite"}}}
+{"id":4,"result":{"data":[{"cwd":"/repo","skills":[{"name":"review","path":"/repo/.agents/skills/review/SKILL.md","enabled":true},{"name":"inactive","path":"/repo/.agents/skills/inactive/SKILL.md","enabled":false}]}]}}
+{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","turnId":"stale-turn","itemId":"stale-text","delta":"Ignore old turn text."}}
+{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"answer","delta":"Reviewing "}}
+{"id":3,"result":{"turn":{"id":"fixture-turn","status":"inProgress","items":[]}}}
+{"id":12,"method":"item/commandExecution/requestApproval","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"tool-command","kind":"command","command":"git status","cwd":"/repo","availableDecisions":["decline","acceptForSession"]}}
+{"id":"approve-files","method":"item/fileChange/requestApproval","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"tool-edit","reason":"Update the watched file.","availableDecisions":["accept","cancel"]}}
+{"id":14,"method":"item/permissions/requestApproval","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"tool-grant","reason":"Write the fixture.","permissions":{"fileSystem":{"write":["/repo/docs"]}}}}
+{"id":"requirements-question","method":"item/tool/requestUserInput","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"tool-input","isBlocking":true,"questions":[{"id":"focus","header":"Focus","question":"Which section?","options":[{"label":"Architecture","description":"Review the design."}],"isOther":false,"isSecret":false}]}}
+{"method":"item/completed","params":{"threadId":"fixture-thread","turnId":"fixture-turn","item":{"type":"commandExecution","id":"tool-command","command":"git status","status":"declined"}}}
+{"method":"item/started","params":{"threadId":"fixture-thread","turnId":"fixture-turn","item":{"type":"commandExecution","id":"tool-command","command":"git status","status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"fixture-thread","turnId":"fixture-turn","item":{"type":"agentMessage","id":"answer","text":"Reviewing the architecture."}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"fixture-thread","turnId":"fixture-turn","itemId":"answer","delta":"Unexpected late delta."}}
+{"method":"item/started","params":{"threadId":"fixture-thread","turnId":"fixture-turn","item":{"type":"subAgentActivity","id":"spawn-item","agentThreadId":"child-thread","agentPath":"/root/review","kind":"started"}}}
+{"method":"item/completed","params":{"threadId":"fixture-thread","turnId":"fixture-turn","item":{"type":"subAgentActivity","id":"done-item","agentThreadId":"child-thread","agentPath":"/root/review","kind":"completed"}}}
+{"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":"fixture-turn","status":"completed","items":[]}}}

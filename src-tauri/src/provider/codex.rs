@@ -8,6 +8,10 @@ const INTERRUPT: i64 = 5;
 const REQUIREMENTS: i64 = 6;
 const EARLY_LIMIT: usize = 256;
 
+pub(super) fn valid_resume_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
 #[derive(Default)]
 pub(super) struct Codex {
     prompt: String,
@@ -109,6 +113,7 @@ impl Codex {
                 }
                 let method = if let Some(id) = &cx.expected_id {
                     params["threadId"] = json!(id);
+                    params["excludeTurns"] = json!(true);
                     "thread/resume"
                 } else {
                     "thread/start"
