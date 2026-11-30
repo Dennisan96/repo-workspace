@@ -50,17 +50,30 @@ impl SessionRegistry {
         Ok(self.session(id)?.desktop_order.clone())
     }
 
-    pub fn active_sessions(&self) -> usize {
-        // A command may be starting a turn. Keep the quit check off the
-        // blocking session lock until the user chooses to stop.
-        self.sessions.lock().ok().map_or(1, |registry| {
-            registry.as_ref().map_or(0, |sessions| {
+    pub fn needs_quit_check(&self) -> bool {
+        self.sessions.lock().map_or(true, |registry| {
+            registry.as_ref().is_some_and(|sessions| {
                 sessions
                     .values()
-                    .filter(|session| session.workspace.try_lock().map_or(true, |w| w.running()))
-                    .count()
+                    .any(|session| session.workspace.try_lock().map_or(true, |w| w.running()))
             })
         })
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        let registry = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let sessions: Vec<_> = registry
+            .iter()
+            .flat_map(|sessions| sessions.values().cloned())
+            .collect();
+        drop(registry);
+        sessions
+            .iter()
+            .filter(|session| session.workspace.lock().map_or(true, |w| w.running()))
+            .count()
     }
 
     pub fn shutdown(&self) {
@@ -613,7 +626,8 @@ pub(crate) fn provider_command(exe: &Path) -> std::process::Command {
     let (explicit, fallback) = provider_dirs(&path, |key| std::env::var_os(key));
     // Scripts installed by npm can use /usr/bin/env node. Give them access to
     // the selected installation and the same user-level Node locations.
-    let paths = explicit.into_iter()
+    let paths = explicit
+        .into_iter()
         .chain(
             exe.parent()
                 .filter(|dir| dir.is_absolute())

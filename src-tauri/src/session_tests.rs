@@ -360,6 +360,18 @@ fn concurrent_store_open_upgrades_legacy_schema_and_reopens_during_a_write() -> 
 }
 
 #[test]
+fn desktop_quit_waits_for_a_busy_workspace_to_check_for_live_turns() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let session = fixture.host.session(CHAT).unwrap();
+    let busy = session.workspace.lock().unwrap();
+    assert!(fixture.host.needs_quit_check());
+    drop(busy);
+    assert_eq!(fixture.host.active_sessions(), 0);
+    assert!(!fixture.host.needs_quit_check());
+    Ok(())
+}
+
+#[test]
 fn upgrade_keeps_existing_comment_replies_and_adds_agent_settings() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = folders(root.path())?;

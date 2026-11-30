@@ -92,17 +92,12 @@ fn open_link(url: String) -> Result<(), String> {
 #[derive(Default)]
 struct QuitPrompt(AtomicBool);
 
-fn confirm_quit(app: &tauri::AppHandle, count: usize) {
+fn confirm_quit(app: &tauri::AppHandle) {
     if app.state::<QuitPrompt>().0.swap(true, Ordering::AcqRel) {
         return;
     }
     let dialog = rfd::AsyncMessageDialog::new()
         .set_title("Quit Repo Workspace?")
-        .set_description(if count == 1 {
-            "Quitting stops the running agent turn. Your saved documents remain available.".into()
-        } else {
-            format!("Quitting stops {count} running agent turns. Your saved documents remain available.")
-        })
         .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
             "Keep working".into(),
             "Stop and quit".into(),
@@ -114,7 +109,23 @@ fn confirm_quit(app: &tauri::AppHandle, count: usize) {
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let stop = dialog.show().await == rfd::MessageDialogResult::Custom("Stop and quit".into());
+        // A save or poll can hold the workspace lock without running an agent.
+        // Finish that check off the event loop before showing the quit prompt.
+        let state = app.state::<Shared>().inner().clone();
+        let count = tauri::async_runtime::spawn_blocking(move || state.active_sessions())
+            .await
+            .unwrap_or(1);
+        let stop = count == 0
+            || {
+                let message = if count == 1 {
+                    "Quitting stops the running agent turn. Your saved documents remain available."
+                        .into()
+                } else {
+                    format!("Quitting stops {count} running agent turns. Your saved documents remain available.")
+                };
+                dialog.set_description(message).show().await
+                    == rfd::MessageDialogResult::Custom("Stop and quit".into())
+            };
         if stop {
             let shutdown = app.clone();
             // Joining workers can wait for a final SQLite commit. Leave the desktop event loop free.
@@ -235,19 +246,13 @@ fn main() -> Result<()> {
         tauri::RunEvent::WindowEvent {
             event: tauri::WindowEvent::CloseRequested { api, .. },
             ..
-        } => {
-            let count = app.state::<Shared>().active_sessions();
-            if count > 0 {
-                api.prevent_close();
-                confirm_quit(app, count);
-            }
+        } if app.state::<Shared>().needs_quit_check() => {
+            api.prevent_close();
+            confirm_quit(app);
         }
-        tauri::RunEvent::ExitRequested { api, .. } => {
-            let count = app.state::<Shared>().active_sessions();
-            if count > 0 {
-                api.prevent_exit();
-                confirm_quit(app, count);
-            }
+        tauri::RunEvent::ExitRequested { api, .. } if app.state::<Shared>().needs_quit_check() => {
+            api.prevent_exit();
+            confirm_quit(app);
         }
         _ => {}
     });
