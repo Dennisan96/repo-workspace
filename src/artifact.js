@@ -42,7 +42,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     $('suggest').disabled=savingText || !!historical
     $('apply').disabled=applying || editingRequests>0 || !selected.size || !!historical
     historyButton.disabled=editingRequests>0 || changeQueue.busy
-    documentCopy.button.hidden=!(historical || doc?.version>1)
+    documentCopy.button.hidden=!(historical || doc?.version>1 || doc?.fields.repo_markdown)
     documentCopy.button.disabled=changeQueue.busy
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
@@ -108,7 +108,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     localStorage.removeItem(feedbackPreviewsKey())
     await refresh()
     if (hadPreview) render()
-    $('document-update-status').textContent='Version '+version+' saved.'
+    $('document-update-status').textContent='Version '+version+(doc?.fields.repo_markdown ? ' committed locally.' : ' saved.')
     if (changeQueue.open) closeChanges($('doc-title'))
     trace('artifact.changes_commit_view',{version})
   }
@@ -1272,7 +1272,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       localStorage.removeItem(feedbackPreviewsKey())
       await refresh()
       $('feedback').textContent = 'Applied as version ' + v + '.'
-      if (fromHeader) $('document-update-status').textContent='Version '+v+' saved.'
+      if (fromHeader) $('document-update-status').textContent='Version '+v+(doc?.fields.repo_markdown ? ' committed locally.' : ' saved.')
     } catch(e) {
       report(e)
       if (fromHeader) $('document-update-status').textContent=e.message || String(e)
@@ -1718,6 +1718,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
     get loaded(){return loaded},
     get exists() {return Boolean(doc)},
+    get importedTitle() {return doc?.fields.repo_markdown && doc.fields.title},
+    get markdownTitle() {
+      return !historical && doc?.artifact_id==='document' && (doc.version>1 || doc.fields.repo_markdown)
+        ? doc.fields.title : null
+    },
+    refresh,
     get busy() {return editingRequests>0 || changeQueue.busy},
     get savingFeedback(){return feedbackRequests>0 || savingReview || savingText},
     get feedbackEditDirty(){return feedbackEditDirty()},

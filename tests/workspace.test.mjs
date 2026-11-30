@@ -167,7 +167,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await button('Show 1 unsent feedback item in chat').waitFor()
 
   const ids=['document-unsent','document-changes','document-comments','expand-doc',
-    'document-copy','document-history','close-doc']
+    'save-repository-document','document-copy','document-history','close-doc']
   const assertToolbarFits=async (width,expectedIds)=>{
     await page.setViewportSize({width,height:740})
     // Measure before any click or focus can scroll an offscreen target into view.
@@ -582,7 +582,7 @@ test('structured replies restore and a follow-up resumes the same agent conversa
   await page.getByText('Hello', {exact:true}).waitFor()
   await page.locator('#prompt').fill('Continue')
   await page.locator('#start').click()
-  await page.getByText('Continue',{exact:true}).waitFor()
+  await page.getByLabel('Conversation history').getByText('Continue',{exact:true}).waitFor()
   await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{id:1,result:{}}}))
   await page.waitForTimeout(70)
   assert.ok(state.writes.some(w=>w.message.method==='thread/resume' && w.message.params.threadId==='remote-thread'))

@@ -5,6 +5,7 @@ import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
 import { mountExistingSessions } from './existing-sessions.js'
 import { mountCodeEvidence } from './code-evidence.js'
+import { mountRepoMarkdown } from './repo-markdown.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
@@ -51,7 +52,7 @@ function drawSidebar() {
     row.setAttribute('aria-current',String(record===current))
     row.append(graphIcon('chat'))
     const label=document.createElement('span')
-    label.textContent=record.started ? record.title : record.draft.trim().split('\n')[0] || 'New session'
+    label.textContent=(record.started || record.repoDocument) ? record.title : record.draft.trim().split('\n')[0] || 'New session'
     row.append(label)
     row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
     if (views.get(record.id)?.running) {
@@ -71,7 +72,7 @@ function activate(record) {
   let view=views.get(record.id)
   if (!view) {view=makeView(record);views.set(record.id,view)}
   $('workspace').replaceChildren(view.root)
-  $('header-actions').replaceChildren(view.artifactButton)
+  $('header-actions').replaceChildren(view.repositoryButton,view.artifactButton)
   view.show()
   drawSidebar()
 }
@@ -214,9 +215,25 @@ function makeView(record) {
     controls()
     chat.locateTurn(turnId)
   })
+  const repository=mountRepoMarkdown(root,{
+    call,folder:()=>record.folder,harness:()=>record.harness,getTitle:()=>artifact.markdownTitle,
+    async opened(result) {
+      if (!record.started) {
+        record.repoDocument=true
+        record.title=result.title
+        save()
+        drawSidebar()
+      }
+      panel(true,'user')
+      await artifact.refresh()
+      controls()
+      artifactButton.focus({preventScroll:true})
+    },
+    reconciled:()=>artifact.refresh(),
+  })
   function controls() {
     const locked=record.started || chat.busy || choosing || initializing
-    el('open').disabled=locked || artifact.busy
+    el('open').disabled=locked || record.repoDocument || artifact.busy
     el('harness').disabled=locked
     el('open-existing-session').hidden=!bound || archived
     el('open-existing-session').disabled=chat.busy || choosing || initializing
@@ -233,6 +250,12 @@ function makeView(record) {
     el('document-unsent').textContent=unsent+' unsent'
     el('document-unsent').setAttribute('aria-label','Show '+unsent+' unsent feedback '+(unsent===1?'item':'items')+' in chat')
     el('open').title=record.folder || 'Select folder'
+    repository.setAvailability({
+      open:bound && !archived && artifact.loaded && !artifact.exists,
+      save:bound && !archived && !!artifact.markdownTitle,
+      disabled:initializing || choosing || artifact.busy,
+      openingDisabled:chat.busy,
+    })
     artifactButton.hidden=!bound || !artifact.exists
     artifactUpdates.hidden=!artifact.updates
     artifactUpdates.textContent='Changes'
@@ -280,7 +303,7 @@ function makeView(record) {
     firstChoice.focus()
   }
   async function choose(sourceId, typedPath) {
-    if (record.started || choosing || chat.busy || artifact.busy) return
+    if (record.started || record.repoDocument || choosing || chat.busy || artifact.busy) return
     if(!typedPath)setMenu(false)
     choosing=true;controls()
     el('folder-feedback').textContent=''
@@ -375,7 +398,13 @@ function makeView(record) {
     prompt.focus()
   }
   el('harness').value=record.harness
-  el('harness').onchange=e=>{record.harness=e.target.value;save();status.textContent='';chat.commandScopeChanged()}
+  el('harness').onchange=e=>{
+    record.harness=e.target.value
+    save()
+    status.textContent=''
+    chat.commandScopeChanged()
+    if (record.repoDocument) void chat.persist()
+  }
   mountExistingSessions(root,{
     call,attach:attachExistingSession,
     scope:()=>bound && !initializing && !choosing && !chat.busy ? {
@@ -416,6 +445,12 @@ function makeView(record) {
       archived=binding.available===false
       bound=true
       await artifact.bind(archived ? binding.folder : binding)
+      if (!record.started && !record.repoDocument && artifact.importedTitle) {
+        record.repoDocument=true
+        record.title=artifact.importedTitle
+        save()
+        drawSidebar()
+      }
       if (archived) status.textContent='The session folder is unavailable or has changed. The saved conversation and document are available.'
       else chat.refreshCommands()
     }
@@ -426,7 +461,7 @@ function makeView(record) {
     openPendingFeedback()
   })
   controls()
-  return {root,artifactButton,trace,pollDiagramPreview,get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
+  return {root,artifactButton,repositoryButton:repository.button,trace,pollDiagramPreview,get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
     trace('ui.session_selected')
     if(chat.attention)root.classList.remove('review-focus')
     setMenu(false);controls()

@@ -26,7 +26,9 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS proposal_replies(proposal_id INTEGER NOT NULL, comment_id TEXT NOT NULL, reply TEXT NOT NULL, version INTEGER, PRIMARY KEY(proposal_id,comment_id));
         CREATE TABLE IF NOT EXISTS code_evidence(id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS resolved_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS reopened_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);")?;
+        CREATE TABLE IF NOT EXISTS reopened_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS repo_markdown_binding(slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL, expected TEXT, format TEXT);
+        CREATE TABLE IF NOT EXISTS repo_markdown_revisions(version INTEGER PRIMARY KEY);")?;
     Ok(db)
 }
 
@@ -43,12 +45,13 @@ fn version(db: &Connection, id: i64) -> Result<Value> {
         |r| r.get::<_, String>(0),
     )?)?)
 }
-// Only applying a proposal creates a user-visible revision. Draft creation
+// Opening repository Markdown and applying proposals create visible revisions. Draft creation
 // can leave baseline rows with no committed proposal, even in older stores.
 pub fn committed_versions(db: &Connection) -> Result<Vec<i64>> {
     let mut stmt = db.prepare(
         "SELECT id FROM versions WHERE id IN (
             SELECT committed FROM proposals WHERE committed IS NOT NULL
+            UNION SELECT version FROM repo_markdown_revisions
         ) ORDER BY id DESC",
     )?;
     let rows = stmt.query_map([], |row| row.get(0))?;
@@ -60,6 +63,7 @@ pub fn committed_version(db: &Connection, id: i64) -> Result<Value> {
         .query_row(
             "SELECT doc FROM versions WHERE id=? AND EXISTS (
                 SELECT 1 FROM proposals WHERE committed=?
+                UNION SELECT 1 FROM repo_markdown_revisions WHERE version=versions.id
             )",
             [id, id],
             |row| row.get(0),
@@ -187,6 +191,31 @@ pub fn publish_replies(db: &Connection, proposal: i64, version: i64) -> Result<(
     )?;
     Ok(())
 }
+pub fn can_create_artifact(db: &Connection) -> Result<bool> {
+    let active = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM proposals WHERE committed IS NOT NULL
+         OR id NOT IN (SELECT proposal_id FROM dismissed))",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if active {
+        return Ok(false);
+    }
+    let latest: Option<String> = db
+        .query_row(
+            "SELECT doc FROM versions ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let fields: Option<Value> = latest
+        .map(|latest| serde_json::from_str(&latest))
+        .transpose()?;
+    Ok(fields.is_none_or(|fields| {
+        fields == delivery_template() || fields == json!({"title":"","body":""})
+    }))
+}
+
 pub fn snapshot(db: &Connection) -> Result<Value> {
     snapshot_with_draft(db, false)
 }
@@ -487,8 +516,7 @@ fn propose_with_template(
         {
             previous
         } else {
-            let has_work:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM proposals WHERE committed IS NOT NULL OR id NOT IN (SELECT proposal_id FROM dismissed))",[],|r|r.get(0))?;
-            ensure!(!has_work,"An artifact already exists. Read it and suggest edits against its current version.");
+            ensure!(can_create_artifact(&tx)?, "An artifact already exists. Read it and suggest edits against its current version.");
             let latest: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT id,doc FROM versions ORDER BY id DESC LIMIT 1",
@@ -514,6 +542,7 @@ fn propose_with_template(
     let mut seen = HashSet::new();
     for e in &edits {
         ensure!(seen.insert(&e.target), "Repeated field {}", e.target);
+        ensure!(e.target != "repo_markdown", "Unknown field {}", e.target);
         let Some(old) = doc.get(&e.target) else {
             bail!("Unknown field {}", e.target)
         };
@@ -526,10 +555,10 @@ fn propose_with_template(
                 16_000
             };
             ensure!(
-                e.value
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= limit),
-                "Expected nonempty text up to {limit} bytes"
+                e.value.as_str().is_some_and(|s| s.len() <= limit
+                    && (!s.trim().is_empty()
+                        || (e.target == "body" && doc["repo_markdown"] == true))),
+                "Expected text up to {limit} bytes"
             );
             if e.target == "body" && doc.get("title").is_some() {
                 crate::diagram::validate_body(e.value.as_str().unwrap())?;
@@ -661,7 +690,8 @@ pub fn validate_document(current: &Value) -> Result<()> {
     ensure!(
         current["body"]
             .as_str()
-            .is_some_and(|body| !body.trim().is_empty() && body.len() <= limit),
+            .is_some_and(|body| body.len() <= limit
+                && (!body.trim().is_empty() || current["repo_markdown"] == true)),
         "Expected nonempty document text up to {limit} bytes."
     );
     if current.get("title").is_some() {

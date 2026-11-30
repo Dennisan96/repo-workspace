@@ -1,0 +1,320 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {mkdir,mkdtemp,readFile,rm,stat,symlink,writeFile} from 'node:fs/promises'
+import {basename,join} from 'node:path'
+import {tmpdir} from 'node:os'
+import {chromium} from 'playwright-core'
+import {createServer} from 'vite'
+
+const harness=String.raw`#!/usr/bin/env node
+const assert=require('node:assert/strict')
+const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
+const thread='d1a66e59-3dfb-412a-a755-83c587ab3ec4'
+const send=message=>console.log(JSON.stringify(message))
+function config(key){
+  const prefix='mcp_servers.workspace_artifacts.'+key+'='
+  return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
+}
+function call(name,args={}){
+  const request={jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}}
+  const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\n',encoding:'utf8'})
+  assert.equal(child.status,0,child.stderr)
+  const {result}=JSON.parse(child.stdout)
+  if(result.isError) throw Error(result.content[0].text)
+  return JSON.parse(result.content[0].text)
+}
+createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method,params}=JSON.parse(line)
+  if(method==='initialize')send({id,result:{}})
+  if(method==='skills/list')send({id,result:{data:[]}})
+  if(method==='thread/start' || method==='thread/resume')send({id,result:{thread:{id:thread}}})
+  if(method==='turn/start'){
+    try {
+      const request=params.input[0].text
+      const state=call('read_artifact')
+      let reply
+      if(request.includes('new design')){
+        assert.equal(state,null)
+        call('create_document',{title:'Backfill plan',operation_id:'new-design',
+          markdown:'## Rollout\n\nStart with the oldest jobs.\n'})
+        reply='Proposed the backfill plan.'
+      } else {
+        assert.ok(state.version>=1)
+        assert.equal(state.initial_proposal_id,null)
+        assert.equal(state.fields.title,'Retry worker design')
+        assert.ok(state.fields.body.includes('"id":"retry-flow"'))
+        if(request.includes('Propose')){
+          const first=state.fields.body.includes('three times')
+          call('suggest_changes',{base_version_id:state.version,operation_id:'change-'+state.version,
+            edits:[{target:'body',value:state.fields.body.replace(first?'three times':'five times',first?'five times':'seven times')}]})
+          reply='Proposed the retry limit.'
+        } else {
+          assert.equal(state.version,1)
+          assert.ok(state.fields.body.includes('three times'))
+          assert.equal(call('list_artifacts')[0].version,1)
+          reply='Read the imported design at version 1.'
+        }
+      }
+      send({id,result:{turn:{id:'repo-doc-turn'}}})
+      send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply-'+Date.now(),delta:reply}})
+      send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
+    } catch(error){send({id,error:{code:-32603,message:error.message}})}
+  }
+})
+`
+
+const getButton=(scope,name)=>scope.getByRole('button',{name,exact:true})
+
+test('repository documents preserve Markdown through review, save, conflict recovery and a fresh chat',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-markdown-'))
+  const repo=join(dir,'delivery'), appRepo=join(dir,'backfill')
+  const relative='docs/architecture/retry-worker.md', file=join(repo,relative)
+  const graph={id:'retry-flow',title:'Delivery flow',nodes:[{id:'worker',label:'Retry worker'},{id:'queue',label:'Delivery queue'}],
+    edges:[{id:'requeue',from:'worker',to:'queue',label:'Requeue'}]}
+  const href='repo-evidence:'+ 'a'.repeat(64)
+  const original=[
+    '\ufeff---','owner: delivery','---','','# Retry worker design ###','','The worker retries three times.','',
+    '## Operational signals','','- Export attempt counts','- Record failure reasons','',
+    '| Signal | Owner |','| --- | --- |','| Retries | Delivery |','',
+    '[Captured source]('+href+')','','```workspace-diagram',JSON.stringify(graph),'```','',
+  ].join('\r\n')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const screenshots=process.env.REPO_WORKSPACE_MARKDOWN_SCREENSHOTS
+  let browser,server,page,fresh
+  function git(cwd,...args){return execFileSync('git',['-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null',...args],{cwd,encoding:'utf8'}).trim()}
+  try {
+    await mkdir(join(repo,'docs','architecture'),{recursive:true})
+    await mkdir(appRepo)
+    await writeFile(file,original,{mode:0o600})
+    await writeFile(join(repo,'docs','unrelated.md'),'Separate design\n===============\n\nDo not modify this file.\n')
+    await writeFile(join(dir,'private.md'),'# Private source\nNever list this text.\n')
+    await symlink(join(dir,'private.md'),join(repo,'docs','blocked-file.md'))
+    await symlink(dir,join(repo,'docs','linked'))
+    for(const folder of [repo,appRepo]){
+      git(folder,'init','--quiet')
+      git(folder,'config','user.name','Workspace Markdown fixture')
+      git(folder,'config','user.email','fixture@example.invalid')
+    }
+    git(repo,'add','docs')
+    git(repo,'commit','--quiet','-m','Add design documents')
+    await writeFile(join(dir,'codex'),harness,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5197,strictPort:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const url='http://127.0.0.1:'+server.httpServer.address().port
+    page=await browser.newPage({viewport:{width:1320,height:860}})
+    page.setDefaultTimeout(30_000)
+    const choose=async(page,folder)=>{
+      await page.locator('#open').click()
+      await page.locator('#folder-path').fill(folder)
+      await page.locator('#folder-path').press('Enter')
+      await page.locator('#repo').getByText(basename(folder),{exact:true}).waitFor()
+    }
+    const open=async(page,query)=>{
+      await getButton(page,'Repository documents').click()
+      const picker=page.getByRole('dialog',{name:'Repository documents'})
+      await picker.getByLabel('Find by title or path').fill(query)
+      assert.equal(await picker.getByRole('button',{name:/Private source/}).count(),0)
+      await picker.getByRole('button',{name:/Retry worker design.*docs\/architecture\/retry-worker\.md/}).waitFor()
+      if(screenshots && query==='Retry worker design') await page.screenshot({path:join(screenshots,'01-find-document.png')})
+      await picker.getByRole('button',{name:/Retry worker design.*docs\/architecture\/retry-worker\.md/}).click()
+      await page.getByRole('heading',{name:'Retry worker design',exact:true}).waitFor()
+      assert.equal(await page.getByRole('heading',{name:'Retry worker design',exact:true}).count(),1)
+    }
+    const submit=async(page,message,reply)=>{
+      await page.getByRole('textbox',{name:'Message'}).fill(message)
+      await getButton(page,'Send message').click()
+      await page.getByText(reply,{exact:true}).last().waitFor()
+    }
+    const commit=async page=>{
+      // The document can be closed on a compact viewport after chatting.
+      if(!await page.locator('.document').isVisible()) await getButton(page,'Document').click()
+      const queue=page.getByRole('region',{name:'Review changes'})
+      const changes=page.locator('#document-changes')
+      await queue.or(changes).filter({visible:true}).first().waitFor()
+      if(!await queue.isVisible()) await changes.click()
+      await getButton(queue,'Accept all').click()
+      await getButton(queue,'Commit version').click()
+      await queue.waitFor({state:'hidden'})
+    }
+    const save=async page=>{
+      await getButton(page,'Save to repository').click()
+      return page.locator('#repository-save')
+    }
+    const closeSave=page=>getButton(page,'Close repository save').click()
+    const content=()=>readFile(file,'utf8')
+    await page.goto(url)
+    await choose(page,repo)
+    await open(page,'Retry worker design')
+    assert.equal(await page.locator('[data-diagram-element="worker"]').getAttribute('data-diagram-label'),'Retry worker')
+    assert.equal(await page.getByRole('link',{name:'Captured source'}).getAttribute('href'),href)
+    await getButton(page,'Version history').click()
+    await page.getByRole('button',{name:/^Version 1/}).waitFor()
+    await getButton(page,'Version history').click()
+    await getButton(page,'Export to Google Docs').click()
+    await page.getByText('Retry worker design · Version 1',{exact:true}).waitFor()
+    await getButton(page,'Close copy dialog').click()
+    let dialog=await save(page)
+    await dialog.getByText('Version 1 matches the repository file.').waitFor()
+    assert.equal(await getButton(dialog,'Save Markdown').isEnabled(),false)
+    await closeSave(page)
+    assert.equal(await content(),original)
+    await page.reload()
+    await page.getByRole('heading',{name:'Retry worker design',exact:true}).waitFor()
+    assert.equal(await page.locator('#open').isEnabled(),false)
+    assert.equal(await page.getByLabel('Coding agent').isEnabled(),true)
+    const recovered=await browser.newPage()
+    await recovered.goto(url)
+    await recovered.getByRole('heading',{name:'Retry worker design',exact:true}).waitFor()
+    assert.equal(await recovered.getByRole('navigation',{name:'Sessions'}).getByRole('button',{name:'Retry worker design'}).count(),1)
+    assert.equal(await recovered.locator('#open').isEnabled(),false)
+    assert.equal(await recovered.getByLabel('Coding agent').isEnabled(),true)
+    await recovered.close()
+    await submit(page,'Read the imported design.','Read the imported design at version 1.')
+
+    const second=await browser.newPage({viewport:{width:1080,height:750}})
+    second.setDefaultTimeout(30_000)
+    await second.goto(url)
+    await second.getByRole('navigation',{name:'Sessions'}).getByRole('button',{name:'Retry worker design'}).waitFor()
+    await getButton(second,'New agent session').click()
+    await choose(second,repo)
+    await open(second,'retry-worker.md')
+    await submit(page,'Propose a retry limit.','Proposed the retry limit.')
+    assert.equal(await content(),original)
+    await commit(page)
+    await page.locator('#body').getByText('The worker retries five times.',{exact:true}).waitFor()
+    assert.equal(await content(),original)
+    dialog=await save(page)
+    await getButton(dialog,'Save Markdown').click()
+    await dialog.getByText('Saved version 2 to '+relative+'.').waitFor()
+    await closeSave(page)
+    const published=original.replace('three times','five times')
+    assert.equal(await content(),published)
+    assert.equal((await stat(file)).mode & 0o777,0o600)
+    assert.equal(git(repo,'status','--porcelain'),'M '+relative)
+
+    await second.setViewportSize({width:360,height:740})
+    const secondSave=await save(second)
+    await secondSave.getByRole('heading',{name:'Reconcile repository edits'}).waitFor()
+    assert.match(await secondSave.getByLabel('Repository Markdown').textContent(),/five times/)
+    assert.match(await secondSave.getByLabel('Workspace Markdown').textContent(),/three times/)
+    if(screenshots) await second.screenshot({path:join(screenshots,'05-compact-conflict.png')})
+    await getButton(secondSave,'Use repository version').click()
+    await secondSave.getByText('Repository version loaded as version 2.').waitFor()
+    await closeSave(second)
+    await second.locator('#body').getByText('The worker retries five times.',{exact:true}).waitFor()
+
+    await submit(page,'Propose a second retry limit.','Proposed the retry limit.')
+    await commit(page)
+    const pending=published.replace('five times','seven times')
+    const firstExternal=published.replace('Export attempt counts','Export attempt counts per route')
+    const latestExternal=firstExternal.replace('Record failure reasons','Record all failure reasons')
+    dialog=await save(page)
+    await dialog.getByText('Write committed version 3', {exact:false}).waitFor()
+    // Change the file after seeing the save-ready state. Git behaves like any
+    // other writer and cannot bypass the final check.
+    await writeFile(file,firstExternal)
+    git(repo,'add',relative)
+    git(repo,'commit','--quiet','-m','Count attempts per route')
+    await getButton(dialog,'Save Markdown').click()
+    await dialog.getByRole('heading',{name:'Reconcile repository edits'}).waitFor()
+    assert.equal(await dialog.getByLabel('Workspace Markdown').textContent(),pending)
+    assert.equal(await dialog.getByLabel('Repository Markdown').textContent(),firstExternal)
+    if(screenshots) await page.screenshot({path:join(screenshots,'02-conflict-comparison.png')})
+
+    await getButton(dialog,'Merge manually').click()
+    const merged=pending.replace('Export attempt counts','Export attempt counts per route')
+    const mergeBox=dialog.getByLabel('Merged Markdown')
+    await mergeBox.fill(merged.replaceAll('\r\n','\n'))
+    await writeFile(file,latestExternal)
+    await getButton(dialog,'Commit merged version').click()
+    await dialog.getByText('A version changed while this dialog was open.',{exact:false}).waitFor()
+    assert.equal(await dialog.getByLabel('Repository Markdown').textContent(),latestExternal)
+    assert.equal(await mergeBox.inputValue(),merged.replaceAll('\r\n','\n'))
+    assert.equal(await content(),latestExternal)
+    const mergedLatest=merged.replace('Record failure reasons','Record all failure reasons')
+    await mergeBox.fill(mergedLatest.replaceAll('\r\n','\n'))
+    await getButton(dialog,'Commit merged version').click()
+    await dialog.getByText('Reconciliation recorded.',{exact:false}).waitFor()
+    assert.equal(await content(),latestExternal)
+    if(screenshots) await page.screenshot({path:join(screenshots,'03-reconciled-local.png')})
+    await getButton(dialog,'Save Markdown').click()
+    await dialog.getByText('Saved version 4 to '+relative+'.').waitFor()
+    await closeSave(page)
+    assert.equal(await content(),mergedLatest)
+
+    await rm(file)
+    dialog=await save(page)
+    await dialog.getByText('This file is missing.').waitFor()
+    assert.equal(await getButton(dialog,'Use repository version').isVisible(),false)
+    await getButton(dialog,'Keep workspace version').click()
+    await dialog.getByText('Reconciliation recorded.',{exact:false}).waitFor()
+    await assert.rejects(content,{code:'ENOENT'})
+    await getButton(dialog,'Save Markdown').click()
+    await dialog.getByText('Saved version 4 to '+relative+'.').waitFor()
+    await closeSave(page)
+    assert.equal(await content(),mergedLatest)
+    await page.reload()
+    await page.locator('#body').getByText('The worker retries seven times.',{exact:true}).waitFor()
+    dialog=await save(page)
+    await dialog.getByText('Version 4 matches the repository file.').waitFor()
+    await closeSave(page)
+
+    fresh=await browser.newPage({viewport:{width:320,height:760}})
+    fresh.setDefaultTimeout(30_000)
+    await fresh.goto(url)
+    await fresh.getByRole('navigation',{name:'Sessions'}).getByRole('button',{name:'Retry worker design'}).first().waitFor()
+    await getButton(fresh,'Close document').click()
+    await getButton(fresh,'New agent session').click()
+    await choose(fresh,repo)
+    await open(fresh,'architecture/retry')
+    await fresh.locator('#body').getByText('The worker retries seven times.',{exact:true}).waitFor()
+    assert.equal(await fresh.getByRole('link',{name:'Captured source'}).getAttribute('href'),href)
+    await fresh.getByRole('link',{name:'Captured source'}).click()
+    await fresh.getByText('This code capture is unavailable in this chat.').waitFor()
+    await getButton(fresh,'Close code evidence').click()
+    assert.equal(await fresh.locator('[data-diagram-element="requeue"]').getAttribute('data-diagram-label'),'Requeue')
+    await fresh.locator('[data-diagram-element="worker"]').focus()
+    await fresh.keyboard.press('Enter')
+    await getButton(fresh,'Suggest edit').waitFor()
+    if(screenshots) await fresh.screenshot({path:join(screenshots,'04-compact-fresh-reopen.png')})
+    await getButton(fresh,'Close document').click()
+    await getButton(fresh,'New agent session').click()
+    await choose(fresh,appRepo)
+    await getButton(fresh,'Repository documents').click()
+    await fresh.getByText('No Markdown files found below docs/.').waitFor()
+    await getButton(fresh,'Close repository documents').click()
+    await submit(fresh,'Create a new design.','Proposed the backfill plan.')
+    await fresh.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
+    await commit(fresh)
+    const appSave=await save(fresh)
+    const path=appSave.getByLabel('New Markdown path')
+    assert.equal(await path.inputValue(),'docs/backfill-plan.md')
+    await path.fill('../private.md')
+    await getButton(appSave,'Save Markdown').click()
+    await appSave.getByText('Choose a Markdown path below docs/',{exact:false}).waitFor()
+    assert.equal(await readFile(join(dir,'private.md'),'utf8'),'# Private source\nNever list this text.\n')
+    await path.fill('docs/backfill-plan.md')
+    await getButton(appSave,'Save Markdown').click()
+    await appSave.getByText(/Saved version 2/).waitFor()
+    if(screenshots) await fresh.screenshot({path:join(screenshots,'06-new-document-saved.png')})
+    assert.equal(await readFile(join(appRepo,'docs','backfill-plan.md'),'utf8'),
+      '# Backfill plan\n\n## Rollout\n\nStart with the oldest jobs.\n')
+    assert.equal(await readFile(join(repo,'docs','unrelated.md'),'utf8'),'Separate design\n===============\n\nDo not modify this file.\n')
+  } catch(error) {
+    if(screenshots && page) await (fresh || page).screenshot({path:join(screenshots,'failure.png')})
+    throw error
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if(oldPath===undefined) delete process.env.PATH
+    else process.env.PATH=oldPath
+    if(oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})

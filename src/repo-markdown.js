@@ -1,0 +1,226 @@
+import {graphIcon} from './icons.js'
+import './repo-markdown.css'
+
+export function mountRepoMarkdown(root,{call,folder,harness,getTitle,opened,reconciled}) {
+  const $=id=>root.querySelector('#'+id)
+  const button=document.createElement('button')
+  button.type='button'
+  button.className='repository-open-button'
+  button.hidden=true
+  button.setAttribute('aria-haspopup','dialog')
+  button.append(graphIcon('book'),document.createTextNode('Repository documents'))
+  const picker=$('repository-documents'), search=$('repository-search')
+  const results=$('repository-document-results'), pickerStatus=$('repository-documents-status')
+  const saveButton=$('save-repository-document'), saveDialog=$('repository-save')
+  const write=$('repository-write'), pathInput=$('repository-save-path')
+  const saveStatus=$('repository-save-status'), merge=$('repository-merge-form')
+  let entries=[], pickerBusy=false, pickerRequest=0, saveBusy=false, state=null, availability={}
+
+  function setAvailability(next) {
+    availability=next
+    button.hidden=!next.open
+    button.disabled=!!(next.disabled || next.openingDisabled)
+    saveButton.hidden=!next.save
+    saveButton.disabled=!!next.disabled
+  }
+  function showLocation(id,path,short=false) {
+    const label=$(id)
+    label.textContent=short ? path?.split('/').pop() || path : path
+    label.title=path || ''
+  }
+  function errorText(error) {return error.message || String(error)}
+
+  picker.querySelector('[data-close-repository-dialog]').onclick=()=>picker.close()
+  picker.addEventListener('cancel',event=>{if (pickerBusy) event.preventDefault()})
+  picker.addEventListener('close',()=>{
+    pickerRequest++
+    button.focus({preventScroll:true})
+  })
+  function drawResults() {
+    const query=search.value.trim().toLocaleLowerCase().split(/\s+/)
+    const matching=entries.filter(({title,path})=>query.every(word=>
+      title.toLocaleLowerCase().includes(word) || path.toLocaleLowerCase().includes(word)))
+    results.replaceChildren(...matching.map(entry=>{
+      const item=document.createElement('li')
+      const row=document.createElement('button')
+      const name=document.createElement('strong'), path=document.createElement('span')
+      row.type='button'
+      name.textContent=entry.title
+      path.textContent=entry.path
+      row.append(graphIcon('file'),name,path)
+      row.onclick=()=>void openFile(entry.path)
+      item.append(row)
+      return item
+    }))
+    pickerStatus.textContent=matching.length ? '' : entries.length ?
+      'No titles or paths match your search.' : 'No Markdown files found below docs/.'
+  }
+  async function openFile(path) {
+    if (pickerBusy || availability.disabled || availability.openingDisabled) return
+    pickerBusy=true
+    pickerStatus.textContent='Opening '+path+'…'
+    results.inert=true
+    search.disabled=true
+    const closer=picker.querySelector('[data-close-repository-dialog]')
+    closer.disabled=true
+    try {
+      const result=await call('open_repo_document',{path,harness:harness()})
+      picker.close()
+      await opened(result)
+    } catch(error) {
+      if (picker.open) pickerStatus.textContent=errorText(error)
+      else {
+        pickerStatus.textContent=errorText(error)
+        picker.showModal()
+      }
+    } finally {
+      pickerBusy=false
+      results.inert=false
+      search.disabled=false
+      closer.disabled=false
+    }
+  }
+  button.onclick=async()=>{
+    const request=++pickerRequest
+    const scope=folder()
+    showLocation('repository-documents-folder',scope,true)
+    search.value=''
+    results.replaceChildren()
+    entries=[]
+    search.disabled=true
+    pickerStatus.textContent='Finding Markdown files…'
+    picker.showModal()
+    try {
+      const files=await call('list_repo_documents')
+      if (request!==pickerRequest || !picker.open || scope!==folder()) return
+      entries=files
+      search.disabled=false
+      drawResults()
+      if (document.activeElement===picker || document.activeElement===picker.querySelector('[data-close-repository-dialog]')) search.focus()
+    } catch(error) {
+      if (request===pickerRequest && picker.open) pickerStatus.textContent=errorText(error)
+    }
+  }
+  search.oninput=drawResults
+
+  function setSaveBusy(busy) {
+    saveBusy=busy
+    for(const control of saveDialog.querySelectorAll('button,input,textarea')) control.disabled=busy
+    if (!busy) {
+      write.disabled=state?.saved===true
+      $('repository-use-disk').disabled=state?.conflict?.repository===null
+    }
+    saveDialog.setAttribute('aria-busy',String(busy))
+  }
+  function display(next) {
+    const changed=state?.conflict?.observed!==next.conflict?.observed || state?.version!==next.version
+    const conflict=next.conflict
+    state=next
+    $('repository-save-heading').textContent=conflict ? 'Reconcile repository edits' : 'Save to repository'
+    showLocation('repository-save-location',next.path || folder(),!next.path)
+    $('repository-save-ready').hidden=Boolean(conflict)
+    $('repository-conflict').hidden=!conflict
+    $('repository-path-field').hidden=Boolean(next.path)
+    pathInput.required=!next.path
+    write.disabled=next.saved===true
+    $('repository-save-description').textContent=next.saved
+      ? 'Version '+next.version+' matches the repository file.'
+      : 'Write committed version '+next.version+' to the repository. Pending suggestions stay in this chat.'
+    if (conflict) {
+      const missing=conflict.repository===null
+      $('repository-conflict-description').textContent=missing
+        ? 'The file disappeared since it was last synced. Keep your version to recreate it, or merge a new version.'
+        : 'The file changed since it was last synced. Compare both Markdown sources and choose what to keep.'
+      $('repository-side').hidden=missing
+      $('repository-missing').hidden=!missing
+      $('repository-side').textContent=conflict.repository
+      $('workspace-side').textContent=conflict.workspace
+      $('repository-use-disk').hidden=missing
+      // Keep typed merge text when a new outside edit arrives. The author
+      // can compare against the freshly loaded source before trying again.
+      if (merge.hidden && changed) $('repository-merge').value=conflict.workspace
+    } else merge.hidden=true
+  }
+  saveDialog.querySelector('[data-close-repository-dialog]').onclick=()=>saveDialog.close()
+  saveDialog.addEventListener('cancel',event=>{if (saveBusy) event.preventDefault()})
+  saveDialog.addEventListener('close',()=>saveButton.focus({preventScroll:true}))
+
+  saveButton.onclick=async()=>{
+    state=null
+    merge.hidden=true
+    $('repository-save-heading').textContent='Save to repository'
+    showLocation('repository-save-location',folder(),true)
+    $('repository-save-ready').hidden=true
+    $('repository-conflict').hidden=true
+    saveStatus.textContent='Checking the repository file…'
+    const slug=getTitle()?.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g,'-')
+      .replace(/^-+|-+$/g,'').slice(0,72)
+    pathInput.value='docs/'+(slug || 'design')+'.md'
+    saveDialog.showModal()
+    setSaveBusy(true)
+    try {
+      display(await call('repo_document_status'))
+      saveStatus.textContent=''
+    } catch(error) {
+      saveStatus.textContent=errorText(error)
+    } finally {
+      setSaveBusy(false)
+      if (!state?.path && state) pathInput.focus()
+      else saveDialog.querySelector('[data-close-repository-dialog]').focus()
+    }
+  }
+  $('repository-save-form').onsubmit=async event=>{
+    event.preventDefault()
+    if (saveBusy || !state || state.conflict || state.saved) return
+    const {version}=state
+    const path=state.path || pathInput.value.trim()
+    setSaveBusy(true)
+    saveStatus.textContent='Saving Markdown…'
+    try {
+      const result=await call('save_repo_document',{version,path})
+      display(result)
+      saveStatus.textContent=result.changed ? 'The file changed while you were saving. Review the latest state.'
+        : 'Saved version '+version+' to '+path+'.'
+    } catch(error) {
+      saveStatus.textContent=errorText(error)
+    } finally {
+      setSaveBusy(false)
+      if (state?.conflict) $('repository-conflict-description').scrollIntoView({block:'nearest'})
+      saveDialog.querySelector('[data-close-repository-dialog]').focus({preventScroll:true})
+    }
+  }
+  async function resolve(choice) {
+    if (saveBusy || !state?.conflict) return
+    const {version,conflict}=state
+    setSaveBusy(true)
+    saveStatus.textContent='Checking both versions…'
+    try {
+      const result=await call('reconcile_repo_document',{version,observed:conflict.observed,choice})
+      display(result)
+      if (result.reconciled) await reconciled()
+      saveStatus.textContent=result.changed ? 'A version changed while this dialog was open. Review the latest comparison.'
+        : result.saved ? 'Repository version loaded as version '+result.version+'.'
+        : 'Reconciliation recorded. Select Save Markdown to write the workspace version.'
+    } catch(error) {
+      saveStatus.textContent=errorText(error)
+    } finally {
+      setSaveBusy(false)
+      if (state?.conflict) $('repository-save-status').scrollIntoView({block:'nearest'})
+      saveDialog.querySelector('[data-close-repository-dialog]').focus({preventScroll:true})
+    }
+  }
+  $('repository-use-disk').onclick=()=>resolve({kind:'repository'})
+  $('repository-keep-workspace').onclick=()=>resolve({kind:'workspace'})
+  $('repository-edit-merge').onclick=()=>{
+    if (merge.hidden) {
+      $('repository-merge').value=state.conflict.workspace
+      merge.hidden=false
+    }
+    $('repository-merge').focus()
+  }
+  merge.onsubmit=event=>{
+    event.preventDefault()
+    void resolve({kind:'merge',markdown:$('repository-merge').value})
+  }
+  return {button,setAvailability}
+}
