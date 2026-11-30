@@ -1,6 +1,6 @@
 import {invoke as desktopInvoke} from '@tauri-apps/api/core'
 
-export const browserMode = !window.__TAURI_INTERNALS__
+export const browserMode = !('__TAURI_INTERNALS__' in window && window.__TAURI_INTERNALS__)
 let connection
 let sequence = 0
 

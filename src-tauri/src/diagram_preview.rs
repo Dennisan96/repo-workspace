@@ -156,7 +156,7 @@ pub fn take(db: &Connection, session: &str, run: &str) -> Result<Value> {
 fn valid_png(png: &str) -> bool {
     let unpadded = png.trim_end_matches('=');
     png.len() <= MAX_PNG_BYTES
-        && png.len() % 4 == 0
+        && png.len().is_multiple_of(4)
         && png.len() - unpadded.len() <= 2
         && png.starts_with("iVBORw0KGgo")
         && unpadded

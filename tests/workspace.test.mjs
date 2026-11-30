@@ -1261,12 +1261,15 @@ test('a signed-out Claude Code turn gives one sign-in message and retries the or
 
 test('old screen snapshots reopen as archived text with a native composer',async t=>{
   const {page,state}=await workspace(t,false)
+  const archiveChunk=/\/archived-terminal-[^/]+\.js$/
+  assert.equal(await page.evaluate(pattern=>performance.getEntriesByType('resource')
+    .some(entry=>new RegExp(pattern).test(entry.name)),archiveChunk.source),false)
   const id=state.sessions[0].id
   state.sessions[0].started=true
   state.sessions[0].title='Archived design'
   state.sessions[0].nativeChat=false
   state.screens.set(id,'\x1b[32mEarlier response\x1b[0m')
-  await page.reload()
+  await Promise.all([page.waitForRequest(request=>archiveChunk.test(request.url())),page.reload()])
   await page.locator('.archive .message-body').getByText('Earlier response').waitFor()
   assert.equal(await page.locator('.xterm').count(),0)
   assert.equal(await page.locator('#prompt').isVisible(),true)

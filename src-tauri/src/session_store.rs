@@ -1126,13 +1126,15 @@ fn backfill_catalog_from_chats(db: &Connection, root: &Path) -> Result<()> {
     drop(query);
     if !missing.is_empty() {
         let now = store::now_ms();
-        let mut next_order: i64 = db.query_row(
+        let first_order: i64 = db.query_row(
             "SELECT coalesce(max(sort_order), 0) + 1 FROM session_catalog",
             [],
             |r| r.get(0),
         )?;
-        for (id, title, folder, harness, upstream, external, started, repo_doc, active_doc) in
-            missing
+        for (
+            next_order,
+            (id, title, folder, harness, upstream, external, started, repo_doc, active_doc),
+        ) in (first_order..).zip(missing)
         {
             db.execute(
                 "INSERT OR IGNORE INTO session_catalog(
@@ -1153,7 +1155,6 @@ fn backfill_catalog_from_chats(db: &Connection, root: &Path) -> Result<()> {
                     next_order,
                 ],
             )?;
-            next_order += 1;
         }
     }
     Ok(())

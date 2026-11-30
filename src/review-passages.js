@@ -13,15 +13,15 @@ export function parseReviewNotes(input) {
     return {quote:value.slice(0,body.index).replace(/^Quote:[ \t]*/i,'').trim(),comment}
   })
 }
+import {textNodes} from './dom.js'
 
 const normalizeQuote=value=>value.trim().replace(/\s+/g,' ')
 const contextWidth=64
 
 export function indexReviewText(body) {
-  const nodes=document.createTreeWalker(body,NodeFilter.SHOW_TEXT)
   const source=[], visible=[], headings=[]
   let start=0
-  for (let node=nodes.nextNode();node;node=nodes.nextNode()) {
+  for (const node of textNodes(body)) {
     const heading=node.parentElement?.closest('h1,h2,h3,h4,h5,h6')
     if (heading && headings.at(-1)?.element!==heading) headings.push({start,element:heading})
     source.push(node.data)

@@ -988,7 +988,7 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
             "This chat is configured for a different agent. Reopen the chat before sending."
         );
     }
-    let resume = remote.or_else(|| submission.resume.as_deref());
+    let resume = remote.or(submission.resume.as_deref());
     let external = current.chat["external"].as_bool().unwrap_or(false) || submission.external;
     ensure!(
         !external || resume.is_some(),

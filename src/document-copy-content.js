@@ -1,4 +1,4 @@
-import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
+import { diagramFromToken, documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
 
 const PNG_PREFIX='data:image/png;base64,'
 const CODE_FONT='font-family:Courier New,monospace;background-color:#f3f3f3'
@@ -60,7 +60,7 @@ export async function prepareDocumentCopy(snapshot,drawLegacy,{includeEvidenceAp
   if (generic) content.innerHTML=documentMarkdown.renderer.render(tokens,documentMarkdown.options,{})
   else content.append(element('p',snapshot.fields.body))
   const definitions=new Map(tokens.flatMap(token=>{
-    const definition=token.meta?.workspaceDiagram
+    const definition=diagramFromToken(token)
     return definition ? [[definition.id,definition]] : []
   }))
   // The same definitions used by the live document supply the full diagrams.
@@ -98,9 +98,9 @@ export async function prepareDocumentCopy(snapshot,drawLegacy,{includeEvidenceAp
       figure.append(drawLegacy(snapshot.fields))
       content.append(figure)
       const keys=['router','email','webhook']
-      diagrams.push({figure,definition:{title:'Delivery routes',
+      diagrams.push({figure,definition:{id:'event-delivery',title:'Delivery routes',
         nodes:keys.map(id=>({id,label:snapshot.fields[id]})),
-        edges:keys.slice(1).map(to=>({from:'router',to,label:snapshot.fields[to+'_path']})),
+        edges:keys.slice(1).map(to=>({id:to+'_path',from:'router',to,label:snapshot.fields[to+'_path']})),
       }})
     }
     const rasterize=diagrams.length ? (await import('./diagram-preview.js')).renderDiagramImage : null

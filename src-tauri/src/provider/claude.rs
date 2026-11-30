@@ -310,14 +310,12 @@ impl Claude {
                 Some("status") => Self::mode(cx, &m["permissionMode"], out),
                 _ => {}
             },
-            Some("result") => {
-                if Self::accept(cx, out) {
-                    if let Some(text) = string(&m["result"]).filter(|_| !cx.items.showed_text) {
-                        cx.items.text("result", text, false, true, out);
-                    }
-                    let error = cx.stopping.then(|| "Turn stopped.".to_owned());
-                    cx.finish(error, out);
+            Some("result") if Self::accept(cx, out) => {
+                if let Some(text) = string(&m["result"]).filter(|_| !cx.items.showed_text) {
+                    cx.items.text("result", text, false, true, out);
                 }
+                let error = cx.stopping.then(|| "Turn stopped.".to_owned());
+                cx.finish(error, out);
             }
             _ => {}
         }

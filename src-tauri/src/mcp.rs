@@ -360,10 +360,7 @@ fn call(
             let attach = session_run.filter(|_| active.is_none());
             let doc_id = match active {
                 Some(id) => id,
-                None => {
-                    let id = session_store::new_id(db)?;
-                    id
-                }
+                None => session_store::new_id(db)?,
             };
             let repo_path = match session {
                 Some(sid) => session_store::session_folder(db, sid)?.unwrap_or_default(),
@@ -563,10 +560,15 @@ pub fn serve(
         let Some(id) = m.get("id") else { continue };
         let result = match m["method"].as_str() {
             Some("initialize") => {
-                let protocol_version = match m["params"]["protocolVersion"].as_str() {
-                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
-                    _ => "2025-11-25",
-                };
+                let protocol_version = m["params"]["protocolVersion"]
+                    .as_str()
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                        )
+                    })
+                    .unwrap_or("2025-11-25");
                 json!({
                     "protocolVersion": protocol_version,
                     "capabilities": {"tools": {}},

@@ -283,7 +283,8 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
       saveStatus.textContent=errorText(error)
     } finally {
       setSaveBusy(false)
-      if (!state?.path && state) pathInput.focus()
+      const displayed=/** @type {{path?:string}|null} */ (state)
+      if (displayed && !displayed.path) pathInput.focus()
       else saveDialog.querySelector('[data-close-repository-dialog]').focus()
     }
   }

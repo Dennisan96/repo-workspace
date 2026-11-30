@@ -46,7 +46,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const subagents=mountSubagents(root,openLink)
   const localSubmissions=new Map()
   let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true,nativeHandoff=false
-  let submission,stopping,polling,connectionProblem='',operationError=''
+  /** @type {{id:string,references:{id:string}[],uncertain?:boolean} | null} */
+  let submission=null
+  let stopping,polling,connectionProblem='',operationError=''
   let draft={text:record.draft || '',textId:'initial',references:record.references || [],version:''}
   let saveDraftPromise=Promise.resolve(), savingDraftCount=0, draftSaveError='', preparingSubmit=false
   const dirty=new Set()
@@ -484,8 +486,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if(detail)card.append(node('pre','',detail))
     const inputs=new Map((questions || []).map(question=>[question.id,questionInput(card,question)]))
     const actions=node('div','approval-actions')
-    const choices=request.kind==='question' ? [['Send answer',true]] :
-      [['Decline',false],...(allow ? [['Allow once',true]] : [])]
+    /** @type {[string,boolean][]} */
+    const choices=request.kind==='question' ? [['Send answer',true]] : [['Decline',false]]
+    if (request.kind!=='question' && allow) choices.push(['Allow once',true])
     const view={card,request,runId,answering:false}
     for(const [label,decision] of choices) {
       const button=node('button','secondary',label)
@@ -753,9 +756,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const value=[instruction,context].filter(Boolean).join('\n\n')
     const id=crypto.randomUUID()
     const expectedRevision=revision
-    const userItem={id,kind:'user',text:value,...(contextItems.length
+    const title=!record.started ? draftText || references[0].label : undefined
+    const userItem={id,kind:'user',text:value,...(title!==undefined ? {title} : {}),...(contextItems.length
       ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})}
-    if (!record.started) userItem.title=draftText || references[0].label
     const sent={text:raw,textId:draft.textId,references}
     await call('save_pending_submission',{runId:id,...sent})
     submission={id,references}
@@ -870,13 +873,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       const items=[]
       if (screen) {
         // Historical snapshots are terminal state. Decode them once to read-only text.
-        const {Terminal}=await import('@xterm/xterm')
-        const decoder=new Terminal({cols:200,rows:50,scrollback:10000})
-        await new Promise(done=>decoder.write(screen,done))
-        const buf=decoder.buffer.active, lines=[]
-        for(let i=0;i<buf.length;i++)lines.push(buf.getLine(i).translateToString(true))
-        decoder.dispose()
-        items.push({id:'legacy',kind:'archive',text:lines.join('\n').trim()})
+        const {decodeArchivedScreen}=await import('./archived-terminal.js')
+        items.push({id:'legacy',kind:'archive',text:await decodeArchivedScreen(screen)})
       }
       items.push({id:'legacy-notice',kind:'notice',text:'This is an archived session. Your next message starts a new agent conversation.'})
       const data=JSON.stringify({remote:null,commands:[],items,harness:record.harness,title:record.title})

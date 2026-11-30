@@ -180,7 +180,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
       const pattern=new RegExp('(^|[^\\p{L}\\p{N}_])'+query+'(?![\\p{L}\\p{N}_])','u')
       for (let index=0;index<lines.length;index++) {
         const line=lines[index]
-        if (pattern.test(line)) matches.add(new Option((index+1)+' · '+line.trim().slice(0,100),index+1))
+        if (pattern.test(line)) matches.add(new Option((index+1)+' · '+line.trim().slice(0,100),String(index+1)))
       }
     }
     captureButton.disabled=Boolean(query && !matches.length)

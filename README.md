@@ -104,6 +104,8 @@ npm test
 
 Install Google Chrome for the browser suites. See [testing from a worktree](AGENTS.md#test-from-your-worktree) for focused tests and an isolated browser session for visual checks.
 
+Run `npm run check:types` and `npm run check:format` to check the frontend source and code formatting. CI also runs Clippy over all Rust targets with warnings treated as errors.
+
 ## Session diagnostics
 
 Run `python3 scripts/session-log.py` to list local session IDs and folders. Use `python3 scripts/session-log.py --session UUID` for the timestamped timeline. Add `--chat` to include saved message and activity text. The desktop app writes JSON Lines files under `~/Library/Application Support/org.repo-workspace.desktop/session-events/`. Entries include UI panel transitions and their cause, turn IDs, harness message types, tool calls, artifact mutations, and document snapshots. Streaming events record byte counts. Typed drafts, secret answers, and raw protocol payloads are excluded. Events start with this build. Earlier sessions can have saved chat and document data without an event trace.

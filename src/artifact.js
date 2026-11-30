@@ -8,8 +8,11 @@ import { mountDocumentCopy } from './document-copy.js'
 import { mountReferenceHighlights, referenceAnchor, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 import { mountReviewImport } from './review-import.js'
 import { indexReviewText, resolveReviewPassage } from './review-passages.js'
+import { textNodes } from './dom.js'
 
-export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,{onNewChatForDocument,onSwitchChat}={}) {
+/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown}} callbacks */
+export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,callbacks={}) {
+  const {onNewChatForDocument,onSwitchChat}=callbacks
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})
   const $ = id => root.querySelector('#'+id)
   const svg=$('graph')
@@ -133,7 +136,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       const before=proposal.draft_parent ? body(parent) : doc.fields.body
       const after=body(proposal)
       const change=before && after && diagramEditSummary(before,after,bodyChange(before,after),proposal.base===doc.version)
-      movePreviews.set(proposal,change?.position ? {...change,id,parent:parent?.id,proposal} : null)
+      movePreviews.set(proposal,change && 'position' in change && change.position ? {...change,id,parent:parent?.id,proposal} : null)
     }
     return movePreviews.get(proposal)
   }
@@ -154,6 +157,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     while (oldEnd>start && newEnd>start && previous[oldEnd-1]===next[newEnd-1]) {oldEnd--;newEnd--}
     return {start,before:previous.slice(start,oldEnd).join('\n'),after:next.slice(start,newEnd).join('\n')}
   }
+  /** @param {{proposals?:number[]}} options */
   function openChanges({proposals}={}) {
     if (editingRequests || drag || !doc) return
     cancelMarquee()
@@ -664,6 +668,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     } catch(e) { report(e) }
     finally { savingText = false; controls() }
   }
+  /** @param {{key:string,quote?:string,visual?:{index:number,alt:string},range?:Range,element?:Element,diagram?:{diagramId:string,elementKind?:string,elementId?:string,label?:string,members?:object[],endpoints?:string}}} selection */
   function reference({key,quote,visual,range,element,diagram}) {
     let location=visual ? 'image '+visual.index : key
     let anchor={key,artifact:doc.artifact_id}
@@ -730,7 +735,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         ...(editable?{editable}:{})},
     }
   }
-  function diagramLocation({diagramId,elementKind,elementId,endpoints,members}) {
+  /** @param {{diagramId:string,elementKind?:string,elementId?:string,endpoints?:string,members?:Array<object>}} diagram */
+  function diagramLocation(diagram) {
+    const {diagramId,elementKind,elementId,endpoints,members}=diagram
     return 'diagram '+diagramId+', '+(members ? 'group of '+members.length+' components'
       : elementKind+' '+elementId+(endpoints ? ' ('+endpoints+')' : ''))
   }
@@ -914,6 +921,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     return target && (target instanceof Range ? target : diagramFocusRect(target)).getBoundingClientRect()
   }
+  /** @param {{element?:Element,range?:Range,parts?:Element[],area?:()=>DOMRect}} anchor */
   function anchorRect({element,range,parts,area}) {
     return area?.() || targetRect(parts || range || element)
   }
@@ -1023,7 +1031,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!toolbar.contains(event.target) && !event.target.closest('#body,#artifact-title')) hideToolbar()
   })
   document.addEventListener('pointerdown',event=>{
-    if (peekAnchor && !commentPeek.contains(event.target) && !event.target.closest('.document-comment-marker')) closeCommentPeek()
+    if (peekAnchor && event.target instanceof Element && !commentPeek.contains(event.target) && !event.target.closest('.document-comment-marker')) closeCommentPeek()
   })
   function positionReviewControls() {
     positionToolbar()
@@ -1061,16 +1069,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (!match) return null
       anchor={...anchor,start:match.start,text:match.text}
     }
-    const nodes=document.createTreeWalker(source,NodeFilter.SHOW_TEXT)
     // Preserve saved offsets while excluding labels and accessibility text from prose matches.
     let text=source.textContent
     if (source.querySelector('.workspace-diagram')) {
       const fragments=[]
-      for (let node=nodes.nextNode();node;node=nodes.nextNode()) {
+      for (const node of textNodes(source)) {
         fragments.push(node.parentElement.closest('.workspace-diagram')?'\0'.repeat(node.length):node.data)
       }
       text=fragments.join('')
-      nodes.currentNode=source
     }
     let start=anchor.start ?? 0
     if (text.slice(start,start+anchor.text.length)!==anchor.text) {
@@ -1080,7 +1086,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const end=start+anchor.text.length
     const range=document.createRange()
     let offset=0, found=false
-    for (let node=nodes.nextNode();node;node=nodes.nextNode()) {
+    for (const node of textNodes(source)) {
       const next=offset+node.length
       if (!found && start<next) {
         range.setStart(node,start-offset)
@@ -1142,7 +1148,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function highlightReferencesOnDocument() {
     referenceFrame=null
     syncDiagramSelection()
-    const focusedComment=referenceLayer.contains(document.activeElement) ? document.activeElement.dataset.referenceId : null
+    const focused=document.activeElement
+    const focusedComment=focused instanceof HTMLElement && referenceLayer.contains(focused) ? focused.dataset.referenceId : null
     if (!root.isConnected || root.hidden || !doc || !commentPanel.hidden || changeQueue.open) {
       referenceLayer.replaceChildren()
       return
@@ -1295,7 +1302,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (referencePicker.value) chat.useReference(referencePicker.value,reviewText)
     referencePicker.value=''
   }
-  function openInline(item,{keyPressed,text,inline=true,reportFailure=true}={}) {
+  /** @param {{keyPressed?:string,text?:string,inline?:boolean,reportFailure?:boolean}} options */
+  function openInline(item,options={}) {
+    const {keyPressed,text,inline=true,reportFailure=true}=options
     if (historical || savingReview || changeQueue.open || !commentPanel.hidden) return false
     if (reviewDraft && !review.hidden &&
       (feedbackEditDirty() || (reviewDraft.inline && reviewText.value!==reviewDraft.originalValue))) {

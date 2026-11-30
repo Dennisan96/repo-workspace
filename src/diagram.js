@@ -51,6 +51,11 @@ function validLayout(layout,edges) {
   return true
 }
 
+/** @typedef {{id:string,label:string,position?:[number,number]}} WorkspaceDiagramNode */
+/** @typedef {{id:string,from:string,to:string,label?:string}} WorkspaceDiagramEdge */
+/** @typedef {{id:string,title?:string,nodes:WorkspaceDiagramNode[],edges:WorkspaceDiagramEdge[],layout?:{main_path?:string[],return_edges?:string[]}}} WorkspaceDiagram */
+
+/** @returns {WorkspaceDiagram|null} */
 export function parseDiagram(source) {
   const line=source.trim()
   if (/[\r\n]/.test(line)) return null
@@ -586,7 +591,9 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   hint.hidden=true
   const text=document.createElement('span')
   text.textContent='Scroll sideways to see the full diagram'
-  const buttons=[[-1,'‹','left'],[1,'›','right']].map(([direction,glyph,name])=>{
+  /** @type {[number,string,string][]} */
+  const scrollDirections=[[-1,'‹','left'],[1,'›','right']]
+  const buttons=scrollDirections.map(([direction,glyph,name])=>{
     const button=document.createElement('button')
     button.type='button'
     button.textContent=glyph

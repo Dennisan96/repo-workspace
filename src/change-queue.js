@@ -39,6 +39,7 @@ function markdownExcerpt(text,source,start,cache) {
   const fallback=()=>documentMarkdown.render(text)
   if (typeof source!=='string' || !Number.isInteger(start)) return fallback()
   if (!cache.has(source)) {
+    /** @type {Record<string,unknown>} */
     const env={}
     const tokens=documentMarkdown.parse(source,env)
     const blocks=[]
@@ -171,7 +172,8 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
   }
 
   function render() {
-    const focused=document.activeElement?.dataset.changeKey
+    const active=document.activeElement
+    const focused=active instanceof HTMLElement ? active.dataset.changeKey : undefined
     const doc=getDocument()
     const markdown=doc?.artifact_id==='document'
     const proposals=new Map(doc?.pending.map(proposal=>[proposal.id,proposal]) || [])

@@ -152,7 +152,7 @@ fn session(thread: &Value, folder: &Path) -> Option<Value> {
 
 pub fn list(exe: &Path, folder: &Path, cursor: Option<&str>) -> Result<Value> {
     ensure!(
-        cursor.map_or(true, |cursor| cursor.len() <= 4096),
+        cursor.is_none_or(|cursor| cursor.len() <= 4096),
         "Invalid Codex session cursor"
     );
     let folder = fs::canonicalize(folder).context("The selected project folder is unavailable")?;
@@ -229,7 +229,7 @@ pub fn read(exe: &Path, folder: &Path, id: &str, cursor: Option<&str>) -> Result
         "Choose a saved Codex session"
     );
     ensure!(
-        cursor.map_or(true, |cursor| cursor.len() <= 4096),
+        cursor.is_none_or(|cursor| cursor.len() <= 4096),
         "Invalid Codex history cursor"
     );
     let folder = fs::canonicalize(folder).context("The selected project folder is unavailable")?;
