@@ -1,5 +1,8 @@
 mod claude;
 mod codex;
+mod registry;
+
+pub use registry::{catalog, ProviderKind};
 
 #[cfg(test)]
 #[path = "tests/replay.rs"]
@@ -13,33 +16,6 @@ use std::{
 };
 
 const ARTIFACT_INSTRUCTIONS: &str = include_str!("../artifact-instructions.txt");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderKind {
-    Codex,
-    Claude,
-}
-
-impl ProviderKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-        }
-    }
-}
-
-impl TryFrom<&str> for ProviderKind {
-    type Error = String;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        match value {
-            "codex" => Ok(Self::Codex),
-            "claude" => Ok(Self::Claude),
-            _ => Err("Unknown harness.".into()),
-        }
-    }
-}
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -73,6 +49,12 @@ impl Provider {
         thread_id: Option<String>,
         settings: Value,
     ) -> Result<Self, String> {
+        if !settings.is_null() && !settings.is_object() {
+            return Err("Invalid harness settings.".into());
+        }
+        if let Some(id) = thread_id.as_deref() {
+            kind.validate_resume(id)?;
+        }
         let mode = match &settings["permissionMode"] {
             Value::Null => None,
             Value::String(mode) if permission_modes(kind).iter().any(|(id, _)| id == mode) => {
@@ -80,9 +62,6 @@ impl Provider {
             }
             _ => return Err("This harness does not support the requested permission mode.".into()),
         };
-        if !settings.is_null() && !settings.is_object() {
-            return Err("Invalid harness settings.".into());
-        }
         let adapter = match kind {
             ProviderKind::Codex => Adapter::Codex(codex::Codex::default()),
             ProviderKind::Claude => Adapter::Claude(claude::Claude::default()),
@@ -92,7 +71,7 @@ impl Provider {
             context: Context {
                 kind,
                 cwd,
-                expected_id: thread_id.filter(|id| !id.trim().is_empty()),
+                expected_id: thread_id,
                 requested_mode: mode,
                 phase: Phase::Idle,
                 stopping: false,
@@ -221,6 +200,7 @@ impl Context {
     }
 
     fn verify_identity(&self, id: &str) -> Result<(), String> {
+        self.kind.validate_resume(id)?;
         if let Some(expected) = self.expected_id.as_ref().or(self.identity.as_ref()) {
             if id != expected {
                 return Err(match self.kind {
@@ -261,7 +241,11 @@ impl Context {
     }
 
     fn close_request(&mut self, native_id: &Value, out: &mut Vec<Action>) {
+        if !native_id.is_string() && native_id.as_i64().is_none() {
+            return;
+        }
         let id = request_id(native_id);
+        self.seen_requests.insert(id.clone());
         if self.requests.remove(&id).is_some() {
             out.push(Action::RequestClosed(id));
         }
@@ -480,15 +464,19 @@ struct Items {
     complete_text: HashSet<String>,
     showed_text: bool,
     ended_activities: HashMap<String, String>,
+    completed_activity_details: HashSet<String>,
 }
 
 impl Items {
     fn text(&mut self, id: &str, text: &str, append: bool, complete: bool, out: &mut Vec<Action>) {
-        if text.is_empty() || self.complete_text.contains(id) {
+        if self.complete_text.contains(id) {
             return;
         }
         if complete {
             self.complete_text.insert(id.into());
+        }
+        if text.is_empty() {
+            return;
         }
         self.showed_text = true;
         out.push(Action::Item {
@@ -505,6 +493,7 @@ impl Items {
         state: &str,
         out: &mut Vec<Action>,
     ) {
+        let preserve_details = !is_terminal(state) && self.completed_activity_details.contains(id);
         let state = match self.ended_activities.get(id) {
             Some(ended) if !is_terminal(state) => ended,
             _ => state,
@@ -512,10 +501,15 @@ impl Items {
         .to_owned();
         if is_terminal(&state) {
             self.ended_activities.insert(id.into(), state.clone());
+            if !detail.is_empty() {
+                self.completed_activity_details.insert(id.into());
+            }
         }
         let mut item = json!({"id":id,"kind":"activity","state":state});
         if let Some(title) = title {
             item["title"] = json!(title);
+        }
+        if !detail.is_empty() && !preserve_details {
             item["detail"] = json!(detail);
         }
         out.push(Action::Item {
