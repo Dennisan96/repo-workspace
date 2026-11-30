@@ -88,6 +88,8 @@ Commit the changes you want a teammate to review. In **Document**, use **Version
 
 Use **Share** in Google Docs and give your teammate **Commenter** access to request feedback. For each later revision, paste into another new Google Doc so the earlier review and comments stay in place. If Google Docs omits an inline image, return to Repo Workspace and use **Copy a diagram image separately** to paste the PNG below its caption. The workspace uses your local clipboard and requires no Google credentials.
 
+To bring feedback back, open the reviewed version and choose **Comments**, then **Import notes**. Put the quoted passage after `Quote:` and the feedback after `Comment:` on a new line. Separate successive notes with `---` on its own line. If an excerpt matches more than one passage, choose its location or keep it as a whole-document comment. **Queue comments** adds the notes to the current chat's unsent feedback. They enter the document's comment history when the agent accepts your message.
+
 ## Design principle
 
 References are first-class objects. A reference has a stable identity and points to a specific passage, visual element, comment, or suggestion. Its visible number belongs to the current draft or sent message. Draft numbers close up when a reference is removed. Keep the chat and comment editors pleasant to write in. People should be able to type naturally around several references, reuse them across messages, and follow matching highlights on the document. Send the visible numbers and enough context for the agent to resolve each one, including references inside comments.

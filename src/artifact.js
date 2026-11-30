@@ -6,6 +6,8 @@ import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
 import { mountReferenceHighlights, referenceAnchor, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
+import { mountReviewImport } from './review-import.js'
+import { indexReviewText, resolveReviewPassage } from './review-passages.js'
 
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,{onNewChatForDocument,onSwitchChat}={}) {
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})
@@ -36,6 +38,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let selectedDiagramParts=new Set()
   let marqueeParts=[], keyboardMove
   let anchor, reviewDraft, renderedMarkdown, renderedInteractive, renderedEnvironment, savingReview=false
+  let reviewPassageIndex
   const documentCopy=mountDocumentCopy(root,callDocument,{
     getVersion:()=>historical?.version ?? doc?.version,
     drawLegacy(fields) {
@@ -45,6 +48,24 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
   })
   const status=$('document-update-status')
+  const importNotes=$('import-review-notes')
+  function reviewTarget() {
+    const snapshot=historical || doc
+    if (!doc?.doc_id || !snapshot || (snapshot.version<2 && !snapshot.fields.repo_markdown)) return null
+    return {docId:doc.doc_id,version:snapshot.version,artifact:snapshot.artifact_id,body:snapshot.fields.body,
+      title:snapshot.fields.title,path:doc.file_path}
+  }
+  const reviewImport=mountReviewImport($('review-import'),{
+    getTarget:reviewTarget,
+    enqueue:chat.addFeedbackBatch,
+    finished(count) {
+      if (historical) showVersion(null)
+      else closeComments(false)
+      status.textContent=count===1?'Review comment queued in chat.':count+' review comments queued in chat.'
+      $('document-unsent').focus({preventScroll:true})
+    },
+  })
+  importNotes.onclick=reviewImport.open
   const report=e=>{ status.textContent=String(e);trace('artifact.error',{error:String(e)}) }
   function saveReviewState(patch) {
     reviewState={...reviewState,...patch}
@@ -80,9 +101,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
     changesButton.setAttribute('aria-expanded',String(changeQueue.open))
-    commentsButton.hidden=!doc || !commentThreads().length
+    const canImport=Boolean(reviewTarget())
+    commentsButton.hidden=!doc || (!canImport && !commentThreads().length)
     commentsButton.disabled=editingRequests>0 || changeQueue.busy
     commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
+    importNotes.hidden=!canImport
+    importNotes.disabled=commentsButton.disabled
     for (const button of root.querySelectorAll('.comment-status-action')) button.disabled=commentsButton.disabled
     const move=activeMovePreview()
     const previewAction=$('apply-preview')
@@ -558,6 +582,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (switchedDoc) {
       nodeMove.cancel()
       documentCopy.close()
+      reviewImport.close()
       selected.clear()
       target='body'
       renderedMarkdown=undefined
@@ -1028,6 +1053,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const source=anchor.key==='title' ? $('artifact-title') : $('body')
     if (!anchor.text) return source
+    if (anchor.review) {
+      const sameVersion=anchor.review.version===(historical?.version ?? doc.version) &&
+        (Boolean(historical) || !displayedPreviews().size)
+      reviewPassageIndex ||= indexReviewText(source)
+      const match=resolveReviewPassage(reviewPassageIndex,anchor,sameVersion)
+      if (!match) return null
+      anchor={...anchor,start:match.start,text:match.text}
+    }
     const nodes=document.createTreeWalker(source,NodeFilter.SHOW_TEXT)
     // Preserve saved offsets while excluding labels and accessibility text from prose matches.
     let text=source.textContent
@@ -1686,6 +1719,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if(general){
       const interactive=!historical
       if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
+        reviewPassageIndex=null
         cancelMarquee()
         nodeMove.cancel()
         if (anchor?.key==='body') hideToolbar()
@@ -1699,6 +1733,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (!historical && $('body').querySelector('.workspace-diagram')) $('body').setAttribute('role','group')
       for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0
     } else {
+      reviewPassageIndex=null
       cancelMarquee()
       nodeMove.cancel()
       renderedMarkdown=undefined
@@ -1950,6 +1985,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     async bind(path) {
       nodeMove.cancel()
       documentCopy.close()
+      reviewImport.close()
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); refreshSequence++
       reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
       reviewStateDocId=null
