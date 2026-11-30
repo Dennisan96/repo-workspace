@@ -1,3 +1,4 @@
+mod artifact_updates;
 mod claude_commands;
 mod claude_sessions;
 mod clipboard;
@@ -23,7 +24,7 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use workspace::{Command, Shared};
 
 #[tauri::command]
@@ -196,6 +197,16 @@ fn main() -> Result<()> {
         }
     });
     let app = builder
+        .setup(|app| {
+            let handle = app.handle().clone();
+            match artifact_updates::watch(&app.path().app_data_dir()?, move |revision| {
+                let _ = handle.emit(artifact_updates::EVENT, revision);
+            }) {
+                Ok(watcher) => { app.manage(watcher); }
+                Err(error) => eprintln!("Could not watch workspace documents: {error}"),
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             workspace_request,
             choose_repo,

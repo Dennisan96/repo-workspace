@@ -408,8 +408,30 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS legacy_session_artifacts(
             session_id TEXT PRIMARY KEY,
             source TEXT NOT NULL REFERENCES legacy_artifact_migrations(source)
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS diagram_preview_widths(
+            session TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            width INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(session, doc_id)
+         );
+         CREATE TRIGGER IF NOT EXISTS invalidate_artifact_session_document
+         AFTER UPDATE OF active_doc_id, title, harness ON session_catalog
+         WHEN old.active_doc_id IS NOT new.active_doc_id
+           OR ((old.title IS NOT new.title OR old.harness IS NOT new.harness)
+               AND EXISTS(SELECT 1 FROM session_documents WHERE session_id=new.session))
+         BEGIN
+            UPDATE artifact_revision SET revision=revision+1 WHERE id=1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS invalidate_artifact_new_session_document
+         AFTER INSERT ON session_catalog WHEN new.active_doc_id IS NOT NULL
+         BEGIN
+            UPDATE artifact_revision SET revision=revision+1 WHERE id=1;
+         END;",
     )?;
+    store::track_artifact_tables(db, &["session_documents"])?;
     Ok(())
 }
 

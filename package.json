@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vite build",
+    "build": "vite build && node scripts/build-diagram-preview.mjs",
     "desktop": "npm run build && tauri dev",
     "package": "npm run build && tauri build",
     "test": "npm run test:ui && npm run test:web && cargo test --manifest-path src-tauri/Cargo.toml",

@@ -1,17 +1,37 @@
 import {invoke as desktopInvoke} from '@tauri-apps/api/core'
+import {listen} from '@tauri-apps/api/event'
 
 export const browserMode = !window.__TAURI_INTERNALS__
+const artifactEvent='workspace-artifact-update'
+const artifactListeners=new Set()
 let connection
 let sequence = 0
+
+function notifyArtifacts(revision) {
+  for (const listener of artifactListeners) listener(revision)
+}
+
+export async function subscribeArtifactUpdates(listener) {
+  if (!browserMode) return listen(artifactEvent,({payload})=>listener(payload))
+  artifactListeners.add(listener)
+  return ()=>artifactListeners.delete(listener)
+}
 
 function connect() {
   if (connection) return connection
   connection = new Promise((resolve, reject) => {
     const ws = new WebSocket('ws://' + location.host + '/api/workspace')
     const pending = new Map()
-    ws.onopen = () => resolve({ws,pending})
+    ws.onopen = () => {
+      resolve({ws,pending})
+      notifyArtifacts()
+    }
     ws.onmessage = ({data}) => {
       const msg = JSON.parse(data)
+      if (msg.event===artifactEvent) {
+        notifyArtifacts(msg.revision)
+        return
+      }
       const request = pending.get(msg.id)
       if (!request) return
       pending.delete(msg.id)

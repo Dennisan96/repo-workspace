@@ -1,6 +1,9 @@
 // One development server owns this host. Tabs share its workspace sessions.
 // EOF shuts down the host when the development server exits.
-use crate::workspace::{self, Command, ProviderRequest, RepositoryRequest, Shared};
+use crate::{
+    artifact_updates,
+    workspace::{self, Command, ProviderRequest, RepositoryRequest, Shared},
+};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,6 +38,15 @@ fn respond(id: Value, result: Result<Value, String>) -> Result<()> {
 
 pub fn serve(root: &Path) -> Result<()> {
     let state = Shared::default();
+    let _artifact_watcher = match artifact_updates::watch(root, |revision| {
+        let _ = send(json!({"event":artifact_updates::EVENT,"revision":revision}));
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            eprintln!("Could not watch workspace documents: {error}");
+            None
+        }
+    };
     // Discovery can wait on a separate provider process. Keep the stdio loop
     // available for live turns, and only pass a captured folder to the worker.
     let (discovery, jobs) = sync_channel::<(Value, ProviderRequest)>(1);

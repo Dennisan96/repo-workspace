@@ -134,7 +134,6 @@ fn bind_folder(
         |row| row.get(0),
     )?;
     if current_matches && unified.is_file() {
-        diagram_preview::initialize(&registry)?;
         w.db = Some(unified);
         w.repo = Some(repo);
         w.folder_identity = Some(identity.clone());
@@ -178,7 +177,6 @@ fn bind_folder(
         rusqlite::params![&path, store::now_ms(), id],
     )?;
     tx.commit()?;
-    diagram_preview::initialize(&registry)?;
     w.db = Some(unified);
     w.repo = Some(repo);
     w.folder_identity = Some(identity.clone());
@@ -652,14 +650,11 @@ pub enum Command {
         has_local_draft: Option<bool>,
         doc_id: Option<String>,
     },
-    TakeDiagramPreview {
-        run_id: String,
-    },
-    FinishDiagramPreview {
-        run_id: String,
-        id: String,
-        preview: Option<diagram_preview::Preview>,
-        error: Option<String>,
+    RecordDiagramPreviewWidth {
+        width: u32,
+        source: diagram_preview::WidthSource,
+        doc_id: Option<String>,
+        binding: FolderBinding,
     },
     ListVersions {
         doc_id: Option<String>,
@@ -990,7 +985,6 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
     w.turn = Some(session_runtime::start(session_runtime::Start {
         db,
         root: root.to_owned(),
-        artifact_db,
         session: session.to_owned(),
         harness: submission.harness,
         external,
@@ -1424,27 +1418,17 @@ fn dispatch_workspace(
             }
             Ok(snap)
         }
-        Command::TakeDiagramPreview { run_id } => {
-            if w.turn
-                .as_ref()
-                .is_some_and(|turn| turn.run_id == run_id && turn.running())
-            {
-                return diagram_preview::take(&w.db()?, session_id, &run_id);
-            }
-            Ok(Value::Null)
-        }
-        Command::FinishDiagramPreview {
-            run_id,
-            id,
-            preview,
-            error,
+        Command::RecordDiagramPreviewWidth {
+            width,
+            source,
+            doc_id,
+            binding,
         } => {
-            if w.turn
-                .as_ref()
-                .is_some_and(|turn| turn.run_id == run_id && turn.running())
-            {
-                diagram_preview::finish(&w.db()?, session_id, &run_id, &id, preview, error)?;
-            }
+            w.refresh_binding(root, session_id)?;
+            w.visible_folder(&binding)?;
+            let db = w.db()?;
+            let doc_id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?;
+            diagram_preview::record_width(&db, session_id, doc_id.as_deref(), width, source)?;
             Ok(Value::Null)
         }
         Command::ListVersions { doc_id } => {

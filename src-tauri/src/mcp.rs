@@ -95,7 +95,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
         list.as_array_mut().unwrap().push(json!({
             "name":"preview_diagram",
-            "description":"Inspect an unsaved diagram candidate in the current document panel. Returns a rendered PNG and layout observations at the panel's width without changing the document or staging a proposal. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
+            "description":"Inspect an unsaved diagram candidate. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. An open workspace window is optional. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","required":["diagram"],"additionalProperties":false,"properties":{
                 "diagram":diagram,"scroll_x":offset,"scroll_y":offset
@@ -508,7 +508,8 @@ fn tool_result(
             )
         })?;
         let request = serde_json::from_value(params["arguments"].clone())?;
-        let preview = diagram_preview::render(db, session, run, request)?;
+        let doc_id = session_store::turn_doc_id(db, session, run)?;
+        let preview = diagram_preview::render(db, session, doc_id.as_deref(), request)?;
         return Ok(json!({"content":[
             {"type":"text","text":preview.report.to_string()},
             {"type":"image","mimeType":"image/png","data":preview.png}
@@ -539,9 +540,6 @@ pub fn serve(
         path.parent()
             .map(|root| FolderGuard::Session { root, folder })
     });
-    if session_run.is_some() {
-        diagram_preview::initialize(&db)?;
-    }
     for line in io::stdin().lock().lines() {
         let Ok(m) = serde_json::from_str::<Value>(&line?) else {
             continue;
