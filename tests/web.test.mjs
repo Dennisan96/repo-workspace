@@ -711,9 +711,12 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     await decline.waitFor()
     await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
 
+    // Leave the old frontend before restarting. Its reconnect can navigate
+    // concurrently with a manual reload as soon as the server returns.
+    await page.goto('about:blank')
     await server.close()
     server = await startServer(port)
-    await page.reload()
+    await page.goto('http://127.0.0.1:'+port)
     await page.getByText('Staged the delivery decision.',{exact:true}).waitFor()
     await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
     await page.getByRole('button',{name:'Send message',exact:true}).waitFor()
