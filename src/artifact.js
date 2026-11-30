@@ -1,6 +1,6 @@
 import {labelForHarness} from './harness-catalog.js'
-import { diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel } from './markdown.js'
-import { fitDocumentDiagrams, mountDiagramMarquee } from './diagram.js'
+import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel, replaceDiagramPosition } from './markdown.js'
+import { fitDocumentDiagrams, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
@@ -33,7 +33,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   })
   let referenceFrame
   let selectedDiagramParts=new Set()
-  let marqueeParts=[]
+  let marqueeParts=[], keyboardMove
   let anchor, reviewDraft, renderedMarkdown, renderedInteractive, renderedEnvironment, savingReview=false
   const documentCopy=mountDocumentCopy(root,callDocument,{
     getVersion:()=>historical?.version ?? doc?.version,
@@ -83,11 +83,34 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     commentsButton.disabled=editingRequests>0 || changeQueue.busy
     commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
     for (const button of root.querySelectorAll('.comment-status-action')) button.disabled=commentsButton.disabled
+    const move=activeMovePreview()
     const previewAction=$('apply-preview')
     previewAction.hidden=!!historical || changeQueue.open || !selected.size
     previewAction.disabled=editingRequests>0 || changeQueue.busy
-    previewAction.textContent=selected.size>1?'Review selected':'Review update'
+    previewAction.textContent=move?'Review move':selected.size>1?'Review selected':'Review update'
+    const moving=keyboardMove || move
+    $('diagram-move-preview').hidden=!moving || !!historical || changeQueue.open || !commentPanel.hidden
+    const moveStatus=keyboardMove ? 'Use arrow keys to move '+keyboardMove.label+'. Enter previews the move. Escape cancels.'
+      : move ? 'Previewing move for '+move.label+'.' : ''
+    if ($('diagram-move-status').textContent!==moveStatus) $('diagram-move-status').textContent=moveStatus
+    $('diagram-move-undo').hidden=!move || !!keyboardMove
+    $('diagram-move-undo').disabled=editingRequests>0
     changed()
+  }
+  const movePreviews=new WeakMap()
+  function activeMovePreview() {
+    const id=reviewState.previewedProposal
+    const proposal=doc?.pending.find(item=>item.id===id && item.author==='You')
+    if (!proposal || !displayedPreviews().has(id)) return null
+    if (!movePreviews.has(proposal)) {
+      const body=item=>item?.edits.find(edit=>edit.target==='body')?.value
+      const parent=doc.pending.find(item=>item.id===proposal.draft_parent)
+      const before=proposal.draft_parent ? body(parent) : doc.fields.body
+      const after=body(proposal)
+      const change=before && after && diagramEditSummary(before,after,bodyChange(before,after),proposal.base===doc.version)
+      movePreviews.set(proposal,change?.position ? {...change,id,parent:parent?.id,proposal} : null)
+    }
+    return movePreviews.get(proposal)
   }
   function rememberFeedbackPreviews() {
     const feedbackPreviews=[...selected].filter(id=>
@@ -98,9 +121,18 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return doc?.pending.some(item=>item.id!==doc.initial_proposal_id &&
       (item.author && item.author!=='You')) || false
   }
+  function bodyChange(before,after) {
+    const previous=before.split('\n'), next=after.split('\n')
+    let start=0
+    while (start<next.length && previous[start]===next[start]) start++
+    let oldEnd=previous.length, newEnd=next.length
+    while (oldEnd>start && newEnd>start && previous[oldEnd-1]===next[newEnd-1]) {oldEnd--;newEnd--}
+    return {start,before:previous.slice(start,oldEnd).join('\n'),after:next.slice(start,newEnd).join('\n')}
+  }
   function openChanges({proposals}={}) {
     if (editingRequests || drag || !doc) return
     cancelMarquee()
+    nodeMove.cancel()
     closeCommentPeek()
     closeComments(false)
     closeHistoryMenu()
@@ -168,6 +200,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function openComments(id) {
     if (!doc || changeQueue.busy) return
     cancelMarquee()
+    nodeMove.cancel()
     closeCommentPeek()
     if (changeQueue.open) closeChanges()
     closeHistoryMenu()
@@ -522,6 +555,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (unchanged) return
     loaded=true
     if (switchedDoc) {
+      nodeMove.cancel()
       documentCopy.close()
       selected.clear()
       target='body'
@@ -561,9 +595,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   async function stage(key, value, version, options={}) {
     if (!repo) throw new Error('Finish opening the repository before saving.')
     if (historical) throw new Error('Return to the latest version before editing.')
-    const {initial, previous, feedbackId, makeReference, operation=crypto.randomUUID()}=options
+    const {initial, previous, feedbackId, makeReference, previewMove, operation=crypto.randomUUID()}=options
     editingRequests++
-    feedbackRequests++
+    if (!previewMove) feedbackRequests++
     controls()
     try {
       const edits=previous ? previous.edits.map(edit=>edit.target===key ? {target:key,value} : edit)
@@ -575,13 +609,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       }
       selected.add(result.proposal_id)
       const proposal={id:result.proposal_id,base:version,edits}
-      chat.saveFeedback(makeReference ? makeReference(proposal) : suggestionReference(proposal),feedbackId)
+      if (previewMove) saveReviewState({previewedProposal:proposal.id})
+      else chat.saveFeedback(makeReference ? makeReference(proposal) : suggestionReference(proposal),feedbackId)
       rememberFeedbackPreviews()
       try { await refresh() } catch(error) { report(error);return }
       status.textContent='Suggestion ready for review.'
     } finally {
       editingRequests--
-      feedbackRequests--
+      if (!previewMove) feedbackRequests--
       controls()
     }
   }
@@ -690,8 +725,84 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const label=value || endpoints || element.dataset.diagramLabel
     return {element,key:'body',quote:label,diagram:{diagramId,elementKind,elementId,label,value,endpoints}}
   }
+  function canMoveNode() {
+    return !historical && !root.hidden && !editingRequests && review.hidden &&
+      !changeQueue.open && commentPanel.hidden
+  }
+  const nodeMove=mountDiagramNodeMove($('body'),{
+    prepare(node) {
+      if (!canMoveNode()) return null
+      const {diagram}=diagramSelection(node)
+      const initial=draftProposalId()
+      const currentMove=activeMovePreview()
+      const sameNode=currentMove?.diagramId===diagram.diagramId && currentMove.elementId===diagram.elementId
+      const previous=!initial && sameNode ? currentMove.proposal : null
+      const source=initial ? previewValue('body') : previous?.edits.find(edit=>edit.target==='body')?.value ?? doc.fields.body
+      if (!diagramElement(documentDiagram(source,diagram.diagramId)?.diagram,'node',diagram.elementId)) return null
+      return {diagram,initial,previous,source,version:doc.version}
+    },
+    started({diagram},keyboard) {
+      cancelMarquee()
+      closeCommentPeek()
+      hideToolbar()
+      if (keyboard) {
+        keyboardMove=diagram
+        controls()
+      }
+    },
+    preview:scheduleReferenceHighlights,
+    ended() {
+      if (keyboardMove) {
+        keyboardMove=null
+        controls()
+      }
+      scheduleReferenceHighlights()
+    },
+    async commit({diagram,initial,previous,source,version},position) {
+      $('document-update-status').textContent=''
+      const previousStage=diagramStage(referenceTarget({artifact:'document',key:'body',...diagram}))
+      const scrollLeft=previousStage?.scrollLeft || 0, scrollTop=scroll.scrollTop
+      try {
+        const value=replaceDiagramPosition(source,diagram,position)
+        if (value===source) return
+        await stage('body',value,version,{initial,previous,previewMove:true})
+        const node=referenceTarget({artifact:'document',key:'body',...diagram})
+        if (node) {
+          diagramStage(node).scrollLeft=scrollLeft
+          scroll.scrollTop=scrollTop
+          node.focus({preventScroll:true})
+          scrollDiagramTargetIntoView(node)
+        }
+      } catch(error) {
+        $('document-update-status').textContent=error.message || String(error)
+      }
+    },
+  })
+  $('diagram-move-undo').onclick=async()=>{
+    const move=activeMovePreview()
+    if (!move || editingRequests) return
+    editingRequests++
+    controls()
+    try {
+      await callDocument('dismiss',{id:move.id})
+      selected.delete(move.id)
+      if (move.parent) selected.add(move.parent)
+      saveReviewState({previewedProposal:move.parent ?? null})
+      await refresh()
+      $('document-update-status').textContent='Move undone.'
+      referenceTarget({artifact:'document',key:'body',...move})?.focus({preventScroll:true})
+    } catch(error) {
+      $('document-update-status').textContent=error.message || String(error)
+    } finally {
+      editingRequests--
+      controls()
+    }
+  }
+  $('selection-move').onclick=()=>{
+    if (anchor) nodeMove.start(anchor.element)
+  }
   const cancelMarquee=mountDiagramMarquee($('body'),{
-    allowed:()=>!historical && !root.hidden && review.hidden && !changeQueue.open && commentPanel.hidden,
+    allowed:()=>!nodeMove.active && !historical && !root.hidden && review.hidden && !changeQueue.open && commentPanel.hidden,
     preview(parts) {
       if (parts && anchor) hideToolbar()
       marqueeParts=parts || []
@@ -846,6 +957,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     context.hidden=!members && (!item.diagram || !item.element.hasAttribute('data-diagram-truncated'))
     context.textContent=members?members.length+' components selected':context.hidden?'':item.diagram.label
     $('selection-suggest').hidden=$('selection-add').hidden=!!members
+    $('selection-move').hidden=item.diagram?.elementKind!=='node' || !canMoveNode()
     $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
     positionToolbar()
   }
@@ -877,6 +989,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     else if (anchor?.range) hideToolbar()
   })
   root.addEventListener('pointerdown',event=>{
+    if (keyboardMove) nodeMove.cancel()
     if (!toolbar.contains(event.target) && !event.target.closest('#body,#artifact-title')) hideToolbar()
   })
   document.addEventListener('pointerdown',event=>{
@@ -1378,7 +1491,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       controls()
     }
   }
-  $('apply-preview').onclick=()=>openChanges({proposals:[...selected]})
+  $('apply-preview').onclick=()=>{
+    const competingMove=activeMovePreview() && doc.pending.length>1
+    openChanges(competingMove ? {} : {proposals:[...selected]})
+  }
   $('artifact-title').onclick=e=>{
     if (!historical && doc?.artifact_id==='document' && !editFeedbackAt(e)) {
       selectField('title')
@@ -1539,6 +1655,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       const interactive=!historical
       if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
         cancelMarquee()
+        nodeMove.cancel()
         if (anchor?.key==='body') hideToolbar()
         renderedMarkdown=fields.body
         renderedInteractive=interactive
@@ -1551,6 +1668,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0
     } else {
       cancelMarquee()
+      nodeMove.cancel()
       renderedMarkdown=undefined
       $('body').textContent=fields.body
     }
@@ -1795,6 +1913,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     focusFeedbackEdit,
     editFeedback,
     async bind(path) {
+      nodeMove.cancel()
       documentCopy.close()
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); refreshSequence++
       reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
@@ -1812,6 +1931,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       status.textContent=''
       await refresh()
     },
-    poll() {if (repo && !drag && !changeQueue.busy && root.isConnected) refresh().catch(report)}
+    poll() {if (repo && !drag && !nodeMove.active && !changeQueue.busy && root.isConnected) refresh().catch(report)}
   }
 }

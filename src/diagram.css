@@ -159,3 +159,22 @@
   .workspace-diagram-edge:not(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-wire {
   opacity: .35;
 }
+
+.workspace-diagram .workspace-diagram-node[role="button"] {
+  cursor: grab;
+}
+
+.workspace-diagram-node[role="button"] .workspace-diagram-node-box {
+  touch-action: none;
+}
+
+.workspace-diagram-stage.moving-diagram-node,
+.workspace-diagram .moving-diagram-node .workspace-diagram-node[role="button"] {
+  cursor: grabbing;
+}
+
+.workspace-diagram .moving-node-target .workspace-diagram-node-box {
+  fill: var(--diagram-wash);
+  stroke: var(--diagram-focus);
+  stroke-width: 2;
+}

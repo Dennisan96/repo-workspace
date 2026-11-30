@@ -45,7 +45,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   const subagents=mountSubagents(root,openLink)
   const localSubmissions=new Map()
-  let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true
+  let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true,nativeHandoff=false
   let submission,stopping,polling,connectionProblem='',operationError=''
   let draft={text:record.draft || '',textId:'initial',references:record.references || [],version:''}
   let saveDraftPromise=Promise.resolve(), savingDraftCount=0, draftSaveError='', preparingSubmit=false
@@ -572,6 +572,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const {chat,turn:nextTurn}=snapshot
     const parentItems=chat.items.filter(item=>item.kind!=='subagent' && !item.childId)
     revision=snapshot.revision
+    nativeHandoff=snapshot.nativeHandoff===true
     const previous=turn
     turn=nextTurn
     if (stopping && (stopping!==turn?.runId || !activeTurn(turn))) stopping=null
@@ -666,13 +667,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const reviewDelivery=requiresDeliveryReview(turn)
     const interrupted=turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
     const sending=Boolean(submission && (!turn || submission.id!==turn.runId))
-    const label=stopping ? 'Stopping…' : sending ? 'Starting…' : ({
+    const label=nativeHandoff ? 'Terminal handoff active' : stopping ? 'Stopping…' : sending ? 'Starting…' : ({
       starting:'Starting…',running:'Working…',awaiting_input:'Waiting for your input',
       completed:reviewReady ? 'Ready for document review' : 'Response complete',
       failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
     })[state]
     turnStatus.hidden=!label
-    turnStatus.dataset.state=sending ? 'starting' : state || ''
+    turnStatus.dataset.state=nativeHandoff ? 'native_handoff' : sending ? 'starting' : state || ''
     const archivedError=entries.get(turn?.runId+':error')?.text
     const headline=label===archivedError ? label?.replace(/\.$/,'') : label
     if (turnStatus.textContent!==(headline || '')) turnStatus.textContent=headline || ''
@@ -699,7 +700,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     changed()
   }
   async function submit(binding) {
-    if (!binding || preparingSubmit || submission || activeTurn(turn) || requiresDeliveryReview(turn) || revision===undefined) return
+    if (!binding || preparingSubmit || submission || nativeHandoff || activeTurn(turn) || requiresDeliveryReview(turn) || revision===undefined) return
     preparingSubmit=true
     try {
       await submitDraft(binding)
@@ -729,7 +730,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const raw=prompt.value
     const draftText=raw.trim()
     const references=[...draftReferences()]
-    if (!draftText && !references.length) return
+    if (nativeHandoff || (!draftText && !references.length)) return
     const {settings,error}=agentSettings.read()
     if (error) {agentSettings.open();return}
     agentSettings.close()
@@ -818,8 +819,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   return {
     get busy(){return Boolean(submission || activeTurn(turn))},
     get hasConversationIdentity(){return Boolean(remote)},
+    get nativeHandoff(){return nativeHandoff},
     get canStop(){return activeTurn(turn) && !stopping},
-    get canSubmit(){return revision!==undefined && !connectionProblem && !requiresDeliveryReview(turn)},
+    get canSubmit(){return revision!==undefined && !nativeHandoff && !connectionProblem && !requiresDeliveryReview(turn)},
     get attention(){return requests.size>0 || subagents.attention},
     get parentAttention(){return [...requests.values()].some(view=>!view.request.childId)},
     subagentButton:subagents.button,

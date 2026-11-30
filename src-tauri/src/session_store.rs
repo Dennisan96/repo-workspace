@@ -139,6 +139,8 @@ pub struct Snapshot {
     pub revision: i64,
     pub chat: Value,
     pub turn: Option<Turn>,
+    #[serde(rename = "nativeHandoff", skip_serializing_if = "std::ops::Not::not")]
+    pub native_handoff: bool,
     #[serde(skip)]
     pub delivery: bool,
 }
@@ -340,6 +342,10 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS turn_runs(
             run TEXT PRIMARY KEY, session TEXT NOT NULL, intent TEXT NOT NULL,
             progress TEXT NOT NULL, delivery INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS native_handoffs(
+            harness TEXT NOT NULL, remote TEXT NOT NULL, session TEXT NOT NULL UNIQUE,
+            token TEXT NOT NULL, anchor TEXT, PRIMARY KEY(harness, remote)
          );
          CREATE TABLE IF NOT EXISTS session_catalog(
             session TEXT PRIMARY KEY,
@@ -851,13 +857,12 @@ pub fn turn_doc_id(db: &Connection, session: &str, run: &str) -> Result<Option<S
 }
 
 pub fn set_turn_doc(
-    db: &Connection,
+    tx: &Transaction,
     session: &str,
     run: &str,
     previous: Option<&str>,
     doc_id: &str,
 ) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
     ensure!(
         tx.execute(
             "UPDATE turn_runs SET intent=json_set(intent, '$.documentId', ?)
@@ -866,12 +871,11 @@ pub fn set_turn_doc(
         )? == 1,
         "The turn's document changed. Read the artifact and try again."
     );
-    if active_doc_id(&tx, session)?.as_deref() == previous {
-        set_active_doc(&tx, session, doc_id)?;
+    if active_doc_id(tx, session)?.as_deref() == previous {
+        set_active_doc(tx, session, doc_id)?;
     } else {
-        set_active_doc_if_unset(&tx, session, doc_id)?;
+        set_active_doc_if_unset(tx, session, doc_id)?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1844,16 +1848,25 @@ impl Drop for ToolLease {
 }
 
 pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
-    type Row = (i64, Option<String>, Option<String>, bool);
-    let (revision, data, progress, delivery): Row = db.query_row(
+    type Row = (i64, Option<String>, Option<String>, bool, bool);
+    let (revision, data, progress, delivery, native_handoff): Row = db.query_row(
         "SELECT coalesce(h.revision, CASE WHEN c.data IS NULL THEN 0 ELSE 1 END),
-                c.data, r.progress, coalesce(r.delivery, 0)
+                c.data, r.progress, coalesce(r.delivery, 0), n.session IS NOT NULL
          FROM (SELECT ? AS session) s
          LEFT JOIN chats c USING (session)
          LEFT JOIN chat_heads h USING (session)
+         LEFT JOIN native_handoffs n USING (session)
          LEFT JOIN turn_runs r ON r.run = h.run",
         [session],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
     let mut chat: Value = data
         .as_deref()
@@ -1868,6 +1881,7 @@ pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
         revision,
         chat,
         turn: progress.as_deref().map(serde_json::from_str).transpose()?,
+        native_handoff,
         delivery,
     })
 }

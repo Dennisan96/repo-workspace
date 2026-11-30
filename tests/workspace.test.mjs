@@ -2235,7 +2235,10 @@ for (const compact of [false,true]) {
 
     await drag({x:first.x+15,y:first.y+15},end)
     assert.equal(await frame.count(),0)
+    await figure.locator('.moving-node-target').waitFor()
+    await page.keyboard.press('Escape')
     await page.mouse.up()
+    assert.deepEqual(store('snapshot'),before)
     await shape('node','router').click()
     await actions.getByRole('button',{name:'Suggest edit',exact:true}).waitFor()
     assert.deepEqual(await selected(),['node:router'])

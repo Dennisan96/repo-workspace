@@ -141,14 +141,68 @@ export function diagramElement(diagram,kind,id) {
   return elements?.find(element=>element.id===id)
 }
 
+export function diagramEditSummary(source,proposed,delta,currentBase) {
+  const changedBlock=(markdown,excerpt)=>{
+    if (!excerpt || !markdown.includes('```workspace-diagram')) return null
+    const end=delta.start+excerpt.split('\n').length
+    return documentMarkdown.parse(markdown,{}).find(token=>token.meta?.workspaceDiagram &&
+      token.map[0]<end && delta.start<token.map[1])
+  }
+  const oldBlock=changedBlock(source,delta.before)
+  const newBlock=changedBlock(proposed,delta.after)
+  if (!oldBlock && !newBlock) return null
+  const fallback={diagramChanged:true}
+  if (!currentBase || !oldBlock || !newBlock ||
+    oldBlock.map[0]+1!==delta.start || newBlock.map[0]+1!==delta.start ||
+    delta.before.includes('\n') || delta.after.includes('\n')) return fallback
+  const before=oldBlock.meta.workspaceDiagram
+  const after=newBlock.meta.workspaceDiagram
+  if (before.id!==after.id) return fallback
+  const edits=[]
+  for (const [kind,list] of [['node','nodes'],['edge','edges']]) {
+    for (const element of before[list]) {
+      const candidate=after[list].find(item=>item.id===element.id)
+      if (!candidate) continue
+      const oldLabel=element.label || '', newLabel=candidate.label || ''
+      if (oldLabel!==newLabel) edits.push({
+        diagramId:before.id,elementKind:kind,elementId:element.id,before:oldLabel,after:newLabel
+      })
+      if (kind==='node' && String(element.position)!==String(candidate.position)) {
+        edits.push({diagramId:before.id,elementKind:kind,elementId:element.id,label:candidate.label,position:true,
+          before:element.position,after:candidate.position})
+        if (candidate.position) element.position=candidate.position
+        else delete element.position
+      }
+      if (candidate.label==null) delete element.label
+      else element.label=candidate.label
+    }
+  }
+  // Field order and JSON whitespace can differ even in a label-only proposal.
+  const comparable=diagram=>JSON.stringify(diagram,(_,value)=>value && typeof value==='object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b))) : value)
+  return edits.length===1 && comparable(before)===comparable(after) ? edits[0] : fallback
+}
+
 export function replaceDiagramLabel(source,{diagramId,elementKind,elementId},label) {
   const block=documentDiagram(source,diagramId)
   const element=diagramElement(block?.diagram,elementKind,elementId)
   if (!element) throw new Error('This diagram element is no longer available.')
   if (elementKind==='edge' && !label) delete element.label
   else element.label=label
+  return replaceDiagram(source,block,'Use a valid label of up to 160 characters.')
+}
+
+export function replaceDiagramPosition(source,{diagramId,elementId},position) {
+  const block=documentDiagram(source,diagramId)
+  const node=diagramElement(block?.diagram,'node',elementId)
+  if (!node) throw new Error('This diagram node is no longer available.')
+  node.position=position
+  return replaceDiagram(source,block,'This position is outside the diagram coordinate range.')
+}
+
+function replaceDiagram(source,block,error) {
   const json=JSON.stringify(block.diagram)
-  if (!parseDiagram(json)) throw new Error('Use a valid label of up to 160 characters.')
+  if (!parseDiagram(json)) throw new Error(error)
   const lines=source.match(/[^\n]*\n|[^\n]+$/g) || []
   const row=block.start+1
   lines[row]=json+(lines[row].endsWith('\r\n')?'\r\n':'\n')

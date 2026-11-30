@@ -22,7 +22,10 @@
         <div class="chat-center">
           <div class="greeting"><h1>What are we working on?</h1></div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
-          <div id="turn-state" role="status" hidden></div>
+          <div class="conversation-status">
+            <div id="turn-state" role="status" hidden></div>
+            <button id="open-native-handoff" type="button" class="quiet" aria-label="Continue in terminal" title="Continue in terminal" aria-haspopup="dialog" hidden><span data-icon="terminal"></span><span id="native-handoff-return" hidden>Return to chat</span></button>
+          </div>
           <div id="turn-message" role="status" hidden></div>
           <div class="turn-recovery" hidden>
             <button id="review-uncertain-delivery" type="button" class="secondary" aria-haspopup="dialog">Review delivery</button>
@@ -180,6 +183,41 @@
           <button id="continue-external-session" type="button" class="secondary" hidden>Continue session</button>
         </footer>
       </dialog>
+      <dialog id="native-handoff" class="existing-session-dialog" aria-labelledby="native-handoff-heading">
+        <header class="existing-session-header">
+          <div class="existing-session-heading-group">
+            <h2 id="native-handoff-heading">Continue in terminal</h2>
+            <p id="native-handoff-scope"></p>
+          </div>
+          <button id="close-native-handoff" type="button" class="icon-button" aria-label="Close terminal handoff" autofocus><span data-icon="close"></span></button>
+        </header>
+        <div class="native-handoff-content">
+          <dl id="native-handoff-identity" hidden>
+            <dt>Conversation ID</dt>
+            <dd id="native-handoff-id"></dd>
+          </dl>
+          <div id="native-handoff-document" class="native-handoff-document" hidden>
+            <div>
+              <h3>Repository document</h3>
+              <p id="native-handoff-document-note"></p>
+              <code id="native-handoff-path" hidden></code>
+            </div>
+            <button id="native-copy-path" type="button" class="quiet" hidden>Copy path</button>
+            <button id="native-save-document" type="button" class="quiet" hidden>Save to repository</button>
+          </div>
+          <p id="native-handoff-intro">Close this conversation in any other provider window before preparing the command.</p>
+          <div id="native-handoff-command" hidden>
+            <p>Paste the command into a local terminal. Exit the provider CLI before returning to chat.</p>
+            <pre id="native-handoff-shell" tabindex="0" aria-label="Terminal command"></pre>
+            <button id="native-copy-command" type="button" class="secondary">Copy command</button>
+          </div>
+        </div>
+        <footer class="existing-session-footer">
+          <p id="native-handoff-status" role="status"></p>
+          <button id="native-end-handoff" type="button" class="quiet" hidden>End handoff</button>
+          <button id="native-handoff-action" type="button" class="secondary" disabled>Prepare command</button>
+        </footer>
+      </dialog>
       <dialog id="repository-documents" class="existing-session-dialog repository-dialog" aria-labelledby="repository-documents-heading">
         <header class="existing-session-header">
           <div class="existing-session-heading-group">
@@ -307,6 +345,10 @@
           <button type="button" class="quiet" id="history-latest">Back to latest</button>
         </div>
         <p id="document-update-status" role="status"></p>
+        <div id="diagram-move-preview" hidden>
+          <p id="diagram-move-status" role="status"></p>
+          <button type="button" id="diagram-move-undo" class="quiet" hidden>Undo move</button>
+        </div>
         <dialog id="document-copy-dialog" aria-labelledby="document-copy-heading">
           <header>
             <h2 id="document-copy-heading">Copy for Google Docs</h2>
@@ -415,6 +457,7 @@
           <span id="selection-context" hidden></span>
           <button type="button" id="selection-comment"><span data-icon="chat"></span>Comment</button>
           <button type="button" id="selection-suggest"><span data-icon="cursor"></span>Suggest edit</button>
+          <button type="button" id="selection-move" hidden><span data-icon="move"></span>Move node</button>
           <button type="button" id="selection-add"><span data-icon="at"></span>Add to chat</button>
         </div>
       </aside>
