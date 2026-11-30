@@ -1,6 +1,7 @@
 import {labelForHarness} from './harness-catalog.js'
-import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel, replaceDiagramPosition } from './markdown.js'
+import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel, replaceDiagramPosition, replaceDiagramStructure } from './markdown.js'
 import { fitDocumentDiagrams, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
+import { openDiagramStructureEditor } from './diagram-editor.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
@@ -600,9 +601,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   async function stage(key, value, version, options={}) {
     if (!repo) throw new Error('Finish opening the repository before saving.')
     if (historical) throw new Error('Return to the latest version before editing.')
-    const {initial, previous, feedbackId, makeReference, previewMove, operation=crypto.randomUUID()}=options
+    const {initial, previous, feedbackId, makeReference, previewEdit, operation=crypto.randomUUID()}=options
     editingRequests++
-    if (!previewMove) feedbackRequests++
+    if (!previewEdit) feedbackRequests++
     controls()
     try {
       const edits=previous ? previous.edits.map(edit=>edit.target===key ? {target:key,value} : edit)
@@ -614,14 +615,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       }
       selected.add(result.proposal_id)
       const proposal={id:result.proposal_id,base:version,edits}
-      if (previewMove) saveReviewState({previewedProposal:proposal.id})
+      if (previewEdit) saveReviewState({previewedProposal:proposal.id})
       else chat.saveFeedback(makeReference ? makeReference(proposal) : suggestionReference(proposal),feedbackId)
       rememberFeedbackPreviews()
       try { await refresh() } catch(error) { report(error);return }
       $('feedback').textContent = 'Suggestion ready for review.'
     } finally {
       editingRequests--
-      if (!previewMove) feedbackRequests--
+      if (!previewEdit) feedbackRequests--
       controls()
     }
   }
@@ -770,7 +771,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       try {
         const value=replaceDiagramPosition(source,diagram,position)
         if (value===source) return
-        await stage('body',value,version,{initial,previous,previewMove:true})
+        await stage('body',value,version,{initial,previous,previewEdit:true})
         const node=referenceTarget({artifact:'document',key:'body',...diagram})
         if (node) {
           diagramStage(node).scrollLeft=scrollLeft
@@ -1534,7 +1535,34 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   $('artifact-title').onkeydown=e=>{
     if(!historical && e.key==='Enter'){$('artifact-title').click();$('selection-comment').focus()}
   }
+  function editDiagramStructure(button) {
+    if (!canMoveNode()) return
+    const diagramId=button.closest('[data-diagram-id]').dataset.diagramId
+    const initial=draftProposalId()
+    const source=initial ? previewValue('body') : doc.fields.body
+    const {diagram}=documentDiagram(source,diagramId) || {}
+    if (!diagram) {
+      $('document-update-status').textContent='Commit this diagram before editing its structure.'
+      return
+    }
+    const version=doc.version
+    const documentId=doc.doc_id
+    hideToolbar()
+    closeCommentPeek()
+    openDiagramStructureEditor(root,diagram,{
+      async save(draft) {
+        if (doc.doc_id!==documentId || doc.version!==version) {
+          throw new Error('The document changed. Reopen the diagram editor to continue.')
+        }
+        const value=replaceDiagramStructure(source,draft)
+        await stage('body',value,version,{initial,previewEdit:true})
+      },
+      review:openChanges,
+    })
+  }
   $('body').onclick = e => {
+    const structure=e.target.closest('[data-diagram-edit]')
+    if (structure && !historical) {editDiagramStructure(structure);return}
     if (!historical && editFeedbackAt(e)) {e.preventDefault();return}
     const link=e.target.closest('a')
     if (link) {
@@ -1556,7 +1584,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (diagram && openInline(diagram)) e.preventDefault()
       return
     }
-    if (historical || (e.key!=='Enter' && e.key!==' ') || e.target.closest('a')) return
+    if (historical || (e.key!=='Enter' && e.key!==' ') || e.target.closest('a,button')) return
     const diagram=diagramSelection(e.target)
     if (diagram) {
       e.preventDefault()

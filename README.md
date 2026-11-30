@@ -36,6 +36,8 @@ The [Rust session service](src-tauri/src/session_runtime.rs) owns the running pr
 
 To add a coding harness, implement its [adapter](src-tauri/src/provider/mod.rs) and add its entry to the [provider registry](src-tauri/src/provider/registry.rs). The adapter translates launch, resume, messages, input requests, and interruptions. Its registration declares available discovery and settings. The desktop and web pickers read that registry. Exercise acceptance, rejection, uncertain delivery, and resume in the [adapter replay tests](src-tauri/src/provider/tests/replay.rs), then verify a cited proposal through the running app.
 
+Repository saves write authored diagrams as Mermaid with the editable source embedded in the Markdown file. A Mermaid-capable viewer can render the figure. Reopening a generated figure restores its stable IDs, node positions, groups, and labels.
+
 ## Review diagrams in a document
 
 1. Ask your agent to create an inline diagram, for example “Create a delivery design doc with a diagram showing the email and webhook paths.” Open **Document**, then click a box or arrow. You can also focus it and press Enter or Space.
@@ -45,6 +47,10 @@ To add a coding harness, implement its [adapter](src-tauri/src/provider/mod.rs) 
 Drag a node to preview its new position. Choose **Undo move** to discard the preview or **Apply update** to save it. Choose **Review move** when there are other suggestions to review together. From the node toolbar, choose **Move node** to adjust the position with the arrow keys. Press Enter to preview or Escape to cancel.
 
 To comment on several components together, start a mouse drag on the diagram background. The selection box highlights the nodes and arrows it touches. Release and choose **Comment** to queue one note for the group. The agent receives the selected IDs and labels, arrow endpoints, and the document revision. Click a highlighted component, the numbered marker, or the composer entry to reopen an unsent group comment.
+
+Choose **Edit diagram** to add or remove nodes and edges, or reconnect an existing edge. **Review change** opens the diagram in Changes. Removing a node also removes its connected edges. Reconnecting an edge keeps the ID used by existing references.
+
+Authored diagrams can place nodes in labeled `groups`, such as service boundaries or trust zones. A node can have a `kind` of `service`, `database`, `queue`, or `external`. An ungrouped node and an unspecified kind remain valid.
 
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 

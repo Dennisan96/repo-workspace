@@ -11,6 +11,13 @@ const GUTTER=30
 const BADGE_RADIUS=5
 const MAX_NODE_COORDINATE=8192
 const figureDiagrams=new WeakMap()
+export const nodeKinds={
+  service:{label:'Service',path:'M -6 -5 H 6 V 5 H -6 Z M -6 -1 H 6 M -3 2 H -1'},
+  database:{label:'Database',path:'M -6 -4 C -6 -7 6 -7 6 -4 S -6 -1 -6 -4 V 4 C -6 7 6 7 6 4 V -4 M -6 0 C -6 3 6 3 6 0'},
+  queue:{label:'Queue',path:'M -6 -4 H 6 M -6 0 H 6 M -6 4 H 6'},
+  external:{label:'External actor',path:'M -7 6 C -7 0 7 0 7 6 M 3 -4 A 3 3 0 1 1 -3 -4 A 3 3 0 1 1 3 -4'},
+}
+const GROUP_GAP=24
 let nextMarker=0
 
 function validId(value) {
@@ -51,17 +58,32 @@ export function parseDiagram(source) {
   try { diagram=JSON.parse(line) }
   catch { return null }
   if (!diagram || !validId(diagram.id)
-    || !hasFields(diagram,['id','title','nodes','edges','layout'])
+    || !hasFields(diagram,['id','title','nodes','edges','groups','layout'])
     || (diagram.title!=null && !validText(diagram.title))
     || !Array.isArray(diagram.nodes) || !diagram.nodes.length || diagram.nodes.length>24
     || !Array.isArray(diagram.edges) || diagram.edges.length>48) return null
   const nodes=new Set()
   for (const node of diagram.nodes) {
     if (!node || !validId(node.id) || nodes.has(node.id)
-      || !validText(node.label) || !node.label.trim() || !hasFields(node,['id','label','position'])
+      || !validText(node.label) || !node.label.trim() || !hasFields(node,['id','label','kind','position'])
+      || (Object.hasOwn(node,'kind') && (typeof node.kind!=='string' || !Object.hasOwn(nodeKinds,node.kind)))
       || (Object.hasOwn(node,'position') && (!Array.isArray(node.position) || node.position.length!==2 ||
         node.position.some(value=>!Number.isInteger(value) || Math.abs(value)>MAX_NODE_COORDINATE)))) return null
     nodes.add(node.id)
+  }
+  if (Object.hasOwn(diagram,'groups')) {
+    if (!Array.isArray(diagram.groups)) return null
+    const groups=new Set(), grouped=new Set()
+    for (const group of diagram.groups) {
+      if (!group || !validId(group.id) || groups.has(group.id)
+        || !validText(group.label) || !group.label.trim() || !hasFields(group,['id','label','nodes'])
+        || !Array.isArray(group.nodes) || !group.nodes.length) return null
+      groups.add(group.id)
+      for (const id of group.nodes) {
+        if (!nodes.has(id) || grouped.has(id)) return null
+        grouped.add(id)
+      }
+    }
   }
   const edges=new Map()
   for (const edge of diagram.edges) {
@@ -84,7 +106,7 @@ function svgElement(tag,attributes={},text) {
 
 // Visit available nodes in document order. Break a cycle at the earliest
 // unresolved main-path step, or use document order when there is no hint.
-function layout({nodes,edges},mainEdges,returnEdges) {
+function layout({nodes,edges,groups},mainEdges,returnEdges) {
   const remaining=new Map(nodes.map(node=>[node.id,{...node,rank:0,incoming:0,next:[]}]))
   const edgesById=new Map(edges.map(edge=>[edge.id,edge]))
   const mainNodes=new Set()
@@ -124,7 +146,7 @@ function layout({nodes,edges},mainEdges,returnEdges) {
   for (let index=0;index<islands.length;index+=3) rows.push(islands.slice(index,index+3))
   const maxColumns=Math.max(...rows.map(row=>row.length))
   const pitch=NODE_WIDTH+COLUMN_GAP
-  const width=Math.max(320,maxColumns*pitch-COLUMN_GAP+2*GUTTER)
+  let width=Math.max(320,maxColumns*pitch-COLUMN_GAP+2*GUTTER)
   const mainX=(width-(maxColumns-1)*pitch)/2
   const positions=new Map()
   rows.forEach((row,index)=>{
@@ -135,6 +157,7 @@ function layout({nodes,edges},mainEdges,returnEdges) {
       label:node.label,row:index,x:start+column*pitch,y:GUTTER+NODE_HEIGHT/2+index*(NODE_HEIGHT+ROW_GAP)
     }))
   })
+  if (groups?.length) width=placeGroups(groups,positions,pitch)
   for (const {id,position} of nodes) {
     if (!position) continue
     const node=positions.get(id)
@@ -142,6 +165,30 @@ function layout({nodes,edges},mainEdges,returnEdges) {
     Object.assign(node,{x,y,manual:true})
   }
   return {positions,width,height:2*GUTTER+NODE_HEIGHT+(rows.length-1)*(NODE_HEIGHT+ROW_GAP)}
+}
+
+function placeGroups(groups,positions,pitch) {
+  const grouped=new Set(groups.flatMap(group=>group.nodes))
+  const ungrouped=[...positions.keys()].filter(id=>!grouped.has(id))
+  const lanes=groups.map(group=>group.nodes)
+  if (ungrouped.length) lanes.push(ungrouped)
+  let x=GUTTER
+  for (const lane of lanes) {
+    const rows=new Map()
+    for (const id of lane) {
+      const node=positions.get(id)
+      const row=rows.get(node.row) || []
+      row.push(node)
+      rows.set(node.row,row)
+    }
+    const width=NODE_WIDTH+(Math.max(...[...rows.values()].map(row=>row.length))-1)*pitch
+    for (const row of rows.values()) {
+      const start=x+(width-(row.length-1)*pitch)/2
+      row.forEach((node,column)=>{ node.x=start+column*pitch })
+    }
+    x+=width+COLUMN_GAP+GROUP_GAP
+  }
+  return Math.max(320,x-COLUMN_GAP-GROUP_GAP+GUTTER)
 }
 
 function pairKey(edge) {
@@ -366,17 +413,38 @@ function badgeCutout({x,y,width,height}) {
 
 function placeNode(node,{x,y}) {
   const label=node.querySelector('text')
+  const icon=node.querySelector('.workspace-diagram-kind')
+  const labelX=icon ? x+11 : x
   const offsetY=y-Number(label.getAttribute('y'))
-  if (x===Number(label.getAttribute('x')) && !offsetY) return
+  if (labelX===Number(label.getAttribute('x')) && !offsetY) return
   const rect=node.querySelector('[data-diagram-anchor]')
   rect.setAttribute('x',x-NODE_WIDTH/2)
   rect.setAttribute('y',y-NODE_HEIGHT/2)
-  label.setAttribute('x',x)
+  icon?.setAttribute('transform',kindPosition(x,y))
+  label.setAttribute('x',labelX)
   label.setAttribute('y',y)
   for (const line of label.children) {
-    line.setAttribute('x',x)
+    line.setAttribute('x',labelX)
     line.setAttribute('y',Number(line.getAttribute('y'))+offsetY)
   }
+}
+
+const kindPosition=(x,y)=>`translate(${x-NODE_WIDTH/2+18} ${y})`
+
+function drawGroup(scene,group,positions,bounds) {
+  const nodes=group.nodes.map(id=>positions.get(id))
+  const x=Math.min(...nodes.map(node=>node.x))-NODE_WIDTH/2-12
+  const y=Math.min(...nodes.map(node=>node.y))-NODE_HEIGHT/2-24
+  const width=Math.max(...nodes.map(node=>node.x))+NODE_WIDTH/2+12-x
+  const height=Math.max(...nodes.map(node=>node.y))+NODE_HEIGHT/2+12-y
+  bounds.push({x:x-8,y:y-8},{x:x+width+8,y:y+height+8})
+  const element=svgElement('g',{class:'workspace-diagram-group','aria-hidden':'true'})
+  element.append(
+    svgElement('title',{},group.label),
+    svgElement('rect',{x,y,width,height,rx:10,class:'workspace-diagram-group-box'}),
+    svgElement('text',{x:x+10,y:y+15,class:'workspace-diagram-group-label'},shorten(group.label,width-20)),
+  )
+  scene.append(element)
 }
 
 function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
@@ -402,6 +470,7 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
     groups.get(key).push(edge.id)
   }
   const bounds=[{x:0,y:0},{x:width,y:height}]
+  for (const group of diagram.groups || []) drawGroup(scene,group,positions,bounds)
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
   const leftNode=Math.min(0,...occupied.map(node=>node.x-NODE_WIDTH/2-GUTTER))
   const rightNode=Math.max(width,...occupied.map(node=>node.x+NODE_WIDTH/2+GUTTER))
@@ -450,12 +519,17 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
     }
     svg.prepend(scene)
   } else {
-    for (const {id,label} of diagram.nodes) {
+    const groupLabels=new Map((diagram.groups || []).flatMap(group=>group.nodes.map(id=>[id,group.label])))
+    for (const {id,label,kind} of diagram.nodes) {
       const {x,y}=positions.get(id)
-      const element=target('node',id,label,label,interactive)
+      const semantic=nodeKinds[kind]
+      const description=[semantic?.label,groupLabels.get(id)].filter(Boolean).join(' · ')
+      const element=target('node',id,label,label,interactive,description)
       element.append(svgElement('rect',{x:x-NODE_WIDTH/2,y:y-NODE_HEIGHT/2,width:NODE_WIDTH,height:NODE_HEIGHT,rx:9,
         class:'workspace-diagram-node-box','data-diagram-anchor':''}))
-      drawLabel(element,labelLines(label,NODE_WIDTH-22),x,y,18,'workspace-diagram-node-label')
+      if (semantic) element.append(svgElement('path',{d:semantic.path,transform:kindPosition(x,y),class:'workspace-diagram-kind',
+        'data-diagram-node-kind':kind,'aria-hidden':'true'}))
+      drawLabel(element,labelLines(label,NODE_WIDTH-(semantic?43:22)),x+(semantic?11:0),y,18,'workspace-diagram-node-label')
       scene.append(element)
     }
     svg.replaceChildren(scene)
@@ -485,9 +559,22 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   figureDiagrams.set(figure,diagram)
   figure.className='workspace-diagram'
   figure.dataset.diagramId=diagram.id
-  if (diagram.title?.trim()) {
+  if (interactive || diagram.title?.trim()) {
     const caption=document.createElement('figcaption')
-    caption.textContent=diagram.title
+    if (diagram.title?.trim()) {
+      const title=document.createElement('span')
+      title.textContent=diagram.title
+      caption.append(title)
+    }
+    if (interactive) {
+      const edit=document.createElement('button')
+      edit.type='button'
+      edit.className='quiet workspace-diagram-edit'
+      edit.dataset.diagramEdit=''
+      edit.textContent='Edit diagram'
+      if (diagram.title?.trim()) edit.setAttribute('aria-label','Edit diagram '+diagram.title)
+      caption.append(edit)
+    }
     figure.append(caption)
   }
   const stage=document.createElement('div')
@@ -775,7 +862,7 @@ export function fitDocumentDiagrams(container) {
     if (overflow) {
       stage.tabIndex=0
       stage.setAttribute('role','region')
-      stage.setAttribute('aria-label',(figure.querySelector('figcaption')?.textContent || 'Diagram')+' · Scroll sideways')
+      stage.setAttribute('aria-label',stage.querySelector('svg').getAttribute('aria-label')+' · Scroll sideways')
     } else {
       stage.removeAttribute('tabindex')
       stage.removeAttribute('role')

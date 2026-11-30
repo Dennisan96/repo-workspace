@@ -69,6 +69,12 @@ createInterface({input:process.stdin}).on('line',line=>{
 
 const getButton=(scope,name)=>scope.getByRole('button',{name,exact:true})
 
+const expectPortable=(source,mermaid)=>source.replace(/```workspace-diagram\r?\n[^\r\n]+\r?\n```(?:\r?\n)?/,raw=>{
+  const ending=raw.includes('\r\n')?'\r\n':'\n'
+  const marker='<!-- repo-workspace-diagram:v1 '+Buffer.from(raw).toString('base64url')+' -->'
+  return ['```mermaid',...mermaid,'```',marker].join(ending)+(raw.endsWith('\n')?ending:'')
+})
+
 test('repository documents preserve Markdown through review, save, conflict recovery and a fresh chat',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workspace-markdown-'))
   const repo=join(dir,'delivery'), appRepo=join(dir,'backfill')
@@ -160,8 +166,8 @@ test('repository documents preserve Markdown through review, save, conflict reco
     await page.getByText('Retry worker design · Version 1',{exact:true}).waitFor()
     await getButton(page,'Close copy dialog').click()
     let dialog=await save(page)
-    await dialog.getByText('Version 1 matches the repository file.').waitFor()
-    assert.equal(await getButton(dialog,'Save Markdown').isEnabled(),false)
+    await dialog.getByText('Write committed version 1',{exact:false}).waitFor()
+    assert.equal(await getButton(dialog,'Save Markdown').isEnabled(),true)
     await closeSave(page)
     assert.equal(await content(),original)
     await page.reload()
@@ -193,7 +199,9 @@ test('repository documents preserve Markdown through review, save, conflict reco
     await getButton(dialog,'Save Markdown').click()
     await dialog.getByText('Saved version 2 to '+relative+'.').waitFor()
     await closeSave(page)
-    const published=original.replace('three times','five times')
+    const published=expectPortable(original.replace('three times','five times'),[
+      '---','title: "Delivery flow"','---','flowchart TD','  n0["Retry worker"]','  n1["Delivery queue"]','  n0 -->|"Requeue"| n1',
+    ])
     assert.equal(await content(),published)
     assert.equal((await stat(file)).mode & 0o777,0o600)
     assert.equal(git(repo,'status','--porcelain'),'M '+relative)
@@ -676,7 +684,9 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     assert.equal(await readFile(path,'utf8'),source('four'))
     await getButton(save,'Save Markdown').click()
     await save.getByText('Saved version 2 to '+relative+'.',{exact:true}).waitFor()
-    assert.equal(await readFile(path,'utf8'),source('five'))
+    assert.equal(await readFile(path,'utf8'),expectPortable(source('five'),[
+      'flowchart TD','  n0["Worker"]',
+    ]))
     assert.equal(git('rev-parse','HEAD'),baseline)
     assert.equal(git('diff','--cached','--name-only'),'')
     assert.equal(await readFile(join(repo,relative),'utf8'),'# Root decoy\nRoot HEAD content.\n')
@@ -765,6 +775,159 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     else process.env.PATH=oldEnv.path
     if(oldEnv.data===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
     else process.env.REPO_WORKSPACE_WEB_DATA=oldEnv.data
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('structural diagram edits review and survive a portable save, fresh repository open, and second save', {timeout:120_000}, async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-portable-diagram-'))
+  const repo=join(dir,'delivery')
+  const path=join(repo,'delivery.md')
+  const shots=process.env.PORTABLE_DIAGRAM_SCREENSHOTS
+  const oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser,server,page
+  const graph={id:'routing',title:'Event routing',nodes:[
+    {id:'api',label:'Ingest API',kind:'service',position:[125,73]},
+    {id:'queue',label:'Jobs queue',kind:'queue'},
+    {id:'store',label:'Delivery store',kind:'database'},
+    {id:'partner',label:'Legacy partner',kind:'external'},
+  ],edges:[
+    {id:'dispatch',from:'api',to:'queue',label:'Dispatch'},
+    {id:'write',from:'queue',to:'store',label:'Write event'},
+    {id:'legacy',from:'partner',to:'api',label:'Legacy call'},
+    {id:'unused',from:'partner',to:'store',label:'Unused delivery'},
+  ],groups:[
+    {id:'trusted',label:'Processing boundary',nodes:['api','queue']},
+    {id:'storage',label:'Storage boundary',nodes:['store']},
+  ],layout:{main_path:['dispatch','write']}}
+  const original=['# Delivery architecture','','Deliver events asynchronously.','','```workspace-diagram',JSON.stringify(graph),'```',''].join('\n')
+  const getGraph=content=>{
+    const encoded=content.match(/<!-- repo-workspace-diagram:v1 ([\w-]+) -->/g)
+    assert.equal(encoded?.length,1)
+    const source=Buffer.from(encoded[0].split(' ')[2],'base64url').toString('utf8')
+    return JSON.parse(source.split('\n')[1])
+  }
+  const start=async(name,width)=>{
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,name)
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    page=await browser.newPage({viewport:{width,height:840}})
+    page.setDefaultTimeout(15_000)
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    await chooseWorkspacePath(page,repo)
+    await getButton(page,'Repository documents').click()
+    await page.getByRole('button',{name:/Delivery architecture.*delivery\.md/}).click()
+    await page.getByRole('heading',{name:'Delivery architecture',exact:true}).waitFor()
+  }
+  const figure=()=>page.locator('#body [data-diagram-id="routing"]')
+  const node=id=>figure().locator('[data-diagram-kind="node"][data-diagram-element="'+id+'"]')
+  const edge=id=>figure().locator('[data-diagram-kind="edge"][data-diagram-element="'+id+'"]')
+  const queue=()=>page.getByRole('region',{name:'Review changes'})
+  const perform=async(op,fill,{shot}={})=>{
+    await getButton(figure(),'Edit diagram Event routing').click()
+    const editor=page.getByRole('dialog',{name:'Edit diagram structure'})
+    await editor.getByLabel('Edit operation').selectOption(op)
+    await fill(editor)
+    if (shot && shots) await page.screenshot({path:join(shots,shot)})
+    await getButton(editor,'Review change').click()
+    await queue().waitFor()
+    await queue().locator('.workspace-diagram').first().waitFor()
+    if (op==='reconnect-edge' && shots) await page.screenshot({path:join(shots,'02-structure-review.png')})
+    await getButton(queue(),'Accept all').click()
+    await getButton(queue(),'Commit version').click()
+    await queue().waitFor({state:'hidden'})
+  }
+  const save=async()=>{
+    await getButton(page,'Save to repository').click()
+    const dialog=page.getByRole('dialog',{name:'Save to repository'})
+    await getButton(dialog,'Save Markdown').click()
+    await dialog.getByText(/Saved version .* delivery\.md/).waitFor()
+    await getButton(dialog,'Close repository save').click()
+    return readFile(path,'utf8')
+  }
+  try {
+    await mkdir(repo)
+    execFileSync('git',['init','--quiet',repo])
+    await writeFile(path,original)
+    browser=await chromium.launch({channel:'chrome'})
+    await start('first-data',1280)
+    await figure().locator('.workspace-diagram-group').first().waitFor()
+    assert.deepEqual(await figure().locator('.workspace-diagram-group-label').allTextContents(),
+      ['Processing boundary','Storage boundary'])
+    assert.equal(await node('api').locator('[data-diagram-node-kind="service"]').count(),1)
+    assert.equal(await node('partner').locator('[data-diagram-node-kind="external"]').count(),1)
+    await edge('dispatch').locator('[data-diagram-anchor]').click()
+    await getButton(page.getByRole('group',{name:'Document review actions'}),'Comment').click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Which route carries deliveries?')
+    await getButton(page,'Save comment').click()
+    await page.locator('.document-feedback-badge').waitFor()
+
+    await perform('add-node',async editor=>{
+      await editor.getByLabel('Node label').fill('Audit #Store')
+      await editor.getByLabel('Node kind').selectOption('database')
+      await editor.getByLabel('Group').selectOption('storage')
+    },{shot:'01-add-node.png'})
+    await perform('add-edge',async editor=>{
+      await editor.getByLabel('From').selectOption('queue')
+      await editor.getByLabel('To',{exact:true}).selectOption('audit-store')
+      await editor.getByLabel('Edge label (optional)').fill('Audit | Write')
+    })
+    await perform('reconnect-edge',async editor=>{
+      await editor.getByLabel('Edge').selectOption('dispatch')
+      await editor.getByLabel('To',{exact:true}).selectOption('audit-store')
+    })
+    assert.match(await edge('dispatch').getAttribute('aria-description'),/Ingest API → Audit #Store/)
+    await page.locator('.document-feedback-badge').waitFor()
+    await perform('remove-edge',editor=>editor.getByLabel('Edge').selectOption('unused'))
+    await page.setViewportSize({width:390,height:844})
+    await perform('remove-node',async editor=>{
+      await editor.getByLabel('Node').selectOption('partner')
+      await editor.getByText('This also removes 1 connected edge.',{exact:true}).waitFor()
+    },{shot:'03-remove-node-compact.png'})
+    assert.equal(await node('partner').count(),0)
+    assert.equal(await edge('legacy').count(),0)
+    assert.equal(await edge('unused').count(),0)
+    const published=await save()
+    assert.match(published,/```mermaid\n---\ntitle: "Event routing"/)
+    assert.match(published,/subgraph g1\["Storage boundary"\]/)
+    assert.match(published,/Audit #35;Store/)
+    assert.doesNotMatch(published,/```workspace-diagram/)
+    const firstGraph=getGraph(published)
+    assert.deepEqual(firstGraph.nodes.find(item=>item.id==='api'),graph.nodes[0])
+    assert.deepEqual(firstGraph.groups[1].nodes,['store','audit-store'])
+    assert.deepEqual(firstGraph.edges.find(item=>item.id==='dispatch'),
+      {id:'dispatch',from:'api',to:'audit-store',label:'Dispatch'})
+    assert.ok(!firstGraph.layout?.main_path?.length)
+    if (shots) await writeFile(join(shots,'portable-routing.md'),published)
+    await page.close()
+    await server.close()
+
+    await start('fresh-data',1280)
+    assert.deepEqual(await node('api').locator('[data-diagram-anchor]').evaluate(rect=>{
+      const {x,y,width,height}=rect.getBBox()
+      return [x+width/2,y+height/2]
+    }),[125,73])
+    assert.equal(await node('audit-store').locator('[data-diagram-node-kind="database"]').count(),1)
+    assert.match(await edge('dispatch').getAttribute('aria-description'),/Ingest API → Audit #Store/)
+    if (shots) {
+      await getButton(page,'Expand review').click()
+      await page.screenshot({path:join(shots,'04-fresh-repository-reopen.png')})
+    }
+    await perform('reconnect-edge',async editor=>{
+      await editor.getByLabel('Edge').selectOption('dispatch')
+      await editor.getByLabel('To',{exact:true}).selectOption('queue')
+    })
+    const savedAgain=await save()
+    const reopenedGraph=getGraph(savedAgain)
+    assert.deepEqual(reopenedGraph.nodes,firstGraph.nodes)
+    assert.deepEqual(reopenedGraph.groups,firstGraph.groups)
+    assert.equal(reopenedGraph.edges.find(item=>item.id==='dispatch').to,'queue')
+    assert.equal(execFileSync('git',['status','--porcelain'],{cwd:repo,encoding:'utf8'}).trim(),'?? delivery.md')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
     await rm(dir,{recursive:true,force:true})
   }
 })
