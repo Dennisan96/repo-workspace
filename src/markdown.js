@@ -200,6 +200,12 @@ export function replaceDiagramPosition(source,{diagramId,elementId},position) {
   return replaceDiagram(source,block,'This position is outside the diagram coordinate range.')
 }
 
+export function replaceDiagramStructure(source,diagram) {
+  const block=documentDiagram(source,diagram.id)
+  if (!block) throw new Error('This diagram is no longer available.')
+  return replaceDiagram(source,{...block,diagram},'The diagram structure is invalid.')
+}
+
 function replaceDiagram(source,block,error) {
   const json=JSON.stringify(block.diagram)
   if (!parseDiagram(json)) throw new Error(error)

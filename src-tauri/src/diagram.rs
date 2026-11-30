@@ -5,6 +5,9 @@ use std::{
     ops::Range,
 };
 
+#[path = "diagram/portable.rs"]
+pub(crate) mod portable;
+
 const OPEN: &str = "```workspace-diagram";
 const CLOSE: &str = "```";
 const MAX_ID: usize = 64;
@@ -23,6 +26,12 @@ pub struct Diagram {
     title: Option<String>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    #[serde(
+        default,
+        deserialize_with = "diagram_groups",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    groups: Vec<Group>,
     #[serde(
         default,
         deserialize_with = "LayoutHints::from_object",
@@ -101,10 +110,53 @@ struct Node {
     label: String,
     #[serde(
         default,
+        deserialize_with = "node_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kind: Option<NodeKind>,
+    #[serde(
+        default,
         deserialize_with = "node_position",
         skip_serializing_if = "Option::is_none"
     )]
     position: Option<NodePosition>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum NodeKind {
+    Service,
+    Database,
+    Queue,
+    External,
+}
+
+fn node_kind<'de, D>(deserializer: D) -> std::result::Result<Option<NodeKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    NodeKind::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    id: String,
+    label: String,
+    nodes: Vec<String>,
+}
+
+fn diagram_groups<'de, D>(deserializer: D) -> std::result::Result<Vec<Group>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|group| {
+            serde_json::from_value::<Group>(serde_json::Value::Object(group))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 fn node_position<'de, D>(deserializer: D) -> std::result::Result<Option<NodePosition>, D::Error>
@@ -168,6 +220,30 @@ impl Diagram {
             );
             validate_label(&node.label, false)
                 .with_context(|| format!("Invalid label for node {}", node.id))?;
+        }
+        let mut groups = HashSet::new();
+        let mut grouped = HashSet::new();
+        for group in &self.groups {
+            ensure!(
+                valid_id(&group.id) && groups.insert(group.id.as_str()),
+                "Invalid or duplicate group ID in diagram {}: {}",
+                self.id,
+                group.id
+            );
+            validate_label(&group.label, false)
+                .with_context(|| format!("Invalid label for group {}", group.id))?;
+            ensure!(!group.nodes.is_empty(), "Group {} needs a node.", group.id);
+            for id in &group.nodes {
+                ensure!(
+                    nodes.contains(id.as_str()),
+                    "Unknown node {id} in group {}.",
+                    group.id
+                );
+                ensure!(
+                    grouped.insert(id.as_str()),
+                    "Node {id} belongs to more than one group or is repeated."
+                );
+            }
         }
         let mut edges = HashSet::new();
         for edge in &self.edges {
@@ -638,6 +714,32 @@ mod tests {
         let diagram = blocks(&updated)?.remove(0).diagram;
         assert_eq!(diagram.layout.main_path, ["first"]);
         assert_eq!(diagram.layout.return_edges, ["back", "loop"]);
+        Ok(())
+    }
+
+    #[test]
+    fn diagram_groups_require_known_exclusive_members_and_supported_node_kinds() -> Result<()> {
+        let mut graph: Value = serde_json::from_str(EXAMPLE)?;
+        graph["nodes"][0]["kind"] = json!("queue");
+        graph["groups"] = json!([{"id":"zone","label":"Boundary","nodes":["router"]}]);
+        let authored = format!("{OPEN}\n{graph}\n{CLOSE}");
+        assert!(validate_body(&authored).is_ok());
+        for groups in [
+            json!([{"id":"zone","label":"Boundary","nodes":["unknown"]}]),
+            json!([{"id":"zone","label":"Boundary","nodes":["router","router"]}]),
+            json!([{"id":"zone","label":"Boundary","nodes":[]}]),
+            json!([["zone", "Boundary", ["router"]]]),
+            json!([
+                {"id":"zone","label":"Boundary","nodes":["router"]},
+                {"id":"another","label":"Other","nodes":["router"]}
+            ]),
+        ] {
+            let mut invalid = graph.clone();
+            invalid["groups"] = groups;
+            assert!(validate_body(&format!("{OPEN}\n{invalid}\n{CLOSE}")).is_err());
+        }
+        graph["nodes"][0]["kind"] = json!("unknown");
+        assert!(validate_body(&format!("{OPEN}\n{graph}\n{CLOSE}")).is_err());
         Ok(())
     }
 
