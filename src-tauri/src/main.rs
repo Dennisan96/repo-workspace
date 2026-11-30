@@ -1,4 +1,5 @@
 mod artifact_updates;
+mod citation_upkeep;
 mod claude_commands;
 mod claude_sessions;
 mod clipboard;
@@ -231,6 +232,12 @@ fn main() -> Result<()> {
                     app.manage(watcher);
                 }
                 Err(error) => eprintln!("Could not watch workspace documents: {error}"),
+            }
+            match citation_upkeep::start(&app.path().app_data_dir()?) {
+                Ok(scheduler) => {
+                    app.manage(scheduler);
+                }
+                Err(error) => eprintln!("Could not start citation upkeep: {error}"),
             }
             workspace::recover_followups(&app.path().app_data_dir()?, &app.state::<Shared>());
             Ok(())

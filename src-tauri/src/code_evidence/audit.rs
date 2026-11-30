@@ -9,7 +9,8 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, path::Path};
 
 const MAX_CITATIONS: usize = 128;
 const MAX_LINK_BYTES: usize = 64 * 1024;
@@ -443,34 +444,15 @@ fn line_fragment_like(fragment: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
 }
 
-pub fn check(
-    db: &Connection,
-    repo: EvidenceRepo<'_>,
-    doc_id: &str,
-    version: Option<i64>,
+fn collect_links(
+    body: &str,
+    resolver: &mut Resolver<'_>,
     source_label: Option<&str>,
-) -> Result<Value> {
-    let doc = store::document_meta(db, doc_id)?.context("This document is unavailable.")?;
-    ensure!(
-        repo.path.to_str() == Some(doc.repo_path.as_str()),
-        "This document belongs to a different repository."
-    );
-    let (version, fields) = store::read_committed_revision(db, doc_id, version)?;
-    let body = fields["body"]
-        .as_str()
-        .context("This version has no Markdown body.")?;
+) -> Result<Vec<(Citation, Result<Target>)>> {
     ensure!(
         body.len() <= 512_000,
         "This document exceeds the citation check size limit."
     );
-    let mut resolver = Resolver {
-        db,
-        repo,
-        doc_path: doc.file_path.as_deref(),
-        git_scope: None,
-        captures: None,
-    };
-
     let mut links = Vec::new();
     let mut link = None;
     let mut link_bytes = 0;
@@ -508,6 +490,92 @@ pub fn check(
         }
     }
 
+    Ok(links)
+}
+
+pub fn source_fingerprint(
+    db: &Connection,
+    repo: EvidenceRepo<'_>,
+    doc_path: Option<&str>,
+    body: &str,
+) -> Result<Option<String>> {
+    let folder = repo
+        .source_folder()
+        .context("The session folder is unavailable or has changed.")?;
+    let mut resolver = Resolver {
+        db,
+        repo,
+        doc_path,
+        git_scope: None,
+        captures: None,
+    };
+    let links = collect_links(body, &mut resolver, None)?;
+    if links.is_empty() {
+        return Ok(None);
+    }
+
+    let mut paths = BTreeSet::new();
+    for (_, target) in links {
+        match target {
+            Ok(Target::Git(path, ..) | Target::Relative(path, ..)) => {
+                paths.insert(path);
+            }
+            Ok(Target::Capture(id)) => {
+                if let Ok(evidence) = lookup(db, repo.path, &id) {
+                    paths.insert(evidence.source.path);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    let checkout = git_line(folder, &["rev-parse", "--absolute-git-dir"]).ok();
+    let git_dir = checkout
+        .as_deref()
+        .and_then(|path| Path::new(path).canonicalize().ok())
+        .and_then(|path| crate::workspace::folder_identity(&path).ok());
+    let head = git_line(folder, &["rev-parse", "--verify", "HEAD^{commit}"]).ok();
+    let branch = git_line(folder, &["symbolic-ref", "--quiet", "HEAD"]).ok();
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(checkout, git_dir, head, branch))?);
+    for path in paths {
+        // Hash the complete bounded working-copy file. The audit shows only
+        // clipped excerpts, which can coincide across distinct source states.
+        let state = match read_working(repo, &path) {
+            Ok(Some(bytes)) => format!("{:x}", Sha256::digest(bytes)),
+            Ok(None) => "missing".into(),
+            Err(_) => "unavailable".into(),
+        };
+        hash.update(serde_json::to_vec(&(path, state))?);
+    }
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
+pub fn check(
+    db: &Connection,
+    repo: EvidenceRepo<'_>,
+    doc_id: &str,
+    version: Option<i64>,
+    source_label: Option<&str>,
+) -> Result<Value> {
+    let doc = store::document_meta(db, doc_id)?.context("This document is unavailable.")?;
+    ensure!(
+        repo.path.to_str() == Some(doc.repo_path.as_str()),
+        "This document belongs to a different repository."
+    );
+    let (version, fields) = store::read_committed_revision(db, doc_id, version)?;
+    let body = fields["body"]
+        .as_str()
+        .context("This version has no Markdown body.")?;
+    let mut resolver = Resolver {
+        db,
+        repo,
+        doc_path: doc.file_path.as_deref(),
+        git_scope: None,
+        captures: None,
+    };
+
+    let links = collect_links(body, &mut resolver, source_label)?;
     let mut citations = Vec::new();
     for (mut citation, target) in links {
         let result = target
