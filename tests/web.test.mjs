@@ -23,6 +23,7 @@ const {spawnSync}=require('node:child_process')
 const thread='11111111-1111-1111-1111-111111111111'
 let resumed=false
 const send=msg=>console.log(JSON.stringify(msg))
+const audit=value=>require('node:fs').appendFileSync(${JSON.stringify(join(dir,'provider-actions'))},value+'\\n')
 const config=key=>{
   const prefix='mcp_servers.workspace_artifacts.'+key+'='
   return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
@@ -52,7 +53,11 @@ function preview(source){
 }
 
 createInterface({input:process.stdin}).on('line',line=>{
-  const {id,method,params}=JSON.parse(line)
+  const {id,method,params,result}=JSON.parse(line)
+  if(id===751 && !method){
+    audit('approval '+result.decision)
+    send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
+  }
   if(method==='initialize')send({id,result:{}})
   if(method==='skills/list')send({id,result:{data:[]}})
   if(method==='thread/start'||method==='thread/resume'){
@@ -60,6 +65,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     send({id,result:{thread:{id:thread}}})
   }
   if(method==='turn/start'){
+    audit('prompt '+params.input[0].text)
     let message=resumed?'Resumed after reload.':'Streaming the first turn.'
     try {
       if(params.input[0].text==='Create a design document.'){
@@ -86,6 +92,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     }
     send({id,result:{turn:{id:'turn'}}})
     send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:message}})
+    if(!resumed)send({id:751,method:'item/commandExecution/requestApproval',params:{
+      threadId:thread,turnId:'turn',itemId:'check',command:'check delivery fixture',availableDecisions:['accept','decline']}})
     if(resumed)send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
   }
 })
@@ -120,8 +128,20 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#start').click()
     await page.getByText('Streaming the first turn.').waitFor()
     await page.reload()
-    await page.getByText('Reload interrupted this turn. Send a message to continue.').waitFor()
+    const allow=page.getByRole('button',{name:'Allow once',exact:true})
+    await allow.waitFor()
     assert.equal(await page.getByText('Streaming the first turn.').count(),1)
+    const secondTab=await browserContext.newPage()
+    await secondTab.goto(page.url())
+    const secondAllow=secondTab.getByRole('button',{name:'Allow once',exact:true})
+    await secondAllow.waitFor()
+    await secondAllow.click()
+    await allow.waitFor({state:'hidden'})
+    await page.locator('#stop').waitFor({state:'hidden'})
+    await secondTab.close()
+    assert.deepEqual((await readFile(join(dir,'provider-actions'),'utf8')).trim().split('\n'),[
+      'prompt Review delivery retries.', 'approval accept',
+    ])
     await page.locator('#prompt').fill('Continue.')
     await page.locator('#start').click()
     await page.getByText('Resumed after reload.').waitFor()
@@ -295,5 +315,68 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
     else process.env.REPO_WORKSPACE_WEB_DATA = oldData
     await rm(dir, {recursive:true,force:true})
+  }
+})
+
+test('Claude approval expires on host restart and the resumed turn reuses the staged proposal', {timeout:120_000}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workspace-claude-restart-'))
+  const repo = join(dir, 'delivery')
+  const oldPath = process.env.PATH
+  const oldData = process.env.REPO_WORKSPACE_WEB_DATA
+  let browser, server
+  async function startServer(port) {
+    const instance = await createServer({configFile:'vite.web.config.js',
+      server:{port, strictPort:port !== 0}, logLevel:'error'})
+    await instance.listen()
+    return instance
+  }
+  try {
+    await mkdir(repo)
+    await writeFile(join(dir,'claude'),await readFile(new URL('./fixtures/claude-review.cjs',import.meta.url)),{mode:0o700})
+    process.env.PATH = dir + ':' + oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA = join(dir,'data')
+    server = await startServer(0)
+    const port = server.httpServer.address().port
+    browser = await chromium.launch({channel:'chrome'})
+    const page = await browser.newPage()
+    await page.goto('http://127.0.0.1:'+port)
+    await page.locator('#open').click()
+    await page.locator('#folder-path').fill(repo)
+    await page.locator('#folder-path').press('Enter')
+    await page.locator('#harness').selectOption('claude')
+    await page.locator('#prompt').fill('Prepare the delivery decision.')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    const decline = page.getByRole('button',{name:'Decline',exact:true})
+    await decline.waitFor()
+    await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
+
+    await server.close()
+    server = await startServer(port)
+    await page.reload()
+    await page.getByText('Staged the delivery decision.',{exact:true}).waitFor()
+    await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
+    await page.getByRole('button',{name:'Send message',exact:true}).waitFor()
+    assert.equal(await decline.count(),0)
+    await page.locator('#prompt').fill('Resume the decision review.')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    await decline.click()
+    await page.getByText('Read was deny.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+
+    const receipts = (await readFile(join(dir,'staged'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
+    assert.deepEqual(receipts.map(item=>item.resumed),[false,true])
+    assert.ok(Number.isInteger(receipts[0].proposal))
+    assert.equal(receipts[0].proposal,receipts[1].proposal)
+    await page.locator('#document-changes').click()
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH = oldPath
+    if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA = oldData
+    await rm(dir,{recursive:true,force:true})
   }
 })

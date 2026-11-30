@@ -13,7 +13,7 @@ npm run web
 
 Open [Repo Workspace in your browser](http://127.0.0.1:5173/). Use **Select folder** in the composer, then **Browse folders…** to navigate and **Open folder** to select the displayed directory. You can also enter a local repository path directly. A dot (`.`) selects this project. The browser runs the same Rust commands, SQLite artifact store, and installed agent harnesses as the desktop app. Keep the dev server running while you work.
 
-Vite picks up frontend changes. After editing Rust, refresh the browser. Each new page connection runs Cargo’s incremental build before serving workspace commands. Compile errors appear in the dev server terminal. Refreshing during an active turn stops that turn. The page restores its partial reply and you can continue in the same conversation.
+Vite picks up frontend changes. The first workspace connection starts a local Rust host shared by the tabs on that web server. Refreshing or closing a tab leaves its turn running. Reopen the chat to see its progress or answer an outstanding approval. Restart the development server after editing Rust. Server shutdown stops its active harness processes. On reopening, check the saved turn status before sending again. Compile errors appear in the dev server terminal.
 
 The web app saves chats and documents in `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. Opening the same web instance in another browser recovers saved chats from that directory. Unsent drafts and the active chat stay in browser storage for this URL. Run `npm run test:web` for the browser reload and recovery regression with headless Chrome.
 

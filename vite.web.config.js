@@ -9,17 +9,47 @@ const loopback = '127.0.0.1'
 const dataDir = process.env.REPO_WORKSPACE_WEB_DATA || join(homedir(),
   'Library', 'Application Support', 'org.repo-workspace.web')
 
-export default defineConfig({
-  server: {
-    host: loopback, port: 5173, strictPort: true, cors: false,
-    headers: { 'X-Frame-Options': 'DENY' },
-    watch: { ignored: ['**/src-tauri/target/**', '**/src-tauri/gen/**'] },
-  },
-  plugins: [{
+function workspaceBridge() {
+  let shutdown
+  return {
     name: 'local-rust-workspace',
     configureServer(server) {
       const http = server.httpServer
       const sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 })
+      const pending = new Map()
+      let backend, exited, sequence = 0
+
+      function startHost() {
+        const child = spawn('cargo', ['run', '--quiet', '--manifest-path', 'src-tauri/Cargo.toml',
+          '--bin', 'repo-workspace', '--', '--web-stdio', dataDir],
+          {cwd:server.config.root, stdio:['pipe', 'pipe', 'inherit']})
+        backend = child
+        exited = new Promise(resolve => child.once('close', resolve))
+        const failed = () => {
+          if (backend !== child) return
+          backend = undefined
+          child.stdin.destroy()
+          pending.clear()
+          for (const ws of sockets.clients) ws.close(1011, 'The local workspace host stopped.')
+        }
+        child.once('error', failed)
+        child.stdin.on('error', failed)
+        child.once('close', failed)
+        const lines = createInterface({input:child.stdout})
+        lines.on('line', line => {
+          let message
+          try { message = JSON.parse(line) } catch { failed(); return }
+          if (child !== backend) return
+          const route = pending.get(message.id)
+          if (!route) return
+          pending.delete(message.id)
+          if (route.ws.readyState === WebSocket.OPEN) {
+            route.ws.send(JSON.stringify({...message, id:route.id}))
+          }
+        })
+        return child
+      }
+
       http.on('upgrade', (req, socket, head) => {
         if (req.url !== '/api/workspace') return
         const host = loopback + ':' + http.address().port
@@ -29,32 +59,45 @@ export default defineConfig({
           return
         }
         sockets.handleUpgrade(req, socket, head, ws => {
-          // Each page owns the Rust process running its sessions. Cargo checks
-          // for backend edits each time a new page connects, including reloads.
-          const backend = spawn('cargo', ['run', '--quiet', '--manifest-path',
-            'src-tauri/Cargo.toml', '--bin', 'repo-workspace', '--', '--web-stdio', dataDir],
-            { cwd: server.config.root, stdio: ['pipe', 'pipe', 'inherit'] })
-          const lines = createInterface({ input: backend.stdout })
-          lines.on('line', line => {
-            if (ws.readyState === WebSocket.OPEN) ws.send(line)
-          })
-          const failed = () => ws.close(1011, 'Rust backend stopped. Check the dev server terminal and reload.')
-          backend.once('error', failed)
-          backend.stdin.on('error', failed)
-          backend.once('exit', failed)
+          const child = backend || startHost()
           ws.on('error', () => ws.terminate())
           ws.on('message', data => {
-            // Re-encode each request as exactly one stdio message.
-            try { backend.stdin.write(JSON.stringify(JSON.parse(data)) + '\n') }
-            catch { ws.close(1007, 'Invalid workspace message') }
+            let message
+            try { message = JSON.parse(data) } catch { /* rejected below */ }
+            if (!Number.isSafeInteger(message?.id) || !message.request) {
+              ws.close(1007, 'Invalid workspace message')
+              return
+            }
+            if (child !== backend || !child.stdin.writable) {
+              ws.close(1011, 'The local workspace host stopped.')
+              return
+            }
+            // Different pages start numbering at one. Only the originating socket gets its reply.
+            const id = ++sequence
+            pending.set(id, {ws, id:message.id})
+            child.stdin.write(JSON.stringify({...message, id}) + '\n')
           })
-          ws.once('close', () => backend.stdin.end())
+          ws.once('close', () => {
+            for (const [id, route] of pending) if (route.ws === ws) pending.delete(id)
+          })
         })
       })
-      http.on('close', () => {
+      shutdown = async () => {
         for (const ws of sockets.clients) ws.terminate()
         sockets.close()
-      })
+        backend?.stdin.end()
+        await exited
+      }
     },
-  }],
+    async closeBundle() { await shutdown?.() },
+  }
+}
+
+export default defineConfig({
+  server: {
+    host: loopback, port: 5173, strictPort: true, cors: false,
+    headers: { 'X-Frame-Options': 'DENY' },
+    watch: { ignored: ['**/src-tauri/target/**', '**/src-tauri/gen/**'] },
+  },
+  plugins: [workspaceBridge()],
 })
