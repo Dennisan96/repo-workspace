@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, Write},
     path::Path,
-    sync::mpsc::{sync_channel, TrySendError},
+    sync::mpsc::{sync_channel, SyncSender, TrySendError},
 };
 
 #[derive(Deserialize)]
@@ -36,6 +36,18 @@ fn respond(id: Value, result: Result<Value, String>) -> Result<()> {
     })
 }
 
+fn provider_worker() -> SyncSender<(Value, ProviderRequest)> {
+    let (send, jobs) = sync_channel::<(Value, ProviderRequest)>(1);
+    std::thread::spawn(move || {
+        for (id, job) in jobs {
+            if respond(id, job.run()).is_err() {
+                break;
+            }
+        }
+    });
+    send
+}
+
 pub fn serve(root: &Path) -> Result<()> {
     let state = Shared::default();
     let _artifact_watcher = match artifact_updates::watch(root, |revision| {
@@ -47,16 +59,10 @@ pub fn serve(root: &Path) -> Result<()> {
             None
         }
     };
-    // Discovery can wait on a separate provider process. Keep the stdio loop
-    // available for live turns, and only pass a captured folder to the worker.
-    let (discovery, jobs) = sync_channel::<(Value, ProviderRequest)>(1);
-    std::thread::spawn(move || {
-        for (id, job) in jobs {
-            if respond(id, job.run()).is_err() {
-                break;
-            }
-        }
-    });
+    // Keep live turns responsive during provider discovery. Terminal handoffs
+    // also have their own queue so background settings reads cannot block them.
+    let discovery = provider_worker();
+    let handoffs = provider_worker();
     let (repository, repos) = sync_channel::<(Value, RepositoryRequest)>(4);
     std::thread::spawn(move || {
         for (id, job) in repos {
@@ -79,17 +85,23 @@ pub fn serve(root: &Path) -> Result<()> {
         if let Some(job) =
             workspace::bound_provider_request(root, &state, &req.session_id, &req.request)
         {
+            let is_handoff = matches!(&req.request, Command::NativeHandoff { .. });
+            let (worker, label) = if is_handoff {
+                (&handoffs, "Terminal handoff")
+            } else {
+                (&discovery, "Session discovery")
+            };
             match job {
                 Err(err) => respond(id, Err(err))?,
-                Ok(job) => match discovery.try_send((id, job)) {
+                Ok(job) => match worker.try_send((id, job)) {
                     Ok(()) => {}
                     Err(TrySendError::Full((id, _))) => respond(
                         id,
-                        Err("Session discovery is busy. Try again shortly.".into()),
+                        Err(format!("{label} is busy. Try again shortly.")),
                     )?,
                     Err(TrySendError::Disconnected((id, _))) => respond(
                         id,
-                        Err("Session discovery has stopped. Reload to reconnect.".into()),
+                        Err(format!("{label} has stopped. Reload to reconnect.")),
                     )?,
                 },
             }

@@ -151,11 +151,22 @@ export async function prepareDocumentCopy(snapshot,drawLegacy,{includeEvidenceAp
       block.style.cssText=CODE_FONT+';white-space:pre-wrap;padding:8px'
     }
     for (const code of content.querySelectorAll('code')) code.style.cssText=CODE_FONT
-    for (const table of content.querySelectorAll('table')) table.style.borderCollapse='collapse'
     for (const cell of content.querySelectorAll('th,td')) {
       cell.style.border='1px solid #c9c9c9'
       cell.style.padding='5px 8px'
       if (cell.matches('th')) cell.style.backgroundColor='#f3f3f3'
+    }
+    for (const table of content.querySelectorAll('table')) {
+      table.style.cssText='width:100%;border-collapse:collapse'
+      // Docs reads column widths from the clipboard. Measure the rendered
+      // Markdown table at the export width, including its content and padding.
+      const columns=element('colgroup')
+      for (const cell of table.rows[0].cells) {
+        const column=element('col')
+        column.setAttribute('width',String(Math.round(cell.getBoundingClientRect().width)))
+        columns.append(column)
+      }
+      table.prepend(columns)
     }
     const images=[...content.querySelectorAll('img')].map(img=>({
       caption:img.alt,png:img.getAttribute('src').slice(PNG_PREFIX.length),

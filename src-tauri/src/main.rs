@@ -9,6 +9,7 @@ mod diagram_preview;
 mod document_patch;
 mod harness;
 mod mcp;
+mod native_handoff;
 mod provider;
 mod repo_markdown;
 mod review_queue;
@@ -162,6 +163,17 @@ fn desktop_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "--resume-native") {
+        ensure!(
+            args.len() == 5,
+            "Copy a fresh resume command from Repo Workspace."
+        );
+        return native_handoff::launch(
+            Path::new(&args[2]),
+            &args[3].to_string_lossy(),
+            &args[4].to_string_lossy(),
+        );
+    }
     if args.get(1).is_some_and(|a| a == "--artifact-mcp") {
         ensure!(
             matches!(args.len(), 4 | 6 | 7),

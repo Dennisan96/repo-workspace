@@ -28,9 +28,13 @@ npm ci
 npm run desktop
 ```
 
-Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements. For a local macOS application bundle run `npm run package`. Distribution signing and notarization are future work.
+Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements.
+
+Run `npm run package` to build a local macOS application bundle. Without Apple signing settings, Tauri seals the bundle with an ad-hoc signature. For distribution outside the Mac App Store, configure a Developer ID Application identity and notarization credentials before packaging. [Tauri macOS code signing](https://v2.tauri.app/distribute/sign/macos/)
 
 To pick up a saved local conversation, select its original folder and coding agent, then choose **Open existing session** in the composer. The picker lets you read the transcript before choosing **Continue session**. Send a message from the opened chat to resume the original conversation. Close the provider session in the other app first if it is still in use.
+
+To take a saved chat to Codex or Claude Code, choose **Continue in terminal** in the composer. Save the committed document to Markdown from this dialog when needed, then give the agent the displayed repository path. Prepare and copy the command into a local terminal to open the saved conversation in its original folder. Exit the terminal session and choose **Return to chat** to bring new messages into the same chat. Repo Workspace pauses chat sends during the handoff and keeps your draft and attachments. Close independently opened copies of the provider conversation before switching clients. If the provider transcript is missing or has changed, **End handoff** releases the handoff and keeps the saved conversation ID.
 
 ## How coding harnesses connect
 
@@ -38,13 +42,21 @@ The [Rust session service](src-tauri/src/session_runtime.rs) owns the running pr
 
 To add a coding harness, implement its [adapter](src-tauri/src/provider/mod.rs) and add its entry to the [provider registry](src-tauri/src/provider/registry.rs). The adapter translates launch, resume, messages, input requests, and interruptions. Its registration declares available discovery and settings. The desktop and web pickers read that registry. Exercise acceptance, rejection, uncertain delivery, and resume in the [adapter replay tests](src-tauri/src/provider/tests/replay.rs), then verify a cited proposal through the running app.
 
+Repository saves write authored diagrams as Mermaid with the editable source embedded in the Markdown file. A Mermaid-capable viewer can render the figure. Reopening a generated figure restores its stable IDs, node positions, groups, and labels.
+
 ## Review diagrams in a document
 
 1. Ask your agent to create an inline diagram, for example “Create a delivery design doc with a diagram showing the email and webhook paths.” Open **Document**, then click a box or arrow. You can also focus it and press Enter or Space.
 2. Choose **Add to chat** to insert a reference at the cursor or **Comment** to queue feedback. Double-click a box or arrow label, press **F2** on a focused diagram part, or choose **Suggest edit** to rename it. Use **Changes** to review and commit the labels you accept.
-3. A reference includes the diagram ID, element kind, element ID, and document version. The reference still finds the element after a label change if its IDs stay the same. For full diagram edits, ask the agent to keep the IDs on surviving elements.
+3. A reference includes the diagram ID, element kind, element ID, and document version. The reference still finds the element after a label or position change if its IDs stay the same. For full diagram edits, ask the agent to keep the IDs on surviving elements.
+
+Drag a node to preview its new position. Choose **Undo move** to discard the preview or **Apply update** to save it. Choose **Review move** when there are other suggestions to review together. From the node toolbar, choose **Move node** to adjust the position with the arrow keys. Press Enter to preview or Escape to cancel.
 
 To comment on several components together, start a mouse drag on the diagram background. The selection box highlights the nodes and arrows it touches. Release and choose **Comment** to queue one note for the group. The agent receives the selected IDs and labels, arrow endpoints, and the document revision. Click a highlighted component, the numbered marker, or the composer entry to reopen an unsent group comment.
+
+Choose **Edit diagram** to add or remove nodes and edges, or reconnect an existing edge. **Review change** opens the diagram in Changes. Removing a node also removes its connected edges. Reconnecting an edge keeps the ID used by existing references.
+
+Authored diagrams can place nodes in labeled `groups`, such as service boundaries or trust zones. A node can have a `kind` of `service`, `database`, `queue`, or `external`. An ungrouped node and an unspecified kind remain valid.
 
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 
@@ -54,7 +66,7 @@ During a workspace turn, Codex and Claude Code can call `preview_diagram` with a
 
 Diagram previews use the renderer bundled with Repo Workspace and an installed Chrome, Chromium, or Edge executable. The host checks macOS Applications directories and PATH. Set `REPO_WORKSPACE_PREVIEW_BROWSER` to an absolute executable path to select a different installation. The preview runs in an isolated headless browser profile.
 
-Use `layout.main_path` with an ordered list of connected arrow IDs to align a diagram's primary flow. Use `layout.return_edges` with arrow IDs to route loops away from that flow. Both hints are optional. Keep complex stages in separate diagrams when readers need an overview and a detailed view.
+Use `layout.main_path` with an ordered list of connected arrow IDs to align a diagram's primary flow. Use `layout.return_edges` with arrow IDs to route loops away from that flow. Both hints are optional. An authored node can also have a `position` pair `[x, y]` for its center in diagram coordinates. Nodes without a position stay in the automatic layout. Keep complex stages in separate diagrams when readers need an overview and a detailed view.
 
 New sessions start as chat only. An artifact proposal makes **Document** available in that chat. Dismissing the only proposal before applying any edits returns the workspace to chat only. Earlier edited documents stay available in their original sessions. SQLite holds accepted versions and proposals under the app's local data directory. Both harnesses get a session-specific artifact MCP server. A design document uses a title and Markdown body, and its first proposal opens the side panel. The delivery diagram also supports node labels, edge labels, and node positions. A conflicting Apply preserves the original drafts. Each chat has its own working folder and harness conversation ID. Follow-up turns resume the same conversation. SQLite stores the conversation the app displays, the last confirmed turn state, and any outstanding input requests. Older terminal sessions open as read-only text and the next message starts a fresh harness conversation. Quitting stops active processes.
 
@@ -79,6 +91,8 @@ If the working-tree file changed outside the workspace, Save shows both Markdown
 Commit the changes you want a teammate to review. In **Document**, use **Version history** to choose an older committed version, or stay on the latest. Select **Export** in the document toolbar, then choose **Copy version** in **Copy for Google Docs**. Open a new Google Doc and paste with `⌘V`. The pasted document includes its source version and revision ID.
 
 Use **Share** in Google Docs and give your teammate **Commenter** access to request feedback. For each later revision, paste into another new Google Doc so the earlier review and comments stay in place. If Google Docs omits an inline image, return to Repo Workspace and use **Copy a diagram image separately** to paste the PNG below its caption. The workspace uses your local clipboard and requires no Google credentials.
+
+To bring feedback back, open the reviewed version and choose **Comments**, then **Import notes**. Put the quoted passage after `Quote:` and the feedback after `Comment:` on a new line. Separate successive notes with `---` on its own line. If an excerpt matches more than one passage, choose its location or keep it as a whole-document comment. **Queue comments** adds the notes to the current chat's unsent feedback. They enter the document's comment history when the agent accepts your message.
 
 ## Design principle
 

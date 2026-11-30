@@ -99,7 +99,7 @@ pub struct Start {
     pub provider: Provider,
     pub command: Result<Command>,
     pub snapshot: Snapshot,
-    pub claim: File,
+    pub claims: (File, Option<File>),
 }
 
 pub fn start(start: Start) -> Result<Handle> {
@@ -145,7 +145,7 @@ fn run(
         provider,
         command,
         snapshot,
-        claim,
+        claims,
         folder,
         identity,
     } = start;
@@ -170,7 +170,7 @@ fn run(
     let command = crate::workspace::require_folder(&folder, &identity).and(command);
     let result = worker.run(&root, command, &prompt, &events, &receiver, &shutdown);
     drop(worker);
-    drop(claim);
+    drop(claims);
     result
 }
 

@@ -5,6 +5,7 @@ import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
 import { mountExistingSessions } from './existing-sessions.js'
+import { mountNativeHandoff } from './native-handoff.js'
 import { mountCodeEvidence } from './code-evidence.js'
 import { mountRepoMarkdown } from './repo-markdown.js'
 import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
@@ -321,7 +322,7 @@ function makeView(record) {
     'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','open_repo_document',
     'list_repo_documents','repo_git_status','compare_repo_document','set_repo_document_roots',
     'repo_document_status','save_repo_document','reconcile_repo_document',
-    'record_diagram_preview_width',
+    'record_diagram_preview_width','native_handoff',
   ])
   const call=async(name,args={})=>{
     const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
@@ -503,6 +504,16 @@ function makeView(record) {
     },
     reconciled:()=>artifact.refresh(),
   })
+  const handoff=mountNativeHandoff(root,{
+    call,chat,record,getDocumentId:()=>artifact.markdownTitle ? artifact.docId : null,
+    saveDocument:()=>{
+      if (docPane.hidden) {panel(true,'user');controls()}
+      const save=el('save-repository-document')
+      if (save.disabled || save.hidden) return
+      el('repository-save').addEventListener('close',()=>el('open-native-handoff').click(),{once:true})
+      save.click()
+    },
+  })
   function controls() {
     const agent=findHarness(record.harness)
     const folderTrigger=el('open')
@@ -513,6 +524,11 @@ function makeView(record) {
     el('harness').disabled=locked || folderStale
     el('open-existing-session').hidden=!bound || archived || folderStale || !agent?.canListSessions
     el('open-existing-session').disabled=chat.busy || choosing || initializing
+    handoff.setAvailability({
+      visible:chat.hasConversationIdentity && Boolean(agent?.canResumeInTerminal),
+      commandReady:bound && !archived && !folderStale && !initializing && !choosing,
+      documentReady:!artifact.busy,
+    })
     codeEvidence.setAvailability(bound && !archived && !folderStale,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
     el('start').disabled=archived || folderStale || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty

@@ -5,12 +5,18 @@ use std::{
     ops::Range,
 };
 
+#[path = "diagram/portable.rs"]
+pub(crate) mod portable;
+
 const OPEN: &str = "```workspace-diagram";
 const CLOSE: &str = "```";
 const MAX_ID: usize = 64;
 const MAX_LABEL: usize = 160;
 const MAX_NODES: usize = 24;
 const MAX_EDGES: usize = 48;
+pub(crate) const MAX_NODE_COORDINATE: i32 = 8192;
+
+type NodePosition = [i32; 2];
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +26,12 @@ pub struct Diagram {
     title: Option<String>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    #[serde(
+        default,
+        deserialize_with = "diagram_groups",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    groups: Vec<Group>,
     #[serde(
         default,
         deserialize_with = "LayoutHints::from_object",
@@ -96,6 +108,73 @@ impl LayoutHints {
 struct Node {
     id: String,
     label: String,
+    #[serde(
+        default,
+        deserialize_with = "node_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kind: Option<NodeKind>,
+    #[serde(
+        default,
+        deserialize_with = "node_position",
+        skip_serializing_if = "Option::is_none"
+    )]
+    position: Option<NodePosition>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum NodeKind {
+    Service,
+    Database,
+    Queue,
+    External,
+}
+
+fn node_kind<'de, D>(deserializer: D) -> std::result::Result<Option<NodeKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    NodeKind::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    id: String,
+    label: String,
+    nodes: Vec<String>,
+}
+
+fn diagram_groups<'de, D>(deserializer: D) -> std::result::Result<Vec<Group>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|group| {
+            serde_json::from_value::<Group>(serde_json::Value::Object(group))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+fn node_position<'de, D>(deserializer: D) -> std::result::Result<Option<NodePosition>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let coordinates = <[f64; 2]>::deserialize(deserializer)?;
+    let limit = f64::from(MAX_NODE_COORDINATE);
+    if coordinates
+        .iter()
+        .all(|coordinate| coordinate.fract() == 0.0 && coordinate.abs() <= limit)
+    {
+        Ok(Some(coordinates.map(|coordinate| coordinate as i32)))
+    } else {
+        Err(serde::de::Error::custom(
+            "Expected two bounded integer node coordinates",
+        ))
+    }
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -141,6 +220,30 @@ impl Diagram {
             );
             validate_label(&node.label, false)
                 .with_context(|| format!("Invalid label for node {}", node.id))?;
+        }
+        let mut groups = HashSet::new();
+        let mut grouped = HashSet::new();
+        for group in &self.groups {
+            ensure!(
+                valid_id(&group.id) && groups.insert(group.id.as_str()),
+                "Invalid or duplicate group ID in diagram {}: {}",
+                self.id,
+                group.id
+            );
+            validate_label(&group.label, false)
+                .with_context(|| format!("Invalid label for group {}", group.id))?;
+            ensure!(!group.nodes.is_empty(), "Group {} needs a node.", group.id);
+            for id in &group.nodes {
+                ensure!(
+                    nodes.contains(id.as_str()),
+                    "Unknown node {id} in group {}.",
+                    group.id
+                );
+                ensure!(
+                    grouped.insert(id.as_str()),
+                    "Node {id} belongs to more than one group or is repeated."
+                );
+            }
         }
         let mut edges = HashSet::new();
         for edge in &self.edges {
@@ -287,17 +390,23 @@ pub fn review_units(body: &str) -> Vec<(&str, Option<String>)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct LabelTarget {
+pub(crate) struct ElementTarget {
     pub diagram_id: String,
     pub kind: ElementKind,
     pub element_id: String,
 }
 
 #[derive(Clone)]
-pub(crate) struct LabelChange {
-    pub target: LabelTarget,
-    pub before: String,
-    pub after: String,
+pub(crate) struct ElementChange {
+    pub target: ElementTarget,
+    pub before: ElementValue,
+    pub after: ElementValue,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ElementValue {
+    Label(String),
+    Position(Option<NodePosition>),
 }
 
 fn diagram_in_fence(fence: &str) -> Option<Diagram> {
@@ -305,81 +414,72 @@ fn diagram_in_fence(fence: &str) -> Option<Diagram> {
     (block.bytes == (0..fence.len())).then_some(block.diagram)
 }
 
-impl LabelTarget {
-    pub fn read<'a>(&self, body: &'a str) -> Option<(Range<usize>, &'a str, String)> {
+impl ElementChange {
+    pub fn is_position(&self) -> bool {
+        matches!(self.after, ElementValue::Position(_))
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.target == other.target && self.is_position() == other.is_position()
+    }
+
+    pub fn read<'a>(&self, body: &'a str) -> Option<(Range<usize>, &'a str, ElementValue)> {
         if !body.contains(OPEN) {
             return None;
         }
+        let target = &self.target;
         let block = blocks(body)
             .ok()?
             .into_iter()
-            .find(|block| block.diagram.id == self.diagram_id)?;
-        let label = match self.kind {
+            .find(|block| block.diagram.id == target.diagram_id)?;
+        let value = match target.kind {
             ElementKind::Node => {
-                block
+                let node = block
                     .diagram
                     .nodes
                     .into_iter()
-                    .find(|node| node.id == self.element_id)?
-                    .label
+                    .find(|node| node.id == target.element_id)?;
+                if self.is_position() {
+                    ElementValue::Position(node.position)
+                } else {
+                    ElementValue::Label(node.label)
+                }
             }
-            ElementKind::Edge => block
-                .diagram
-                .edges
-                .into_iter()
-                .find(|edge| edge.id == self.element_id)?
-                .label
-                .unwrap_or_default(),
+            ElementKind::Edge => {
+                let edge = block
+                    .diagram
+                    .edges
+                    .into_iter()
+                    .find(|edge| edge.id == target.element_id)?;
+                ElementValue::Label(edge.label.unwrap_or_default())
+            }
         };
         let start = body[..block.bytes.start].split_inclusive('\n').count();
         let fence = &body[block.bytes];
         Some((
             start..start + fence.split_inclusive('\n').count(),
             fence,
-            label,
+            value,
         ))
     }
-}
 
-pub(crate) fn label_changes(before: &str, after: &str) -> Option<Vec<LabelChange>> {
-    let mut before = diagram_in_fence(before)?;
-    let after = diagram_in_fence(after)?;
-    let mut edits = Vec::new();
-    for (node, other) in before.nodes.iter_mut().zip(&after.nodes) {
-        if node.label != other.label {
-            edits.push(LabelChange {
-                target: LabelTarget {
-                    diagram_id: before.id.clone(),
-                    kind: ElementKind::Node,
-                    element_id: node.id.clone(),
-                },
-                before: std::mem::replace(&mut node.label, other.label.clone()),
-                after: other.label.clone(),
-            });
-        }
-    }
-    for (edge, other) in before.edges.iter_mut().zip(&after.edges) {
-        if edge.label.as_deref().unwrap_or_default() != other.label.as_deref().unwrap_or_default() {
-            edits.push(LabelChange {
-                target: LabelTarget {
-                    diagram_id: before.id.clone(),
-                    kind: ElementKind::Edge,
-                    element_id: edge.id.clone(),
-                },
-                before: edge.label.clone().unwrap_or_default(),
-                after: other.label.clone().unwrap_or_default(),
-            });
-        }
-        edge.label.clone_from(&other.label);
-    }
-    (before == after && !edits.is_empty()).then_some(edits)
-}
-
-impl LabelChange {
     pub fn apply(&self, fence: &str) -> Result<String> {
         let mut diagram = diagram_in_fence(fence).context("The diagram is no longer editable.")?;
         ensure!(diagram.id == self.target.diagram_id, "The diagram changed.");
-        diagram.set_label(self.target.kind, &self.target.element_id, &self.after)?;
+        match &self.after {
+            ElementValue::Label(label) => {
+                diagram.set_label(self.target.kind, &self.target.element_id, label)?;
+            }
+            ElementValue::Position(position) => {
+                let node = diagram
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.id == self.target.element_id)
+                    .context("The diagram node changed.")?;
+                node.position = *position;
+            }
+        }
+
         let mut lines = fence.split_inclusive('\n');
         let opening = lines.next().unwrap();
         let payload = lines.next().unwrap();
@@ -394,6 +494,49 @@ impl LabelChange {
             serde_json::to_string(&diagram)?
         ))
     }
+}
+
+pub(crate) fn element_changes(before: &str, after: &str) -> Option<Vec<ElementChange>> {
+    let mut before = diagram_in_fence(before)?;
+    let after = diagram_in_fence(after)?;
+    let mut edits = Vec::new();
+    let mut record = |kind, element_id: &str, before_value, after_value| {
+        if before_value != after_value {
+            edits.push(ElementChange {
+                target: ElementTarget {
+                    diagram_id: before.id.clone(),
+                    kind,
+                    element_id: element_id.to_owned(),
+                },
+                before: before_value,
+                after: after_value,
+            });
+        }
+    };
+    for (node, other) in before.nodes.iter_mut().zip(&after.nodes) {
+        record(
+            ElementKind::Node,
+            &node.id,
+            ElementValue::Label(std::mem::replace(&mut node.label, other.label.clone())),
+            ElementValue::Label(other.label.clone()),
+        );
+        record(
+            ElementKind::Node,
+            &node.id,
+            ElementValue::Position(std::mem::replace(&mut node.position, other.position)),
+            ElementValue::Position(other.position),
+        );
+    }
+    for (edge, other) in before.edges.iter_mut().zip(&after.edges) {
+        record(
+            ElementKind::Edge,
+            &edge.id,
+            ElementValue::Label(edge.label.clone().unwrap_or_default()),
+            ElementValue::Label(other.label.clone().unwrap_or_default()),
+        );
+        edge.label.clone_from(&other.label);
+    }
+    (before == after && !edits.is_empty()).then_some(edits)
 }
 
 pub(crate) fn review_anchors(
@@ -571,6 +714,56 @@ mod tests {
         let diagram = blocks(&updated)?.remove(0).diagram;
         assert_eq!(diagram.layout.main_path, ["first"]);
         assert_eq!(diagram.layout.return_edges, ["back", "loop"]);
+        Ok(())
+    }
+
+    #[test]
+    fn diagram_groups_require_known_exclusive_members_and_supported_node_kinds() -> Result<()> {
+        let mut graph: Value = serde_json::from_str(EXAMPLE)?;
+        graph["nodes"][0]["kind"] = json!("queue");
+        graph["groups"] = json!([{"id":"zone","label":"Boundary","nodes":["router"]}]);
+        let authored = format!("{OPEN}\n{graph}\n{CLOSE}");
+        assert!(validate_body(&authored).is_ok());
+        for groups in [
+            json!([{"id":"zone","label":"Boundary","nodes":["unknown"]}]),
+            json!([{"id":"zone","label":"Boundary","nodes":["router","router"]}]),
+            json!([{"id":"zone","label":"Boundary","nodes":[]}]),
+            json!([["zone", "Boundary", ["router"]]]),
+            json!([
+                {"id":"zone","label":"Boundary","nodes":["router"]},
+                {"id":"another","label":"Other","nodes":["router"]}
+            ]),
+        ] {
+            let mut invalid = graph.clone();
+            invalid["groups"] = groups;
+            assert!(validate_body(&format!("{OPEN}\n{invalid}\n{CLOSE}")).is_err());
+        }
+        graph["nodes"][0]["kind"] = json!("unknown");
+        assert!(validate_body(&format!("{OPEN}\n{graph}\n{CLOSE}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn authored_positions_are_bounded_integer_pairs_and_survive_agent_labels() -> Result<()> {
+        let mut graph: Value = serde_json::from_str(EXAMPLE)?;
+        for position in [
+            json!(null),
+            json!([0]),
+            json!([0, 1, 2]),
+            json!([0, 1.25]),
+            json!([0, "2"]),
+            json!([0, -MAX_NODE_COORDINATE - 1]),
+            json!({"x":0,"y":1}),
+        ] {
+            graph["nodes"][0]["position"] = position;
+            assert!(validate_body(&format!("{OPEN}\n{graph}\n{CLOSE}")).is_err());
+        }
+        graph["nodes"][0]["position"] = json!([-110, 72.0]);
+        let before = upsert("", serde_json::from_value(graph)?)?;
+        let after = relabel(&before, "delivery", ElementKind::Node, "router", "Dispatch")?;
+        let diagram = blocks(&after)?.remove(0).diagram;
+        assert_eq!(diagram.nodes[0].position, Some([-110, 72]));
+        assert_eq!(diagram.nodes[1].position, None);
         Ok(())
     }
 
