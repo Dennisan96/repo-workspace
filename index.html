@@ -307,6 +307,10 @@
           <button type="button" class="quiet" id="history-latest">Back to latest</button>
         </div>
         <p id="document-update-status" role="status"></p>
+        <div id="diagram-move-preview" hidden>
+          <p id="diagram-move-status" role="status"></p>
+          <button type="button" id="diagram-move-undo" class="quiet" hidden>Undo move</button>
+        </div>
         <dialog id="document-copy-dialog" aria-labelledby="document-copy-heading">
           <header>
             <h2 id="document-copy-heading">Copy for Google Docs</h2>
@@ -417,6 +421,7 @@
           <span id="selection-context" hidden></span>
           <button type="button" id="selection-comment"><span data-icon="chat"></span>Comment</button>
           <button type="button" id="selection-suggest"><span data-icon="cursor"></span>Suggest edit</button>
+          <button type="button" id="selection-move" hidden><span data-icon="move"></span>Move node</button>
           <button type="button" id="selection-add"><span data-icon="at"></span>Add to chat</button>
         </div>
       </aside>

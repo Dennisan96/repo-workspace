@@ -9,6 +9,8 @@ const COLUMN_GAP=52
 const ROW_GAP=106
 const GUTTER=30
 const BADGE_RADIUS=5
+const MAX_NODE_COORDINATE=8192
+const figureDiagrams=new WeakMap()
 let nextMarker=0
 
 function validId(value) {
@@ -56,7 +58,9 @@ export function parseDiagram(source) {
   const nodes=new Set()
   for (const node of diagram.nodes) {
     if (!node || !validId(node.id) || nodes.has(node.id)
-      || !validText(node.label) || !node.label.trim() || !hasFields(node,['id','label'])) return null
+      || !validText(node.label) || !node.label.trim() || !hasFields(node,['id','label','position'])
+      || (Object.hasOwn(node,'position') && (!Array.isArray(node.position) || node.position.length!==2 ||
+        node.position.some(value=>!Number.isInteger(value) || Math.abs(value)>MAX_NODE_COORDINATE)))) return null
     nodes.add(node.id)
   }
   const edges=new Map()
@@ -131,6 +135,12 @@ function layout({nodes,edges},mainEdges,returnEdges) {
       label:node.label,row:index,x:start+column*pitch,y:GUTTER+NODE_HEIGHT/2+index*(NODE_HEIGHT+ROW_GAP)
     }))
   })
+  for (const {id,position} of nodes) {
+    if (!position) continue
+    const node=positions.get(id)
+    const [x,y]=position
+    Object.assign(node,{x,y,manual:true})
+  }
   return {positions,width,height:2*GUTTER+NODE_HEIGHT+(rows.length-1)*(NODE_HEIGHT+ROW_GAP)}
 }
 
@@ -150,8 +160,13 @@ const point=({x,y})=>`${x} ${y}`
 const between=(a,b,t)=>({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t})
 
 function exitSide(from,to) {
-  return from.row<to.row ? 1 : -1
+  if (!from.manual && !to.manual) return from.row<to.row ? 'bottom' : 'top'
+  const dx=to.x-from.x, dy=to.y-from.y
+  if (Math.abs(dx)>=NODE_WIDTH && Math.abs(dy)<NODE_HEIGHT+16) return dx>0?'right':'left'
+  return dy>0?'bottom':'top'
 }
+
+const horizontal=side=>side==='left' || side==='right'
 
 function edgePorts(edges,positions,mainEdges) {
   const ports=new Map(edges.map(edge=>[edge.id,{from:0,to:0}]))
@@ -160,9 +175,13 @@ function edgePorts(edges,positions,mainEdges) {
     if (edge.from===edge.to) continue
     for (const [end,other] of [['from','to'],['to','from']]) {
       const node=positions.get(edge[end]), peer=positions.get(edge[other])
-      const id=edge[end]+':'+exitSide(node,peer)
+      const side=exitSide(node,peer)
+      const id=edge[end]+':'+side
       const group=groups.get(id) || []
-      group.push({edge,end,slope:(peer.x-node.x)/Math.max(1,Math.abs(peer.row-node.row))})
+      const dx=peer.x-node.x, dy=peer.y-node.y
+      const slope=horizontal(side) ? dy/Math.max(1,Math.abs(dx))
+        : dx/Math.max(1,node.manual || peer.manual ? Math.abs(dy) : Math.abs(peer.row-node.row))
+      group.push({edge,end,slope})
       groups.set(id,group)
     }
   }
@@ -177,7 +196,26 @@ function edgePorts(edges,positions,mainEdges) {
   return ports
 }
 
-function route(from,to,ports,lane,sideLanes,width,isReturn) {
+function routePlacedNodes(from,to,ports,laneOffset) {
+  function endpoint(node,peer,offset) {
+    const side=exitSide(node,peer)
+    const direction=side==='left' || side==='top' ? -1 : 1
+    if (horizontal(side)) {
+      const x=node.x+direction*NODE_WIDTH/2
+      const y=node.y+Math.max(-18,Math.min(18,offset*.35))
+      return [{x,y},{x:x+direction*Math.max(20,Math.abs(peer.x-node.x)-NODE_WIDTH)*.55,y:y+laneOffset}]
+    }
+    const x=node.x+offset
+    const y=node.y+direction*NODE_HEIGHT/2
+    return [{x,y},{x:x+laneOffset,y:y+direction*Math.max(34,Math.abs(peer.y-node.y)-NODE_HEIGHT)*.55}]
+  }
+  const [a,b]=endpoint(from,to,ports.from)
+  const [d,c]=endpoint(to,from,ports.to)
+  return {path:`M ${point(a)} C ${point(b)} ${point(c)} ${point(d)}`,
+    candidates:[.5,.32,.68].map(t=>cubicPoint(a,b,c,d,t)),bounds:[a,b,c,d]}
+}
+
+function route(from,to,ports,lane,sideLanes,left,right,isReturn) {
   const laneOffset=lane*22
   if (from===to) {
     const port=Math.max(-40,Math.min(40,laneOffset*.42))
@@ -188,7 +226,14 @@ function route(from,to,ports,lane,sideLanes,width,isReturn) {
     const c={x:d.x+20+laneOffset*.5,y:d.y-extent}
     return {path:`M ${point(a)} C ${point(b)} ${point(c)} ${point(d)}`,candidates:[.5,.32,.68].map(t=>cubicPoint(a,b,c,d,t)),bounds:[a,b,c,d]}
   }
-  if (!isReturn && Math.abs(from.row-to.row)===1) {
+  if (from.manual || to.manual) {
+    const distance=Math.abs(from.y-to.y)
+    const outsideDistance=isReturn ? NODE_HEIGHT+80 : NODE_HEIGHT+ROW_GAP*1.8
+    if (distance < outsideDistance || horizontal(exitSide(from,to))) {
+      return routePlacedNodes(from,to,ports,laneOffset)
+    }
+  }
+  if (!isReturn && !from.manual && !to.manual && Math.abs(from.row-to.row)===1) {
     const direction=from.row<to.row?1:-1
     const a={x:from.x+ports.from,y:from.y+direction*NODE_HEIGHT/2}
     const d={x:to.x+ports.to,y:to.y-direction*NODE_HEIGHT/2}
@@ -196,7 +241,7 @@ function route(from,to,ports,lane,sideLanes,width,isReturn) {
     const c={x:d.x+laneOffset,y:d.y-direction*ROW_GAP*.42}
     return {path:`M ${point(a)} C ${point(b)} ${point(c)} ${point(d)}`,candidates:[.5,.3,.7].map(t=>cubicPoint(a,b,c,d,t)),bounds:[a,b,c,d]}
   }
-  if (from.row===to.row) {
+  if (!from.manual && !to.manual && from.row===to.row) {
     const a={x:from.x+ports.from,y:from.y-NODE_HEIGHT/2}
     const d={x:to.x+ports.to,y:to.y-NODE_HEIGHT/2}
     const rise=48+Math.abs(laneOffset)*1.5
@@ -206,21 +251,21 @@ function route(from,to,ports,lane,sideLanes,width,isReturn) {
   }
   // Route long arrows and marked returns through an outside lane so they
   // never cross a box in a row in between.
-  const firstRow=Math.min(from.row,to.row)
-  const lastRow=Math.max(from.row,to.row)
+  const firstRow=Math.min(from.y,to.y)
+  const lastRow=Math.max(from.y,to.y)
   const available=lanes=>{
     const index=lanes.findIndex(rows=>rows.every(([first,last])=>last<firstRow || lastRow<first))
     return index===-1 ? lanes.length : index
   }
-  const midpoint=from.x+to.x-width
+  const midpoint=from.x+to.x-left-right
   const fromSide=isReturn && Math.sign(from.x-to.x)
   const side=fromSide || (midpoint===0 ? (available(sideLanes.get(-1))<available(sideLanes.get(1))?-1:1) : Math.sign(midpoint))
   const lanes=sideLanes.get(side)
   const index=available(lanes)
   if (index===lanes.length) lanes.push([])
   lanes[index].push([firstRow,lastRow])
-  const x=side===1 ? width-GUTTER+22+index*24 : GUTTER-22-index*24
-  const direction=from.row<to.row?1:-1
+  const x=side===1 ? right-GUTTER+22+index*24 : left+GUTTER-22-index*24
+  const direction=from.y<to.y?1:-1
   const a={x:from.x+ports.from,y:from.y+direction*NODE_HEIGHT/2}
   const d={x:to.x+ports.to,y:to.y-direction*NODE_HEIGHT/2}
   const b={x,y:a.y+direction*34}
@@ -319,31 +364,36 @@ function badgeCutout({x,y,width,height}) {
     h ${-w} a ${r} ${r} 0 0 1 ${-r} ${-r} v ${-h} a ${r} ${r} 0 0 1 ${r} ${-r} Z`
 }
 
-export function renderDiagram(diagram,{interactive=true}={}) {
+function placeNode(node,{x,y}) {
+  const label=node.querySelector('text')
+  const offsetY=y-Number(label.getAttribute('y'))
+  if (x===Number(label.getAttribute('x')) && !offsetY) return
+  const rect=node.querySelector('[data-diagram-anchor]')
+  rect.setAttribute('x',x-NODE_WIDTH/2)
+  rect.setAttribute('y',y-NODE_HEIGHT/2)
+  label.setAttribute('x',x)
+  label.setAttribute('y',y)
+  for (const line of label.children) {
+    line.setAttribute('x',x)
+    line.setAttribute('y',Number(line.getAttribute('y'))+offsetY)
+  }
+}
+
+function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
   const mainEdges=new Set(diagram.layout?.main_path)
   const returnEdges=new Set(diagram.layout?.return_edges)
   const {positions,width,height}=layout(diagram,mainEdges,returnEdges)
-  const figure=document.createElement('figure')
-  figure.className='workspace-diagram'
-  figure.dataset.diagramId=diagram.id
-  if (diagram.title?.trim()) {
-    const caption=document.createElement('figcaption')
-    caption.textContent=diagram.title
-    figure.append(caption)
-  }
-  const stage=document.createElement('div')
-  stage.className='workspace-diagram-stage'
-  const svg=svgElement('svg',{class:'workspace-diagram-svg',role:interactive?'group':'img','aria-label':diagram.title?.trim() || 'Diagram'})
   const markerId='workspace-diagram-arrow-'+(++nextMarker)
   const clipId=markerId+'-badge-cutouts'
   const clipUrl=`url(#${clipId})`
   const cutouts=[]
+  const scene=document.createDocumentFragment()
   const defs=svgElement('defs')
   const marker=svgElement('marker',{id:markerId,viewBox:'0 0 8 8',markerWidth:8,markerHeight:8,
     refX:7,refY:4,orient:'auto',markerUnits:'userSpaceOnUse'})
   marker.append(svgElement('path',{d:'M1 1 L7 4 L1 7',class:'workspace-diagram-arrow'}))
   defs.append(marker)
-  svg.append(defs)
+  scene.append(defs)
 
   const groups=new Map()
   for (const edge of diagram.edges) {
@@ -353,13 +403,20 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   }
   const bounds=[{x:0,y:0},{x:width,y:height}]
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
+  const leftNode=Math.min(0,...occupied.map(node=>node.x-NODE_WIDTH/2-GUTTER))
+  const rightNode=Math.max(width,...occupied.map(node=>node.x+NODE_WIDTH/2+GUTTER))
+  for (const node of occupied) {
+    if (!node.manual) continue
+    bounds.push({x:node.x-NODE_WIDTH/2-GUTTER,y:node.y-NODE_HEIGHT/2-GUTTER},
+      {x:node.x+NODE_WIDTH/2+GUTTER,y:node.y+NODE_HEIGHT/2+GUTTER})
+  }
   const sideLanes=new Map([[-1,[]],[1,[]]])
   const ports=edgePorts(diagram.edges,positions,mainEdges)
   for (const edge of diagram.edges) {
     const from=positions.get(edge.from),to=positions.get(edge.to)
     const group=groups.get(pairKey(edge))
     const lane=mainEdges.has(edge.id) ? 0 : group.indexOf(edge.id)-(group.length-1)/2
-    const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,width,returnEdges.has(edge.id))
+    const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,leftNode,rightNode,returnEdges.has(edge.id))
     const label=edge.label || ''
     const name=label.trim() || edge.id
     const element=target('edge',edge.id,label,name,interactive,from.label+' → '+to.label)
@@ -381,15 +438,27 @@ export function renderDiagram(diagram,{interactive=true}={}) {
         class:'workspace-diagram-edge-badge','data-diagram-anchor':''}),
     )
     drawLabel(element,lines,badge.x,badge.y,13,'workspace-diagram-edge-label')
-    svg.append(element)
+    scene.append(element)
   }
-  for (const {id,label} of diagram.nodes) {
-    const {x,y}=positions.get(id)
-    const element=target('node',id,label,label,interactive)
-    element.append(svgElement('rect',{x:x-NODE_WIDTH/2,y:y-NODE_HEIGHT/2,width:NODE_WIDTH,height:NODE_HEIGHT,rx:9,
-      class:'workspace-diagram-node-box','data-diagram-anchor':''}))
-    drawLabel(element,labelLines(label,NODE_WIDTH-22),x,y,18,'workspace-diagram-node-label')
-    svg.append(element)
+  if (keepFrame) {
+    // Keep the node that received pointerdown connected while rerouting wires.
+    // Touch browsers keep dispatching this gesture to that original node.
+    for (const child of [...svg.children]) {
+      if (child.classList.contains('workspace-diagram-node')) {
+        placeNode(child,positions.get(child.dataset.diagramElement))
+      } else child.remove()
+    }
+    svg.prepend(scene)
+  } else {
+    for (const {id,label} of diagram.nodes) {
+      const {x,y}=positions.get(id)
+      const element=target('node',id,label,label,interactive)
+      element.append(svgElement('rect',{x:x-NODE_WIDTH/2,y:y-NODE_HEIGHT/2,width:NODE_WIDTH,height:NODE_HEIGHT,rx:9,
+        class:'workspace-diagram-node-box','data-diagram-anchor':''}))
+      drawLabel(element,labelLines(label,NODE_WIDTH-22),x,y,18,'workspace-diagram-node-label')
+      scene.append(element)
+    }
+    svg.replaceChildren(scene)
   }
   const left=Math.floor(Math.min(...bounds.map(item=>item.x))),top=Math.floor(Math.min(...bounds.map(item=>item.y)))
   const viewWidth=Math.ceil(Math.max(...bounds.map(item=>item.x)))-left
@@ -402,11 +471,29 @@ export function renderDiagram(diagram,{interactive=true}={}) {
     clip.append(svgElement('path',{d:[outer,...cutouts].join(' '),'clip-rule':'evenodd'}))
     defs.append(clip)
   }
-  svg.setAttribute('viewBox',`${left} ${top} ${viewWidth} ${viewHeight}`)
-  svg.setAttribute('width',viewWidth)
-  svg.setAttribute('height',viewHeight)
-  svg.style.setProperty('--diagram-width',viewWidth+'px')
-  svg.style.setProperty('--diagram-readable-width',Math.round(viewWidth*.8)+'px')
+  if (!keepFrame) {
+    svg.setAttribute('viewBox',`${left} ${top} ${viewWidth} ${viewHeight}`)
+    svg.setAttribute('width',viewWidth)
+    svg.setAttribute('height',viewHeight)
+    svg.style.setProperty('--diagram-width',viewWidth+'px')
+    svg.style.setProperty('--diagram-readable-width',Math.round(viewWidth*.8)+'px')
+  }
+}
+
+export function renderDiagram(diagram,{interactive=true}={}) {
+  const figure=document.createElement('figure')
+  figureDiagrams.set(figure,diagram)
+  figure.className='workspace-diagram'
+  figure.dataset.diagramId=diagram.id
+  if (diagram.title?.trim()) {
+    const caption=document.createElement('figcaption')
+    caption.textContent=diagram.title
+    figure.append(caption)
+  }
+  const stage=document.createElement('div')
+  stage.className='workspace-diagram-stage'
+  const svg=svgElement('svg',{class:'workspace-diagram-svg',role:interactive?'group':'img','aria-label':diagram.title?.trim() || 'Diagram'})
+  drawDiagram(svg,diagram,interactive)
   const hint=document.createElement('div')
   hint.className='workspace-diagram-overflow'
   hint.hidden=true
@@ -547,6 +634,137 @@ export function mountDiagramMarquee(container,{allowed,preview,commit}) {
   })
   container.addEventListener('pointercancel',cancelPointer)
   return cancel
+}
+
+const MOVE_KEYS={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}
+
+export function mountDiagramNodeMove(container,{prepare,started,preview,ended,commit}) {
+  let move, cancelledPointer, swallowClick=false
+  const svgPoint=(event,svg)=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
+  const nodeToMove=element=>element.closest('.workspace-diagram-node[role="button"]')
+  const bounded=value=>Math.max(-MAX_NODE_COORDINATE,Math.min(MAX_NODE_COORDINATE,Math.round(value)))
+
+  function begin(node,pointer) {
+    if (move || !node) return false
+    const context=prepare(node)
+    if (!context) return false
+    const figure=node.closest('.workspace-diagram')
+    const svg=node.ownerSVGElement
+    const stage=svg.parentElement
+    const rect=node.querySelector('[data-diagram-anchor]').getBBox()
+    const original=[rect.x+rect.width/2,rect.y+rect.height/2]
+    const id=node.dataset.diagramElement
+    move={node,context,stage,svg,figure,id,pointer,original,position:original}
+    if (!pointer) activate()
+    return true
+  }
+
+  function activate() {
+    move.active=true
+    move.node.classList.add('moving-node-target')
+    move.stage.classList.add('moving-diagram-node')
+    if (move.pointer && !move.pointer.touch) move.stage.setPointerCapture(move.pointer.id)
+    if (!move.pointer) move.node.focus({preventScroll:true})
+    started(move.context,!move.pointer)
+  }
+
+  function update(position) {
+    position=position.map(bounded)
+    if (position.every((value,index)=>value===move.position[index])) return
+    move.position=position
+    const diagram=figureDiagrams.get(move.figure)
+    const nodes=diagram.nodes.map(node=>node.id===move.id?{...node,position}:node)
+    // Keep the viewport stable while the pointer or keyboard changes the geometry.
+    drawDiagram(move.svg,{...diagram,nodes},true,{keepFrame:true})
+    preview()
+  }
+
+  function finish(save=false) {
+    if (!move) return
+    const {node,context,stage,svg,figure,pointer,active,original,position}=move
+    move=null
+    if (!active) return
+    node.classList.remove('moving-node-target')
+    stage.classList.remove('moving-diagram-node')
+    drawDiagram(svg,figureDiagrams.get(figure),true,{keepFrame:true})
+    if (pointer) {
+      if (!save) cancelledPointer=pointer.id
+      if (stage.hasPointerCapture(pointer.id)) stage.releasePointerCapture(pointer.id)
+    }
+    ended(context)
+    if (save && position.some((value,index)=>value!==original[index])) commit(context,position)
+  }
+
+  container.addEventListener('pointerdown',event=>{
+    if (event.pointerId===cancelledPointer) cancelledPointer=undefined
+    if (!event.isPrimary || event.button!==0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return
+    const node=nodeToMove(event.target)
+    if (!node) return
+    const {x,y}=svgPoint(event,node.ownerSVGElement)
+    begin(node,{id:event.pointerId,touch:event.pointerType==='touch',x,y,clientX:event.clientX,clientY:event.clientY})
+  })
+  function track(event) {
+    const pointer=move?.pointer
+    if (event.pointerId!==pointer?.id) return false
+    if (!move.active) {
+      if (Math.hypot(event.clientX-pointer.clientX,event.clientY-pointer.clientY)<5) return false
+      activate()
+    }
+    const {x,y}=svgPoint(event,move.svg)
+    update([move.original[0]+x-pointer.x,move.original[1]+y-pointer.y])
+    return true
+  }
+  // Chromium can pan even with touch-action on an SVG box. Handle only
+  // gestures that started on a node and crossed the move threshold.
+  container.addEventListener('touchmove',event=>{
+    if (move?.pointer?.touch && move.active && event.cancelable) event.preventDefault()
+  },{passive:false})
+  document.addEventListener('pointermove',track)
+  document.addEventListener('pointerup',event=>{
+    const active=event.pointerId===move?.pointer?.id
+    if (event.pointerId===cancelledPointer || (active && move.active && track(event))) {
+      cancelledPointer=undefined
+      swallowClick=true
+      setTimeout(()=>{ swallowClick=false },0)
+    }
+    if (active) finish(true)
+  })
+  document.addEventListener('pointercancel',event=>{
+    if (event.pointerId===move?.pointer?.id) finish()
+  })
+  container.addEventListener('lostpointercapture',event=>{
+    if (event.pointerId===move?.pointer?.id && event.target===move.stage) finish()
+  })
+  container.addEventListener('click',event=>{
+    if (swallowClick && event.detail) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    }
+  },true)
+  window.addEventListener('blur',()=>finish())
+  document.addEventListener('keydown',event=>{
+    if (!move || event.key!=='Escape') return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    finish()
+  },true)
+  container.addEventListener('keydown',event=>{
+    if (!move || move.pointer || event.target.ownerSVGElement!==move.svg ||
+      nodeToMove(event.target)?.dataset.diagramElement!==move.id) return
+    const direction=MOVE_KEYS[event.key]
+    if (!direction && event.key!=='Enter' && event.key!=='Tab') return
+    if (event.key!=='Tab') {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    }
+    if (direction) {
+      const step=event.shiftKey?40:12
+      update(move.position.map((value,index)=>value+direction[index]*step))
+    } else {
+      finish(event.key==='Enter')
+    }
+  },true)
+  return {start:node=>begin(node),cancel:()=>finish(),get active(){return Boolean(move)}}
 }
 
 export function fitDocumentDiagrams(container) {

@@ -19,7 +19,10 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
     let diagram = json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
         "id":id,"title":label,
-        "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label}}},
+        "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label,
+            "position":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-diagram::MAX_NODE_COORDINATE,"maximum":diagram::MAX_NODE_COORDINATE},
+                "description":"Optional [x, y] for the node center in diagram coordinates. Omit to place the node automatically. Preserve existing positions when replacing a graph unless changing its layout."}
+        }}},
         "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}},
         "layout":{"type":"object","additionalProperties":false,"properties":{
             "main_path":{"type":"array","maxItems":23,"uniqueItems":true,"items":id,"description":"Ordered edge IDs forming a contiguous path without revisiting nodes. Aligns its steps in one column."},

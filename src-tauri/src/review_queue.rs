@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    diagram::{self, LabelChange},
+    diagram::{self, ElementChange},
     store::Edit,
 };
 
@@ -19,7 +19,7 @@ struct Change {
     proposed_start: usize,
     before: Value,
     after: Value,
-    label: Option<LabelChange>,
+    element: Option<ElementChange>,
 }
 
 struct Proposal {
@@ -296,21 +296,21 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
                         after: json!(after),
                         range,
                         proposed_start,
-                        label: None,
+                        element: None,
                     };
-                    if let Some(labels) = diagram::label_changes(&before, &after) {
-                        let split = labels.len() > 1;
-                        let individual = labels
+                    if let Some(elements) = diagram::element_changes(&before, &after) {
+                        let split = elements.len() > 1;
+                        let individual = elements
                             .into_iter()
-                            .map(|label| {
+                            .map(|element| {
                                 let after = if split {
-                                    label.apply(&before)?
+                                    element.apply(&before)?
                                 } else {
                                     after.clone()
                                 };
                                 Ok(Change {
                                     after: json!(after),
-                                    label: Some(label),
+                                    element: Some(element),
                                     ..change.clone()
                                 })
                             })
@@ -331,7 +331,7 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
             proposed_start: 0,
             before: before.clone(),
             after: value,
-            label: None,
+            element: None,
         });
     }
     changes
@@ -389,26 +389,26 @@ fn resolve(change: &Change, original: &Value, current: &Value) -> Review {
         return Review::Ready(change.clone());
     }
     let mut resolved = change.clone();
-    if let Some(label) = &change.label {
-        let Some((range, fence, current_label)) = label.target.read(head.as_str().unwrap()) else {
+    if let Some(element) = &change.element {
+        let Some((range, fence, current_value)) = element.read(head.as_str().unwrap()) else {
             return Review::Conflict;
         };
-        if current_label == label.after {
+        if current_value == element.after {
             return Review::Applied(range.start);
         }
         resolved.range = range;
         resolved.before = json!(fence);
-        let Ok(after) = label.apply(fence) else {
+        let Ok(after) = element.apply(fence) else {
             return Review::Conflict;
         };
         resolved.after = json!(after);
         resolved
-            .label
+            .element
             .as_mut()
             .unwrap()
             .before
-            .clone_from(&current_label);
-        return if current_label == label.before {
+            .clone_from(&current_value);
+        return if current_value == element.before {
             Review::Ready(resolved)
         } else {
             Review::Replace(resolved)
@@ -482,7 +482,8 @@ pub fn list(db: &Connection) -> Result<Value> {
                 "line":(change.target=="body").then(|| resolved.as_ref().map_or(start, |edit| edit.range.start)+1),
                 "proposed_start":(change.target=="body").then_some(change.proposed_start),
                 "base_version":proposal.base,
-                "label_target":change.label.as_ref().map(|label| &label.target),
+                "label_target":change.element.as_ref().filter(|edit| !edit.is_position()).map(|edit| &edit.target),
+                "position_target":change.element.as_ref().filter(|edit| edit.is_position()).map(|edit| &edit.target),
                 "range":resolved.as_ref().filter(|_| change.target=="body" && current["body"]!="")
                     .map(|change|[change.range.start,change.range.end]),
                 "status":status,
@@ -536,8 +537,8 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
                 if other.range.start > change.range.end {
                     break;
                 }
-                if let (Some(a), Some(b)) = (&change.label, &other.label) {
-                    if a.target != b.target {
+                if let (Some(a), Some(b)) = (&change.element, &other.element) {
+                    if !a.overlaps(b) {
                         continue;
                     }
                 }
@@ -559,15 +560,14 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
             let current_text = current_text.ok_or_else(|| anyhow::anyhow!(stale))?;
             let after = if change.before == current_text {
                 change.after.as_str().unwrap().to_owned()
-            } else if let Some(label) = change.label {
+            } else if let Some(element) = change.element {
                 ensure!(
-                    label
-                        .target
+                    element
                         .read(&current_text)
-                        .is_some_and(|(_, _, current_label)| current_label == label.before),
+                        .is_some_and(|(_, _, current_value)| current_value == element.before),
                     "{stale}"
                 );
-                label.apply(&current_text)?
+                element.apply(&current_text)?
             } else {
                 bail!("{stale}");
             };
