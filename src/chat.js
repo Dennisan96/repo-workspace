@@ -522,8 +522,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (chat.title && record.title!==chat.title) metadata.title=chat.title
     if (remote && record.upstreamId!==remote) metadata.upstreamId=remote
     if (chat.external && !record.external) metadata.external=true
-    if (!record.started && (turn?.accepted || chat.items.some(item=>item.kind==='user') || chat.external)) metadata.started=true
-    if (!record.nativeChat && (turn?.accepted || chat.items.some(item=>item.kind==='user') || chat.external)) metadata.nativeChat=true
+    if (turn?.accepted || chat.items.some(item=>item.kind==='user') || chat.external) {
+      if (!record.started) metadata.started=true
+      if (!record.nativeChat) metadata.nativeChat=true
+    }
     if (Object.keys(metadata).length) {
       Object.assign(record,metadata)
       saveRecord(metadata)
@@ -661,7 +663,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const expectedRevision=revision
     const userItem={id,kind:'user',text:value,...(contextItems.length
       ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})}
-    saveDraft()
+    if (!record.started) userItem.title=draftText || references[0].label
+    if (!draft.version) saveDraft()
     submission={id,references}
     localStorage.setItem(pendingKey(id),JSON.stringify({text:raw,textId:draft.textId,references}))
     follow=true
