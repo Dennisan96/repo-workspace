@@ -3,12 +3,13 @@ import { hydrateDocumentDiagrams, renderDocumentMarkdown } from './markdown.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { legacyArtifactTitle } from './legacy-artifact.js'
 import { part } from './dom.js'
+import { markDocumentCitations } from './document-citations.js'
 
 export function mountArtifactRenderer(root,{
   sessionId,onNewChatForDocument,onSwitchChat,hideToolbar,beforeBodyRender,drawLegacy,scheduleReferenceHighlights,
 }) {
   const $=id=>root.querySelector('#'+id)
-  let renderedMarkdown, renderedInteractive, renderedEnvironment
+  let renderedMarkdown, renderedInteractive, renderedEnvironment, citations
 
   function draw(snapshot,fields,{doc,historical,annotation,anchorKey}) {
     const general=snapshot.artifact_id==='document'
@@ -43,14 +44,18 @@ export function mountArtifactRenderer(root,{
         renderedInteractive=interactive
         renderedEnvironment={}
         $('body').innerHTML=renderDocumentMarkdown(fields.body,renderedEnvironment)
+        citations=markDocumentCitations($('body'))
         hydrateDocumentDiagrams($('body'),{interactive:renderedInteractive})
         fitDocumentDiagrams($('body'))
       }
-      if (!historical && $('body').querySelector('.workspace-diagram')) $('body').setAttribute('role','group')
+      if (!historical && (citations?.numbers.size || $('body').querySelector('.workspace-diagram'))) {
+        $('body').setAttribute('role','group')
+      }
       for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0
     } else {
       beforeBodyRender()
       renderedMarkdown=undefined
+      citations=undefined
       $('body').textContent=fields.body
     }
     $('version').textContent='Version '+snapshot.version+annotation
@@ -90,5 +95,6 @@ export function mountArtifactRenderer(root,{
     draw,
     reset(){renderedMarkdown=undefined},
     get references(){return renderedEnvironment?.references},
+    get citations(){return citations},
   }
 }

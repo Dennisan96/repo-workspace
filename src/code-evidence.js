@@ -1,16 +1,6 @@
 import './code-evidence.css'
 import { browserMode } from './transport.js'
-
-const citationId=href=>/^repo-evidence:([a-f0-9]{64})$/.exec(href)?.[1]
-
-function isPortableCodeLink(href) {
-  if (!href || href.startsWith('#') || href.startsWith('//')) return false
-  if (/^https?:\/\/[^/]+\/[^/]+\/[^/]+\/blob\/[a-f0-9]{40,64}\/.+#L\d+(?:-L?\d+)?$/i.test(href)) return true
-  if (/^https?:\/\/[^/]+\/.+\/-\/blob\/[a-f0-9]{40,64}\/.+#L\d+(?:-L?\d+)?$/i.test(href)) return true
-  if (/^https?:\/\/bitbucket\.org\/[^/]+\/[^/]+\/src\/[a-f0-9]{40,64}\/.+#lines-\d+(?::\d+)?$/i.test(href)) return true
-  if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('/')) return false
-  return /#L\d+(?:-L?\d+)?$/.test(href)
-}
+import { citationId, isPortableCodeLink } from './document-citations.js'
 
 function sourceLines(text) {
   const lines=text.split(/\r?\n/)
@@ -32,7 +22,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
   const path=el('code-path'), first=el('code-start'), last=el('code-end'), symbol=el('code-symbol')
   const options=el('code-path-options'), matchLabel=el('code-symbol-matches'), matches=el('code-symbol-line')
   const inspectButton=el('inspect-code'), captureButton=el('capture-code')
-  let source, lines=[], rows=[], sequence=0, busy=false
+  let source, lines=[], rows=[], sequence=0, busy=false, afterClose
 
   function report(message='') {
     status.textContent=message
@@ -65,6 +55,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
 
   function reset(title,metadata,picking) {
     ++sequence
+    afterClose=undefined
     source=undefined
     busy=false
     heading.textContent=title
@@ -106,6 +97,11 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
     }
   }
   el('close-code-evidence').onclick=()=>dialog.close()
+  dialog.addEventListener('close',()=>{
+    const restore=afterClose
+    afterClose=undefined
+    restore?.()
+  })
   path.oninput=()=>{
     if (source && source.path!==path.value) clearInspection()
     report()
@@ -289,7 +285,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
 
   root.addEventListener('click',event=>{
     const link=event.target.closest('a[href]')
-    if (!link || link===remoteLink) return
+    if (!link || link===remoteLink || link.hasAttribute('data-source-number')) return
     if (window.getSelection && !window.getSelection().isCollapsed) return
     const href=link.getAttribute('href')
     const id=citationId(href)
@@ -306,5 +302,13 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
     }
   },{capture:true})
 
-  return {open,setAvailability(bound,busy){trigger.hidden=!bound;trigger.disabled=busy}}
+  return {
+    open,
+    showCitation(result,label,restore) {
+      reset('Code evidence',label,false)
+      afterClose=restore
+      displayEvidence(result)
+    },
+    setAvailability(bound,busy){trigger.hidden=!bound;trigger.disabled=busy},
+  }
 }

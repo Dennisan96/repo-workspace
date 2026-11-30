@@ -8,6 +8,7 @@ import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
 import { mountCitationCheck } from './citation-check.js'
+import { preserveCitationCopy } from './document-citations.js'
 import { referenceAnchor, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 import { mountReviewImport } from './review-import.js'
 import { part } from './dom.js'
@@ -17,11 +18,13 @@ import { mountArtifactRenderer } from './artifact-render.js'
 import { legacyArtifactKind, mountLegacyDiagram } from './legacy-artifact.js'
 import { anchorRect, diagramStage, highlightKey, mountArtifactTargetLookup, readProseSelection, scrollDiagramTargetIntoView, targetRect, targetRects } from './artifact-selection.js'
 
-/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown}} callbacks */
+/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showCodeEvidence?:Function}} callbacks */
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,callbacks={}) {
   const {onNewChatForDocument,onSwitchChat}=callbacks
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})
   const $ = id => root.querySelector('#'+id)
+  const listeners=new AbortController()
+  const {signal}=listeners
   let repo, doc, target='body', selected=new Set(), base, scopeGeneration=0
   let refreshQueue=Promise.resolve(), refreshPending=false, pushingRefresh=false
   let loaded=false
@@ -32,6 +35,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let editingRequests=0, feedbackRequests=0, savingText=false
   const toolbar=$('selection-actions'), review=$('selection-review'), reviewText=$('selection-review-text')
   const scroll=root.querySelector('.scroll')
+  preserveCitationCopy(scroll,signal)
   const proseSelection=()=>readProseSelection($('body'),$('artifact-title'))
   const referenceLayer=root.querySelector('.document-reference-layer')
   const changesButton=$('document-changes')
@@ -93,6 +97,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   const documentRenderer=mountArtifactRenderer(root,{
     sessionId,onNewChatForDocument,onSwitchChat,hideToolbar,
     beforeBodyRender() {
+      citationCheck.close()
       anchorTargets.reset()
       cancelMarquee()
       nodeMove.cancel()
@@ -103,12 +108,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     getVersion:()=>historical?.version ?? doc?.version,
     drawLegacy:legacy.drawCopy,
   })
-  const citationCheck=mountCitationCheck(root,invoke,()=>{
-    const snapshot=historical || doc
-    if (!doc?.doc_id || !snapshot || (!historical && displayedPreviews().size) ||
-      (snapshot.version<2 && !snapshot.fields.repo_markdown)) return null
-    return {docId:doc.doc_id,version:snapshot.version}
-  })
+  const citationCheck=mountCitationCheck(root,invoke,callbacks.showCodeEvidence,signal)
   const status=$('document-update-status')
   const importNotes=$('import-review-notes')
   function reviewTarget() {
@@ -161,7 +161,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     historyButton.disabled=editingRequests>0 || changeQueue.busy
     documentCopy.button.hidden=!(historical || doc?.version>1 || doc?.fields.repo_markdown)
     documentCopy.button.disabled=changeQueue.busy
-    citationCheck.sync()
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
     changesButton.setAttribute('aria-expanded',String(changeQueue.open))
@@ -261,8 +260,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
   })
   const closeHistoryMenu=documentHistory.closeMenu
-  const listeners=new AbortController()
-  const {signal}=listeners
   const navigation=mountDocumentNavigation(root,signal)
   const documentSource=mountDocumentSource(root,{
     getDraft:()=>getFieldDraft('source'),
@@ -429,7 +426,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       status.textContent=''
     }
     trace('artifact.snapshot',{artifact:result?.artifact_id || null,docId:result?.doc_id || null,version:result?.version,pending:result?.pending.map(p=>p.id)})
-    if (!doc) { selected.clear(); closeHistoryMenu(); hideToolbar(); closeReview(); changed(); return }
+    if (!doc) { citationCheck.sync(null); selected.clear(); closeHistoryMenu(); hideToolbar(); closeReview(); changed(); return }
     selected = new Set([...selected].filter(id => doc.pending.some(p => p.id === id)))
     if (firstSnapshot) {
       const previewed=Number(reviewState.previewedProposal || 0)
@@ -1318,8 +1315,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const {general,contentChanged}=documentRenderer.draw(historical || doc,historical?.fields || fields,{
       doc,historical,annotation,anchorKey:anchor?.key,
     })
-    navigation.render({visible:general,editable:general && !historical,contentChanged,
-      canCheckCitations:!citationCheck.button.hidden})
+    const snapshot=historical || doc
+    const citations=documentRenderer.citations
+    citationCheck.sync({docId:doc.doc_id,version:snapshot.version,citations,
+      allowCheck:Boolean(doc.doc_id && citations?.canCheck && (historical || !previews.size) &&
+        (snapshot.version>1 || snapshot.fields.repo_markdown))})
+    navigation.render({visible:general,editable:general && !historical,contentChanged})
     comments.render()
     comments.renderPeek()
   }
@@ -1407,6 +1408,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       citationCheck.close()
       reviewImport.close()
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); scopeGeneration++
+      citationCheck.sync(null)
       refreshQueue=Promise.resolve()
       reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
       reviewStateDocId=null

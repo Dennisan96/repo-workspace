@@ -1,5 +1,6 @@
 import { textNodes } from './dom.js'
 import { indexReviewText, resolveReviewPassage } from './review-passages.js'
+import { citationRangeRects } from './document-citations.js'
 
 export function highlightKey(anchor) {
   if (!anchor?.diagramId) return JSON.stringify(anchor)
@@ -12,8 +13,8 @@ const diagramFocusRect=element=>element.matches('[data-diagram-element]')
 export const diagramStage=target=>(Array.isArray(target)?target[0]:target)?.closest('.workspace-diagram-stage')
 
 export function targetRect(target) {
-  if (Array.isArray(target)) {
-    const boxes=targetRects(target)
+  const boxes=Array.isArray(target) ? targetRects(target) : target instanceof Range ? citationRangeRects(target) : null
+  if (boxes) {
     if (!boxes.length) return null
     const left=Math.min(...boxes.map(box=>box.left)), top=Math.min(...boxes.map(box=>box.top))
     return new DOMRect(left,top,Math.max(...boxes.map(box=>box.right))-left,Math.max(...boxes.map(box=>box.bottom))-top)
@@ -47,7 +48,7 @@ export function targetRects(target) {
       return new DOMRect(left,box.top,Math.max(0,right-left),box.height)
     }).filter(box=>box.width>0 && box.height>0)
   }
-  return target instanceof Range ? [...target.getClientRects()] : [targetRect(target)]
+  return target instanceof Range ? citationRangeRects(target) || [...target.getClientRects()] : [targetRect(target)]
 }
 
 export function scrollDiagramTargetIntoView(target) {
