@@ -1,5 +1,6 @@
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::ops::Range;
 
 const DIAGRAM_OPEN: &str = "```workspace-diagram";
@@ -87,6 +88,33 @@ struct ResolvedPatch {
     index: usize,
     span: Range<usize>,
     replacement: String,
+}
+
+pub fn source(body: &str, base_version_id: &Value, base_proposal_id: &Value) -> Value {
+    let lines = split_lines(body);
+    let outline: Vec<_> = parse_sections(body, &lines)
+        .into_iter()
+        .map(|section| {
+            json!({
+                "level": section.level,
+                "title": section.title,
+                "path": section.path,
+                "start_line": section.line_number,
+                "end_line": byte_to_line(&lines, section.section_end - 1),
+            })
+        })
+        .collect();
+    let numbered: Vec<_> = lines
+        .iter()
+        .map(|line| json!({ "line": line.number, "text": line.text }))
+        .collect();
+    json!({
+        "base_version_id": base_version_id,
+        "base_proposal_id": base_proposal_id,
+        "line_count": lines.len(),
+        "lines": numbered,
+        "outline": outline,
+    })
 }
 
 pub fn apply_patches(body: &str, patches: &[PatchOp]) -> Result<String> {
