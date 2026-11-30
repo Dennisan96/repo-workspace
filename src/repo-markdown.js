@@ -173,6 +173,9 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,opened,reco
     showLocation('repository-save-location',next.path || folder(),!next.path)
     $('repository-save-ready').hidden=Boolean(conflict)
     $('repository-conflict').hidden=!conflict
+    const actions=$(conflict ? 'repository-conflict-actions' : 'repository-save-actions')
+    const review=$('repository-review')
+    if (review.parentElement!==actions) actions.prepend(review)
     $('repository-path-field').hidden=Boolean(next.path)
     pathInput.required=!next.path
     write.disabled=next.saved===true

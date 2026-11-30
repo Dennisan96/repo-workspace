@@ -121,7 +121,10 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
     } catch(error) {
       if(request===compareRequest) feedback.textContent=error.message || String(error)
     } finally {
-      if(request===compareRequest) diff.setAttribute('aria-busy','false')
+      if (request===compareRequest) {
+        diff.setAttribute('aria-busy','false')
+        diff.scrollIntoView({block:'nearest'})
+      }
     }
   }
   review.onclick=()=>{

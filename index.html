@@ -190,7 +190,7 @@
                 <input id="repository-save-path" type="text" placeholder="docs/design.md" autocomplete="off" spellcheck="false" required>
               </div>
               <p id="repository-save-description"></p>
-              <div class="repository-dialog-actions">
+              <div id="repository-save-actions" class="repository-dialog-actions">
                 <button id="repository-review" type="button" class="quiet" aria-expanded="false" aria-controls="repository-diff">Review diff</button>
                 <button type="submit" id="repository-write" class="secondary">Save Markdown</button>
               </div>
@@ -209,7 +209,7 @@
                 <pre id="workspace-side" tabindex="0" aria-label="Workspace Markdown"></pre>
               </section>
             </div>
-            <div class="repository-dialog-actions">
+            <div id="repository-conflict-actions" class="repository-dialog-actions">
               <button type="button" id="repository-use-disk" class="secondary">Use repository version</button>
               <button type="button" id="repository-keep-workspace" class="secondary">Keep workspace version</button>
               <button type="button" id="repository-edit-merge" class="quiet">Merge manually</button>
