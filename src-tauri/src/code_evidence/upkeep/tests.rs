@@ -183,6 +183,26 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
     fixture.job.base_version = 4;
     assert!(restored_sources(&fixture.db, &fixture.job)?
         .contains(&(fixture.original.clone(), "implementation".into())));
+    // Returning to the same source through automatic revisions must release
+    // the earlier user restore once that evidence has left the document.
+    for (head, fields) in [(4, &new), (5, &old)] {
+        let change = store::propose_in(
+            &mut fixture.db,
+            "note",
+            &fixture.job.binding.folder,
+            ACTOR,
+            &format!("checkout-{head}"),
+            head,
+            vec![store::Edit {
+                target: "body".into(),
+                value: fields["body"].clone(),
+            }],
+        )?;
+        let id = change["proposal_id"].as_i64().unwrap();
+        fixture.job.base_version = store::apply_in(&mut fixture.db, "note", head, &[id])?;
+    }
+    assert!(restored_sources(&fixture.db, &fixture.job)?.is_empty());
+
     fixture.job.source_fingerprint = "different checkout state".into();
     assert!(restored_sources(&fixture.db, &fixture.job)?.is_empty());
     Ok(())

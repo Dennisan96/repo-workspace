@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     io::{self, Read},
     ops::Range,
     path::Path,
@@ -639,24 +639,64 @@ fn has_history(db: &Connection) -> Result<bool> {
     )?)
 }
 
-fn restored_sources(
-    db: &Connection,
-    job: &Job,
-) -> Result<std::collections::HashSet<(String, String)>> {
+fn restored_sources(db: &Connection, job: &Job) -> Result<HashSet<(String, String)>> {
+    let mut restored = HashSet::new();
     if !has_history(db)? {
-        return Ok(Default::default());
+        return Ok(restored);
     }
-    let mut stmt = db.prepare(
-        "SELECT DISTINCT json_extract(entry,'$.previousHref'), coalesce(json_extract(entry,'$.previousLabel'), json_extract(entry,'$.label'))
+    let mut repaired = db.prepare(
+        "SELECT json_extract(entry,'$.previousHref'), coalesce(json_extract(entry,'$.previousLabel'), json_extract(entry,'$.label')), max(version)
          FROM citation_upkeep_history
-         WHERE doc_id=? AND source_fingerprint=? AND version<?
-         AND json_extract(entry,'$.status')='repaired'",
+         WHERE doc_id=? AND source_fingerprint=? AND version<? AND json_extract(entry,'$.status')='repaired'
+         GROUP BY 1,2",
     )?;
-    let rows = stmt.query_map(
-        params![job.doc_id, job.source_fingerprint, job.base_version],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+    let candidates = repaired
+        .query_map(
+            params![job.doc_id, job.source_fingerprint, job.base_version],
+            |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let Some(first_repair) = candidates.values().min() else {
+        return Ok(restored);
+    };
+
+    // Follow the actual link transitions after the repair. A repository returning
+    // to a previously observed commit can produce the same link as a user restore.
+    let mut revisions = db.prepare(
+        "SELECT v.version, json_extract(v.doc,'$.body'), EXISTS(
+            SELECT 1 FROM doc_proposals p WHERE p.doc_id=v.doc_id AND p.committed=v.version AND p.author='You'
+         ) FROM doc_versions v WHERE v.doc_id=?1 AND v.version BETWEEN ?2 AND ?3
+         AND EXISTS(SELECT 1 FROM doc_proposals p WHERE p.doc_id=?1 AND p.committed>?2 AND p.committed<=?3 AND p.author='You')
+         ORDER BY v.version",
     )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = revisions.query(params![job.doc_id, first_repair, job.base_version])?;
+    let mut previous = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let version: i64 = row.get(0)?;
+        let body: String = row.get(1)?;
+        let human: bool = row.get(2)?;
+        let links: HashSet<_> = scan_markdown_links(&body)
+            .into_iter()
+            .map(|link| (link.href, link.label))
+            .filter(|key| candidates.contains_key(key))
+            .collect();
+        restored.retain(|key| links.contains(key));
+        if human {
+            restored.extend(
+                links
+                    .difference(&previous)
+                    .filter(|key| candidates[*key] < version)
+                    .cloned(),
+            );
+        }
+        previous = links;
+    }
+    Ok(restored)
 }
 
 pub fn history(db: &Connection, doc_id: &str, version: i64) -> Result<Value> {
