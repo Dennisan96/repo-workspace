@@ -15,6 +15,7 @@ const MAX_LABEL: usize = 160;
 const MAX_NODES: usize = 24;
 const MAX_EDGES: usize = 48;
 pub(crate) const MAX_NODE_COORDINATE: i32 = 8192;
+pub(crate) const MAX_OPERATIONS: usize = MAX_NODES + MAX_EDGES + MAX_NODES;
 
 type NodePosition = [i32; 2];
 
@@ -185,6 +186,38 @@ struct Edge {
     to: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiagramOperations {
+    diagram_id: String,
+    edits: Vec<Operation>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    AddNode(Node),
+    AddEdge(Edge),
+    ReconnectEdge {
+        id: String,
+        from: String,
+        to: String,
+    },
+    UpdateGroup {
+        id: String,
+        #[serde(default, deserialize_with = "present")]
+        label: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        nodes: Option<Vec<String>>,
+    },
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -480,19 +513,7 @@ impl ElementChange {
             }
         }
 
-        let mut lines = fence.split_inclusive('\n');
-        let opening = lines.next().unwrap();
-        let payload = lines.next().unwrap();
-        let closing = lines.next().unwrap();
-        let ending = if payload.ends_with("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        Ok(format!(
-            "{opening}{}{ending}{closing}",
-            serde_json::to_string(&diagram)?
-        ))
+        replace_payload(fence, &serde_json::to_string(&diagram)?)
     }
 }
 
@@ -571,6 +592,59 @@ fn replace(body: &str, bytes: Range<usize>, diagram: &Diagram) -> Result<String>
     Ok(updated)
 }
 
+fn replace_payload(fence: &str, json: &str) -> Result<String> {
+    let mut lines = fence.split_inclusive('\n');
+    let opening = lines.next().context("Missing diagram opening fence.")?;
+    let payload = lines.next().context("Missing diagram payload.")?;
+    let closing = lines.next().context("Missing diagram closing fence.")?;
+    let ending = if payload.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    Ok(format!("{opening}{json}{ending}{closing}"))
+}
+
+fn edited_block(body: &str, request: DiagramOperations) -> Result<Block> {
+    let DiagramOperations { diagram_id, edits } = request;
+    ensure!(
+        (1..=MAX_OPERATIONS).contains(&edits.len()),
+        "Supply 1–{MAX_OPERATIONS} diagram operations."
+    );
+    let mut block = blocks(body)?
+        .into_iter()
+        .find(|block| block.diagram.id == diagram_id)
+        .with_context(|| format!("Unknown diagram ID: {diagram_id}"))?;
+    let original = serde_json::to_string(&block.diagram)?;
+    for (index, edit) in edits.into_iter().enumerate() {
+        block
+            .diagram
+            .apply_operation(edit)
+            .map_err(|error| anyhow::anyhow!("Diagram operation {} failed: {error}", index + 1))?;
+    }
+    block.diagram.validate()?;
+    ensure!(
+        original != serde_json::to_string(&block.diagram)?,
+        "The diagram operations make no changes."
+    );
+    Ok(block)
+}
+
+pub(crate) fn preview_operations(body: &str, request: DiagramOperations) -> Result<Diagram> {
+    Ok(edited_block(body, request)?.diagram)
+}
+
+pub(crate) fn apply_operations(body: &str, request: DiagramOperations) -> Result<String> {
+    let block = edited_block(body, request)?;
+    let replacement = replace_payload(
+        &body[block.bytes.clone()],
+        &serde_json::to_string(&block.diagram)?,
+    )?;
+    let mut updated = body.to_owned();
+    updated.replace_range(block.bytes, &replacement);
+    Ok(updated)
+}
+
 pub fn upsert(body: &str, diagram: Diagram) -> Result<String> {
     diagram.validate()?;
     if let Some(block) = blocks(body)?
@@ -613,6 +687,40 @@ pub fn relabel(
 }
 
 impl Diagram {
+    fn apply_operation(&mut self, edit: Operation) -> Result<()> {
+        match edit {
+            Operation::AddNode(node) => self.nodes.push(node),
+            Operation::AddEdge(edge) => self.edges.push(edge),
+            Operation::ReconnectEdge { id, from, to } => {
+                let edge = self
+                    .edges
+                    .iter_mut()
+                    .find(|edge| edge.id == id)
+                    .with_context(|| format!("Unknown edge {id} in diagram {}", self.id))?;
+                edge.from = from;
+                edge.to = to;
+            }
+            Operation::UpdateGroup { id, label, nodes } => {
+                ensure!(
+                    label.is_some() || nodes.is_some(),
+                    "Supply a group label or node list."
+                );
+                let group = self
+                    .groups
+                    .iter_mut()
+                    .find(|group| group.id == id)
+                    .with_context(|| format!("Unknown group {id} in diagram {}", self.id))?;
+                if let Some(label) = label {
+                    group.label = label;
+                }
+                if let Some(nodes) = nodes {
+                    group.nodes = nodes;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn set_label(&mut self, kind: ElementKind, element_id: &str, label: &str) -> Result<()> {
         match kind {
             ElementKind::Node => {

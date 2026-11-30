@@ -178,7 +178,26 @@ fn initialize_schema(db: &Connection) -> Result<()> {
         "doc_proposal_drafts", "doc_proposal_replacements", "doc_proposal_replies",
         "doc_comments", "doc_resolved_comments", "doc_reopened_comments",
     ])?;
-    Ok(())
+    ensure_comment_reply_schema(db)
+}
+
+pub fn ensure_comment_reply_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS doc_comment_replies(
+            id INTEGER PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            comment_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            author TEXT NOT NULL,
+            operation_id TEXT NOT NULL,
+            reply TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            UNIQUE(doc_id, session_id, author, operation_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_doc_comment_replies_thread ON doc_comment_replies(doc_id, comment_id);",
+    )?;
+    track_artifact_tables(db, &["doc_comment_replies"])
 }
 
 pub fn track_artifact_tables(db: &Connection, tables: &[&str]) -> Result<()> {
@@ -328,7 +347,11 @@ pub fn record_comment(
     if let Some(reply) = fallback_reply.filter(|text| !text.trim().is_empty()) {
         db.execute(
             "UPDATE doc_comments SET fallback_reply = ?
-             WHERE doc_id = ? AND comment_id = ? AND fallback_reply IS NULL",
+             WHERE doc_id = ? AND comment_id = ? AND fallback_reply IS NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM doc_comment_replies r
+                 WHERE r.doc_id=doc_comments.doc_id AND r.comment_id=doc_comments.comment_id
+             )",
             params![reply, doc_id, comment_id],
         )?;
     }
@@ -363,6 +386,46 @@ pub fn document_comments(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
         }));
     }
     Ok(out)
+}
+
+pub fn post_comment_reply(
+    tx: &Transaction,
+    doc_id: &str,
+    (session, run): (&str, &str),
+    author: &str,
+    operation_id: &str,
+    comment_id: &str,
+    reply: &str,
+) -> Result<Value> {
+    tx.execute(
+        "INSERT INTO doc_comment_replies(doc_id, comment_id, session_id, turn_id, author, operation_id, reply, version)
+         SELECT ?, ?, ?, ?, ?, ?, ?, max(version) FROM doc_versions WHERE doc_id = ?
+         ON CONFLICT(doc_id, session_id, author, operation_id) DO NOTHING",
+        params![doc_id, comment_id, session, run, author, operation_id, reply, doc_id],
+    )?;
+    let (id, original_comment, original_turn, original_reply, version) = tx.query_row(
+        "SELECT id, comment_id, turn_id, reply, version FROM doc_comment_replies
+         WHERE doc_id = ? AND session_id = ? AND author = ? AND operation_id = ?",
+        params![doc_id, session, author, operation_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    ensure!(
+        original_comment == comment_id && original_reply == reply,
+        "Operation ID already used for a different comment reply."
+    );
+    Ok(json!({
+        "status": "posted", "doc_id": doc_id, "comment_id": comment_id, "reply_id": id,
+        "session_id": session, "turn_id": original_turn, "author": author, "version": version,
+        "reply": reply
+    }))
 }
 
 pub fn display_title_in(db: &Connection, doc_id: &str) -> Result<String> {
@@ -588,7 +651,7 @@ pub fn reopen_comment(db: &mut Connection, comment_id: &str, resolved_version: i
     reopen_comment_in(db, DEFAULT_DOC, comment_id, resolved_version)
 }
 
-fn reopened_comments_in(db: &Connection, doc_id: &str) -> Result<Value> {
+pub fn reopened_comments_in(db: &Connection, doc_id: &str) -> Result<Value> {
     let mut stmt = db.prepare(
         "SELECT comment_id, version FROM doc_reopened_comments WHERE doc_id = ? ORDER BY comment_id",
     )?;
@@ -599,25 +662,35 @@ fn reopened_comments_in(db: &Connection, doc_id: &str) -> Result<Value> {
     Ok(json!(comments))
 }
 
-fn addressed_comments_in(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
+pub fn addressed_comments_in(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
-        "SELECT r.comment_id, r.version, r.reply, p.author
+        "SELECT r.comment_id, r.version, r.reply, p.author, NULL AS reply_id, NULL, NULL
          FROM doc_proposal_replies r
          JOIN doc_proposals p ON p.id = r.proposal_id
          WHERE p.doc_id = ? AND r.version IS NOT NULL
          UNION ALL
-         SELECT comment_id, version, NULL, NULL
+         SELECT comment_id, version, NULL, NULL, NULL, NULL, NULL
          FROM doc_resolved_comments
          WHERE doc_id = ?
-         ORDER BY version",
+         UNION ALL
+         SELECT comment_id, version, reply, author, id, session_id, turn_id
+         FROM doc_comment_replies
+         WHERE doc_id = ?
+         ORDER BY version, reply_id",
     )?;
-    let replies = stmt.query_map(params![doc_id, doc_id], |row| {
-        Ok(json!({
+    let replies = stmt.query_map(params![doc_id, doc_id, doc_id], |row| {
+        let mut entry = json!({
             "comment_id": row.get::<_, String>(0)?,
             "version": row.get::<_, i64>(1)?,
             "reply": row.get::<_, Option<String>>(2)?,
             "author": row.get::<_, Option<String>>(3)?
-        }))
+        });
+        if let Some(id) = row.get::<_, Option<i64>>(4)? {
+            entry["reply_id"] = json!(id);
+            entry["session_id"] = json!(row.get::<_, String>(5)?);
+            entry["turn_id"] = json!(row.get::<_, String>(6)?);
+        }
+        Ok(entry)
     })?;
     Ok(replies.collect::<rusqlite::Result<Vec<_>>>()?)
 }

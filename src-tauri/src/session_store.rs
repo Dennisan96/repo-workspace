@@ -329,7 +329,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
@@ -338,9 +338,13 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
     }
     store::ensure_schema(db)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    if store::schema_version(&tx)? < SCHEMA_VERSION {
-        initialize_schema(&tx)?;
-        backfill_chat_comment_replies(&tx)?;
+    let version = store::schema_version(&tx)?;
+    if version < SCHEMA_VERSION {
+        store::ensure_comment_reply_schema(&tx)?;
+        if version < 3 {
+            initialize_schema(&tx)?;
+            backfill_chat_comment_replies(&tx)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -1255,6 +1259,10 @@ fn link_chat_comment_reply(
              AND NOT EXISTS (
                  SELECT 1 FROM doc_proposal_replies r JOIN doc_proposals p ON p.id=r.proposal_id
                  WHERE p.doc_id=doc_comments.doc_id AND r.comment_id=doc_comments.comment_id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM doc_comment_replies r
+                 WHERE r.doc_id=doc_comments.doc_id AND r.comment_id=doc_comments.comment_id
              )",
             params![reply, doc_id, comment_id],
         )?;
