@@ -1937,6 +1937,178 @@ test('version history renders old diagram labels without interactive editing con
 
 const diagramFence=graph=>['```workspace-diagram',JSON.stringify(graph),'```'].join('\n')
 
+for (const compact of [false,true]) {
+  test('box-selects and reviews one diagram group in '+(compact?'compact':'desktop')+' Chrome',{timeout:20000},async t=>{
+    const width=compact ? 420 : 1420
+    const {page,store,state}=await workspace(t,false,{viewport:{width,height:900}})
+    const harness=compact ? 'claude' : 'codex'
+    await page.locator('#harness').selectOption(harness)
+    const graph={id:'delivery',title:'Delivery routing',nodes:[
+      {id:'router',label:'Worker'},{id:'processor',label:'Worker'},
+      {id:'audit',label:'Audit log'},{id:'quarantine',label:'Quarantine'},{id:'ledger',label:'Ledger'},
+    ],edges:[{id:'router',from:'router',to:'processor',label:'Dispatch'}],layout:{main_path:['router']}}
+    const sibling={...graph,id:'retry',title:'Retry routing'}
+    const markdown=diagramFence(graph)+'\n\nReview delivery and retries separately.\n\n'+diagramFence(sibling)
+    const initial=store('create_document',{title:'Delivery design',markdown,op:'diagram-group'}).proposal_id
+    if (!compact) store('apply',{head:1,ids:[initial]})
+    const version=compact ? 1 : 2
+    await page.locator('#version').getByText(new RegExp('^Version '+version+'\\b')).waitFor()
+    const figure=page.locator('#body [data-diagram-id="delivery"]')
+    const stage=figure.locator('.workspace-diagram-stage')
+    const member=(kind,id)=>figure.locator('[data-diagram-kind="'+kind+'"][data-diagram-element="'+id+'"]')
+    const shape=(kind,id)=>member(kind,id).locator('[data-diagram-anchor]')
+    const selected=()=>figure.locator('[aria-pressed="true"]').evaluateAll(parts=>
+      parts.map(part=>part.dataset.diagramKind+':'+part.dataset.diagramElement))
+    const expected=['edge:router','node:router','node:processor']
+    const frame=figure.locator('.workspace-diagram-marquee')
+    const actions=page.getByRole('group',{name:'Document review actions'})
+    const editor=page.locator('#selection-review')
+    const references=page.getByRole('list',{name:'Document references'})
+    const before=store('snapshot')
+
+    if (compact) {
+      await figure.getByText('Scroll sideways to see the full diagram').waitFor()
+      await stage.hover()
+      await page.mouse.wheel(210,0)
+      await page.waitForFunction(()=>document.querySelector('#body .workspace-diagram-stage').scrollLeft>0)
+      assert.equal(await frame.count(),0)
+      await stage.evaluate(element=>{element.scrollLeft=0})
+    }
+    const first=await shape('node','router').boundingBox()
+    const last=await shape('node','processor').boundingBox()
+    const start={x:first.x-8,y:first.y-8}
+    const end={x:last.x+last.width+8,y:last.y+last.height+8}
+    const drag=async (from,to)=>{
+      await page.mouse.move(from.x,from.y)
+      await page.mouse.down()
+      await page.mouse.move(to.x,to.y,{steps:8})
+    }
+
+    await drag(start,{x:start.x+8,y:start.y-7})
+    assert.equal(await frame.count(),1)
+    assert.deepEqual(await selected(),[])
+    await page.mouse.up()
+    await actions.waitFor({state:'hidden'})
+    await drag(start,end)
+    await frame.waitFor()
+    await page.keyboard.press('Escape')
+    await page.mouse.up()
+    await frame.waitFor({state:'detached'})
+    assert.deepEqual(await selected(),[])
+    assert.equal(await actions.isVisible(),false)
+    assert.deepEqual(store('snapshot'),before)
+
+    const shaft=await member('edge','router').locator('.workspace-diagram-wire').evaluate(wire=>{
+      const {x,y}=wire.getPointAtLength(18).matrixTransform(wire.getScreenCTM())
+      return {x,y}
+    })
+    await drag({x:shaft.x-20,y:shaft.y-4},{x:shaft.x+20,y:shaft.y+4})
+    assert.deepEqual(await selected(),['edge:router'])
+    await page.mouse.up()
+    await actions.getByRole('button',{name:'Suggest edit',exact:true}).waitFor()
+    await page.keyboard.press('Escape')
+
+    await drag({x:first.x+15,y:first.y+15},end)
+    assert.equal(await frame.count(),0)
+    await page.mouse.up()
+    await shape('node','router').click()
+    await actions.getByRole('button',{name:'Suggest edit',exact:true}).waitFor()
+    assert.deepEqual(await selected(),['node:router'])
+    await member('node','router').press('F2')
+    await editor.getByRole('textbox',{name:'Edit node label',exact:true}).waitFor()
+    await editor.getByRole('button',{name:'Cancel',exact:true}).click()
+
+    await drag(...(compact ? [end,start] : [start,end]))
+    await frame.waitFor()
+    assert.deepEqual(await selected(),expected)
+    if (process.env.DOC12_SCREENSHOT_DIR) {
+      await page.screenshot({path:join(process.env.DOC12_SCREENSHOT_DIR,'diagram-group-'+width+'-drag.png')})
+    }
+    await page.mouse.up()
+    await frame.waitFor({state:'detached'})
+    await actions.getByText('3 components selected',{exact:true}).waitFor()
+    assert.deepEqual(await selected(),expected)
+    assert.equal(await actions.getByRole('button',{name:'Suggest edit',exact:true}).count(),0)
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    await editor.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain how these components share delivery ownership.')
+    assert.deepEqual(await selected(),expected)
+    if (process.env.DOC12_SCREENSHOT_DIR) {
+      await page.screenshot({path:join(process.env.DOC12_SCREENSHOT_DIR,'diagram-group-'+width+'-editor.png')})
+    }
+    await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+    await page.getByText('Unsent · 1 comment · Sends with your message',{exact:true}).waitFor()
+    await page.reload()
+    const edit=editor.getByRole('textbox',{name:'Edit unsent comment'})
+    await references.getByText('Explain how these components share delivery ownership.',{exact:true}).waitFor()
+    await page.locator('.document-feedback-badge').waitFor()
+    assert.equal(await page.locator('.document-reference-highlight').count(),3)
+    assert.equal(await page.locator('.document-feedback-badge').count(),1)
+    await shape('node','processor').click()
+    await edit.waitFor()
+    assert.deepEqual(await selected(),expected)
+    const note='Describe who owns retries across this delivery group.'
+    await edit.fill(note)
+    await editor.getByRole('button',{name:'Save changes',exact:true}).click()
+    await references.getByText(note,{exact:true}).waitFor()
+    if (compact) await page.getByRole('button',{name:'Close document',exact:true}).click()
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    const submission=await state.accept(0,{remote:'review-group'})
+    assert.equal(submission.harness,harness)
+    const [reference]=submission.userItem.references
+    assert.equal(submission.userItem.references.length,1)
+    assert.equal(reference.version,version)
+    assert.equal(reference.baseProposalId,compact?initial:undefined)
+    assert.equal(reference.anchor.diagramId,'delivery')
+    assert.deepEqual(reference.anchor.members,[
+      {kind:'edge',id:'router',label:'Dispatch',from:'router',to:'processor'},
+      {kind:'node',id:'router',label:'Worker'},
+      {kind:'node',id:'processor',label:'Worker'},
+    ])
+    assert.match(submission.prompt,new RegExp('Comment on Document \\(diagram delivery, group of 3 components, version '+version+'\\b'))
+    assert.ok(submission.prompt.includes('Comment ID: '+reference.id))
+    assert.equal(submission.prompt.includes('base_proposal_id: '+initial),compact)
+    assert.ok(submission.prompt.includes('Selected diagram group members:\n- edge router "Dispatch" (from router to processor)\n- node router "Worker"\n- node processor "Worker"'))
+    assert.ok(submission.prompt.endsWith(note))
+    state.complete(0,[{kind:'assistant',id:'reply',text:'I have proposed the ownership clarification.'}])
+    await page.locator('#stop').waitFor({state:'hidden'})
+
+    if (compact) store('apply',{head:1,ids:[initial]})
+    const renamed={...graph,nodes:graph.nodes.map(node=>node.id==='router'?{...node,label:'Delivery coordinator'}:node)}
+    const reply='The coordinator owns delivery retries.'
+    const updated=store('suggest',{base:2,op:'group-reply',author:harness,edits:[
+      {target:'body',value:markdown.replace(diagramFence(graph),diagramFence(renamed))},
+    ],comment_replies:[{comment_id:reference.id,reply}]}).proposal_id
+    store('apply',{head:2,ids:[updated]})
+    await page.reload()
+    if (compact) await page.getByRole('button',{name:'Document',exact:true}).click()
+    const marker=page.getByRole('button',{name:/Read addressed comment on 3 diagram components/})
+    const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
+    await marker.click()
+    await peek.getByText(reply,{exact:true}).waitFor()
+    await peek.getByText(note,{exact:true}).waitFor()
+    assert.deepEqual(await selected(),expected)
+    assert.equal(await member('node','router').getAttribute('data-diagram-label'),'Delivery coordinator')
+    assert.equal(await page.locator('#body [data-diagram-id="retry"] [aria-pressed="true"]').count(),0)
+    if (process.env.DOC12_SCREENSHOT_DIR) {
+      await page.screenshot({path:join(process.env.DOC12_SCREENSHOT_DIR,'diagram-group-'+width+'-reply.png')})
+    }
+    if (!compact) {
+      const removed={...renamed,nodes:renamed.nodes.filter(node=>node.id!=='processor'),edges:[],layout:{}}
+      const removal=store('suggest',{base:3,op:'group-removal',author:harness,edits:[
+        {target:'body',value:markdown.replace(diagramFence(graph),diagramFence(removed))},
+      ]}).proposal_id
+      store('apply',{head:3,ids:[removal]})
+      await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+      await marker.waitFor({state:'hidden'})
+      await page.getByRole('button',{name:'Comments',exact:true}).click()
+      const comments=page.getByRole('region',{name:'Comments'})
+      await comments.getByText('Diagram group members removed',{exact:true}).waitFor()
+      await comments.getByText(reply,{exact:true}).waitFor()
+      assert.equal(await comments.getByRole('button',{name:'Show in document',exact:true}).count(),0)
+    }
+  })
+}
+
 test('invoice diagram benchmark preserves the review loop and remains selectable at both widths',async t=>{
   const {page,store}=await workspace(t,false)
   const bypass={...invoiceDiagram,edges:[...invoiceDiagram.edges,

@@ -1,6 +1,6 @@
 import {labelForHarness} from './harness-catalog.js'
 import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel } from './markdown.js'
-import { fitDocumentDiagrams } from './diagram.js'
+import { fitDocumentDiagrams, mountDiagramMarquee } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
@@ -29,6 +29,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   })
   let referenceFrame
   let selectedDiagramParts=new Set()
+  let marqueeParts=[]
   let anchor, reviewDraft, renderedMarkdown, renderedInteractive, renderedEnvironment, savingReview=false
   const documentCopy=mountDocumentCopy(root,invoke,{
     getVersion:()=>historical?.version ?? doc?.version,
@@ -82,6 +83,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function openChanges({proposals}={}) {
     if (editingRequests || drag || !doc) return
+    cancelMarquee()
     closeCommentPeek()
     closeComments(false)
     closeHistoryMenu()
@@ -135,6 +137,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function openComments(id) {
     if (!doc || changeQueue.busy) return
+    cancelMarquee()
     closeCommentPeek()
     if (changeQueue.open) closeChanges()
     closeHistoryMenu()
@@ -180,7 +183,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (reference.excerpt) context.append(part('blockquote','',reference.excerpt))
     if (!attached) {
       const anchor=referenceAnchor(reference)
-      context.append(part('span','',anchor?.diagramId?'Diagram element removed':anchor?'Original text changed':'Document comment'))
+      context.append(part('span','',anchor?.members?'Diagram group members removed'
+        :anchor?.diagramId?'Diagram element removed':anchor?'Original text changed':'Document comment'))
     }
     card.append(context,part('p','comment-text',reference.comment))
     const responses=addresses.filter(entry=>entry.reply)
@@ -559,9 +563,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     let location=visual ? 'image '+visual.index : key
     let anchor={key,artifact:doc.artifact_id}
     if (diagram) {
-      const {diagramId,elementKind,elementId,label}=diagram
+      const {diagramId,elementKind,elementId,label,members}=diagram
       location=diagramLocation(diagram)
-      anchor={...anchor,diagramId,elementKind,elementId,text:label}
+      anchor={...anchor,diagramId,...(members?{members}:{elementKind,elementId,text:label})}
     } else if (visual) {
       anchor={...anchor,image:visual.index,text:visual.alt}
     } else if (quote && element) {
@@ -615,39 +619,75 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         ...(editable?{editable}:{})},
     }
   }
-  function diagramLocation({diagramId,elementKind,elementId,endpoints}) {
-    return 'diagram '+diagramId+', '+elementKind+' '+elementId+(endpoints ? ' ('+endpoints+')' : '')
+  function diagramLocation({diagramId,elementKind,elementId,endpoints,members}) {
+    return 'diagram '+diagramId+', '+(members ? 'group of '+members.length+' components'
+      : elementKind+' '+elementId+(endpoints ? ' ('+endpoints+')' : ''))
+  }
+  function diagramMember(element,diagram) {
+    const {diagramKind:kind,diagramElement:id}=element.dataset
+    const definition=diagramElement(diagram,kind,id)
+    return {kind,id,label:definition?.label || element.dataset.diagramLabel,
+      ...(kind==='edge' && definition?{from:definition.from,to:definition.to}:{})}
   }
   function diagramSelection(target) {
     const element=target?.closest('[data-diagram-element]')
     const figure=element?.closest('.workspace-diagram[data-diagram-id]')
     if (!figure) return null
     const diagramId=figure.dataset.diagramId
-    const {diagramKind:elementKind,diagramElement:elementId}=element.dataset
     const diagram=documentDiagram(previewValue('body'),diagramId)?.diagram
-    const definition=diagramElement(diagram,elementKind,elementId)
-    const endpoints=elementKind==='edge' && definition ? definition.from+' → '+definition.to : undefined
-    const value=definition?.label || ''
+    const {kind:elementKind,id:elementId,label:value,from,to}=diagramMember(element,diagram)
+    const endpoints=from && to ? from+' → '+to : undefined
     const label=value || endpoints || element.dataset.diagramLabel
     return {element,key:'body',quote:label,diagram:{diagramId,elementKind,elementId,label,value,endpoints}}
   }
+  const cancelMarquee=mountDiagramMarquee($('body'),{
+    allowed:()=>!historical && !root.hidden && review.hidden && !changeQueue.open && commentPanel.hidden,
+    preview(parts) {
+      if (parts && anchor) hideToolbar()
+      marqueeParts=parts || []
+      syncDiagramSelection()
+    },
+    commit(parts,area) {
+      selectField('body')
+      if (parts.length===1) {
+        openToolbar(diagramSelection(parts[0]))
+      } else {
+        const element=parts[0].closest('.workspace-diagram')
+        const diagramId=element.dataset.diagramId
+        const diagram=documentDiagram(previewValue('body'),diagramId)?.diagram
+        const members=parts.map(part=>{
+          const member=diagramMember(part,diagram)
+          return {...member,label:member.label.trim()?member.label:member.id}
+        })
+        const labels=members.slice(0,3).map(member=>member.label).join(', ')
+        const quote=members.length+' diagram components · '+labels+(members.length>3?' and '+(members.length-3)+' more':'')
+        const item={element,parts,area,key:'body',quote,diagram:{diagramId,members,label:quote}}
+        openToolbar({...item,context:reference(item)})
+      }
+      if (!toolbar.hidden) $('selection-comment').focus({preventScroll:true})
+    },
+  })
   function highlightKey(anchor) {
-    return JSON.stringify(anchor?.diagramId ? [anchor.diagramId,anchor.elementKind,anchor.elementId] : anchor)
+    if (!anchor?.diagramId) return JSON.stringify(anchor)
+    const {diagramId,members,elementKind,elementId}=anchor
+    return JSON.stringify(members ? [diagramId,members.map(({kind,id})=>kind+':'+id).sort()]
+      : [diagramId,elementKind,elementId])
   }
   const diagramFocusRect=element=>element.matches('[data-diagram-element]')
     ? element.querySelector('[data-diagram-anchor]') || element : element
+  const diagramStage=target=>(Array.isArray(target)?target[0]:target)?.closest('.workspace-diagram-stage')
   function syncDiagramSelection() {
-    const parts=new Set()
-    if (anchor?.diagram && anchor.element.isConnected) parts.add(anchor.element)
+    const parts=new Set(marqueeParts)
+    function add(target) {
+      if (Array.isArray(target)) for (const part of target) parts.add(part)
+      else if (target) parts.add(target)
+    }
+    if (anchor?.diagram && anchor.element.isConnected) add(anchor.parts || anchor.element)
     const draftAnchor=reviewDraft?.context.anchor
     if (!review.hidden && !changeQueue.open && commentPanel.hidden && draftAnchor?.diagramId) {
-      const element=referenceTarget(draftAnchor)
-      if (element) parts.add(element)
+      add(referenceTarget(draftAnchor))
     }
-    if (!historical && peekAnchor?.diagramId) {
-      const element=referenceTarget(peekAnchor)
-      if (element) parts.add(element)
-    }
+    if (!historical && peekAnchor?.diagramId) add(referenceTarget(peekAnchor))
     for (const part of selectedDiagramParts) {
       if (!parts.has(part)) part.setAttribute('aria-pressed','false')
     }
@@ -667,7 +707,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!anchor.element.isConnected) {hideToolbar();return}
     const rect=anchorRect(anchor)
     const panel=root.getBoundingClientRect(), visible=scroll.getBoundingClientRect()
-    toolbar.hidden=rect.bottom<visible.top || rect.top>visible.bottom
+    toolbar.hidden=!rect || rect.bottom<visible.top || rect.top>visible.bottom
     if (toolbar.hidden) return
     const left=Math.max(panel.left+8,Math.min(rect.left,panel.right-toolbar.offsetWidth-8))
     const above=rect.top-toolbar.offsetHeight-6
@@ -675,10 +715,16 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     toolbar.style.top=(above>=visible.top ? above : Math.min(rect.bottom+6,visible.bottom-toolbar.offsetHeight))+'px'
   }
   function targetRect(target) {
+    if (Array.isArray(target)) {
+      const boxes=targetRects(target)
+      if (!boxes.length) return null
+      const left=Math.min(...boxes.map(box=>box.left)), top=Math.min(...boxes.map(box=>box.top))
+      return new DOMRect(left,top,Math.max(...boxes.map(box=>box.right))-left,Math.max(...boxes.map(box=>box.bottom))-top)
+    }
     return target && (target instanceof Range ? target : diagramFocusRect(target)).getBoundingClientRect()
   }
-  function anchorRect({element,range}) {
-    return targetRect(range || element)
+  function anchorRect({element,range,parts,area}) {
+    return area?.() || targetRect(parts || range || element)
   }
   function placeAnchoredCard(card,rect,panel) {
     const gap=10
@@ -696,11 +742,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     syncDiagramSelection()
     if (historical || review.hidden || root.hidden || !reviewDraft) return
     const panel=scroll.getBoundingClientRect()
-    const {element,range}=reviewDraft.anchor
+    const {element,range,area}=reviewDraft.anchor
+    const source=reviewDraft.context.anchor
     const saved=reviewDraft.anchorOffset
     const validAnchor=element.isConnected && (!range || !range.collapsed)
-    const rect=validAnchor ? anchorRect(reviewDraft.anchor)
-      : new DOMRect(panel.left+saved.x,panel.top+saved.y-scroll.scrollTop,saved.width,saved.height)
+    const rect=(source?.members ? area?.() || targetRect(referenceTarget(source))
+      : validAnchor && anchorRect(reviewDraft.anchor)) ||
+      new DOMRect(panel.left+saved.x,panel.top+saved.y-scroll.scrollTop,saved.width,saved.height)
     if (reviewDraft.inline) {
       const preferred=Math.max(reviewDraft.mode==='diagram'?208:238,rect.width+12)
       review.style.setProperty('--inline-editor-width',Math.max(0,Math.min(panel.width-16,preferred))+'px')
@@ -715,7 +763,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const target=referenceTarget(peekAnchor)
     const rect=targetRect(target)
     const panel=scroll.getBoundingClientRect()
-    const stage=peekAnchor.diagramId && target?.closest('.workspace-diagram-stage')?.getBoundingClientRect()
+    const stage=peekAnchor.diagramId && diagramStage(target)?.getBoundingClientRect()
     if (root.hidden || !root.isConnected || !rect?.width || rect.bottom<=panel.top || rect.top>=panel.bottom ||
       (stage && (rect.right<=stage.left || rect.left>=stage.right))) {
       closeCommentPeek()
@@ -744,8 +792,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     anchor=item
     syncDiagramSelection()
     const context=$('selection-context')
-    context.hidden=!item.diagram || !item.element.hasAttribute('data-diagram-truncated')
-    context.textContent=context.hidden?'':item.diagram.label
+    const members=item.diagram?.members
+    context.hidden=!members && (!item.diagram || !item.element.hasAttribute('data-diagram-truncated'))
+    context.textContent=members?members.length+' components selected':context.hidden?'':item.diagram.label
+    $('selection-suggest').hidden=$('selection-add').hidden=!!members
     $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
     positionToolbar()
   }
@@ -793,8 +843,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (anchor.diagramId) {
       const figures=$('body').querySelectorAll('.workspace-diagram[data-diagram-id]')
       const figure=[...figures].find(figure=>figure.dataset.diagramId===anchor.diagramId)
-      return figure && [...figure.querySelectorAll('[data-diagram-element]')].find(element=>
-        element.dataset.diagramKind===anchor.elementKind && element.dataset.diagramElement===anchor.elementId)
+      if (!figure) return null
+      const parts=[...figure.querySelectorAll('[data-diagram-element]')]
+      const find=(kind,id)=>parts.find(element=>element.dataset.diagramKind===kind && element.dataset.diagramElement===id)
+      if (!anchor.members) return find(anchor.elementKind,anchor.elementId)
+      const members=anchor.members.map(({kind,id})=>find(kind,id))
+      return members.length && members.every(Boolean) ? members : null
     }
     if (anchor.image) {
       const img=$('body').querySelectorAll('img')[anchor.image-1]
@@ -855,18 +909,31 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function targetRects(target) {
     if (!target) return []
+    if (Array.isArray(target)) {
+      const stage=diagramStage(target).getBoundingClientRect()
+      return target.map(element=>{
+        const box=targetRect(element)
+        const left=Math.max(box.left,stage.left), right=Math.min(box.right,stage.right)
+        return new DOMRect(left,box.top,Math.max(0,right-left),box.height)
+      }).filter(box=>box.width>0 && box.height>0)
+    }
     return target instanceof Range ? [...target.getClientRects()] : [targetRect(target)]
   }
   function editFeedbackAt(event) {
     if (event.detail!==1 || !window.getSelection().isCollapsed) return false
     const target=event.target.closest('[data-diagram-element]')
+    let group
     const hit=chat.pendingFeedback().find(reference=>{
       if (!reference.comment && !reference.suggestion?.editable) return false
       const resolved=feedbackTarget(reference)
+      if (Array.isArray(resolved)) {
+        if (!group && resolved.includes(target)) group=reference
+        return false
+      }
       if (referenceAnchor(reference)?.diagramId) return target && target===resolved
       return !target && targetRects(resolved).some(rect=>
         event.clientX>=rect.left && event.clientX<=rect.right && event.clientY>=rect.top && event.clientY<=rect.bottom)
-    })
+    }) || group
     if (!hit) return false
     editFeedback(hit)
     return true
@@ -1082,7 +1149,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (feedbackEditDirty()) {focusFeedbackEdit();return}
     const reviewAnchor=anchor
     const {key,quote,range,diagram}=anchor
-    const context=reference(anchor)
+    const context=anchor.context || reference(anchor)
     const source=previewValue(key)
     const initial=draftProposalId()
     if (diagram && mode==='suggest') {
@@ -1107,7 +1174,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const {mode,key,quote,feedbackId}=draft
     const field=mode==='field'
     const markdown=key==='body' && doc.artifact_id==='document'
-    const rect=anchorRect(draft.anchor)
+    const rect=anchorRect(draft.anchor) || targetRect(draft.anchor.element)
     const panel=scroll.getBoundingClientRect()
     draft.anchorOffset={x:rect.left-panel.left,y:rect.top-panel.top+scroll.scrollTop,width:rect.width,height:rect.height}
     hideToolbar()
@@ -1144,13 +1211,16 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const resolved=feedbackTarget(reference)
     const range=resolved instanceof Range ? resolved : null
-    const element=range ? range.startContainer.parentElement : resolved || $('doc-title')
+    const parts=Array.isArray(resolved) ? resolved : undefined
+    if (parts) scrollDiagramTargetIntoView(parts)
+    const element=range ? range.startContainer.parentElement : parts?.[0] || resolved || $('doc-title')
     const key=referenceAnchor(reference)?.key || 'body'
     if (resolved) {
-      const rect=anchorRect({element,range}), panel=scroll.getBoundingClientRect()
+      const rect=anchorRect({element,range,parts}) || targetRect(element)
+      const panel=scroll.getBoundingClientRect()
       if (rect.bottom>panel.bottom || rect.top<panel.top) scroll.scrollTop+=rect.top-panel.top-panel.height/3
     }
-    const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range},context:reference}
+    const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range,parts},context:reference}
     if (reference.comment) {
       showReview({...common,mode:'comment',key},reference.comment)
       return
@@ -1513,6 +1583,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if(general){
       const interactive=!historical
       if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
+        cancelMarquee()
         if (anchor?.key==='body') hideToolbar()
         renderedMarkdown=fields.body
         renderedInteractive=interactive
@@ -1524,6 +1595,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (!historical && $('body').querySelector('.workspace-diagram')) $('body').setAttribute('role','group')
       for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0
     } else {
+      cancelMarquee()
       renderedMarkdown=undefined
       $('body').textContent=fields.body
     }
@@ -1671,20 +1743,25 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
   }
   svg.onpointercancel = () => {if(drag){drag=null;render()}}
+  function scrollDiagramTargetIntoView(target) {
+    if (Array.isArray(target) && targetRect(target)) return
+    const stage=diagramStage(target)
+    const {left,right}=stage.getBoundingClientRect()
+    const label=targetRect(Array.isArray(target)?target[0]:target)
+    if (label.left<left || label.right>right) stage.scrollLeft+=label.left-(left+right-label.width)/2
+  }
   function locateAnchor(anchor) {
     const target=referenceTarget(anchor)
     if (!target) return false
-    const focus=target instanceof Range ? (anchor.key==='title' ? $('artifact-title') : $('body')) : target
+    const focus=target instanceof Range ? (anchor.key==='title' ? $('artifact-title') : $('body'))
+      : Array.isArray(target) ? target[0] : target
     focus.focus?.({preventScroll:true})
-    if (anchor.diagramId) {
-      const stage=target.closest('.workspace-diagram-stage')
-      const {left,right}=stage.getBoundingClientRect()
-      const label=targetRect(target)
-      if (label.left<left || label.right>right) stage.scrollLeft+=label.left-(left+right-label.width)/2
-    }
+    if (anchor.diagramId) scrollDiagramTargetIntoView(target)
     const rect=targetRect(target)
     const panel=scroll.getBoundingClientRect()
     scroll.scrollTop+=rect.top-panel.top-panel.height/3
+    if (anchor.members && inlineCommentThreads().some(({reference})=>
+      highlightKey(referenceAnchor(reference))===highlightKey(anchor))) openCommentPeek(anchor)
     scheduleReferenceHighlights()
     return true
   }
