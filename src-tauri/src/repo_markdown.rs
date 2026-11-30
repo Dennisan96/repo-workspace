@@ -747,11 +747,26 @@ mod tests {
 
             let identity = crate::workspace::folder_identity(&root)?;
             let repo = Repository::open(&root, &identity)?;
+            let preview = compare(
+                &db,
+                &repo,
+                "docs/retry.md",
+                version,
+                CompareBase::WorkingTree,
+            )?;
+            assert_eq!(preview["baseline"], "missing");
+            let proposed = preview["changes"][0]["added"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<String>();
             let saved = save(&mut db, &repo, version, "docs/retry.md")?;
             assert_eq!(saved["saved"], true);
             assert_eq!(status(&db, &repo)?["saved"], true);
 
             let on_disk = fs::read_to_string(root.join("docs/retry.md"))?;
+            assert_eq!(proposed, on_disk);
             let expected_url = format!("https://github.com/acme/service/blob/{commit}/src/retry.js#L2-L4");
             assert!(on_disk.contains(&format!("({expected_url})")));
             assert!(on_disk.contains("(../src/retry.js#L1-L4)"));
