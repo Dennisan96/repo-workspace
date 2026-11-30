@@ -806,10 +806,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     const page = await browser.newPage()
     page.setDefaultTimeout(30000)
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
-    await page.locator('#open').click()
-    await page.locator('#folder-path').fill(repo)
-    await page.locator('#folder-path').press('Enter')
-    await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+    await chooseWorkspacePath(page, repo)
 
     // Turn 1: draft creation + chained draft patch_document
     await page.locator('#prompt').fill('Draft and refine the delivery spec.')
