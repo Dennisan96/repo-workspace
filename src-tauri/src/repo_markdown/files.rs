@@ -36,27 +36,33 @@ fn c_path(name: &str) -> CString {
     CString::new(name).expect("validated path")
 }
 
-pub fn components(path: &str) -> Result<Vec<&str>> {
+pub fn relative_parts(path: &str) -> Option<Vec<&str>> {
     let parts: Vec<_> = path.split('/').collect();
-    ensure!(
-        path.len() <= 4096
-            && (2..=32).contains(&parts.len())
-            && parts[0] == "docs"
-            && parts
-                .last()
-                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".md"))
-            && parts.iter().all(|p| {
-                !p.is_empty()
-                    && p.len() <= 255
-                    && *p != "."
-                    && *p != ".."
-                    && !p.eq_ignore_ascii_case(".git")
-                    && !p.contains('\\')
-                    && !p.chars().any(char::is_control)
-            }),
-        "Choose a Markdown path below docs/, such as docs/design.md."
-    );
-    Ok(parts)
+    (path.len() <= 4096
+        && parts.len() <= 32
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 255
+                && !matches!(*part, "." | "..")
+                && !part.eq_ignore_ascii_case(".git")
+                && !part.contains('\\')
+                && !part.chars().any(char::is_control)
+        }))
+    .then_some(parts)
+}
+
+pub fn components(path: &str) -> Result<Vec<&str>> {
+    relative_parts(path)
+        .filter(|parts| {
+            parts.last().is_some_and(|name| {
+                name.rsplit_once('.').is_some_and(|(stem, extension)| {
+                    !stem.is_empty()
+                        && (extension.eq_ignore_ascii_case("md")
+                            || extension.eq_ignore_ascii_case("markdown"))
+                })
+            })
+        })
+        .context("Choose a Markdown path inside the workspace, such as docs/design.md.")
 }
 
 fn raw_open(directory: &File, name: &CStr, flags: i32, mode: libc::mode_t) -> io::Result<File> {
@@ -177,10 +183,6 @@ impl Repository {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     fn directory(&self, parts: &[&str], create: bool) -> Result<Option<File>> {
         let mut directory = self.root.try_clone()?;
         for part in parts {
@@ -220,19 +222,63 @@ impl Repository {
         read_at(&directory, &c_path(filename))
     }
 
+    pub fn path(&self) -> Result<&Path> {
+        let metadata = self.path.symlink_metadata()?;
+        ensure!(
+            same_inode(&metadata, &self.root.metadata()?) && self.path.canonicalize()? == self.path,
+            "The session folder is unavailable or has changed."
+        );
+        Ok(&self.path)
+    }
+
+    pub fn title_prefix(&self, path: &str) -> Result<Option<String>> {
+        let parts = components(path)?;
+        let (filename, directories) = parts.split_last().unwrap();
+        let Some(directory) = self.directory(directories, false)? else {
+            return Ok(None);
+        };
+        let file = raw_open(
+            &directory,
+            &c_path(filename),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0,
+        )?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > LIMIT {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        file.take(16_384).read_to_end(&mut bytes)?;
+        if bytes.contains(&0) {
+            return Ok(None);
+        }
+        // The title is at the start of the file. A character split at the
+        // boundary of a longer UTF-8 file can safely be dropped.
+        Ok(match std::str::from_utf8(&bytes) {
+            Ok(prefix) => Some(prefix.to_owned()),
+            Err(error) if error.error_len().is_none() && metadata.len() > bytes.len() as u64 => {
+                String::from_utf8(bytes[..error.valid_up_to()].to_vec()).ok()
+            }
+            Err(_) => None,
+        })
+    }
+
     pub fn paths(&self) -> Result<Vec<String>> {
-        let mut pending = vec!["docs".to_string()];
+        let mut pending = vec![String::new()];
         let mut paths = Vec::new();
         while let Some(folder) = pending.pop() {
-            let parts: Vec<_> = folder.split('/').collect();
+            let parts: Vec<_> = folder.split('/').filter(|part| !part.is_empty()).collect();
             let Some(directory) = self.directory(&parts, false)? else {
                 continue;
             };
             for (name, kind) in entries(directory)? {
-                let path = format!("{folder}/{name}");
+                let path = if folder.is_empty() {
+                    name
+                } else {
+                    format!("{folder}/{name}")
+                };
                 if kind == libc::DT_DIR
-                    && parts.len() < 31
-                    && components(&format!("{path}/file.md")).is_ok()
+                    && relative_parts(&path).is_some_and(|parts| parts.len() < 32)
                 {
                     pending.push(path);
                 } else if matches!(kind, libc::DT_REG | libc::DT_UNKNOWN)
@@ -242,7 +288,6 @@ impl Repository {
                 }
             }
         }
-        paths.sort();
         Ok(paths)
     }
 
@@ -350,8 +395,11 @@ impl Repository {
                 return Ok(false);
             }
         }
-        let recovery = directories.join("/") + "/" + staged.name.to_str().unwrap();
-        bail!("The file changed during the save. A displaced copy is available at {recovery}.");
+        let recovery = Path::new(&directories.join("/")).join(staged.name.to_str().unwrap());
+        bail!(
+            "The file changed during the save. A displaced copy is available at {}.",
+            recovery.display()
+        );
     }
 }
 

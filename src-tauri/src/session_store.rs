@@ -334,6 +334,7 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS transcripts(session TEXT PRIMARY KEY, screen TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS artifact_paths(session TEXT, folder TEXT, db TEXT NOT NULL, PRIMARY KEY(session, folder));
          CREATE TABLE IF NOT EXISTS folder_identities(session TEXT PRIMARY KEY, identity TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS repo_markdown_roots(folder TEXT, identity TEXT, roots TEXT NOT NULL, PRIMARY KEY(folder,identity));
          CREATE TABLE IF NOT EXISTS chat_heads(session TEXT PRIMARY KEY, revision INTEGER NOT NULL, run TEXT);
          CREATE TABLE IF NOT EXISTS turn_runs(
             run TEXT PRIMARY KEY, session TEXT NOT NULL, intent TEXT NOT NULL,
@@ -484,6 +485,24 @@ fn migrate_legacy_files(root: &Path, db: &mut Connection) -> Result<()> {
                     )?;
                 }
             }
+            if legacy_table_exists(&legacy, "repo_markdown_roots")? {
+                let mut stmt =
+                    legacy.prepare("SELECT folder, identity, roots FROM repo_markdown_roots")?;
+                let records = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                for record in records {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO repo_markdown_roots VALUES (?,?,?)",
+                        record?,
+                    )?;
+                }
+            }
+
             if legacy_table_exists(&legacy, "transcripts")? {
                 let mut stmt = legacy.prepare("SELECT session, screen FROM transcripts")?;
                 for row in

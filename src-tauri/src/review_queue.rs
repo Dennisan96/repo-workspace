@@ -32,7 +32,7 @@ struct Proposal {
 
 type LineEdit<'a> = (Range<usize>, Vec<&'a str>);
 
-fn line_edits<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<LineEdit<'a>> {
+pub(crate) fn line_edits<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<LineEdit<'a>> {
     let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
     let suffix = before[prefix..]
         .iter()

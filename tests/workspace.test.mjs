@@ -98,6 +98,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       state.bindings.set(sessionId,folder)
       return binding(folder)
     }
+    if(cmd==='repo_git_status') {
+      assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
+      return null
+    }
     if(cmd==='copy_review') return state.copyReview?.(data.content)
     if(cmd==='use_folder') {
       await state.beforeUseFolder?.()
@@ -246,7 +250,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       state.docReviews.set(key,next)
       return next
     }
-    if(cmd==='list_repo_documents') return []
+    if(cmd==='list_repo_documents') return {entries:[],roots:['docs']}
     if(cmd==='list_workspace_documents') return {activeDocId:'default',documents:[]}
     if(cmd==='list_harnesses') return state.getHarnesses ? state.getHarnesses() : state.harnesses
     if(cmd==='list_harness_commands') return state.discoverCommands?.(state.bindings.get(sessionId),data.harness) || []

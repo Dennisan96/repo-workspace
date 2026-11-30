@@ -499,7 +499,23 @@ pub enum Command {
         source_id: String,
         expected_folder: Option<String>,
     },
-    ListRepoDocuments {},
+    ListRepoDocuments {
+        binding: FolderBinding,
+    },
+    RepoGitStatus {
+        binding: FolderBinding,
+    },
+    CompareRepoDocument {
+        path: String,
+        version: i64,
+        base: repo_markdown::CompareBase,
+        doc_id: Option<String>,
+        binding: FolderBinding,
+    },
+    SetRepoDocumentRoots {
+        roots: Vec<String>,
+        binding: FolderBinding,
+    },
     ListWorkspaceDocuments {},
     OpenDocument {
         doc_id: String,
@@ -517,17 +533,20 @@ pub enum Command {
     },
     RepoDocumentStatus {
         doc_id: Option<String>,
+        binding: FolderBinding,
     },
     SaveRepoDocument {
         path: String,
         version: i64,
         doc_id: Option<String>,
+        binding: FolderBinding,
     },
     ReconcileRepoDocument {
         version: i64,
         observed: Option<String>,
         choice: repo_markdown::Resolution,
         doc_id: Option<String>,
+        binding: FolderBinding,
     },
     ListCodeFiles {},
     InspectCodeFile {
@@ -690,6 +709,98 @@ pub enum Command {
         event: String,
         detail: Value,
     },
+}
+
+pub struct RepositoryRequest {
+    repo: repo_markdown::Repository,
+    query: RepositoryQuery,
+}
+
+enum RepositoryQuery {
+    List(Vec<String>),
+    GitStatus,
+    Compare {
+        db: PathBuf,
+        doc_id: String,
+        path: String,
+        version: i64,
+        base: repo_markdown::CompareBase,
+    },
+}
+
+impl RepositoryRequest {
+    pub fn run(self) -> Result<Value, String> {
+        let result = (|| match self.query {
+            RepositoryQuery::List(roots) => {
+                Ok(json!({"entries":repo_markdown::list(&self.repo)?, "roots":roots}))
+            }
+            RepositoryQuery::GitStatus => repo_markdown::git_status(&self.repo),
+            RepositoryQuery::Compare {
+                db,
+                doc_id,
+                path,
+                version,
+                base,
+            } => repo_markdown::compare(
+                &store::connect(&db)?,
+                &doc_id,
+                &self.repo,
+                &path,
+                version,
+                base,
+            ),
+        })();
+        result.map_err(|error: anyhow::Error| error.to_string())
+    }
+}
+
+pub fn repository_request(
+    root: &Path,
+    state: &Shared,
+    session_id: &str,
+    request: &Command,
+) -> Option<Result<RepositoryRequest, String>> {
+    let binding = match request {
+        Command::ListRepoDocuments { binding }
+        | Command::RepoGitStatus { binding }
+        | Command::CompareRepoDocument { binding, .. } => binding,
+        _ => return None,
+    };
+    Some(with(state, session_id, |workspace| {
+        workspace.refresh_binding(root, session_id)?;
+        workspace.visible_folder(binding)?;
+        let repo = workspace.markdown_repo()?;
+        let query = match request {
+            Command::ListRepoDocuments { .. } => {
+                RepositoryQuery::List(repo_markdown::preferred_roots(
+                    &folders(root)?,
+                    &binding.folder,
+                    &binding.identity,
+                )?)
+            }
+            Command::RepoGitStatus { .. } => RepositoryQuery::GitStatus,
+            Command::CompareRepoDocument {
+                path,
+                version,
+                base,
+                doc_id,
+                ..
+            } => {
+                let db = workspace.db()?;
+                let doc_id = resolve_doc_id(&db, workspace, session_id, doc_id.as_deref())?
+                    .context("Commit the document before comparing it with the repository.")?;
+                RepositoryQuery::Compare {
+                    db: workspace.db.clone().context("Open a workspace first.")?,
+                    doc_id,
+                    path: path.clone(),
+                    version: *version,
+                    base: *base,
+                }
+            }
+            _ => unreachable!(),
+        };
+        Ok(RepositoryRequest { repo, query })
+    }))
 }
 
 pub struct ProviderRequest {
@@ -1048,7 +1159,21 @@ fn dispatch_workspace(
                 identity.as_deref()
             )?))
         }
-        Command::ListRepoDocuments {} => Ok(json!(repo_markdown::list(&w.markdown_repo()?)?)),
+        Command::ListRepoDocuments { .. }
+        | Command::RepoGitStatus { .. }
+        | Command::CompareRepoDocument { .. } => Err(anyhow!(
+            "Repository discovery requires a repository reader."
+        )),
+        Command::SetRepoDocumentRoots { roots, binding } => {
+            w.refresh_binding(root, session_id)?;
+            w.visible_folder(&binding)?;
+            Ok(json!(repo_markdown::set_preferred_roots(
+                &folders(root)?,
+                &binding.folder,
+                &binding.identity,
+                roots
+            )?))
+        }
         Command::ListWorkspaceDocuments {} => {
             let folder = w
                 .folder()?
@@ -1085,17 +1210,28 @@ fn dispatch_workspace(
             w.refresh_binding(root, session_id)?;
             open_repository_document(root, w, session_id, &path, &harness, &binding)
         }
-        Command::RepoDocumentStatus { doc_id } => {
+        Command::RepoDocumentStatus { binding, doc_id } => {
+            w.refresh_binding(root, session_id)?;
+            w.visible_folder(&binding)?;
             let db = w.db()?;
             let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
                 .context("Commit the document before saving to the repository.")?;
-            repo_markdown::status_doc(&db, &id, &w.markdown_repo()?)
+            let mut status = repo_markdown::status_doc(&db, &id, &w.markdown_repo()?)?;
+            status["roots"] = json!(repo_markdown::preferred_roots(
+                &folders(root)?,
+                &binding.folder,
+                &binding.identity
+            )?);
+            Ok(status)
         }
         Command::SaveRepoDocument {
             path,
             version,
             doc_id,
+            binding,
         } => {
+            w.refresh_binding(root, session_id)?;
+            w.visible_folder(&binding)?;
             let mut db = w.db()?;
             let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
                 .context("Commit the document before saving to the repository.")?;
@@ -1111,7 +1247,10 @@ fn dispatch_workspace(
             observed,
             choice,
             doc_id,
+            binding,
         } => {
+            w.refresh_binding(root, session_id)?;
+            w.visible_folder(&binding)?;
             let mut db = w.db()?;
             let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
                 .context("This document has no repository path.")?;

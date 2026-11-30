@@ -64,9 +64,11 @@ The agent can inspect the captured lines with `inspect_code_evidence` and copy i
 
 ## Open and save repository Markdown
 
-Select the repository folder, then choose **Repository documents** in the header. Find a Markdown file below `docs/` by its title or path. Opening it records a local version in the chat. Suggest and commit edits through **Changes**, then use **Save to repository** and **Save Markdown** to write the latest committed version. A document drafted in the workspace can be saved to a new path below `docs/`.
+Select the workspace folder, then choose **Repository documents** in the header. Find a `.md` or `.markdown` file by title or path. In a Git workspace, discovery includes tracked files and unignored untracked files. The picker’s **Preferred folders** setting brings those folders to the top and suggests the first one for new documents. Use `.` to suggest the workspace root.
 
-When the working-tree file changes, Save shows the repository Markdown and the workspace version. Use the repository version, keep the workspace version, or commit a manual merge. If the reconciled workspace differs from the file, choose **Save Markdown** to write it. Start a new chat and use **Repository documents** to reopen a file from the working tree.
+Opening a file records a local version in the chat. Commit the edits you want through **Changes**, then open **Save to repository**. The composer shows the current Git branch and whether the working tree is clean or dirty. Use **Review diff** to compare the committed workspace version with the working-tree file or the file at **HEAD**. Choose **Save Markdown** to write the committed version.
+
+If the working-tree file changed outside the workspace, Save shows both Markdown sources and asks you to reconcile them. Choose **Save Markdown** after reconciliation to write the result. After saving, expand **Git handoff** to copy path-scoped commit commands or the GitHub CLI command to open the PR form. Run either in your terminal when ready. Use **Repository documents** in a new chat to reopen a saved file.
 
 ## Copy a document to Google Docs
 
