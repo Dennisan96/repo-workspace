@@ -4,19 +4,25 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
 };
+// The standalone test host exposes this raw transport to protocol fixtures.
+#[allow(dead_code)]
 pub struct Session {
-    pub child: Child,
+    _process: Process,
     pub writer: ChildStdin,
     pub run_id: String,
 }
-impl Drop for Session {
+pub struct Process(Child);
+
+impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
+#[allow(dead_code)]
 pub fn launch(
     exe: &Path,
     folder: &Path,
@@ -30,10 +36,7 @@ pub fn launch(
 ) -> Result<Session> {
     let args = json!(["--artifact-mcp", db, harness, session_id, run_id]);
     let mut cmd = Command::new(exe);
-    cmd.current_dir(folder)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.current_dir(folder);
     if harness == "codex" {
         cmd.arg("app-server")
             .arg("-c")
@@ -65,29 +68,41 @@ pub fn launch(
             cmd.arg("--resume").arg(id);
         }
     }
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let writer = child.stdin.take().unwrap();
-    let session = Session {
-        child,
+    let (process, writer) = spawn(cmd, emit)?;
+    Ok(Session {
+        _process: process,
         writer,
         run_id: run_id.to_owned(),
-    };
+    })
+}
+
+pub fn spawn(
+    mut cmd: Command,
+    emit: impl Fn(Value) -> Result<()> + Send + 'static,
+) -> Result<(Process, ChildStdin)> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let writer = child.stdin.take().expect("piped stdin");
+    let tail = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(2048)));
+    let diagnostics = Arc::clone(&tail);
     std::thread::spawn(move || {
-        // Drain stderr independently even when the harness produces no protocol events.
-        let diagnostics = std::thread::spawn(move || {
-            let mut tail = std::collections::VecDeque::with_capacity(2048);
-            for byte in BufReader::new(stderr).bytes().map_while(Result::ok) {
-                if tail.len() == 2048 {
-                    tail.pop_front();
-                }
-                tail.push_back(byte);
+        let mut chunk = [0; 1024];
+        while let Ok(length) = stderr.read(&mut chunk) {
+            if length == 0 {
+                break;
             }
-            String::from_utf8_lossy(tail.make_contiguous())
-                .trim()
-                .to_owned()
-        });
+            let mut tail = diagnostics.lock().expect("stderr tail");
+            let discard = (tail.len() + length).saturating_sub(2048);
+            tail.drain(..discard);
+            tail.extend(&chunk[..length]);
+        }
+    });
+    std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if line.trim().is_empty() {
                 continue;
@@ -106,7 +121,11 @@ pub fn launch(
                 }
             }
         }
-        let _ = emit(json!({"ended":true,"error":diagnostics.join().unwrap_or_default()}));
+        // A child of the harness can keep stderr open after stdout has closed.
+        let error = String::from_utf8_lossy(tail.lock().expect("stderr tail").make_contiguous())
+            .trim()
+            .to_owned();
+        let _ = emit(json!({"ended":true,"error":error}));
     });
-    Ok(session)
+    Ok((Process(child), writer))
 }
