@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtemp, mkdir, readFile, realpath, rename, watch, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -379,6 +380,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     page.setDefaultTimeout(30000)
     page.on('dialog', dialog => dialog.accept())
     let pausePolls=false
+    let reviewGate=null
     const blockedPolls=[]
     await page.routeWebSocket('**/api/workspace', socket=>{
       const upstream=socket.connectToServer()
@@ -386,6 +388,8 @@ createInterface({input:process.stdin}).on('line',line=>{
         const {request}=JSON.parse(message)
         if (pausePolls && request.command==='turn_snapshot' && request.args.since!==undefined) {
           blockedPolls.push(()=>upstream.send(message))
+        } else if (reviewGate && request.command==='list_changes') {
+          reviewGate.promise.then(()=>upstream.send(message))
         } else upstream.send(message)
       })
     })
@@ -582,6 +586,13 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(await review.getByRole('img',{name:'Delivery flow'}).count(),1)
       await review.getByText('Events API → Delivery worker ('+expectedLabel+')',{exact:true}).waitFor()
       const {text,html}=await receiver.evaluate(()=>window.pasted)
+      const columnWidths=await receiver.evaluate(markup=>{
+        const exported=new DOMParser().parseFromString(markup,'text/html')
+        return [...exported.querySelectorAll('table col')].map(col=>Number(col.getAttribute('width')))
+      },html)
+      assert.equal(columnWidths.length,2)
+      assert.ok(columnWidths[0]>=90 && columnWidths[1]>columnWidths[0])
+      assert.ok(Math.abs(columnWidths[0]+columnWidths[1]-600)<=2)
       const revision=text.match(new RegExp('Repo Workspace · Version '+version+' · ([0-9a-f]{16})'))?.[1]
       assert.ok(revision)
       assert.match(text,/1\. Record a delivery attempt\./)
@@ -625,7 +636,16 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.bringToFront()
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
 
-    await page.locator('#document-changes').click()
+    // Opening Changes must not offer the previous version's cached edits while fetching the new ones.
+    reviewGate=Promise.withResolvers()
+    try {
+      await page.locator('#document-changes').click()
+      assert.equal(await page.getByRole('region',{name:'Review changes'}).getByRole('article').count(),0)
+      assert.equal(await page.getByRole('button',{name:'Accept all',exact:true}).isVisible(),false)
+    } finally {
+      reviewGate.resolve()
+      reviewGate=null
+    }
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
@@ -988,6 +1008,237 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
 })
 
+test('authored diagram drag previews, preserves anchors and reviews competing moves over the browser bridge', {timeout:120_000}, async () => {
+  const dir=await mkdtemp(join(tmpdir(),'workspace-node-move-'))
+  const repo=join(dir,'delivery-service')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const screenshots=process.env.DIAGRAM_MOVE_SCREENSHOT_DIR
+  let browser,server
+  try {
+    await mkdir(repo)
+    const harness=await readFile(new URL('./fixtures/diagram-node-move.cjs',import.meta.url))
+    await writeFile(join(dir,'codex'),harness,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:840},hasTouch:true,reducedMotion:'reduce'})
+    const pageErrors=[]
+    page.on('pageerror',error=>pageErrors.push(error.message))
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    await chooseWorkspacePath(page,repo)
+    const send=async (message,reply)=>{
+      await page.getByRole('textbox',{name:'Message',exact:true}).fill(message)
+      await page.getByRole('button',{name:'Send message',exact:true}).click()
+      await page.getByText(reply,{exact:true}).waitFor()
+      await page.locator('#stop').waitFor({state:'hidden'})
+    }
+    await send('Draft the delivery diagram.','Staged the delivery diagram.')
+    page.setDefaultTimeout(10_000)
+    const changes=page.getByRole('button',{name:'Changes',exact:true})
+    const queue=page.locator('#change-queue')
+    const commit=queue.getByRole('button',{name:'Commit version'})
+
+    const figure=page.locator('#body .workspace-diagram[data-diagram-id="delivery"]')
+    const stage=figure.locator('.workspace-diagram-stage')
+    const part=(id,parent=figure)=>parent.locator('[data-diagram-element="'+id+'"]')
+    const box=(id,parent=figure)=>part(id,parent).locator('[data-diagram-anchor]')
+    const wire=part('send').locator('.workspace-diagram-wire')
+    const point=(id,parent=figure)=>box(id,parent).evaluate(el=>{
+      const {x,y,width,height}=el.getBBox()
+      return [x+width/2,y+height/2]
+    })
+    await figure.waitFor()
+    const router=await point('router')
+    const worker=await point('email')
+    const webhooks=await point('webhook')
+    const audit=await point('audit')
+    const originalPath=await wire.getAttribute('d')
+    const actions=page.getByRole('group',{name:'Document review actions'})
+    const status=page.locator('#diagram-move-preview')
+    const undo=page.getByRole('button',{name:'Undo move',exact:true})
+    const dragRouter=async (dx,dy)=>{
+      await box('router').scrollIntoViewIfNeeded()
+      const node=await box('router').boundingBox()
+      await page.mouse.move(node.x+node.width/2,node.y+node.height/2)
+      await page.mouse.down()
+      await page.mouse.move(node.x+node.width/2+dx,node.y+node.height/2+dy,{steps:6})
+    }
+    await dragRouter(32,16)
+    const draftMove=await point('router')
+    await page.mouse.up()
+    await status.getByText('Previewing move for Router.',{exact:true}).waitFor()
+    await page.reload()
+    await status.getByText('Previewing move for Router.',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),draftMove)
+    await undo.click()
+    await page.getByText('Move undone.',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),router)
+    await changes.click()
+    await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+    await commit.click()
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+
+    await box('router').click()
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Which service owns routing?')
+    await page.getByRole('button',{name:'Save comment',exact:true}).click()
+    await dragRouter(76,32)
+    assert.notDeepEqual(await point('router'),router)
+    assert.equal(await figure.locator('.moving-node-target').count(),1)
+    assert.notEqual(await wire.getAttribute('d'),originalPath)
+    // Esc during a gesture restores the original scene without staging.
+    await page.keyboard.press('Escape')
+    await page.mouse.up()
+    assert.deepEqual(await point('router'),router)
+    assert.equal(await undo.isVisible(),false)
+
+    await dragRouter(72,35)
+    if (screenshots) await page.screenshot({path:join(screenshots,'01-moving-node.png')})
+    await page.mouse.up()
+    await status.getByText('Previewing move for Router.',{exact:true}).waitFor()
+    assert.notDeepEqual(await point('router'),router)
+    await actions.waitFor({state:'hidden'})
+    await undo.click()
+    await page.getByText('Move undone.',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),router)
+    assert.equal(await wire.getAttribute('d'),originalPath)
+
+    await send('Review this comment.','Staged a label and a separate layout change.')
+    await dragRouter(83,48)
+    const moved=await point('router')
+    await page.mouse.up()
+    await status.getByText('Previewing move for Router.',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),moved)
+    assert.deepEqual(await point('email'),worker)
+    assert.deepEqual(await point('webhook'),webhooks)
+    const movedPort=await wire.evaluate(el=>{
+      const start=el.getPointAtLength(0)
+      return [start.x,start.y]
+    })
+    assert.equal(movedPort[1],moved[1]+28)
+    await page.getByRole('button',{name:'Review move',exact:true}).click()
+    const human=queue.locator('.change-group').filter({has:page.getByRole('heading',{name:/^You · Suggestion/})})
+    const humanMove=human.getByRole('article').filter({hasText:'Node position · router'})
+    const layout=queue.getByRole('article').filter({hasText:'Node position · router'})
+    const label=queue.getByRole('article').filter({hasText:'Node label · router'})
+    await humanMove.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
+    assert.equal(await layout.count(),2)
+    assert.equal(await label.getByText('Overlaps another suggestion.',{exact:false}).count(),0)
+    await label.getByRole('button',{name:'Accept',exact:true}).click()
+    await humanMove.getByRole('button',{name:'Accept',exact:true}).click()
+    assert.equal(await label.getByRole('button',{name:'Accepted',exact:true}).count(),1)
+    if (screenshots) await page.screenshot({path:join(screenshots,'02-review-competing-moves.png')})
+    await commit.click()
+    await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),moved)
+    assert.equal(await part('router').getAttribute('data-diagram-label'),'Delivery router')
+
+    const marker=page.getByRole('button',{name:/Read addressed comment on/})
+    const thread=page.getByRole('dialog',{name:'Comment thread',exact:true})
+    await marker.click()
+    await thread.getByText('Which service owns routing?',{exact:true}).waitFor()
+    await thread.getByText('The delivery router owns routing.',{exact:true}).waitFor()
+    assert.equal(await part('router').getAttribute('aria-pressed'),'true')
+    await page.keyboard.press('Escape')
+    await changes.click()
+    const pendingMove=queue.getByRole('article').filter({hasText:'Node position · router'})
+    await pendingMove.getByRole('button',{name:'Use proposed change',exact:true}).waitFor()
+    assert.equal(await pendingMove.count(),1)
+    assert.deepEqual(await point('router',pendingMove.getByRole('group',{name:'Current version'})),moved)
+    const alternative=pendingMove.getByRole('group',{name:'Proposed change'})
+    assert.deepEqual(await point('router',alternative),[270,95])
+    assert.equal(await part('router',alternative).getAttribute('data-diagram-label'),'Delivery router')
+    await queue.getByRole('button',{name:'View document',exact:true}).click()
+
+    await page.setViewportSize({width:390,height:844})
+    await page.getByRole('button',{name:'Close document',exact:true}).click()
+    await page.reload()
+    const documentButton=page.getByRole('button',{name:'Document',exact:true,expanded:false})
+    await documentButton.click()
+    await queue.getByRole('button',{name:'View document',exact:true}).click()
+    await figure.waitFor()
+    assert.deepEqual(await point('router'),moved)
+    await marker.click()
+    await thread.getByText('The delivery router owns routing.',{exact:true}).waitFor()
+    if (screenshots) await page.screenshot({path:join(screenshots,'03-reopened-anchor-compact.png')})
+    await page.keyboard.press('Escape')
+
+    await figure.getByRole('button',{name:'Scroll diagram right',exact:true}).click()
+    await page.waitForFunction(()=>document.querySelector('#body .workspace-diagram-stage').scrollLeft>0)
+    await part('audit').focus()
+    await page.keyboard.press('Enter')
+    await actions.getByRole('button',{name:'Comment',exact:true}).waitFor()
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Tab')
+    await actions.getByRole('button',{name:'Move node',exact:true}).locator(':scope:focus').waitFor()
+    await page.keyboard.press('Enter')
+    await status.getByText(/Use arrow keys to move Audit log/).waitFor()
+    await page.keyboard.press('ArrowDown')
+    assert.deepEqual(await point('audit'),[audit[0],audit[1]+12])
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await point('audit'),audit)
+    await part('audit').press('Enter')
+    await actions.getByRole('button',{name:'Move node',exact:true}).click()
+    await page.keyboard.press('Shift+ArrowDown')
+    await page.keyboard.press('Enter')
+    await status.getByText('Previewing move for Audit log.',{exact:true}).waitFor()
+    assert.deepEqual(await point('audit'),[audit[0],audit[1]+40])
+    await page.waitForFunction(()=>{
+      const node=document.querySelector('#body [data-diagram-element="audit"]')
+      const stage=node.closest('.workspace-diagram-stage')
+      const box=node.querySelector('[data-diagram-anchor]').getBoundingClientRect()
+      const left=stage.getBoundingClientRect().left
+      return document.activeElement===node && stage.scrollLeft>0 &&
+        box.left>=left-1 && box.right<=left+stage.clientWidth+1
+    })
+    if (screenshots) await page.screenshot({path:join(screenshots,'04-keyboard-preview-compact.png')})
+    await page.getByRole('button',{name:'Review move',exact:true}).click()
+    await queue.getByRole('article').filter({hasText:'Node position · audit'})
+      .getByRole('button',{name:'Accept',exact:true}).click()
+    await commit.click()
+    await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),moved)
+    assert.deepEqual(await point('audit'),[audit[0],audit[1]+40])
+    await box('router').scrollIntoViewIfNeeded()
+    const touch=await page.context().newCDPSession(page)
+    const nodeBox=await box('router').boundingBox(), canvas=await stage.boundingBox()
+    const x=Math.round(nodeBox.x+nodeBox.width/2), y=Math.round(nodeBox.y+nodeBox.height/2)
+    const dx=x>canvas.x+canvas.width/2?-7:7
+    const contact={x,y,id:1}
+    await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[contact]})
+    for (let step=1;step<=5;step++) {
+      await touch.send('Input.dispatchTouchEvent',{type:'touchMove',
+        touchPoints:[{...contact,x:x+step*dx,y:y+step*5}]})
+    }
+    await figure.locator('.moving-node-target').waitFor()
+    const touched=await point('router')
+    assert.notDeepEqual(touched,moved)
+    await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
+    await status.getByText('Previewing move for Delivery router.',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),touched)
+    await undo.click()
+    await page.getByText('Move undone.',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),moved)
+    await page.getByRole('button',{name:'Version history',exact:true}).click()
+    await page.getByRole('button',{name:'Version 2',exact:true}).click()
+    await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+    assert.deepEqual(await point('router'),router)
+    assert.equal(await part('router').getAttribute('role'),null)
+    await page.getByRole('button',{name:'Back to latest',exact:true}).click()
+    assert.deepEqual(await point('router'),moved)
+    assert.deepEqual(pageErrors,[])
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('SQLite persists session catalog, unsent drafts, queued references and review selections across an isolated browser without localStorage', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-sqlite-sot-'))
   const repo = join(dir, 'repo')
@@ -1104,5 +1355,224 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
     else process.env.REPO_WORKSPACE_WEB_DATA = oldData
     await rm(dir, {recursive:true,force:true})
+  }
+})
+
+test('terminal handoff keeps the saved provider conversation, document and draft across clients', {timeout:90_000}, async () => {
+  const dir=await mkdtemp(join(tmpdir(),'workspace-handoff-'))
+  const repo=join(await realpath(dir),"Delivery team's repository")
+  const screenshots=process.env.REPO_WORKSPACE_HANDOFF_SCREENSHOTS
+  const env={PATH:process.env.PATH,REPO_WORKSPACE_WEB_DATA:process.env.REPO_WORKSPACE_WEB_DATA,CLAUDE_CONFIG_DIR:process.env.CLAUDE_CONFIG_DIR}
+  const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
+  let browser,server,child,page
+  try {
+    await mkdir(repo)
+    await writeFile(join(repo,'delivery.js'),'export const maxRetries = 3\n')
+    execFileSync('git',['init','--quiet',repo])
+    const fixture=await readFile(new URL('./fixtures/native-handoff.cjs',import.meta.url))
+    for (const provider of ['codex','claude']) await writeFile(join(dir,provider),fixture,{mode:0o700})
+    process.env.PATH=dir+':'+env.PATH
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,"workspace's saved chats")
+    process.env.CLAUDE_CONFIG_DIR=join(dir,'claude-config')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5296,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const context=await browser.newContext({viewport:{width:1320,height:820}})
+    const url='http://127.0.0.1:'+server.httpServer.address().port
+    await context.grantPermissions(['clipboard-read','clipboard-write'])
+    page=await context.newPage()
+    await page.goto(url)
+    const dialog=page.locator('#native-handoff')
+    const prompt=page.getByRole('textbox',{name:'Message'})
+    const prepare=button(dialog,'Prepare command')
+    const status=dialog.getByRole('status')
+    const mark=(provider,name)=>join(dir,provider+'-'+name)
+    const launch=async command=>{
+      child=spawn('/bin/sh',['-c','exec '+command],{stdio:['ignore','ignore','pipe']})
+      let stderr=''
+      child.stderr.on('data',data=>{stderr+=data})
+      return {exited:once(child,'exit'),stderr:()=>stderr}
+    }
+    const providers={
+      codex:'286e118b-09f5-4f43-8a42-9b414068a690',
+      claude:'74582da0-09a4-4dd9-9bcb-a388c6d4db04',
+    }
+    for (const [provider,id] of Object.entries(providers)) {
+      await chooseWorkspacePath(page,repo)
+      await setHarness(page,provider)
+      await prompt.fill('Create a delivery design.')
+      await prompt.press('Enter')
+      await page.getByText('Proposed the delivery design.',{exact:true}).waitFor()
+      const trigger=button(page,'Continue in terminal')
+      if (provider==='codex') {
+        await page.getByText('Waiting for your input',{exact:true}).waitFor()
+        await trigger.click()
+        await prepare.click()
+        await status.getByText(/This chat is in use/).waitFor()
+        await page.keyboard.press('Escape')
+        await button(page,'Decline').click()
+      }
+      const queue=page.getByRole('region',{name:'Review changes'})
+      if (!await queue.isVisible()) await page.locator('#document-changes').click()
+      await button(queue,'Accept all').click()
+      await button(queue,'Commit version').click()
+      await queue.waitFor({state:'hidden'})
+      await page.getByText('Response complete',{exact:true}).waitFor()
+
+      await prompt.fill('Draft for '+provider+' with evidence')
+      await button(page,'Attach code evidence').click()
+      const evidence=page.getByRole('dialog',{name:/code evidence/i})
+      await evidence.getByLabel('File relative to session folder').fill('delivery.js')
+      await button(evidence,'Inspect file').click()
+      await button(evidence,'Add to question').click()
+      await evidence.waitFor({state:'hidden'})
+      const draft=await prompt.inputValue()
+      assert.match(draft,/\[@1\]/)
+
+      await trigger.press('Enter')
+      await dialog.getByText(id,{exact:true}).waitFor()
+      await button(dialog,'Save to repository').click()
+      const save=page.getByRole('dialog',{name:'Save to repository'})
+      const relative="docs/Owner's "+provider+".md"
+      await save.getByLabel('New Markdown path').fill(relative)
+      await button(save,'Save Markdown').click()
+      await save.getByText('Saved version 2 to '+relative+'.',{exact:true}).waitFor()
+      await button(save,'Close repository save').press('Enter')
+      await dialog.getByText(relative,{exact:true}).waitFor()
+      await button(dialog,'Copy path').click()
+      await status.getByText('Path copied.',{exact:true}).waitFor()
+      assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),relative)
+      assert.match(await readFile(join(repo,relative),'utf8'),/Retry from the delivery queue/)
+
+      if (provider==='codex') {
+        await writeFile(mark(provider,'wrong-folder'),'yes')
+        await prepare.click()
+        await status.getByText(/unavailable in the selected project folder/).waitFor()
+        await rm(mark(provider,'wrong-folder'))
+        await writeFile(mark(provider,'provider-active'),'yes')
+        await prepare.click()
+        await status.getByText(/in use in Codex/).waitFor()
+        await rm(mark(provider,'provider-active'))
+        if(screenshots) await page.screenshot({path:join(screenshots,'01-handoff-ready.png')})
+      } else {
+        await page.keyboard.press('Escape')
+        await button(page,'Close document').click()
+        await page.setViewportSize({width:390,height:844})
+        await trigger.press('Enter')
+        await dialog.getByText(relative,{exact:true}).waitFor()
+      }
+
+      await prepare.click()
+      const copy=button(dialog,'Copy command')
+      await copy.waitFor()
+      await copy.press('Enter')
+      await status.getByText('Command copied.',{exact:true}).waitFor()
+      const command=await page.evaluate(()=>navigator.clipboard.readText())
+      assert.equal(command,await dialog.locator('pre').textContent())
+      assert.match(command,/--resume-native/)
+      assert.match(command,/saved chats/)
+      if(screenshots) await page.screenshot({path:join(screenshots,(`02-${provider}-command.png`))})
+      const bounds=await dialog.boundingBox()
+      assert.ok(bounds.x>=0 && bounds.x+bounds.width<=page.viewportSize().width)
+
+      const {exited,stderr}=await launch(command)
+      await Promise.race([
+        (async()=>{
+          for (let attempt=0;attempt<160;attempt++) {
+            try { await readFile(mark(provider,'terminal'));break } catch (error) {
+              if (error.code!=='ENOENT') throw error
+              if (attempt===159) assert.fail('Terminal fixture did not start.')
+              await new Promise(resolve=>setTimeout(resolve,50))
+            }
+          }
+        })(),
+        exited.then(()=>assert.fail(stderr() || 'Terminal exited before starting.')),
+      ])
+      await button(dialog,'Return to chat').click()
+      await status.getByText(/close its terminal/).waitFor()
+      assert.equal(await button(dialog,'End handoff').isVisible(),false)
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({state:'hidden'})
+      await page.waitForFunction(()=>document.activeElement?.id==='open-native-handoff')
+
+      const second=await browser.newPage({viewport:{width:1320,height:820}})
+      await second.goto(url)
+      await second.getByText('Terminal handoff active',{exact:true}).waitFor()
+      assert.equal(await button(second,'Send message').isEnabled(),false)
+      assert.equal(await second.getByRole('textbox',{name:'Message'}).inputValue(),draft)
+      await page.reload()
+      await page.getByText('Terminal handoff active',{exact:true}).waitFor()
+      assert.equal(await prompt.inputValue(),draft)
+      await writeFile(mark(provider,'exit'),'exit')
+      assert.deepEqual(await exited,[0,null],stderr())
+      child=null
+
+      await button(page,'Return to chat').click()
+      await dialog.getByText(id,{exact:true}).waitFor()
+      if (provider==='codex') {
+        await writeFile(mark(provider,'active-writer'),'yes')
+        await button(dialog,'Return to chat').click()
+        await status.getByText(/in use in Codex/).waitFor()
+        await rm(mark(provider,'active-writer'))
+      }
+      await button(dialog,'Return to chat').click()
+      await page.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
+      await second.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
+      await second.close()
+      assert.equal(await page.getByText('Proposed the delivery design.',{exact:true}).count(),1)
+      assert.equal(await prompt.inputValue(),draft)
+      assert.match(await page.locator('#chat-references').innerText(),/delivery\.js/)
+      const stale=await launch(command)
+      assert.deepEqual(await stale.exited,[1,null])
+      assert.match(stale.stderr(),/This handoff ended/)
+      child=null
+
+      if (provider==='claude') await page.setViewportSize({width:1320,height:820})
+      await trigger.click()
+      await prepare.click()
+      await copy.waitFor()
+      // Returning an unused command revokes it and preserves both the chat and its draft.
+      await button(dialog,'Return to chat').click()
+      await dialog.waitFor({state:'hidden'})
+      assert.equal(await prompt.inputValue(),draft)
+      await prompt.press('Enter')
+      await page.getByText('Resumed the workspace conversation.',{exact:true}).waitFor()
+      const audit=(await readFile(mark(provider,'audit'),'utf8')).trim().split('\n').map(JSON.parse)
+      assert.deepEqual(audit.filter(entry=>entry.mode==='terminal'),[
+        {mode:'terminal',args:provider==='codex' ? ['resume','--no-daemon','--',id] : ['--resume',id],cwd:repo},
+      ])
+      assert.deepEqual(audit.filter(entry=>entry.mode==='workspace'),[
+        {mode:'workspace',resume:null,cwd:repo},{mode:'workspace',resume:id,cwd:repo},
+      ])
+      if (provider==='codex') {
+        assert.deepEqual(audit.filter(entry=>entry.mode==='approval'),[{mode:'approval',decision:'decline'}])
+        await trigger.click()
+        await prepare.click()
+        await copy.waitFor()
+        await writeFile(mark(provider,'missing'),'yes')
+        await button(dialog,'Return to chat').click()
+        await status.getByText(/Could not verify the original Codex conversation/).waitFor()
+        await button(dialog,'End handoff').click()
+        await dialog.waitFor({state:'hidden'})
+        await page.getByText('Terminal handoff ended. The saved conversation ID is unchanged.',{exact:true}).waitFor()
+        await rm(mark(provider,'missing'))
+        await button(page,'New agent session').click()
+      }
+    }
+  } catch(error) {
+    if(screenshots && page) await page.screenshot({path:join(screenshots,'failure.png')})
+    throw error
+  } finally {
+    if (child) {
+      for (const provider of ['codex','claude']) await writeFile(join(dir,provider+'-exit'),'exit').catch(()=>{})
+      if (child.exitCode===null) await once(child,'exit')
+    }
+    await browser?.close()
+    await server?.close()
+    for (const [key,value] of Object.entries(env)) {
+      if (value===undefined) delete process.env[key]
+      else process.env[key]=value
+    }
+    await rm(dir,{recursive:true,force:true})
   }
 })

@@ -26,9 +26,13 @@ npm ci
 npm run desktop
 ```
 
-Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements. For a local macOS application bundle run `npm run package`. Distribution signing and notarization are future work.
+Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements.
+
+Run `npm run package` to build a local macOS application bundle. Without Apple signing settings, Tauri seals the bundle with an ad-hoc signature. For distribution outside the Mac App Store, configure a Developer ID Application identity and notarization credentials before packaging. [Tauri macOS code signing](https://v2.tauri.app/distribute/sign/macos/)
 
 To pick up a saved local conversation, select its original folder and coding agent, then choose **Open existing session** in the composer. The picker lets you read the transcript before choosing **Continue session**. Send a message from the opened chat to resume the original conversation. Close the provider session in the other app first if it is still in use.
+
+To take a saved chat to Codex or Claude Code, choose **Continue in terminal** in the composer. Save the committed document to Markdown from this dialog when needed, then give the agent the displayed repository path. Prepare and copy the command into a local terminal to open the saved conversation in its original folder. Exit the terminal session and choose **Return to chat** to bring new messages into the same chat. Repo Workspace pauses chat sends during the handoff and keeps your draft and attachments. Close independently opened copies of the provider conversation before switching clients. If the provider transcript is missing or has changed, **End handoff** releases the handoff and keeps the saved conversation ID.
 
 ## How coding harnesses connect
 
@@ -40,7 +44,9 @@ To add a coding harness, implement its [adapter](src-tauri/src/provider/mod.rs) 
 
 1. Ask your agent to create an inline diagram, for example “Create a delivery design doc with a diagram showing the email and webhook paths.” Open **Document**, then click a box or arrow. You can also focus it and press Enter or Space.
 2. Choose **Add to chat** to insert a reference at the cursor or **Comment** to queue feedback. Double-click a box or arrow label, press **F2** on a focused diagram part, or choose **Suggest edit** to rename it. Use **Changes** to review and commit the labels you accept.
-3. A reference includes the diagram ID, element kind, element ID, and document version. The reference still finds the element after a label change if its IDs stay the same. For full diagram edits, ask the agent to keep the IDs on surviving elements.
+3. A reference includes the diagram ID, element kind, element ID, and document version. The reference still finds the element after a label or position change if its IDs stay the same. For full diagram edits, ask the agent to keep the IDs on surviving elements.
+
+Drag a node to preview its new position. Choose **Undo move** to discard the preview or **Apply update** to save it. Choose **Review move** when there are other suggestions to review together. From the node toolbar, choose **Move node** to adjust the position with the arrow keys. Press Enter to preview or Escape to cancel.
 
 To comment on several components together, start a mouse drag on the diagram background. The selection box highlights the nodes and arrows it touches. Release and choose **Comment** to queue one note for the group. The agent receives the selected IDs and labels, arrow endpoints, and the document revision. Click a highlighted component, the numbered marker, or the composer entry to reopen an unsent group comment.
 
@@ -50,7 +56,7 @@ Both harnesses discover document tools on the session's `workspace_artifacts` se
 
 During a live workspace turn, Codex and Claude Code can call `preview_diagram` with an unsaved candidate. The tool returns a PNG and observations about label truncation, clipping, horizontal overflow, and possible arrow crossings through boxes. It uses the open document's width or measures the space the panel will have when it opens. Agents can pass `scroll_x` or `scroll_y` to inspect another part of a large diagram and use the regular artifact tools to stage the result for review.
 
-Use `layout.main_path` with an ordered list of connected arrow IDs to align a diagram's primary flow. Use `layout.return_edges` with arrow IDs to route loops away from that flow. Both hints are optional. Keep complex stages in separate diagrams when readers need an overview and a detailed view.
+Use `layout.main_path` with an ordered list of connected arrow IDs to align a diagram's primary flow. Use `layout.return_edges` with arrow IDs to route loops away from that flow. Both hints are optional. An authored node can also have a `position` pair `[x, y]` for its center in diagram coordinates. Nodes without a position stay in the automatic layout. Keep complex stages in separate diagrams when readers need an overview and a detailed view.
 
 New sessions start as chat only. An artifact proposal makes **Document** available in that chat. Dismissing the only proposal before applying any edits returns the workspace to chat only. Earlier edited documents stay available in their original sessions. SQLite holds accepted versions and proposals under the app's local data directory. Both harnesses get a session-specific artifact MCP server. A design document uses a title and Markdown body, and its first proposal opens the side panel. The delivery diagram also supports node labels, edge labels, and node positions. A conflicting Apply preserves the original drafts. Each chat has its own working folder and harness conversation ID. Follow-up turns resume the same conversation. SQLite stores the conversation the app displays, the last confirmed turn state, and any outstanding input requests. Older terminal sessions open as read-only text and the next message starts a fresh harness conversation. Quitting stops active processes.
 
