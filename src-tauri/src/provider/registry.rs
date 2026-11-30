@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderKind(&'static str);
 
-type DiscoverCommands = fn(&Path, &Path) -> Result<Value>;
+type Discover = fn(&Path, &Path) -> Result<Value>;
 type NativeList = fn(&Path, &Path, Option<&str>) -> Result<Value>;
 type NativeRead = fn(&Path, &Path, &str, Option<&str>) -> Result<Value>;
 type LocalList = fn(&Path, Option<&str>) -> Result<Value>;
@@ -24,7 +24,8 @@ pub(super) struct Registration {
     pub(super) valid_resume_id: fn(&str) -> bool,
     pub(super) permission_modes: &'static [(&'static str, &'static str)],
     pub(super) adapter: fn() -> Box<dyn Adapter>,
-    pub(super) discover_commands: Option<DiscoverCommands>,
+    pub(super) discover_commands: Option<Discover>,
+    pub(super) discover_settings: Option<Discover>,
     pub(super) sessions: Option<SessionDiscovery>,
 }
 
@@ -91,6 +92,20 @@ impl ProviderKind {
         let Some(discover) = self.registration().discover_commands else {
             bail!(
                 "{} command discovery is unavailable before a turn starts.",
+                self.registration().label
+            );
+        };
+        discover(&binary(self)?, folder)
+    }
+
+    pub fn discover_settings(
+        self,
+        folder: &Path,
+        binary: impl FnOnce(Self) -> Result<PathBuf>,
+    ) -> Result<Value> {
+        let Some(discover) = self.registration().discover_settings else {
+            bail!(
+                "{} settings discovery is unavailable.",
                 self.registration().label
             );
         };

@@ -68,6 +68,15 @@ impl Provider {
             kind.validate_resume(id)?;
         }
         let registration = kind.registration();
+        let model = match &settings["model"] {
+            Value::Null => None,
+            Value::String(model) if valid_model(model) => Some(model.clone()),
+            _ => {
+                return Err(
+                    "Choose a model listed by the harness or use its native setting.".into(),
+                )
+            }
+        };
         let mode = match &settings["permissionMode"] {
             Value::Null => None,
             Value::String(mode)
@@ -86,6 +95,7 @@ impl Provider {
                 kind,
                 cwd,
                 expected_id: thread_id,
+                requested_model: model,
                 requested_mode: mode,
                 phase: Phase::Idle,
                 stopping: false,
@@ -184,6 +194,7 @@ struct Context {
     kind: ProviderKind,
     cwd: PathBuf,
     expected_id: Option<String>,
+    requested_model: Option<String>,
     requested_mode: Option<String>,
     phase: Phase,
     stopping: bool,
@@ -331,18 +342,49 @@ impl Context {
         self.kind.registration().permission_modes
     }
 
+    fn setting_recovery(&self, error: String) -> String {
+        let detail = error.to_ascii_lowercase();
+        let field = if self.requested_model.is_some() && detail.contains("model") {
+            "Model"
+        } else if self.requested_mode.is_some()
+            && (detail.contains("approval polic") || detail.contains("permission mode"))
+        {
+            "Permissions"
+        } else {
+            return error;
+        };
+        format!("{error}\nChoose Use native setting under {field} in Agent settings before sending another message.")
+    }
+
     fn settings(&self, out: &mut Vec<Action>) {
         let s = &self.settings;
-        let options: Vec<_> = s
-            .options
-            .iter()
-            .map(|(value, label)| json!({"value":value,"label":label}))
-            .collect();
         out.push(Action::Settings(json!({
-            "model": s.model, "permissionMode": s.mode, "permissionOptions": options,
+            "harness": self.kind.as_str(),
+            "model": s.model, "permissionMode": s.mode, "permissionOptions": mode_options(&s.options),
             "sandbox": s.sandbox, "approvalReviewer": s.reviewer
         })));
     }
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 256
+        && !model.starts_with('-')
+        && !model.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn model_option(value: &Value, label: &Value, resolved: &Value) -> Option<Value> {
+    let value = string(value).filter(|value| valid_model(value))?;
+    Some(
+        json!({"value":value,"label":string(label).unwrap_or(value),"resolvedModel":string(resolved)}),
+    )
+}
+
+fn mode_options(modes: &[(&str, &str)]) -> Vec<Value> {
+    modes
+        .iter()
+        .map(|(value, label)| json!({"value":value,"label":label}))
+        .collect()
 }
 
 #[derive(Default)]

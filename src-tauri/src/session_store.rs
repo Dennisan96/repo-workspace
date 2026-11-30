@@ -1997,7 +1997,7 @@ pub fn set_document_harness(
         "This document already has an agent conversation."
     );
     tx.execute(
-        "UPDATE chats SET data=json_set(data, '$.harness', ?) WHERE session=?",
+        "UPDATE chats SET data=json_remove(json_set(data, '$.harness', ?), '$.settings') WHERE session=?",
         (harness, session),
     )?;
     tx.execute(

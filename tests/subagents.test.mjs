@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os'
 import {chromium} from 'playwright-core'
 import {createServer} from 'vite'
 import {chooseWorkspacePath} from './fixtures/workspace-picker.mjs'
+import {setHarness} from './fixtures/agent-settings.mjs'
 
 const exact=(scope,name)=>scope.getByRole('button',{name,exact:true})
 const fixture=await readFile(new URL('./fixtures/subagents.cjs',import.meta.url), 'utf8')
@@ -36,7 +37,7 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       page.setDefaultTimeout(25_000)
       await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
       await chooseWorkspacePath(page,repo)
-      await page.getByLabel('Coding agent').selectOption(provider)
+      await setHarness(page,provider)
       await exact(page,'Repository documents').click()
       await page.getByRole('button',{name:/Retry policy design.*docs\/design\.md/}).click()
       await page.getByRole('heading',{name:'Retry policy design',exact:true}).waitFor()

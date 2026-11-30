@@ -13,7 +13,7 @@ use std::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
 
-struct AppServer {
+pub(crate) struct AppServer {
     child: Child,
     input: ChildStdin,
     responses: Receiver<Result<Value>>,
@@ -21,7 +21,7 @@ struct AppServer {
 }
 
 impl AppServer {
-    fn launch(exe: &Path, folder: &Path) -> Result<Self> {
+    pub(crate) fn launch(exe: &Path, folder: &Path) -> Result<Self> {
         let mut child = Command::new(exe)
             .arg("app-server")
             .current_dir(folder)
@@ -29,7 +29,7 @@ impl AppServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("Could not start Codex to browse saved sessions")?;
+            .context("Could not start the Codex app server")?;
         let input = child.stdin.take().expect("piped stdin");
         let output = child.stdout.take().expect("piped stdout");
         let (send, responses) = mpsc::sync_channel(1);
@@ -67,7 +67,8 @@ impl AppServer {
             1,
             "initialize",
             json!({
-                "clientInfo": {"name":"repo_workspace","title":"Repo Workspace","version":env!("CARGO_PKG_VERSION")}
+                "clientInfo": {"name":"repo_workspace","title":"Repo Workspace","version":env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": true}
             }),
         )?;
         server.send(json!({"method":"initialized"}))?;
@@ -79,18 +80,15 @@ impl AppServer {
             .context("Could not send a request to the Codex session browser")
     }
 
-    fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+    pub(crate) fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         self.send(json!({"id":id,"method":method,"params":params}))?;
         loop {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            ensure!(
-                !remaining.is_zero(),
-                "Codex took too long to load saved sessions"
-            );
+            ensure!(!remaining.is_zero(), "Codex took too long to respond");
             let response = match self.responses.recv_timeout(remaining) {
                 Ok(result) => result?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    bail!("Codex took too long to load saved sessions")
+                    bail!("Codex took too long to respond")
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     bail!("Codex closed the session browser connection")
@@ -101,7 +99,7 @@ impl AppServer {
             }
             if let Some(error) = response.get("error") {
                 let reason = error["message"].as_str().unwrap_or("Unknown Codex error");
-                bail!("Could not browse saved Codex sessions: {reason}");
+                bail!("Codex {method} failed: {reason}");
             }
             return response
                 .get("result")

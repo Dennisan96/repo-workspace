@@ -30,7 +30,7 @@ h1,h2,h3,p,figure {margin:0}
 .list-heading {display:flex;align-items:center;justify-content:space-between;margin:20px 3px 6px 10px}
 .list-heading h2 {font-size:12px;font-weight:540;color:#6b6a66}
 .icon-button {width:29px;height:29px;color:#62615d}
-.icon-button:hover,.document-button:hover,.subagent-trigger:hover,.folder-trigger:hover:not(:disabled),.harness-choice:hover:has(select:enabled) {background:#ededeb}
+.icon-button:hover,.document-button:hover,.subagent-trigger:hover,.folder-trigger:hover:not(:disabled),#agent-settings-trigger:hover:not(:disabled) {background:#ededeb}
 #sessions {overflow:auto;display:grid;align-content:start;gap:3px}
 .session-row {min-width:0;width:100%;gap:10px;padding:9px 10px;text-align:left;justify-content:flex-start;color:#646460;font-size:13px}
 .session-row > svg {width:14px;height:14px;flex:none}
@@ -85,15 +85,29 @@ h1,h2,h3,p,figure {margin:0}
 #prompt::placeholder {color:#93928c}
 .composer-tools {position:relative;display:flex;align-items:center;gap:4px}
 .folder-wrap {min-width:0;max-width:58%}
-.folder-trigger,.harness-choice {height:28px;display:inline-flex;align-items:center;gap:6px;color:#65645e;border-radius:6px;font-size:12px;max-width:100%}
+.folder-trigger,#agent-settings-trigger {height:28px;display:inline-flex;align-items:center;gap:6px;color:#65645e;border-radius:6px;font-size:12px;max-width:100%}
 .folder-trigger {padding:0 6px}
 .folder-trigger svg {width:15px;height:15px}
 .folder-compact-label {display:none}
 #repo {text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
-.harness-choice {position:relative;margin-left:4px}
-.harness-choice select {appearance:none;border:0;background:transparent;padding:3px 20px 3px 8px;cursor:pointer;font-size:12px}
-.harness-choice [data-icon] {position:absolute;right:3px;pointer-events:none}
-.harness-choice [data-icon] svg,.folder-trigger [data-icon]:last-child svg {width:12px;height:12px}
+#agent-settings-trigger {min-width:0;max-width:38%;padding:0 7px}
+#agent-settings-trigger[aria-expanded=true] {background:var(--wash);color:var(--ink)}
+#agent-settings-trigger [data-icon] svg,.folder-trigger [data-icon]:last-child svg {width:12px;height:12px}
+#agent-settings-trigger[aria-expanded=true] [data-icon] svg {transform:rotate(180deg)}
+#agent-settings-label,#agent-settings-provider {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#agent-settings-provider {display:none}
+.agent-settings {position:absolute;inset-inline-start:0;bottom:calc(100% + 8px);z-index:8;width:min(374px,100%);max-height:min(50dvh,380px);overflow:auto;padding:13px;border:1px solid #deddda;border-radius:11px;background:#fff;box-shadow:0 9px 30px #25241f22;color:var(--ink);font-size:12px}
+.agent-settings:focus {outline:none}
+.agent-settings h2 {margin-bottom:9px;font-size:13px;font-weight:620}
+.agent-settings-agent,.agent-setting {display:grid;grid-template-columns:minmax(0,1fr) minmax(160px,1.15fr);align-items:center;gap:8px}
+.agent-settings select {min-width:0;min-height:31px;padding:3px 5px;border:1px solid #e0dfdb;border-radius:6px;background:#fafaf9;color:var(--ink);cursor:pointer}
+.agent-settings select:disabled {cursor:default}
+.agent-settings-next {display:grid;gap:9px;min-width:0;margin:11px 0 0;padding:7px 0 0;border:0;border-top:1px solid var(--line)}
+.agent-settings-next legend {float:left;width:100%;margin-bottom:1px;color:var(--muted);font-size:11px;font-weight:550}
+.agent-setting-label {min-width:0}
+.agent-setting-label small {display:block;color:#6d6963;font-size:11px;line-height:1.35;overflow-wrap:anywhere}
+.agent-settings-feedback:has(> :not([hidden])) {display:flex;align-items:baseline;gap:5px 10px;flex-wrap:wrap;margin-top:10px;color:#6d6963;font-size:11px;overflow-wrap:anywhere}
+.agent-settings-feedback button {padding:2px 5px;background:var(--wash);font-weight:560}
 .existing-session-trigger {min-width:28px;white-space:nowrap}
 .existing-session-trigger:hover:not(:disabled) {background:var(--wash)}
 .existing-session-trigger svg {width:14px;height:14px}
@@ -201,8 +215,6 @@ h1,h2,h3,p,figure {margin:0}
 #turn-state[data-state=failed] {color:#983f38}
 #turn-message {overflow-wrap:anywhere}
 .turn-recovery {width:min(100%,730px);padding:0 8px 8px;flex:none}
-.session-settings {display:flex;flex-wrap:wrap;align-items:center;gap:3px 12px;margin:7px 4px 0;padding-top:6px;border-top:1px solid var(--line);color:var(--muted);font-size:11px;overflow-wrap:anywhere}
-#permission-mode {max-width:100%;min-height:24px;border:1px solid var(--line);border-radius:5px;background:white;color:var(--ink);font:inherit}
 #requests {max-height:38%;overflow:auto}
 .approval {padding:12px 14px;border:1px solid #d2c4e3;border-radius:12px;margin:5px 0 9px;font-size:13px}
 .approval pre {max-height:120px}
@@ -236,7 +248,6 @@ article {max-width:100%;overflow:hidden}
 @media(max-width:1050px){
   body {grid-template-columns:180px minmax(0,1fr)}
   .has-document .chat-center {padding-inline:14px}
-  .has-document .harness-choice {margin-left:0}
 }
 @media(max-width:800px) {
   .workspace-view.has-document .document {position:absolute;z-index:2;right:0;top:56px;bottom:0;width:min(95vw,500px);background:#fff;box-shadow:-10px 0 32px #0001}
@@ -580,10 +591,13 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
   .composer-tools .folder-wrap:has(.folder-trigger[data-unbound]) {max-width:100%}
   .folder-trigger[data-unbound] #repo,.folder-trigger[data-unbound] [data-icon='down'] {display:none}
   .folder-trigger[data-unbound] .folder-compact-label {display:inline}
-  .composer-tools .harness-choice {margin-left:0}
-  .composer-tools .harness-choice select {padding-inline:4px 16px}
+  #agent-settings-trigger {max-width:46%;padding-inline:5px;gap:4px}
+  #agent-settings-label {display:none}
+  #agent-settings-provider {display:inline}
+  .agent-settings-agent,.agent-setting {grid-template-columns:minmax(0,1fr);gap:4px}
+  .agent-settings {padding:11px}
   .existing-session-trigger > span:last-child {display:none}
-  .composer-tools > button,.composer-tools .harness-choice {flex-shrink:0}
+  .composer-tools > button {flex-shrink:0}
 }
 
 .subagent-announcement {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}

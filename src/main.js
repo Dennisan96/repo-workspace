@@ -319,7 +319,7 @@ function makeView(record) {
   const el=id=>root.querySelector('#'+id)
   let binding, folderStale=false
   const scopedCommands=new Set([
-    'list_harness_commands','list_external_sessions','read_external_session','open_repo_document',
+    'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','open_repo_document',
     'list_repo_documents','repo_git_status','compare_repo_document','set_repo_document_roots',
     'repo_document_status','save_repo_document','reconcile_repo_document',
   ])
@@ -521,7 +521,10 @@ function makeView(record) {
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
-    chat.renderState(artifact.agentReviewReady,bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent))
+    chat.renderState(artifact.agentReviewReady,{
+      binding,canChooseAgent:!el('harness').disabled,
+      enabled:bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent),
+    })
     const folderName=workspaceName(record.folder)
     el('repo').textContent=folderName || 'Select workspace'
     folderTrigger.toggleAttribute('data-unbound',!folderName)
@@ -743,6 +746,7 @@ function makeView(record) {
       trace('ui.session_selected')
       if (chat.parentAttention) exposeRequest()
       folderPicker.close()
+      chat.closeAgentSettings()
       controls()
       prompt.focus()
       openPendingFeedback()

@@ -633,6 +633,10 @@ pub enum Command {
         harness: String,
         binding: FolderBinding,
     },
+    ListHarnessSettings {
+        harness: String,
+        binding: FolderBinding,
+    },
     ListExternalSessions {
         harness: String,
         cursor: Option<String>,
@@ -811,6 +815,7 @@ pub struct ProviderRequest {
 
 enum ProviderQuery {
     Commands(String),
+    Settings(String),
     ExternalSessions {
         harness: String,
         upstream_id: Option<String>,
@@ -827,6 +832,11 @@ impl ProviderRequest {
                 let kind =
                     ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
                 kind.discover_commands(folder, binary)
+            }
+            ProviderQuery::Settings(harness) => {
+                let kind =
+                    ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
+                kind.discover_settings(folder, binary)
             }
             ProviderQuery::ExternalSessions {
                 harness,
@@ -851,6 +861,9 @@ pub fn bound_provider_request(
     let (kind, binding) = match command {
         Command::ListHarnessCommands { harness, binding } => {
             (ProviderQuery::Commands(harness.clone()), binding)
+        }
+        Command::ListHarnessSettings { harness, binding } => {
+            (ProviderQuery::Settings(harness.clone()), binding)
         }
         Command::ListExternalSessions {
             harness,
@@ -1127,6 +1140,7 @@ fn dispatch_workspace(
     match request {
         Command::ListExternalSessions { .. }
         | Command::ReadExternalSession { .. }
+        | Command::ListHarnessSettings { .. }
         | Command::ListHarnessCommands { .. } => {
             Err(anyhow!("Provider discovery requires a provider reader"))
         }

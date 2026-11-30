@@ -6,9 +6,10 @@ pub(super) static REGISTRATION: Registration = Registration {
     different_session:
         "Claude Code opened a different session. The original session could not be confirmed.",
     valid_resume_id,
-    permission_modes: &[("default", "Default"), ("plan", "Plan mode")],
+    permission_modes: &[("default", "Default mode"), ("plan", "Plan mode")],
     adapter: || Box::new(Claude::default()),
     discover_commands: Some(crate::claude_commands::list),
+    discover_settings: Some(discover_settings),
     sessions: Some(SessionDiscovery::Local {
         list: crate::claude_sessions::list,
         read: crate::claude_sessions::read,
@@ -18,9 +19,31 @@ pub(super) static REGISTRATION: Registration = Registration {
 const INTERRUPT: &str = "repo-workspace-interrupt";
 const SIGN_IN: &str =
     "Run claude auth login in a terminal to sign in to Claude Code, then send your message again.";
+const WRONG_MODE: &str = "Claude Code did not confirm the requested permission mode. Choose Use native setting under Permissions before sending another message.";
 const EARLY_LIMIT: usize = 256;
 
 pub(super) use crate::claude_sessions::valid_id as valid_resume_id;
+
+fn discover_settings(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
+    let info = crate::claude_commands::initialize(exe, folder)?;
+    // The default alias is equivalent to inheriting the native model setting.
+    let models = info["models"].as_array().map(|models| {
+        models
+            .iter()
+            .filter(|entry| entry["value"] != "default")
+            .filter_map(|entry| {
+                model_option(
+                    &entry["value"],
+                    &entry["displayName"],
+                    &entry["resolvedModel"],
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    Ok(
+        json!({"modelOptions":models,"permissionOptions":mode_options(REGISTRATION.permission_modes)}),
+    )
+}
 
 #[derive(Default)]
 pub(super) struct Claude {
@@ -59,6 +82,9 @@ impl Adapter for Claude {
         if let Some(id) = &cx.expected_id {
             cmd.arg("--resume").arg(id);
         }
+        if let Some(model) = &cx.requested_model {
+            cmd.arg("--model").arg(model);
+        }
         if let Some(mode) = &cx.requested_mode {
             cmd.arg("--permission-mode").arg(mode);
         }
@@ -91,7 +117,14 @@ impl Adapter for Claude {
             match error {
                 Failure::SignIn if cx.phase != Phase::Accepted => cx.reject(SIGN_IN.into(), out),
                 Failure::SignIn => cx.finish(Some(SIGN_IN.into()), out),
-                Failure::Other(error) => cx.finish(Some(error), out),
+                Failure::Other(error) => {
+                    let recovery = cx.setting_recovery(error.clone());
+                    if recovery != error && cx.phase != Phase::Accepted {
+                        cx.reject(recovery, out);
+                    } else {
+                        cx.finish(Some(recovery), out);
+                    }
+                }
             }
             return;
         }
@@ -114,10 +147,7 @@ impl Adapter for Claude {
                 && cx.requested_mode.is_some()
                 && cx.requested_mode != cx.settings.mode
             {
-                cx.finish(
-                    Some("Claude Code did not confirm the requested permission mode.".into()),
-                    out,
-                );
+                cx.finish(Some(WRONG_MODE.into()), out);
                 return;
             }
             if let Some(commands) = m["slash_commands"].as_array() {
@@ -170,10 +200,7 @@ impl Claude {
             && cx.requested_mode.is_some()
             && cx.requested_mode != cx.settings.mode
         {
-            cx.finish(
-                Some("Claude Code did not confirm the requested permission mode.".into()),
-                out,
-            );
+            cx.finish(Some(WRONG_MODE.into()), out);
             return false;
         }
         cx.accept(out);
