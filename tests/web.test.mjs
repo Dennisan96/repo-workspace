@@ -665,6 +665,9 @@ createInterface({input:process.stdin}).on('line',line=>{
 
     const peer=await browser.newPage()
     let peerSocket,peerOffline=false,peerSnapshots=0,peerUpdates=0
+    // Isolate idle reads from real notifications, including background source activity.
+    const heldUpdates=[]
+    let holdUpdates=true
     await peer.routeWebSocket('**/api/workspace',socket=>{
       if (peerOffline) {socket.close();return}
       peerSocket=socket
@@ -674,7 +677,10 @@ createInterface({input:process.stdin}).on('line',line=>{
         upstream.send(message)
       })
       upstream.onMessage(message=>{
-        if (JSON.parse(message).event==='workspace-artifact-update') peerUpdates++
+        if (JSON.parse(message).event==='workspace-artifact-update') {
+          peerUpdates++
+          if (holdUpdates) {heldUpdates.push(message);return}
+        }
         socket.send(message)
       })
     })
@@ -683,6 +689,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     const peerReads=peerSnapshots
     await new Promise(resolve=>setTimeout(resolve,1100))
     assert.equal(peerSnapshots,peerReads,'The second tab should not poll the document')
+    holdUpdates=false
+    for (const message of heldUpdates) peerSocket.send(message)
     const updates=peerUpdates
     await page.bringToFront()
     await page.locator('#prompt').fill('Clarify the delivery arrow.')
