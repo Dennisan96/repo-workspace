@@ -1691,6 +1691,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   return {
     fitGraph,
     get updates(){return hasAgentChanges()},
+    get agentReviewReady(){return doc?.pending.some(proposal=>proposal.author && proposal.author!=='You') || false},
     get reviewingChanges(){return changeQueue.open},
     openChanges,
     updateReferences(numbers) {

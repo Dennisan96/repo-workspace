@@ -272,7 +272,7 @@ function makeView(record) {
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
-    chat.renderState(artifact.updates,bound && !archived && !choosing && !initializing && Boolean(agent))
+    chat.renderState(artifact.agentReviewReady,bound && !archived && !choosing && !initializing && Boolean(agent))
     el('repo').textContent=basename(record.folder) || 'Select folder'
     const unsent=chat.pendingFeedback().length
     el('document-unsent').hidden=!unsent
