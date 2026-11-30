@@ -11,9 +11,12 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub mod audit;
+
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_SOURCE_LINES: usize = 5000;
 const MAX_LINE_BYTES: usize = 8000;
+const MAX_SNAPSHOT_BYTES: usize = 6 * MAX_SOURCE_BYTES + 8192;
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +97,10 @@ fn commit_id(commit: &str) -> bool {
 
 fn git_line(folder: &Path, args: &[&str]) -> Result<String> {
     let line = String::from_utf8(git(folder, args, 4096)?)?;
+    ensure!(
+        line.len() <= 4096,
+        "The requested Git metadata is too large."
+    );
     Ok(line.strip_suffix('\n').unwrap_or(&line).to_owned())
 }
 
@@ -104,8 +111,41 @@ fn committed_file(folder: &Path, path: &str, commit: &str) -> Result<Vec<u8>> {
         "The session folder has moved."
     );
     let prefix = git_line(folder, &["rev-parse", "--show-prefix"])?;
-    let entry = format!("{commit}:{prefix}{path}");
-    git(folder, &["cat-file", "blob", &entry], MAX_SOURCE_BYTES)
+    let commit_spec = format!("{commit}^{{commit}}");
+    ensure!(
+        git_line(folder, &["rev-parse", "--verify", &commit_spec])?.eq_ignore_ascii_case(commit),
+        "The cited Git object is not the requested commit."
+    );
+    let entry = format!("{prefix}{path}");
+    let tree = git(
+        folder,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            commit,
+            "--",
+            &entry,
+        ],
+        4096,
+    )?;
+    let tree = std::str::from_utf8(&tree)?;
+    let (metadata, name) = tree
+        .split_once('\t')
+        .context("The cited Git file is unavailable.")?;
+    ensure!(
+        name.strip_suffix('\0') == Some(entry.as_str()),
+        "The cited Git file is unavailable."
+    );
+    let (mode, object) = metadata
+        .split_once(" blob ")
+        .context("The cited Git file is unavailable.")?;
+    ensure!(
+        matches!(mode, "100644" | "100755") && commit_id(object),
+        "The cited Git source must be a regular file."
+    );
+    git(folder, &["cat-file", "blob", object], MAX_SOURCE_BYTES)
 }
 
 pub fn list_files(folder: &Path) -> Result<Vec<String>> {
@@ -138,6 +178,10 @@ pub fn list_files(folder: &Path) -> Result<Vec<String>> {
 }
 
 fn working_bytes(repo: EvidenceRepo<'_>, path: &str) -> Result<Vec<u8>> {
+    read_working(repo, path)?.context("This file is unavailable in the session folder.")
+}
+
+fn read_working(repo: EvidenceRepo<'_>, path: &str) -> Result<Option<Vec<u8>>> {
     ensure!(
         valid_path(path),
         "Enter a file path relative to the session folder."
@@ -147,28 +191,31 @@ fn working_bytes(repo: EvidenceRepo<'_>, path: &str) -> Result<Vec<u8>> {
         .context("The session folder is unavailable or has changed.")?;
     let repository = Repository::open(repo.path, identity)?;
     repository.path()?;
-    let bytes = read_limited(repository.open_regular(path)?, MAX_SOURCE_BYTES)?;
-    ensure!(
-        bytes.len() <= MAX_SOURCE_BYTES,
-        "Choose a UTF-8 text file up to 256 KiB."
-    );
+    let bytes = repository.read_regular(path, MAX_SOURCE_BYTES)?;
+    repository.path()?;
     Ok(bytes)
 }
 
-pub fn inspect(repo: EvidenceRepo<'_>, path: &str) -> Result<Source> {
-    let bytes = working_bytes(repo, path)?;
-    let folder = repo.source_folder().context("The session folder is unavailable or has changed.")?;
+fn source_text(bytes: Vec<u8>) -> Result<String> {
     ensure!(
         !bytes.contains(&0),
         "Choose a UTF-8 text file up to 256 KiB."
     );
     let text = String::from_utf8(bytes).context("Choose a UTF-8 text file.")?;
     ensure!(
-        !text.is_empty()
-            && text.lines().count() <= MAX_SOURCE_LINES
+        text.lines().count() <= MAX_SOURCE_LINES
             && text.lines().all(|line| line.len() <= MAX_LINE_BYTES),
-        "Choose a nonempty source file with up to 5,000 lines and 8,000 bytes per line."
+        "Choose a source file with up to 5,000 lines and 8,000 bytes per line."
     );
+    Ok(text)
+}
+
+pub fn inspect(repo: EvidenceRepo<'_>, path: &str) -> Result<Source> {
+    let text = source_text(working_bytes(repo, path)?)?;
+    ensure!(!text.is_empty(), "Choose a nonempty source file.");
+    let folder = repo
+        .source_folder()
+        .context("The session folder is unavailable or has changed.")?;
     let commit = git_line(folder, &["rev-parse", "--verify", "HEAD^{commit}"])
         .ok()
         .filter(|id| commit_id(id));
@@ -412,8 +459,12 @@ fn lookup(db: &Connection, repo: &Path, id: &str) -> Result<Evidence> {
     let saved: Option<String> = db
         .query_row(
             "SELECT snapshot FROM repo_code_evidence JOIN code_evidence ON evidence_id=id
-             WHERE repo_path=? AND id=?",
-            [repo.to_str().context("Folder name is not valid UTF-8")?, id],
+             WHERE repo_path=? AND id=? AND length(CAST(snapshot AS BLOB)) <= ?",
+            rusqlite::params![
+                repo.to_str().context("Folder name is not valid UTF-8")?,
+                id,
+                MAX_SNAPSHOT_BYTES
+            ],
             |row| row.get(0),
         )
         .optional()?;
@@ -634,22 +685,26 @@ fn primary_remote(folder: &Path) -> Option<Remote> {
 }
 
 fn all_remotes(folder: &Path) -> Vec<Remote> {
-    if folder.canonicalize().ok().as_deref() != Some(folder) {
-        return Vec::new();
-    }
-    let Ok(remotes) = git(folder, &["remote"], 4096) else {
-        return Vec::new();
-    };
-    let Ok(remotes) = String::from_utf8(remotes) else {
-        return Vec::new();
-    };
-    remotes
+    read_remotes(folder, usize::MAX).unwrap_or_default()
+}
+
+fn read_remotes(folder: &Path, limit: usize) -> Result<Vec<Remote>> {
+    ensure!(
+        folder.canonicalize()? == folder,
+        "The session folder has moved."
+    );
+    let remotes = git_line(folder, &["remote"])?;
+    ensure!(
+        remotes.lines().count() <= limit,
+        "The repository has too many Git remotes to verify citations."
+    );
+    Ok(remotes
         .lines()
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .filter_map(|name| git_line(folder, &["remote", "get-url", name]).ok())
         .filter_map(|url| parse_remote_url(&url))
-        .collect()
+        .collect())
 }
 
 fn remote_permalink_with(
@@ -793,7 +848,7 @@ fn parse_line_fragment(fragment: &str, forge: Option<Forge>) -> Option<(usize, u
     (start > 0 && start <= end).then_some((start, end))
 }
 
-fn resolve_relative_href(doc_path: Option<&str>, href: &str) -> Option<(String, usize, usize)> {
+fn relative_line_link(href: &str) -> Option<(&str, &str)> {
     let (raw_path, fragment) = href.split_once('#')?;
     if raw_path.is_empty()
         || raw_path.starts_with('/')
@@ -814,6 +869,11 @@ fn resolve_relative_href(doc_path: Option<&str>, href: &str) -> Option<(String, 
             return None;
         }
     }
+    Some((raw_path, fragment))
+}
+
+fn resolve_relative_href(doc_path: Option<&str>, href: &str) -> Option<(String, usize, usize)> {
+    let (raw_path, fragment) = relative_line_link(href)?;
     let (start, end) = parse_line_fragment(fragment, None)?;
     let mut stack: Vec<String> = doc_path
         .map(|doc| {
@@ -851,7 +911,14 @@ struct ParsedPermalink {
     end_line: usize,
 }
 
-fn parse_forge_permalink(href: &str) -> Option<ParsedPermalink> {
+struct ForgeLink<'a> {
+    remote: Remote,
+    commit: &'a str,
+    encoded_file: &'a str,
+    fragment: &'a str,
+}
+
+fn parse_forge_link(href: &str) -> Option<ForgeLink<'_>> {
     let (without_frag, fragment) = href.split_once('#')?;
     let rest = without_frag
         .strip_prefix("https://")
@@ -895,22 +962,37 @@ fn parse_forge_permalink(href: &str) -> Option<ParsedPermalink> {
             (format!("{workspace}/{repo}"), commit, file)
         }
     };
-    if !commit_id(commit) {
-        return None;
-    }
     let remote = parse_remote_url(&format!("https://{host}/{repo_path}"))?;
-    let (start_line, end_line) = parse_line_fragment(fragment, Some(forge))?;
-    let repo_path_decoded = decode_path(encoded_file)?;
-    if !valid_path(&repo_path_decoded) {
-        return None;
-    }
-    Some(ParsedPermalink {
+    Some(ForgeLink {
         remote,
-        commit: commit.to_ascii_lowercase(),
-        repo_path: repo_path_decoded,
-        start_line,
-        end_line,
+        commit,
+        encoded_file,
+        fragment,
     })
+}
+
+impl ForgeLink<'_> {
+    fn permalink(self) -> Option<ParsedPermalink> {
+        if !commit_id(self.commit) {
+            return None;
+        }
+        let (start_line, end_line) = parse_line_fragment(self.fragment, Some(self.remote.forge))?;
+        let path = decode_path(self.encoded_file)?;
+        if !valid_path(&path) {
+            return None;
+        }
+        Some(ParsedPermalink {
+            remote: self.remote,
+            commit: self.commit.to_ascii_lowercase(),
+            repo_path: path,
+            start_line,
+            end_line,
+        })
+    }
+}
+
+fn parse_forge_permalink(href: &str) -> Option<ParsedPermalink> {
+    parse_forge_link(href)?.permalink()
 }
 
 struct MarkdownLink {
@@ -1410,18 +1492,8 @@ fn evidence_from_bytes(
     end_line: usize,
     symbol_hint: Option<&str>,
 ) -> Result<Evidence> {
-    ensure!(
-        bytes.len() <= MAX_SOURCE_BYTES && !bytes.contains(&0),
-        "Choose a UTF-8 text file up to 256 KiB."
-    );
-    let text = String::from_utf8(bytes).context("Choose a UTF-8 text file.")?;
+    let text = source_text(bytes)?;
     let total = text.lines().count();
-    ensure!(
-        !text.is_empty()
-            && total <= MAX_SOURCE_LINES
-            && text.lines().all(|line| line.len() <= MAX_LINE_BYTES),
-        "Choose a nonempty source file with up to 5,000 lines and 8,000 bytes per line."
-    );
     ensure!(
         start_line > 0 && start_line <= end_line && end_line <= total,
         "The cited line range is outside the source file."

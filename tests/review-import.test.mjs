@@ -88,14 +88,21 @@ test('pasted teammate notes reach agent replies and preserve passage choices acr
     await note.waitFor()
     const noteId=await note.getAttribute('data-reference-id')
     assert.ok(noteId)
-    const nearRollout=async marker=>{
-      const [pilot,rollout,position]=await Promise.all([
-        page.locator('#body').getByRole('heading',{name:'Pilot'}).boundingBox(),
-        page.locator('#body').getByRole('heading',{name:'Rollout'}).boundingBox(),marker.boundingBox(),
-      ])
-      assert.ok(Math.abs(position.y-rollout.y)<Math.abs(position.y-pilot.y))
+    const nearRollout=async()=>{
+      // A redraw can replace the badge. Measure it and both headings in the same frame.
+      const positions=await page.waitForFunction(id=>{
+        const marker=document.querySelector('.document-reference-layer button[data-reference-id="'+CSS.escape(id)+'"]')
+        if (!marker) return
+        const headings=[...marker.closest('.document').querySelectorAll('#body h2')]
+        const heading=text=>headings.find(node=>node.textContent===text)
+        const rects=[marker,heading('Pilot'),heading('Rollout')].map(node=>node?.getClientRects()[0])
+        if (rects.every(rect=>rect?.height)) return rects.map(rect=>rect.y)
+      },noteId)
+      const [marker,pilot,rollout]=await positions.jsonValue()
+      await positions.dispose()
+      assert.ok(Math.abs(marker-rollout)<Math.abs(marker-pilot),'Comment should be nearer Rollout than Pilot')
     }
-    await nearRollout(note)
+    await nearRollout()
     if (screens) await page.screenshot({path:join(screens,'03-queued-on-passage.png')})
     await page.setViewportSize({width:1280,height:840})
     assert.equal(await prompt.inputValue(),'Assess the incoming notes.')
@@ -113,7 +120,7 @@ test('pasted teammate notes reach agent replies and preserve passage choices acr
     const marker=page.getByRole('button',{name:/^Read addressed comment on Run the preflight check\./})
     await marker.waitFor()
     assert.equal(await marker.getAttribute('data-reference-id'),noteId)
-    await nearRollout(marker)
+    await nearRollout()
     await button(page,'Comments').click()
     const comments=page.getByRole('region',{name:'Comments',exact:true})
     const cards=comments.locator('.comment-card')
@@ -134,7 +141,7 @@ test('pasted teammate notes reach agent replies and preserve passage choices acr
     await button(anchored,'Show in document').click()
     await marker.waitFor()
     assert.equal(await marker.getAttribute('data-reference-id'),noteId)
-    await nearRollout(marker)
+    await nearRollout()
     if (screens) await page.screenshot({path:join(screens,'04-reopened-reply.png')})
   } catch(error) {
     if (screens && page) await page.screenshot({path:join(screens,'failure.png')})

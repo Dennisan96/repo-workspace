@@ -412,6 +412,27 @@
             <button type="button" class="icon-button" id="document-find-close" aria-label="Close find"><span data-icon="close"></span></button>
           </form>
         </div>
+        <section id="citation-check" class="citation-popover" role="dialog" aria-labelledby="citation-check-heading" hidden>
+          <header>
+            <h2 id="citation-check-heading" tabindex="-1"></h2>
+            <button type="button" class="icon-button" id="citation-check-close" aria-label="Close citation check"><span data-icon="close"></span></button>
+          </header>
+          <p id="citation-check-status" role="status"></p>
+          <details id="citation-check-content" hidden>
+            <summary id="citation-check-disclosure"></summary>
+            <ul id="citation-check-results" aria-label="Citations"></ul>
+          </details>
+          <button type="button" class="quiet citation-action" id="citation-check-retry" hidden>Check again</button>
+        </section>
+        <section id="citation-preview" class="citation-popover" role="dialog" aria-labelledby="citation-preview-heading" hidden>
+          <header>
+            <h2 id="citation-preview-heading" tabindex="-1"></h2>
+            <button type="button" class="icon-button" id="citation-preview-close" aria-label="Close source preview"><span data-icon="close"></span></button>
+          </header>
+          <p id="citation-preview-status" role="status" hidden></p>
+          <pre id="citation-preview-code" tabindex="0" aria-label="Captured code and surrounding lines" hidden></pre>
+          <button type="button" class="quiet citation-action" id="citation-preview-open" hidden>Open code evidence</button>
+        </section>
         <dialog id="version-compare" class="existing-session-dialog document-version-compare" aria-labelledby="version-compare-heading">
           <header class="existing-session-header">
             <h2 id="version-compare-heading">Compare versions</h2>
@@ -532,7 +553,7 @@
         <header id="doc-title" tabindex="-1">
 
           <h1 id="artifact-title">Event delivery</h1>
-          <div class="metadata"><span data-icon="history"></span><span id="version"></span><span id="document-path" class="document-path" hidden></span></div>
+          <div class="metadata"><span data-icon="history"></span><span id="version"></span><button type="button" class="quiet citation-action" id="check-citations" aria-haspopup="dialog" aria-expanded="false" aria-controls="citation-check" hidden></button><span id="document-path" class="document-path" hidden></span></div>
           <div id="document-context" class="document-context" hidden>
             <div id="document-chats" class="document-chats" aria-label="Attached chats"></div>
             <button id="new-chat-on-document" class="quiet document-context-action" type="button" aria-label="New chat on this document" title="Start another chat on this document"><span data-icon="plus"></span><span>New chat</span></button>

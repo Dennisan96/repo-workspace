@@ -8,6 +8,13 @@ import {chromium} from 'playwright-core'
 import {createServer} from 'vite'
 import { chooseWorkspacePath } from './fixtures/workspace-picker.mjs'
 
+async function openFromPreview(page,source) {
+  await source.click()
+  const preview=page.locator('#citation-preview')
+  await preview.locator('pre:visible').waitFor()
+  await preview.getByRole('button',{name:'Open code evidence',exact:true}).click()
+}
+
 const harness=String.raw`#!/usr/bin/env node
 const assert=require('node:assert/strict')
 const {createInterface}=require('node:readline')
@@ -171,24 +178,26 @@ test('a question and document keep captured code when Git advances or the source
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
-    const observed=page.getByRole('link',{name:'Verified current behavior · '+file+':3–6 (scheduleRetry) ('+captured.slice(0,12)+')',exact:true})
-    const dirty=page.getByRole('link',{name:/Working copy · src\/retry \[worker\]\.js:1–6/})
-    const proposed=page.getByRole('link',{name:/Proposed change context · src\/retry \[worker\]\.js:3–6/})
+    const references=page.getByRole('button',{name:'Source 1, '+file+':3–6 (scheduleRetry)',exact:true})
+    const observed=references.first(), proposed=references.last()
+    const dirty=page.getByRole('button',{name:/Source 2, src\/retry \[worker\]\.js:1–6/})
     await proposed.waitFor()
+    assert.equal(await references.count(),2)
     assert.equal(await observed.getAttribute('href'),await proposed.getAttribute('href'))
+    assert.match(await proposed.textContent(),/^Proposed change context/)
     if(screenshots)await page.screenshot({path:join(screenshots,'03-cited-design.png')})
 
     git('rm','--quiet','-f',filePath)
     git('commit','--quiet','-m','Remove the original worker')
     assert.notEqual(git('rev-parse','HEAD'),captured)
-    await observed.click()
+    await openFromPreview(page,observed)
     await modal.getByText('Git commit '+captured,{exact:false}).waitFor()
     await modal.locator('.code-evidence-row.selected').getByText(/return 'dead-letter'/).waitFor()
     assert.equal(await modal.getByRole('status').isVisible(),false)
     if(screenshots)await page.screenshot({path:join(screenshots,'04-historical-source.png')})
     await modal.getByRole('button',{name:'Close code evidence'}).click()
 
-    await dirty.click()
+    await openFromPreview(page,dirty)
     await modal.getByText('Showing the code captured for this citation.',{exact:false}).waitFor()
     await modal.getByText('const RETRY_LIMIT = 5',{exact:true}).waitFor()
     await modal.getByRole('button',{name:'Close code evidence'}).click()
@@ -230,7 +239,7 @@ test('a question and document keep captured code when Git advances or the source
     assert.equal(await fresh.getByRole('button',{name:'Send message'}).isDisabled(),true)
     assert.equal(await fresh.getByRole('button',{name:'Attach code evidence'}).isVisible(),false)
     assert.equal(await fresh.getByRole('button',{name:'Open existing session'}).isVisible(),false)
-    await fresh.getByRole('link',{name:/Verified current behavior/}).click()
+    await openFromPreview(fresh,fresh.getByRole('button',{name:/Source 1,.*scheduleRetry/}).first())
     const fallback=fresh.getByRole('dialog',{name:'Code evidence',exact:true})
     await fallback.getByText('Showing the code captured for this citation.',{exact:false}).waitFor()
     await fallback.getByText("return 'scheduled'",{exact:true}).waitFor()
@@ -370,10 +379,18 @@ test('agents capture code evidence autonomously and export portable citations to
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
 
+    const sourceCheck=page.getByRole('button',{name:'2 sources',exact:true})
+    const sourcesPanel=page.getByRole('dialog',{name:'Sources · Version 2',exact:true})
+    assert.equal(await sourcesPanel.isVisible(),false)
+    await sourceCheck.click()
+    await sourcesPanel.getByRole('status').getByText('All 2 sources match.',{exact:true}).waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await sourceCheck.evaluate(element=>element===document.activeElement),true)
+
     // Inspect freshly captured committed citation in-app and verify permalink link in modal.
     const expectedPermalink=`https://github.com/acme/delivery-platform/blob/${commit}/packages/delivery-service/src/retry%20%5Bworker%5D.js#L3-L6`
     const modal=page.getByRole('dialog',{name:'Code evidence',exact:true})
-    await page.getByRole('link',{name:/Verified current behavior · src\/retry \[worker\]\.js:3–6/}).click()
+    await openFromPreview(page,page.getByRole('button',{name:/Source 1, src\/retry \[worker\]\.js:3–6/}).first())
     await modal.getByText('Git commit '+commit,{exact:false}).waitFor()
     assert.equal(await modal.getByRole('link',{name:/Open permalink/}).getAttribute('href'),expectedPermalink)
     await modal.getByRole('button',{name:'Close code evidence'}).click()
@@ -445,22 +462,32 @@ test('agents capture code evidence autonomously and export portable citations to
     // Delete the original committed file in Git, then reopen saved Markdown in a brand-new chat.
     git('rm','--quiet','-f',filePath)
     git('commit','--quiet','-m','Remove retry worker after audit')
-    await page.getByRole('button',{name:'New agent session'}).click()
+    await sourceCheck.click()
+    await sourcesPanel.getByRole('status').getByText('1 needs review · 1 matching',{exact:true}).waitFor()
+    await page.getByRole('button',{name:'New agent session'}).press('Enter')
+    await sourcesPanel.waitFor({state:'hidden'})
     await chooseWorkspacePath(page,folder)
     await page.getByRole('button',{name:'Repository documents',exact:true}).click()
     const picker=page.getByRole('dialog',{name:'Repository documents'})
     await picker.getByRole('button',{name:/Autonomous retry audit.*docs\/retry-audit\.md/}).click()
     await page.getByRole('heading',{name:'Autonomous retry audit',exact:true}).waitFor()
 
+    await sourceCheck.click()
+    const reopenedCheck=page.getByRole('dialog',{name:/Sources · Version/})
+    await reopenedCheck.getByRole('status').getByText('1 needs review · 1 matching',{exact:true}).waitFor()
+    await reopenedCheck.getByText('View 2 results',{exact:true}).click()
+    assert.deepEqual(await reopenedCheck.locator('.citation-check-state').allTextContents(),['Missing','Current'])
+    await page.keyboard.press('Escape')
+
     // Click saved commit-pinned GitHub permalink -> opens interactive in-app viewer from Git history!
-    await page.getByRole('link',{name:/Verified current behavior · src\/retry \[worker\]\.js:3–6/}).click()
+    await openFromPreview(page,page.getByRole('button',{name:/Source 1, src\/retry \[worker\]\.js:3–6/}).first())
     await modal.getByText('Git commit '+commit,{exact:false}).waitFor()
     await modal.locator('.code-evidence-row.selected').getByText(/return 'dead-letter'/).waitFor()
     assert.equal(await modal.getByRole('link',{name:/Open permalink/}).getAttribute('href'),expectedPermalink)
     await modal.getByRole('button',{name:'Close code evidence'}).click()
 
     // Click saved relative link for working copy -> opens interactive in-app viewer!
-    await page.getByRole('link',{name:/Working copy · src\/local-draft\.js:1–3/}).click()
+    await openFromPreview(page,page.getByRole('button',{name:/Source 2, src\/local-draft\.js:1–3/}))
     await modal.getByText('src/local-draft.js:1–3',{exact:false}).waitFor()
     await modal.locator('.code-evidence-row.selected').getByText(/Math\.min\(30_000, attempt \* 1000\)/).waitFor()
     await modal.getByRole('button',{name:'Close code evidence'}).click()

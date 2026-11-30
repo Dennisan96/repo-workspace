@@ -559,6 +559,7 @@ function makeView(record) {
   let hadArtifact=false
   function panel(open,reason){
     docPane.hidden=!open
+    if (!open) artifact.closeCitationCheck()
     if(reason==='user') artifact.setPanelState(open?'open':'closed')
     trace('ui.artifact_panel',{open,reason})
   }
@@ -687,6 +688,7 @@ function makeView(record) {
       }
     },
     onSwitchChat:sessionId=>{ void switchToSession(sessionId) },
+    showCodeEvidence:codeEvidence.showCitation,
   })
   const repository=mountRepoMarkdown(root,{
     call,folder:()=>record.folder,harness:()=>record.harness,getTitle:()=>artifact.markdownTitle,getDocumentId:()=>artifact.docId,
@@ -981,6 +983,7 @@ function makeView(record) {
     hide() {
       folderPicker.close()
       chat.closeAgentSettings()
+      artifact.closeCitationCheck()
     },
     dispose() {
       disposed=true

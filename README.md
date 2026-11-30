@@ -86,7 +86,9 @@ Select document text or click an image, diagram node, or edge to open its review
 
 After selecting the session folder, choose **Attach code evidence** in the composer and inspect a file by its path relative to that folder. Leave the line fields empty to attach the whole file, enter a line range, or choose a matching line for a symbol. **Add to question** inserts an attachment at the cursor. Ask the agent to cite that evidence in the document.
 
-The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Open the citation in the chat's Document panel to see the captured lines. If the original file, Git revision, or session folder becomes unavailable, the citation shows the saved code.
+The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Select a source number to see the captured lines. In a committed document, the preview also says whether those lines still match the working tree and where a moved passage is now. Choose **Open code evidence** for the full passage and its provenance. The saved capture stays available if the original file, Git revision, or session folder becomes unavailable.
+
+Choose the source count beside the version to compare that committed version’s citations with the working tree. Older documents with portable citation links may show **Check sources**. Expand the results for individual statuses and excerpts. Exact matches at new locations are marked **Moved**. Review the surrounding code to validate a claim, and choose **Check again** after editing the source.
 
 ## Open and save repository Markdown
 

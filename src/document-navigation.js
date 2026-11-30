@@ -1,4 +1,5 @@
 import './document-tools.css'
+import { citationRangeRects } from './document-citations.js'
 
 const headings='h1,h2,h3,h4,h5,h6'
 const blocks=headings+',p,li,th,td,pre,figcaption,blockquote,svg text'
@@ -46,7 +47,7 @@ function findRanges(containers,query) {
 
 function rangeRects(range) {
   const rects=[]
-  for (const rect of range.getClientRects()) {
+  for (const rect of citationRangeRects(range) || range.getClientRects()) {
     const previous=rects.at(-1)
     if (previous && Math.abs(previous.top-rect.top)<1 && Math.abs(previous.bottom-rect.bottom)<1 &&
       rect.left>=previous.left && rect.left<=previous.left+previous.width+1) {
@@ -103,7 +104,8 @@ export function mountDocumentNavigation(root,signal) {
 
   function reveal() {
     if (results.length) {
-      const rect=results[active].getBoundingClientRect()
+      const range=results[active]
+      const rect=citationRangeRects(range)?.[0] || range.getBoundingClientRect()
       const visible=scroll.getBoundingClientRect()
       if (rect.top<visible.top || rect.bottom>visible.bottom) {
         scroll.scrollTop+=rect.top-visible.top-visible.height/3
@@ -210,7 +212,7 @@ export function mountDocumentNavigation(root,signal) {
   })
   document.addEventListener('keydown',event=>{
     if (event.key.toLowerCase()!=='f' || (!event.metaKey && !event.ctrlKey) || event.altKey ||
-      event.shiftKey || event.defaultPrevented || !tools.getClientRects().length ||
+      event.shiftKey || event.defaultPrevented || !find.getClientRects().length ||
       document.querySelector('dialog[open]')) return
     const focus=document.activeElement
     const selection=focus===document.body && document.getSelection()
