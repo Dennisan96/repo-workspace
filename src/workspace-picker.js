@@ -14,7 +14,8 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
   const feedback=el('folder-feedback'), confirm=el('bind-path'), go=el('go-to-folder')
   const target=el('folder-target')
   const home=el('folder-home'), working=el('folder-working'), parent=el('folder-parent'), cancel=el('cancel-folder')
-  let listing, loading=false, selecting=false, request=0
+  const pathHint=path.placeholder
+  let listing, locationText='', loading=false, selecting=false, request=0
 
   function showMenu(open) {
     if (menu.hidden===open) trace('ui.folder_menu',{open})
@@ -87,7 +88,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
   }
 
   function syncChooser() {
-    const atLocation=listing && path.value===listing.path
+    const atLocation=listing && path.value===locationText
     confirm.disabled=selecting || loading || !atLocation
     target.hidden=!atLocation
     target.textContent=atLocation ? workspaceName(listing.path) : ''
@@ -95,6 +96,10 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
     go.disabled=selecting || !path.value.trim()
     parent.disabled=selecting || !listing?.parent
     home.disabled=working.disabled=cancel.disabled=path.disabled=entries.inert=selecting
+  }
+
+  function showLocationPath() {
+    path.value=locationText=listing.path
   }
 
   async function browse(destination, focusEntries=false) {
@@ -107,13 +112,19 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
       const next=await call('list_folders',{path:destination})
       if (browsing!==request) return
       listing=next
-      path.value=next.path
+      path.placeholder=next.path
+      locationText=path.value
+      // Changing the value during editing can collapse the selection before a paste.
+      if (document.activeElement!==path) showLocationPath()
       entries.replaceChildren(...next.folders.map((name,index)=>{
         const button=document.createElement('button')
         button.type='button'
         button.tabIndex=index===0 ? 0 : -1
         button.append(graphIcon('folder'),document.createTextNode(name),graphIcon('arrow'))
-        button.onclick=()=>void browse(next.path.replace(/\/$/,'')+'/'+name,true)
+        button.onclick=()=>{
+          button.focus()
+          void browse(next.path.replace(/\/$/,'')+'/'+name,true)
+        }
         return button
       }))
       entries.scrollTop=0
@@ -138,6 +149,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
     listing=undefined
     entries.replaceChildren()
     path.value=''
+    path.placeholder=pathHint
     dialog.showModal()
     trigger.setAttribute('aria-expanded','true')
     const start=currentFolder() || '~'
@@ -154,9 +166,15 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
   openFolder.onclick=()=>void showChooser()
   cancel.onclick=dismissChooser
   dialog.oncancel=event=>{event.preventDefault();dismissChooser()}
-  home.onclick=()=>void browse('~')
-  working.onclick=()=>void browse('.')
-  parent.onclick=()=>void browse(listing.parent)
+  home.onclick=()=>{home.focus();void browse('~')}
+  working.onclick=()=>{working.focus();void browse('.')}
+  parent.onclick=()=>{parent.focus();void browse(listing.parent)}
+  path.onblur=()=>{
+    if (!loading && listing && path.value===locationText) {
+      showLocationPath()
+      syncChooser()
+    }
+  }
   path.oninput=()=>{
     request++
     loading=false
