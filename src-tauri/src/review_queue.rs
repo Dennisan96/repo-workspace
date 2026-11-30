@@ -20,6 +20,8 @@ struct Change {
     before: Value,
     after: Value,
     element: Option<ElementChange>,
+    boundary: Boundary,
+    join_previous: Option<&'static str>,
 }
 
 struct Proposal {
@@ -218,12 +220,52 @@ fn myers_line_edits<'a>(
     Some(changes)
 }
 
-fn body_edits<'a>(before: &'a str, after: &'a str, markdown: bool) -> Vec<LineEdit<'a>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    Prose,
+    Diagram,
+    BesideDiagram,
+}
+
+struct BodyEdit<'a> {
+    range: Range<usize>,
+    insert: Vec<&'a str>,
+    boundary: Boundary,
+    join_previous: Option<&'static str>,
+}
+
+impl<'a> BodyEdit<'a> {
+    fn prose(range: Range<usize>, insert: Vec<&'a str>) -> Self {
+        Self {
+            range,
+            insert,
+            boundary: Boundary::Prose,
+            join_previous: None,
+        }
+    }
+
+    fn inserted_lines(&self) -> usize {
+        self.insert.iter().map(|unit| line_count(unit)).sum()
+    }
+}
+
+fn line_ending(text: &str) -> Option<&'static str> {
+    if text.ends_with("\r\n") {
+        Some("\r\n")
+    } else {
+        text.ends_with('\n').then_some("\n")
+    }
+}
+
+fn body_edits<'a>(before: &'a str, after: &'a str, markdown: bool) -> Vec<BodyEdit<'a>> {
     if !markdown {
         return line_edits(
             &before.split_inclusive('\n').collect::<Vec<_>>(),
             &after.split_inclusive('\n').collect::<Vec<_>>(),
-        );
+        )
+        .into_iter()
+        .map(|(range, insert)| BodyEdit::prose(range, insert))
+        .collect();
     }
     let old = diagram::review_units(before);
     let new = diagram::review_units(after);
@@ -246,14 +288,48 @@ fn body_edits<'a>(before: &'a str, after: &'a str, markdown: bool) -> Vec<LineEd
             line_edits(&old[old_start..i], &new[new_start..j])
                 .into_iter()
                 .map(|(range, insert)| {
-                    (
+                    let beside_diagram = range.is_empty()
+                        && ((range.start == 0 && old_start > 0)
+                            || (range.start == i - old_start && i < old.len()));
+                    let mut edit = BodyEdit::prose(
                         offsets[old_start + range.start]..offsets[old_start + range.end],
                         insert,
-                    )
+                    );
+                    if beside_diagram {
+                        edit.boundary = Boundary::BesideDiagram;
+                    }
+                    edit
                 }),
         );
-        if i < old.len() && old[i] != new[j] {
-            edits.push((offsets[i]..offsets[i + 1], vec![new[j]]));
+        if i < old.len() {
+            let mut replacement = new[j];
+            // Adding prose after an unterminated closing fence first ends its
+            // last line. Give that separator to the append, not the diagram.
+            let join = if i + 1 == old.len() && line_ending(old[i]).is_none() {
+                line_ending(replacement)
+            } else {
+                None
+            };
+            if let Some(ending) = join {
+                replacement = replacement.strip_suffix(ending).unwrap();
+            }
+            if old[i] != replacement {
+                edits.push(BodyEdit {
+                    range: offsets[i]..offsets[i + 1],
+                    insert: vec![replacement],
+                    boundary: Boundary::Diagram,
+                    join_previous: None,
+                });
+            }
+            if join.is_some() {
+                let end = offsets[i + 1];
+                edits.push(BodyEdit {
+                    boundary: Boundary::BesideDiagram,
+                    join_previous: join,
+                    ..BodyEdit::prose(end..end, new[j + 1..].to_vec())
+                });
+                break;
+            }
         }
         old_start = i + 1;
         new_start = j + 1;
@@ -286,19 +362,21 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
                 let lines = old.split_inclusive('\n').collect::<Vec<_>>();
                 let mut removed = 0;
                 let mut added = 0;
-                for (range, insert) in body_edits(old, new, original.get("title").is_some()) {
-                    let proposed_start = range.start - removed + added;
-                    removed += range.len();
-                    added += insert.iter().map(|unit| line_count(unit)).sum::<usize>();
-                    let before = lines[range.clone()].concat();
-                    let after = insert.concat();
+                for edit in body_edits(old, new, original.get("title").is_some()) {
+                    let proposed_start = edit.range.start - removed + added;
+                    removed += edit.range.len();
+                    added += edit.inserted_lines();
+                    let before = lines[edit.range.clone()].concat();
+                    let after = edit.insert.concat();
                     let change = Change {
                         target: target.clone(),
                         before: json!(before),
                         after: json!(after),
-                        range,
+                        range: edit.range,
                         proposed_start,
                         element: None,
+                        boundary: edit.boundary,
+                        join_previous: edit.join_previous,
                     };
                     if let Some(elements) = diagram::element_changes(&before, &after) {
                         let split = elements.len() > 1;
@@ -334,6 +412,8 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
             before: before.clone(),
             after: value,
             element: None,
+            boundary: Boundary::Prose,
+            join_previous: None,
         });
     }
     changes
@@ -368,10 +448,23 @@ fn pending(db: &Connection, doc_id: &str) -> Result<Vec<Proposal>> {
     Ok(proposals)
 }
 
-fn patches_overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+fn patches_overlap(
+    a: &Range<usize>,
+    a_boundary: Boundary,
+    b: &Range<usize>,
+    b_boundary: Boundary,
+) -> bool {
     if a.is_empty() || b.is_empty() {
-        let (insertion, other) = if a.is_empty() { (a, b) } else { (b, a) };
-        other.start <= insertion.start && insertion.start <= other.end
+        let (point, other, point_boundary, other_boundary) = if a.is_empty() {
+            (a.start, b, a_boundary, b_boundary)
+        } else {
+            (b.start, a, b_boundary, a_boundary)
+        };
+        if point_boundary == Boundary::BesideDiagram && other_boundary == Boundary::Diagram {
+            other.start < point && point < other.end
+        } else {
+            other.start <= point && point <= other.end
+        }
     } else {
         a.start < b.end && b.start < a.end
     }
@@ -431,9 +524,10 @@ fn resolve(change: &Change, original: &Value, current: &Value) -> Review {
     let mut start = change.range.start;
     let mut len = change.range.len();
     let mut overlaps = false;
-    for (range, insert) in body_edits(old, head, current.get("title").is_some()) {
-        let inserted = insert.iter().map(|unit| line_count(unit)).sum::<usize>();
-        if patches_overlap(&range, &change.range) {
+    for edit in body_edits(old, head, current.get("title").is_some()) {
+        let inserted = edit.inserted_lines();
+        let range = edit.range;
+        if patches_overlap(&range, edit.boundary, &change.range, change.boundary) {
             // A larger current edit may include text outside this proposal.
             if range.start < change.range.start || range.end > change.range.end {
                 return Review::Conflict;
@@ -446,7 +540,25 @@ fn resolve(change: &Change, original: &Value, current: &Value) -> Review {
     }
     resolved.range = start..start + len;
     if !overlaps {
+        if change.boundary == Boundary::Diagram {
+            let current_fence = after[resolved.range.clone()].concat();
+            if let Some(ending) = line_ending(&current_fence) {
+                if current_fence.strip_suffix(ending) == change.before.as_str() {
+                    resolved.before = json!(current_fence);
+                    resolved.after = json!(format!("{}{ending}", change.after.as_str().unwrap()));
+                }
+            }
+        }
         return Review::Ready(resolved);
+    }
+    if change.join_previous.is_some()
+        && change.after == ""
+        && start
+            .checked_sub(1)
+            .and_then(|index| after.get(index))
+            .is_some_and(|line| line.ends_with('\n'))
+    {
+        return Review::Applied(start);
     }
     resolved.before = json!(after[resolved.range.clone()].concat());
     if resolved.before == resolved.after {
@@ -497,6 +609,8 @@ pub fn list_doc(db: &Connection, doc_id: &str) -> Result<Value> {
                 "base_version":proposal.base,
                 "label_target":change.element.as_ref().filter(|edit| !edit.is_position()).map(|edit| &edit.target),
                 "position_target":change.element.as_ref().filter(|edit| edit.is_position()).map(|edit| &edit.target),
+                "diagram":change.boundary == Boundary::Diagram,
+                "diagram_adjacent":change.boundary == Boundary::BesideDiagram,
                 "range":resolved.as_ref().filter(|_| change.target=="body" && current["body"]!="")
                     .map(|change|[change.range.start,change.range.end]),
                 "status":status,
@@ -544,7 +658,8 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
             current[&target] = changes.pop().unwrap().after;
             continue;
         }
-        changes.sort_by_key(|change| change.range.start);
+        // Reverse application replaces a fence before inserting at its start.
+        changes.sort_by_key(|change| (change.range.start, !change.range.is_empty()));
         for (i, change) in changes.iter().enumerate() {
             for other in &changes[i + 1..] {
                 if other.range.start > change.range.end {
@@ -556,7 +671,7 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
                     }
                 }
                 ensure!(
-                    !patches_overlap(&change.range, &other.range),
+                    !patches_overlap(&change.range, change.boundary, &other.range, other.boundary),
                     "Accepted text changes overlap. Select one change in that section."
                 );
             }
@@ -583,6 +698,18 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
                 element.apply(&current_text)?
             } else {
                 bail!("{stale}");
+            };
+            let after = if let Some(ending) = change.join_previous.filter(|_| {
+                change
+                    .range
+                    .start
+                    .checked_sub(1)
+                    .and_then(|index| lines.get(index))
+                    .is_some_and(|line| !line.ends_with('\n'))
+            }) {
+                format!("{ending}{after}")
+            } else {
+                after
             };
             lines.splice(change.range, after.split_inclusive('\n').map(str::to_owned));
         }
@@ -868,6 +995,181 @@ mod tests {
             "first\nkeep\nthird\n"
         );
         assert_eq!(store::committed_versions(&db)?, vec![4, 3, 2]);
+        Ok(())
+    }
+
+    const REVIEW_FENCE: &str = concat!(
+        "```workspace-diagram\n",
+        r#"{"id":"flow","nodes":[{"id":"a","label":"Start"},{"id":"b","label":"Finish"}],"edges":[{"id":"next","from":"a","to":"b"}]}"#,
+        "\n```"
+    );
+
+    fn stage_body(db: &mut Connection, statements: (&str, &str, &str)) -> Result<Pick> {
+        let (author, name, body) = statements;
+        let proposal = store::propose(db, author, name, 2, vec![edit("body", body)])?;
+        Ok(Pick {
+            proposal: proposal["proposal_id"].as_i64().unwrap(),
+            index: 0,
+            replace: false,
+        })
+    }
+
+    #[test]
+    fn diagram_move_and_adjacent_prose_apply_or_rebase_in_both_orders() -> Result<()> {
+        for (ending, separator) in [("", "\n"), ("\n", "\n"), ("\r\n", "\r\n")] {
+            for prose_first in [false, true] {
+                for individually in [false, true] {
+                    let fence = REVIEW_FENCE.replace('\n', separator);
+                    let original =
+                        "Unrelated intro — keep.\n\n".replace('\n', separator) + &fence + ending;
+                    let moved = original.replace(
+                        r#""label":"Start""#,
+                        r#""label":"Start","position":[145,85]"#,
+                    );
+                    let section = format!(
+                        "{separator}## Rollout validation{separator}{separator}Watch completion.{separator}"
+                    );
+                    let join = if ending.is_empty() { separator } else { "" };
+                    let prose = format!("{original}{join}{section}");
+                    let expected = format!("{moved}{join}{section}");
+                    let mut db = store::open(Path::new(":memory:"))?;
+                    let draft =
+                        store::create_document(&mut db, "codex", "new", "Delivery", &original)?;
+                    store::apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+                    let variants = [
+                        ("You", "move", moved.as_str()),
+                        ("codex", "prose", prose.as_str()),
+                    ];
+                    let [first, second] = if prose_first {
+                        [variants[1], variants[0]]
+                    } else {
+                        variants
+                    };
+                    let first = stage_body(&mut db, first)?;
+                    let second = stage_body(&mut db, second)?;
+                    let listed = list(&db)?;
+                    let changes = listed["changes"].as_array().unwrap();
+                    assert_eq!(changes.len(), 2, "{listed}");
+                    assert!(changes.iter().all(|change| change["status"] == "ready"));
+                    let prose = changes
+                        .iter()
+                        .find(|change| change["author"] == "codex")
+                        .unwrap();
+                    assert_eq!(prose["after"], section);
+                    assert_eq!(prose["diagram"], false);
+                    assert_eq!(prose["diagram_adjacent"], true);
+                    let node = changes
+                        .iter()
+                        .find(|change| change["author"] == "You")
+                        .unwrap();
+                    assert_eq!(node["position_target"]["element_id"], "a");
+                    assert_eq!(node["diagram"], true);
+                    let version = if individually {
+                        assert_eq!(commit(&mut db, 2, "one", vec![first])?, 3);
+                        assert_eq!(list(&db)?["changes"][0]["status"], "ready");
+                        commit(&mut db, 3, "other", vec![second])?
+                    } else {
+                        commit(&mut db, 2, "together", vec![first, second])?
+                    };
+                    assert_eq!(
+                        snapshot(&db, store::DEFAULT_DOC, version)?["body"],
+                        expected
+                    );
+                    assert!(list(&db)?["changes"].as_array().unwrap().is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_diagram_replacement_and_prose_at_its_start_commit_without_order_dependence() -> Result<()>
+    {
+        let original = format!("{REVIEW_FENCE}\n");
+        let graph = original.replace(
+            r#""edges":[{"id":"next","from":"a","to":"b"}]"#,
+            r#""edges":[]"#,
+        );
+        let intro = "## New introduction\n\n";
+        for prose_first in [false, true] {
+            let mut db = store::open(Path::new(":memory:"))?;
+            let draft = store::create_document(&mut db, "codex", "new", "Delivery", &original)?;
+            store::apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+            let with_intro = format!("{intro}{original}");
+            let variants = [
+                ("You", "graph", graph.as_str()),
+                ("codex", "intro", with_intro.as_str()),
+            ];
+            let [first, second] = if prose_first {
+                [variants[1], variants[0]]
+            } else {
+                variants
+            };
+            let first = stage_body(&mut db, first)?;
+            let second = stage_body(&mut db, second)?;
+            assert_eq!(commit(&mut db, 2, "together", vec![first, second])?, 3);
+            assert_eq!(
+                snapshot(&db, store::DEFAULT_DOC, 3)?["body"],
+                format!("{intro}{graph}")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn competing_positions_and_same_boundary_prose_still_require_a_choice() -> Result<()> {
+        let original = REVIEW_FENCE;
+        let mut db = store::open(Path::new(":memory:"))?;
+        let draft = store::create_document(&mut db, "codex", "new", "Delivery", original)?;
+        store::apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+        let first_move = original.replace(
+            r#""label":"Start""#,
+            r#""label":"Start","position":[120,35]"#,
+        );
+        let second_move = original.replace(
+            r#""label":"Start""#,
+            r#""label":"Start","position":[200,95]"#,
+        );
+        let first = stage_body(&mut db, ("You", "first-move", first_move.as_str()))?;
+        let second = stage_body(&mut db, ("codex", "second-move", second_move.as_str()))?;
+        assert!(commit(&mut db, 2, "overlapping-moves", vec![first, second]).is_err());
+        let wrapped = format!("````md\n{original}\n````");
+        let wraps_graph = stage_body(&mut db, ("codex", "wraps", wrapped.as_str()))?;
+        assert!(commit(&mut db, 2, "wraps-graph", vec![first, wraps_graph]).is_err());
+        store::dismiss(&mut db, wraps_graph.proposal)?;
+        let first_prose = format!("{original}\n\nFirst section.\n");
+        let second_prose = format!("{original}\n\nSecond section.\n");
+        let first_prose_pick = stage_body(&mut db, ("You", "first-prose", first_prose.as_str()))?;
+        let second_prose_pick =
+            stage_body(&mut db, ("codex", "second-prose", second_prose.as_str()))?;
+        assert!(commit(
+            &mut db,
+            2,
+            "overlapping-prose",
+            vec![first_prose_pick, second_prose_pick]
+        )
+        .is_err());
+        assert_eq!(
+            commit(&mut db, 2, "first-prose", vec![first_prose_pick])?,
+            3
+        );
+        let listed = list(&db)?;
+        assert_eq!(
+            listed["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|change| change["proposal"] == second_prose_pick.proposal)
+                .unwrap()["status"],
+            "replace"
+        );
+        let replacement = Pick {
+            replace: true,
+            ..second_prose_pick
+        };
+        assert_eq!(commit(&mut db, 3, "replace-prose", vec![replacement])?, 4);
+        assert_eq!(snapshot(&db, store::DEFAULT_DOC, 4)?["body"], second_prose);
+        assert_eq!(list(&db)?["changes"].as_array().unwrap().len(), 2);
         Ok(())
     }
 
