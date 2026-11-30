@@ -726,6 +726,10 @@ pub enum Command {
         label: Option<String>,
         doc_id: Option<String>,
     },
+    CheckCitations {
+        doc_id: String,
+        version: i64,
+    },
     SaveChat {
         data: String,
         expected_revision: Option<i64>,
@@ -1424,6 +1428,10 @@ pub fn dispatch(
     request: Command,
 ) -> Result<Value, String> {
     let request = match request {
+        Command::CheckCitations { doc_id, version } => {
+            return check_citations(root, session_id, &doc_id, version)
+                .map_err(|error| error.to_string());
+        }
         Command::TurnAnswer {
             run_id,
             request_id,
@@ -1489,6 +1497,27 @@ pub fn dispatch(
         }
         dispatch_workspace(root, state, w, session_id, request)
     })
+}
+
+fn check_citations(root: &Path, session_id: &str, doc_id: &str, version: i64) -> Result<Value> {
+    ensure_id(session_id)?;
+    let db = store::connect_read_only(&session_store::db_path(root))?;
+    let tx = db.unchecked_transaction()?;
+    let (folder, identity): (String, Option<String>) = tx
+        .query_row(
+            "SELECT b.folder, f.identity FROM bindings b
+             LEFT JOIN folder_identities f USING (session)
+             WHERE b.session=?",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .context("Choose a folder first")?;
+    let repo = code_evidence::EvidenceRepo {
+        path: Path::new(&folder),
+        identity: identity.as_deref(),
+    };
+    code_evidence::audit::check(&tx, repo, doc_id, Some(version))
 }
 
 fn dispatch_workspace(
@@ -1712,6 +1741,7 @@ fn dispatch_workspace(
             send_followup(root, state, w, session_id, &id, &run_id)
         }
         Command::TurnSnapshot { .. }
+        | Command::CheckCitations { .. }
         | Command::TurnAnswer { .. }
         | Command::TurnStop { .. }
         | Command::TurnAcknowledgeUncertain { .. } => {

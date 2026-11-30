@@ -81,6 +81,12 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     if workspace_available {
         if capture_available {
             list.as_array_mut().unwrap().push(json!({
+                "name":"check_citations",
+                "description":"Compare the committed Markdown document pinned to this turn with the bound working tree, including uncommitted edits. Returns citation statuses, captured excerpts, and current excerpts where available. Omit version to check the latest committed version.",
+                "annotations":{"readOnlyHint":true,"openWorldHint":false},
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"version":version}}
+            }));
+            list.as_array_mut().unwrap().push(json!({
                 "name":"capture_code_evidence",
                 "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in the bound repository and returns its lines, provenance, and Markdown citations ready to embed in the document.",
                 "annotations":{"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false},
@@ -417,7 +423,9 @@ impl<'a> FolderGuard<'a> {
                         "Code evidence capture needs an active Repo Workspace chat with a bound folder."
                     )
                 })?;
-                verify_bound_folder(root, session, run, folder)
+                let (folder, identity) = bound_evidence_repo(root, session, run, folder)?;
+                crate::workspace::require_folder(folder, &identity)?;
+                Ok((folder, identity))
             }
             #[cfg(test)]
             Self::Verified { folder, identity } => {
@@ -428,13 +436,13 @@ impl<'a> FolderGuard<'a> {
     }
 }
 
-fn verify_bound_folder<'a>(
+fn bound_evidence_repo<'a>(
     root: &Path,
     session: &str,
     run: &str,
     folder: &'a Path,
 ) -> Result<(&'a Path, String)> {
-    let registry = crate::session_store::open(root)?;
+    let registry = store::connect_read_only(&session_store::db_path(root))?;
     let raw: Option<String> = registry
         .query_row(
             "SELECT intent FROM turn_runs WHERE run=? AND session=?",
@@ -454,7 +462,6 @@ fn verify_bound_folder<'a>(
         Path::new(bound_folder) == folder,
         "The session folder is unavailable or has changed."
     );
-    crate::workspace::require_folder(folder, identity)?;
     Ok((folder, identity.to_owned()))
 }
 
@@ -466,6 +473,46 @@ fn tool_result(
     folder: Option<&FolderGuard<'_>>,
     root: Option<&Path>,
 ) -> Result<Value> {
+    if params["name"] == "check_citations" {
+        let mut version = None;
+        if let Some(args) = params.get("arguments") {
+            let args = args
+                .as_object()
+                .context("Pass citation check arguments as an object.")?;
+            ensure!(
+                args.keys().all(|key| key == "version"),
+                "Only version may be specified."
+            );
+            version = args
+                .get("version")
+                .map(|value| {
+                    value
+                        .as_i64()
+                        .filter(|version| *version > 0)
+                        .context("Supply a positive committed version.")
+                })
+                .transpose()?;
+        }
+        let (session, run) =
+            session_run.context("Citation checks need an active Repo Workspace turn.")?;
+        let guard = folder.context("Citation checks need a bound Repo Workspace folder.")?;
+        let (folder, identity) = match *guard {
+            FolderGuard::Session { root, folder } => {
+                bound_evidence_repo(root, session, run, folder)?
+            }
+            #[cfg(test)]
+            FolderGuard::Verified { folder, identity } => (folder, identity.to_owned()),
+        };
+        let tx = db.unchecked_transaction()?;
+        let doc_id = session_store::turn_doc_id(&tx, session, run)?
+            .context("This turn has no pinned document.")?;
+        let repo = code_evidence::EvidenceRepo {
+            path: folder,
+            identity: Some(&identity),
+        };
+        let result = code_evidence::audit::check(&tx, repo, &doc_id, version)?;
+        return Ok(json!({"content":[{"type":"text","text":result.to_string()}]}));
+    }
     if params["name"] == "capture_code_evidence" {
         ensure!(
             session_run.is_some(),
@@ -759,12 +806,13 @@ mod tests {
                 .map(|tool| tool["name"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
-        assert!(!names(&tools(false, false))
-            .iter()
-            .any(|name| name == "preview_diagram" || name == "capture_code_evidence"));
+        assert!(!names(&tools(false, false)).iter().any(|name| matches!(
+            name.as_str(),
+            "preview_diagram" | "capture_code_evidence" | "check_citations"
+        )));
         assert!(!names(&tools(true, false))
             .iter()
-            .any(|name| name == "capture_code_evidence"));
+            .any(|name| matches!(name.as_str(), "capture_code_evidence" | "check_citations")));
         let listed = tools(true, true);
         assert_eq!(
             names(&listed),
@@ -774,6 +822,7 @@ mod tests {
                 "patch_document",
                 "suggest_changes",
                 "suggest_diagram",
+                "check_citations",
                 "capture_code_evidence",
                 "inspect_code_evidence",
                 "preview_diagram"
