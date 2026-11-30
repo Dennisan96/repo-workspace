@@ -6,6 +6,7 @@ import {basename,join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {chromium} from 'playwright-core'
 import {createServer} from 'vite'
+import { setHarness } from './fixtures/agent-settings.mjs'
 import { chooseWorkspacePath } from './fixtures/workspace-picker.mjs'
 
 const harness=String.raw`#!/usr/bin/env node
@@ -474,7 +475,7 @@ createInterface({input:process.stdin}).on('line',line=>{
 
     // Attach Chat 2 (Claude Code!) to the SAME Document via "New chat on this document".
     await page.getByRole('button',{name:'New chat on this document',exact:true}).click()
-    await page.locator('#harness:enabled').selectOption('claude')
+    await setHarness(page,'claude')
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
 
     // Verify Chat 2 sees shared version history, comments, Codex's addressed reply, and captured code evidence!
