@@ -356,10 +356,7 @@ test('agents capture code evidence autonomously and export portable citations to
     page.setDefaultTimeout(30000)
 
     await page.goto(url)
-    await page.locator('#open').click()
-    await page.locator('#folder-path').fill(folder)
-    await page.locator('#folder-path').press('Enter')
-    await page.locator('#repo').getByText('delivery-service',{exact:true}).waitFor()
+    await chooseWorkspacePath(page,folder)
 
     // Agent autonomously investigates and cites without any human attachment.
     await page.getByRole('textbox',{name:'Message'}).fill('Investigate retry handling and draft an audit.')
@@ -447,10 +444,7 @@ test('agents capture code evidence autonomously and export portable citations to
     git('rm','--quiet','-f',filePath)
     git('commit','--quiet','-m','Remove retry worker after audit')
     await page.getByRole('button',{name:'New agent session'}).click()
-    await page.locator('#open').click()
-    await page.locator('#folder-path').fill(folder)
-    await page.locator('#folder-path').press('Enter')
-    await page.locator('#repo').getByText('delivery-service',{exact:true}).waitFor()
+    await chooseWorkspacePath(page,folder)
     await page.getByRole('button',{name:'Repository documents',exact:true}).click()
     const picker=page.getByRole('dialog',{name:'Repository documents'})
     await picker.getByRole('button',{name:/Autonomous retry audit.*docs\/retry-audit\.md/}).click()
