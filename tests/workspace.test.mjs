@@ -98,6 +98,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       state.bindings.set(sessionId,folder)
       return binding(folder)
     }
+    if(cmd==='repo_git_status') {
+      assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
+      return null
+    }
     if(cmd==='copy_review') return state.copyReview?.(data.content)
     if(cmd==='use_folder') {
       await state.beforeUseFolder?.()

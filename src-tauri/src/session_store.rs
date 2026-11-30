@@ -311,6 +311,7 @@ pub fn open(root: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS transcripts(session TEXT PRIMARY KEY, screen TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS artifact_paths(session TEXT,folder TEXT,db TEXT NOT NULL,PRIMARY KEY(session,folder));
          CREATE TABLE IF NOT EXISTS folder_identities(session TEXT PRIMARY KEY, identity TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS repo_markdown_roots(folder TEXT, identity TEXT, roots TEXT NOT NULL, PRIMARY KEY(folder,identity));
          CREATE TABLE IF NOT EXISTS chat_heads(session TEXT PRIMARY KEY, revision INTEGER NOT NULL, run TEXT);
          CREATE TABLE IF NOT EXISTS turn_runs(
             run TEXT PRIMARY KEY, session TEXT NOT NULL, intent TEXT NOT NULL,

@@ -1,4 +1,5 @@
 mod files;
+mod git;
 
 use anyhow::{bail, ensure, Context, Result};
 pub use files::Repository;
@@ -126,7 +127,12 @@ fn parse(path: &str, source: &str) -> (Value, Format) {
         Some((title, heading, body)) => (title, Some(heading), prefix, body),
         None => {
             let name = path.rsplit('/').next().unwrap();
-            (&name[..name.len() - 3], None, "", source)
+            (
+                name.rsplit_once('.').map_or(name, |(stem, _)| stem),
+                None,
+                "",
+                source,
+            )
         }
     };
     let title: String = title
@@ -223,18 +229,152 @@ pub struct Entry {
 }
 
 pub fn list(repo: &Repository) -> Result<Vec<Entry>> {
-    Ok(repo
-        .paths()?
+    let git = git::Git::detect(repo)?;
+    let mut paths = match git {
+        Some(git) => git.paths()?,
+        None => repo.paths()?,
+    };
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths
         .into_iter()
         .filter_map(|path| {
-            let source = repo.read(&path).ok().flatten()?;
-            let (_, format) = parse(&path, &source.text);
+            let prefix = repo.title_prefix(&path).ok().flatten()?;
+            let (_, format) = parse(&path, &prefix);
             Some(Entry {
                 path,
                 title: format.title,
             })
         })
         .collect())
+}
+
+pub fn git_status(repo: &Repository) -> Result<Value> {
+    Ok(serde_json::to_value(
+        git::Git::detect(repo)?
+            .map(|git| git.status())
+            .transpose()?,
+    )?)
+}
+
+fn check_path(repo: &Repository, path: &str) -> Result<()> {
+    files::components(path)?;
+    if let Some(git) = git::Git::detect(repo)? {
+        git.check_path(path)?;
+    }
+    Ok(())
+}
+
+pub fn preferred_roots(db: &Connection, folder: &str, identity: &str) -> Result<Vec<String>> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT roots FROM repo_markdown_roots WHERE folder=? AND identity=?",
+            [folder, identity],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?
+        .unwrap_or_else(|| vec!["docs".into()]))
+}
+
+pub fn set_preferred_roots(
+    db: &Connection,
+    folder: &str,
+    identity: &str,
+    roots: Vec<String>,
+) -> Result<Vec<String>> {
+    ensure!(roots.len() <= 16, "Choose up to 16 preferred folders.");
+    let mut unique = Vec::with_capacity(roots.len());
+    for root in roots {
+        let root = root.trim().trim_end_matches('/');
+        ensure!(root == "." || files::relative_parts(root).is_some(),
+            "Enter each preferred folder relative to the workspace. Use a dot for the workspace root.");
+        if !unique.iter().any(|prior| prior == root) {
+            unique.push(root.to_owned());
+        }
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO repo_markdown_roots VALUES (?,?,?)",
+        params![folder, identity, serde_json::to_string(&unique)?],
+    )?;
+    Ok(unique)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareBase {
+    WorkingTree,
+    Head,
+}
+
+pub fn compare(
+    db: &Connection,
+    repo: &Repository,
+    path: &str,
+    version: i64,
+    base: CompareBase,
+) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let (head, fields) = workspace(&tx)?;
+    ensure!(
+        head == version,
+        "The workspace has a newer committed version. Reopen Save to review it."
+    );
+    let bound = binding(&tx)?;
+    tx.commit()?;
+    if let Some(bound) = &bound {
+        ensure!(
+            bound.path == path,
+            "The document path changed. Reopen Save to repository."
+        );
+    }
+    check_path(repo, path)?;
+    // Verify the real working-tree path even when comparing Git's blob.
+    let disk = repo.read(path)?;
+    let after = render_for_repo(
+        db,
+        repo,
+        Some(path),
+        &fields,
+        bound.as_ref().and_then(|value| value.format.as_ref()),
+    )?;
+    let (before, baseline, revision) = match base {
+        CompareBase::WorkingTree => disk.map_or((String::new(), "missing", None), |source| {
+            (source.text, "file", None)
+        }),
+        CompareBase::Head => {
+            let git = git::Git::detect(repo)?.context("This workspace has no Git HEAD.")?;
+            let (revision, baseline) = git.baseline(path)?;
+            match baseline {
+                git::Baseline::NoHead => (String::new(), "no_head", None),
+                git::Baseline::Missing => (String::new(), "missing", revision),
+                git::Baseline::File(text) => (text, "file", revision),
+            }
+        }
+    };
+    let old: Vec<_> = before.split_inclusive('\n').collect();
+    let new: Vec<_> = after.split_inclusive('\n').collect();
+    let edits = crate::review_queue::line_edits(&old, &new);
+    let mut old_position = 0;
+    let mut new_position = 0;
+    let truncated = edits.len() > 200;
+    let changes: Vec<_> = edits
+        .into_iter()
+        .take(200)
+        .map(|(range, inserted)| {
+            new_position += range.start - old_position;
+            let hunk = json!({
+                "beforeLine":range.start+1, "afterLine":new_position+1,
+                "removed":old[range.clone()], "added": inserted,
+            });
+            old_position = range.end;
+            new_position += inserted.len();
+            hunk
+        })
+        .collect();
+    Ok(json!({"baseline":baseline,"revision":revision,"changes":changes,"truncated":truncated}))
 }
 
 #[derive(Deserialize)]
@@ -319,6 +459,7 @@ pub fn open(db: &mut Connection, repo: &Repository, path: &str) -> Result<Value>
         crate::store::can_create_artifact(&tx)?,
         "This chat already has a document. Open another chat to switch files."
     );
+    check_path(repo, path)?;
     let source = repo
         .read(path)?
         .context("This Markdown file is missing. Refresh the document list.")?;
@@ -370,7 +511,7 @@ fn render_for_repo(
     let markdown = render(fields, format)?;
     Ok(crate::code_evidence::rewrite_markdown_for_repo(
         db,
-        repo.path(),
+        repo.path()?,
         path,
         &markdown,
     ))
@@ -418,6 +559,7 @@ pub fn save(db: &mut Connection, repo: &Repository, version: i64, path: &str) ->
         markdown.len() as u64 <= LIMIT && !markdown.contains('\0'),
         "Save UTF-8 Markdown up to {LIMIT} bytes."
     );
+    check_path(repo, path)?;
     let expected = bound.as_ref().and_then(|bound| bound.expected.as_deref());
     if !repo.write(path, expected, &markdown)? {
         if bound.is_none() {
@@ -605,11 +747,26 @@ mod tests {
 
             let identity = crate::workspace::folder_identity(&root)?;
             let repo = Repository::open(&root, &identity)?;
+            let preview = compare(
+                &db,
+                &repo,
+                "docs/retry.md",
+                version,
+                CompareBase::WorkingTree,
+            )?;
+            assert_eq!(preview["baseline"], "missing");
+            let proposed = preview["changes"][0]["added"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<String>();
             let saved = save(&mut db, &repo, version, "docs/retry.md")?;
             assert_eq!(saved["saved"], true);
             assert_eq!(status(&db, &repo)?["saved"], true);
 
             let on_disk = fs::read_to_string(root.join("docs/retry.md"))?;
+            assert_eq!(proposed, on_disk);
             let expected_url = format!("https://github.com/acme/service/blob/{commit}/src/retry.js#L2-L4");
             assert!(on_disk.contains(&format!("({expected_url})")));
             assert!(on_disk.contains("(../src/retry.js#L1-L4)"));

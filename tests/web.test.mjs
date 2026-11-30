@@ -405,14 +405,21 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByText('Could not open folder',{exact:false}).waitFor()
     assert.equal(await chooser.getByRole('button',{name:'Choose folder',exact:true}).isDisabled(),true)
     const staleFolderTab=await browserContext.newPage()
+    const staleConnection=staleFolderTab.waitForEvent('websocket',{predicate:socket=>socket.url().endsWith('/api/workspace')})
     await staleFolderTab.goto(page.url())
     await staleFolderTab.locator('#repo').getByText(basename(checkout),{exact:true}).waitFor()
+    await staleFolderTab.locator('#repository-git-status').waitFor()
     await page.locator('#folder-path').fill(repo)
     await page.locator('#folder-path').press('Enter')
     await chooser.getByRole('button',{name:'Choose folder',exact:true}).click()
     await chooser.waitFor({state:'hidden'})
     await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
     await staleFolderTab.locator('#open').click()
+    const backgroundStatus=(await staleConnection).waitForEvent('framereceived',{
+      predicate:({payload})=>JSON.parse(payload).error?.includes('The session folder changed in another window.'),
+    })
+    await staleFolderTab.evaluate(()=>window.dispatchEvent(new Event('focus')))
+    await backgroundStatus
     await staleFolderTab.locator('#recent-folders button[aria-current="true"]').click()
     await staleFolderTab.getByText('The selected folder changed. Choose the folder again.',{exact:true}).waitFor()
     await staleFolderTab.keyboard.press('Escape')
