@@ -54,7 +54,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     }
     let diagram_operations = json!({
         "type":"object","required":["diagram_id","edits"],"additionalProperties":false,
-        "description":"Modify an existing diagram by stable ID. Edits run in order and the entire batch must leave a valid graph. Copy the latest document version, preserve other elements, and reuse operation_id on retry.",
+        "description":"Supply an object with diagram_id and an edits array. Each edit has an op and stable element IDs. Edits run in order and the entire batch must leave a valid graph. Copy the latest document version, preserve other elements, and reuse operation_id on retry.",
         "properties":{
             "diagram_id":id,
             "edits":{"type":"array","minItems":1,"maxItems":diagram::MAX_OPERATIONS,"items":{"oneOf":[
@@ -435,11 +435,7 @@ fn call(
             let updated = if let Some(graph) = graph {
                 diagram::upsert(body, serde_json::from_value(graph.clone())?)?
             } else if let Some(operations) = operations {
-                ensure!(
-                    operations.is_object(),
-                    "Supply a diagram operations object."
-                );
-                diagram::apply_operations(body, serde_json::from_value(operations.clone())?)?
+                diagram::apply_operations(body, parse_diagram_operations(operations.clone())?)?
             } else {
                 let label = label.unwrap();
                 diagram::relabel(
@@ -615,6 +611,14 @@ fn bound_evidence_repo<'a>(
     Ok((folder, identity.to_owned()))
 }
 
+fn parse_diagram_operations(value: Value) -> Result<diagram::DiagramOperations> {
+    ensure!(
+        value.is_object(),
+        "Pass operations as an object with diagram_id and an edits array."
+    );
+    Ok(serde_json::from_value(value)?)
+}
+
 fn preview_request(
     db: &Connection,
     doc_id: Option<&str>,
@@ -649,7 +653,7 @@ fn preview_request(
             .or(snapshot["initial_proposal_id"].as_i64());
         let body = markdown_body(&snapshot, draft)
             .context("The selected document or draft has no current Markdown body.")?;
-        let candidate = diagram::preview_operations(body, serde_json::from_value(operations)?)?;
+        let candidate = diagram::preview_operations(body, parse_diagram_operations(operations)?)?;
         args.insert("diagram".to_owned(), serde_json::to_value(candidate)?);
     }
     Ok(serde_json::from_value(arguments)?)
