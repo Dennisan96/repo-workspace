@@ -1637,7 +1637,10 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
                 imported_sessions += 1;
             }
             order += 1;
-            // Legacy catalog entries could carry an inline draft string without a separate draft key.
+            // The dedicated draft includes the latest text and queued references.
+            if payload["drafts"].get(id).is_some_and(Value::is_object) {
+                continue;
+            }
             if let Some(text) = entry["draft"].as_str().filter(|t| !t.is_empty()) {
                 let refs = legacy_client_references(&tx, id, entry.get("references"))?;
                 let changed = tx.execute(

@@ -930,7 +930,8 @@ fn unified_wal_store_migrates_legacy_per_session_dbs_and_client_state() -> Resul
             "migrate_client_state",
             json!({
                 "payload": {
-                    "sessions": [{"id": chat_c, "title": "Claude Reviewer", "folder": repo_str, "harness": "claude", "started": false}],
+                    "sessions": [{"id": chat_c, "title": "Claude Reviewer", "folder": repo_str, "harness": "claude", "started": false},
+                        {"id":chat_a,"draft":"Older catalog preview"}],
                     "drafts": {
                         chat_a: {"text": "Follow up [@1]", "textId": "t1", "version": "v1", "references": [{"id":"r1","number":1,"label":"Spec"}]},
                         chat_b: {"text": "Review [@1]", "references": [chat_b_data["items"][0]["references"][1]]}
@@ -948,7 +949,7 @@ fn unified_wal_store_migrates_legacy_per_session_dbs_and_client_state() -> Resul
                 }
             }),
         )?;
-        assert_eq!(migrated["importedSessions"], 1);
+        assert_eq!(migrated["importedSessions"], 2);
         assert_eq!(migrated["importedDrafts"], 2);
 
         let catalog = call(chat_a, "list_sessions", json!({}))?;
