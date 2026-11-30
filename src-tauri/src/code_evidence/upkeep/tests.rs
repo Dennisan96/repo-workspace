@@ -107,10 +107,12 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
     let repaired = Outcome {
         entry: Entry::new(&citations[0], "repaired", reason, 1),
         replacement: Some(replacement),
+        checked_files: BTreeMap::new(),
     };
     let pinned = Outcome {
         entry: Entry::new(&citations[1], "historical", "Explicitly about v6".into(), 1),
         replacement: None,
+        checked_files: BTreeMap::new(),
     };
     store::proposal_transaction(&mut fixture.db, |tx| {
         publish(tx, &fixture.job, &fixture.body, vec![repaired, pinned])
@@ -212,7 +214,10 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
 fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let updated = "const setup = true;\nexport const concurrency = 3;\n";
+    let caller = fixture.job.data_root.join("caller.js");
+    let caller_text = "export const defaultLimit = concurrency;\n";
     fs::write(&fixture.file, updated)?;
+    fs::write(&caller, caller_text)?;
     let repo = repo(&fixture.job);
     let citations = audit::collect(&fixture.db, repo, &fixture.body, None, None)?;
     let citation = &citations[0];
@@ -229,12 +234,7 @@ fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Resu
             replacement: Some(Replacement {
                 destination: source_span(&fixture.body, citation)?.0,
                 label: None,
-                evidence: Evidence {
-                    source: inspect(repo, "limit.js")?,
-                    start_line: 2,
-                    end_line: 2,
-                    symbol: None,
-                },
+                evidence: Capture::new(inspect(repo, "limit.js")?, 2, 2, None),
                 wording: Some((
                     correction_span(
                         &fixture.body,
@@ -244,8 +244,8 @@ fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Resu
                     )?,
                     "The default is 3".into(),
                 )),
-                checked_files: BTreeMap::new(),
             }),
+            checked_files: BTreeMap::from([("caller.js".into(), digest(caller_text.as_bytes()))]),
         })
     };
     let stale = outcome()?;
@@ -259,6 +259,17 @@ fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Resu
     .is_err());
     assert_eq!(history(&fixture.db, "note", 2)?, json!({"entries":[]}));
     fs::write(&fixture.file, updated)?;
+    let stale_context = outcome()?;
+    fs::write(&caller, "export const defaultLimit = 4;\n")?;
+    assert!(store::proposal_transaction(&mut fixture.db, |tx| publish(
+        tx,
+        &fixture.job,
+        &fixture.body,
+        vec![stale_context]
+    ))
+    .is_err());
+    assert_eq!(history(&fixture.db, "note", 2)?, json!({"entries":[]}));
+    fs::write(&caller, caller_text)?;
     let verified = outcome()?;
     store::proposal_transaction(&mut fixture.db, |tx| {
         publish(tx, &fixture.job, &fixture.body, vec![verified])

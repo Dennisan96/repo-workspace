@@ -364,3 +364,44 @@ fn publication_rolls_back_on_source_change_and_marks_the_new_head_complete() -> 
     assert_eq!(fixture.claim()?.base_version, 2);
     Ok(())
 }
+
+#[test]
+fn checkpoint_survives_manual_pause_but_is_discarded_for_stale_inputs() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.write("const limit = 4;\n")?;
+    fixture.scan()?;
+    let first = fixture.claim()?;
+    assert!(checkpoint(&first, "first batch", true)?);
+    assert!(!checkpoint(&first, "expired lease", false)?);
+    assert_eq!(
+        progress(&fixture.db, &first)?.as_deref(),
+        Some("first batch")
+    );
+
+    workspace_mode(&fixture.root, FIRST, Some(Mode::Manual))?;
+    assert_eq!(fixture.pending()?, 0);
+    workspace_mode(&fixture.root, FIRST, Some(Mode::Automatic))?;
+    fixture.scan()?;
+    let resumed = fixture.claim()?;
+    assert_eq!(
+        progress(&fixture.db, &resumed)?.as_deref(),
+        Some("first batch")
+    );
+
+    fixture.write("const limit = 5;\n")?;
+    assert!(!checkpoint(&resumed, "stale source", false)?);
+    fixture.scan()?;
+    let modified = fixture.claim()?;
+    assert!(progress(&fixture.db, &modified)?.is_none());
+    assert!(progress(&fixture.db, &resumed)?.is_none());
+
+    assert!(checkpoint(&modified, "new source", false)?);
+    fixture.add_document(DOC, 2, &fixture.body)?;
+    assert!(!checkpoint(&modified, "stale version", true)?);
+    fixture.scan()?;
+    let edited = fixture.claim()?;
+    assert_eq!(edited.base_version, 2);
+    assert!(progress(&fixture.db, &edited)?.is_none());
+    assert!(progress(&fixture.db, &modified)?.is_none());
+    Ok(())
+}

@@ -15,6 +15,9 @@ use std::{
 
 const APP: &str = env!("CARGO_BIN_EXE_repo-workspace");
 
+#[path = "platform/citation_upkeep.rs"]
+mod citation_upkeep;
+
 #[test]
 fn artifact_stdio_flushes_each_reply_while_the_input_stays_open() -> Result<()> {
     let fixture = tempfile::tempdir()?;

@@ -59,7 +59,7 @@ pub struct Job {
 
 fn ensure_schema(db: &Connection) -> Result<()> {
     let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='citation_upkeep_jobs')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='citation_upkeep_progress')",
         [],
         |row| row.get(0),
     )?;
@@ -90,6 +90,15 @@ fn ensure_schema(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_citation_upkeep_pending
             ON citation_upkeep_jobs(ready_at) WHERE done=0;
          CREATE UNIQUE INDEX IF NOT EXISTS idx_citation_upkeep_token ON citation_upkeep_jobs(token) WHERE token IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS citation_upkeep_progress(
+            folder TEXT NOT NULL,
+            identity TEXT NOT NULL,
+            doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            base_version INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            outcomes TEXT NOT NULL,
+            PRIMARY KEY(folder, identity, doc_id)
+         );
          CREATE INDEX IF NOT EXISTS idx_citation_upkeep_bindings_folder ON bindings(folder);",
     )?;
     tx.commit()?;
@@ -251,6 +260,55 @@ fn current_lease(db: &Connection, job: &Job) -> Result<bool> {
     Ok(valid && valid_scope(db, job)?)
 }
 
+pub fn progress(db: &Connection, job: &Job) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT outcomes FROM citation_upkeep_progress
+             WHERE folder=? AND identity=? AND doc_id=? AND base_version=? AND fingerprint=?",
+            params![
+                job.binding.folder,
+                job.binding.identity,
+                job.doc_id,
+                job.base_version,
+                job.source_fingerprint
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub fn checkpoint(job: &Job, outcomes: &str, deferred: bool) -> Result<bool> {
+    let mut db = session_store::open(&job.data_root)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !verify_source(&tx, job)? {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO citation_upkeep_progress(folder,identity,doc_id,base_version,fingerprint,outcomes)
+         VALUES (?,?,?,?,?,?)
+         ON CONFLICT(folder,identity,doc_id) DO UPDATE SET base_version=excluded.base_version,
+            fingerprint=excluded.fingerprint, outcomes=excluded.outcomes",
+        params![job.binding.folder, job.binding.identity, job.doc_id, job.base_version,
+            job.source_fingerprint, outcomes],
+    )?;
+    if deferred {
+        tx.execute(
+            "UPDATE citation_upkeep_jobs SET attempts=0, token=NULL, lease_until=NULL, ready_at=?
+             WHERE token=?",
+            params![store::now_ms() + QUIET_MS, job.job_token],
+        )?;
+    } else {
+        // Count an interrupted lease as a failure, but give the remaining work
+        // a fresh retry budget after a decision has been saved.
+        tx.execute(
+            "UPDATE citation_upkeep_jobs SET attempts=1 WHERE token=? AND attempts>1",
+            [&job.job_token],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 #[allow(dead_code)] // Called by the separate worker executable mode.
 pub fn publish<T>(
     job: &Job,
@@ -294,6 +352,10 @@ pub fn publish<T>(
         "UPDATE citation_upkeep_jobs SET base_version=?, fingerprint=?, done=1, token=NULL,
             lease_until=NULL WHERE token=?",
         params![head.version, source, job.job_token],
+    )?;
+    tx.execute(
+        "DELETE FROM citation_upkeep_progress WHERE folder=? AND identity=? AND doc_id=?",
+        params![job.binding.folder, job.binding.identity, job.doc_id],
     )?;
     tx.commit()?;
     Ok(Some(result))
@@ -461,6 +523,18 @@ fn observe(db: &mut Connection, candidate: &Candidate) -> Result<()> {
         |row| row.get(0),
     )?;
     if !drifted || pending < MAX_PENDING || replacing_pending {
+        tx.execute(
+            "DELETE FROM citation_upkeep_progress WHERE doc_id=? AND
+             (folder!=? OR identity!=? OR base_version!=? OR fingerprint!=? OR ?)",
+            params![
+                doc_id,
+                scope.folder,
+                scope.identity,
+                observed.0,
+                observed.1,
+                !drifted
+            ],
+        )?;
         tx.execute(
             "INSERT INTO citation_upkeep_jobs(folder,identity,doc_id,session_id,base_version,fingerprint,done,ready_at)
              VALUES (?,?,?,?,?,?,?,?)

@@ -3,7 +3,7 @@ mod research;
 use super::{
     audit::{self, Citation, Status},
     digest, has_symbol, inspect, read_working, scan_markdown_links, store_evidence, Evidence,
-    EvidenceRepo, Source,
+    EvidenceRepo, Revision, Source,
 };
 use crate::{
     citation_upkeep::{self, Job},
@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use research::{Finding, Quote};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -25,6 +25,7 @@ use std::{
 
 const ACTOR: &str = "citation-upkeep";
 const WORK_BUDGET: Duration = Duration::from_secs(90);
+const INVESTIGATION_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_INVESTIGATIONS: usize = 4;
 
 pub fn worker() -> Result<()> {
@@ -34,12 +35,12 @@ pub fn worker() -> Result<()> {
     run(serde_json::from_slice(&input)?)
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
     href: String,
     label: String,
-    status: &'static str,
+    status: String,
     reason: String,
     checked_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +56,7 @@ impl Entry {
         Self {
             href: citation.href.clone(),
             label: citation.label.clone(),
-            status,
+            status: status.into(),
             reason,
             checked_at,
             previous_href: None,
@@ -65,17 +66,56 @@ impl Entry {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 struct Replacement {
     destination: Range<usize>,
-    label: Option<(Range<usize>, &'static str)>,
-    evidence: Evidence,
+    label: Option<(Range<usize>, String)>,
+    evidence: Capture,
     wording: Option<(Range<usize>, String)>,
-    checked_files: BTreeMap<String, String>,
 }
 
+// Persist the verified revision and range without copying working-tree file
+// contents into the queue. Publication reads the file again and checks its revision.
+#[derive(Deserialize, Serialize)]
+struct Capture {
+    path: String,
+    revision: Revision,
+    start_line: usize,
+    end_line: usize,
+    symbol: Option<String>,
+}
+
+impl Capture {
+    fn new(source: Source, start_line: usize, end_line: usize, symbol: Option<String>) -> Self {
+        Self {
+            path: source.path,
+            revision: source.revision,
+            start_line,
+            end_line,
+            symbol,
+        }
+    }
+
+    fn evidence(&self, repo: EvidenceRepo<'_>) -> Result<Evidence> {
+        let source = inspect(repo, &self.path)?;
+        ensure!(
+            source.revision == self.revision,
+            "Citation evidence changed before publication."
+        );
+        Ok(Evidence {
+            source,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            symbol: self.symbol.clone(),
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 struct Outcome {
     entry: Entry,
     replacement: Option<Replacement>,
+    checked_files: BTreeMap<String, String>,
 }
 
 fn repo(job: &Job) -> EvidenceRepo<'_> {
@@ -111,41 +151,58 @@ fn run(job: Job) -> Result<()> {
     let citations = audit::collect(&read, repo, body, doc.file_path.as_deref(), None)?;
     let agent = agent_settings(&read, &job);
     let restored = restored_sources(&read, &job)?;
+    // A link's byte offset identifies an occurrence within the pinned revision,
+    // including repeated links with the same destination and label.
+    let mut outcomes: BTreeMap<usize, Outcome> = citation_upkeep::progress(&read, &job)?
+        .map(|saved| serde_json::from_str(&saved))
+        .transpose()?
+        .unwrap_or_default();
     read.commit()?;
+
+    // The scheduler fingerprints cited paths. A private turn can also rely on
+    // other files, so retry any checkpoint whose verified context has changed.
+    let mut checked = BTreeMap::new();
+    outcomes.retain(|_, outcome| {
+        outcome
+            .replacement
+            .as_ref()
+            .is_none_or(|replacement| replacement.evidence.evidence(repo).is_ok())
+            && verify_context(repo, &outcome.checked_files, &mut checked).is_ok()
+    });
 
     let started = Instant::now();
     let mut investigations = 0;
-    let mut outcomes = Vec::new();
     for citation in citations
         .iter()
         .filter(|citation| citation.status != Status::Current)
     {
-        let checked_at = store::now_ms();
-        if restored.contains(&(citation.href.clone(), citation.label.clone())) {
-            outcomes.push(Outcome {
-                entry: Entry::new(
-                    citation,
-                    "historical",
-                    "This version restores the earlier evidence for the current source state."
-                        .into(),
-                    checked_at,
-                ),
-                replacement: None,
-            });
+        let occurrence = citation.link.start;
+        if outcomes.contains_key(&occurrence) {
             continue;
         }
-        let result = if historical(body, citation) {
-            outcomes.push(Outcome {
-                entry: Entry::new(
-                    citation,
-                    "historical",
-                    "The claim refers to a specific past version or state.".into(),
-                    checked_at,
-                ),
-                replacement: None,
-            });
+        let checked_at = store::now_ms();
+        let historical_reason =
+            if restored.contains(&(citation.href.clone(), citation.label.clone())) {
+                Some("This version restores the earlier evidence for the current source state.")
+            } else if historical(body, citation) {
+                Some("The claim refers to a specific past version or state.")
+            } else {
+                None
+            };
+        if let Some(reason) = historical_reason {
+            outcomes.insert(
+                occurrence,
+                Outcome {
+                    entry: Entry::new(citation, "historical", reason.into(), checked_at),
+                    replacement: None,
+                    checked_files: BTreeMap::new(),
+                },
+            );
             continue;
-        } else if citation.status == Status::Moved {
+        }
+        let mut attempted = false;
+        let mut checked_files = BTreeMap::new();
+        let result = if citation.status == Status::Moved {
             exact_move(repo, body, citation)
         } else if citation.status == Status::Unavailable {
             Err(anyhow::anyhow!(
@@ -155,27 +212,35 @@ fn run(job: Job) -> Result<()> {
                     .as_deref()
                     .unwrap_or("The original source is unavailable.")
             ))
-        } else if investigations >= MAX_INVESTIGATIONS || started.elapsed() >= WORK_BUDGET {
-            Err(anyhow::anyhow!(
-                "The private investigation reached its work limit."
-            ))
         } else {
-            investigations += 1;
-            agent
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error}"))
-                .and_then(|(kind, settings)| {
+            match &agent {
+                Err(error) => Err(anyhow::anyhow!("{error}")),
+                Ok((kind, settings)) => {
+                    // Give each investigation its full timeout. Running out of
+                    // the cycle's budget says nothing about the claim.
+                    if investigations >= MAX_INVESTIGATIONS
+                        || started.elapsed() + INVESTIGATION_TIMEOUT > WORK_BUDGET
+                    {
+                        citation_upkeep::checkpoint(
+                            &job,
+                            &serde_json::to_string(&outcomes)?,
+                            true,
+                        )?;
+                        return Ok(());
+                    }
+                    investigations += 1;
+                    attempted = true;
                     investigate(
                         repo,
                         *kind,
                         settings,
                         body,
                         citation,
-                        WORK_BUDGET
-                            .saturating_sub(started.elapsed())
-                            .min(Duration::from_secs(45)),
+                        INVESTIGATION_TIMEOUT,
+                        &mut checked_files,
                     )
-                })
+                }
+            }
         };
         let outcome = match result {
             Ok((replacement, reason)) => {
@@ -187,6 +252,7 @@ fn run(job: Job) -> Result<()> {
                 Outcome {
                     entry: Entry::new(citation, status, reason, checked_at),
                     replacement: Some(replacement),
+                    checked_files,
                 }
             }
             Err(error) => Outcome {
@@ -197,12 +263,20 @@ fn run(job: Job) -> Result<()> {
                     checked_at,
                 ),
                 replacement: None,
+                checked_files,
             },
         };
-        outcomes.push(outcome);
+        outcomes.insert(occurrence, outcome);
+        if attempted
+            && !citation_upkeep::checkpoint(&job, &serde_json::to_string(&outcomes)?, false)?
+        {
+            return Ok(());
+        }
     }
 
-    citation_upkeep::publish(&job, |tx| publish(tx, &job, body, outcomes))?;
+    citation_upkeep::publish(&job, |tx| {
+        publish(tx, &job, body, outcomes.into_values().collect())
+    })?;
     Ok(())
 }
 
@@ -281,7 +355,7 @@ fn historical(body: &str, citation: &Citation) -> bool {
         .any(|phrase| prose.contains(phrase))
 }
 
-type SourceSpan = (Range<usize>, Option<(Range<usize>, &'static str)>);
+type SourceSpan = (Range<usize>, Option<(Range<usize>, String)>);
 fn source_span(body: &str, citation: &Citation) -> Result<SourceSpan> {
     let links = scan_markdown_links(&body[citation.link.clone()]);
     let [link] = links.as_slice() else {
@@ -309,7 +383,7 @@ fn source_span(body: &str, citation: &Citation) -> Result<SourceSpan> {
     .map(|kind| {
         (
             citation.link.start + 1..citation.link.start + link.label_end,
-            kind,
+            kind.to_owned(),
         )
     });
     let destination = citation.link.start + link.dest_start..citation.link.start + link.dest_end;
@@ -348,14 +422,13 @@ fn exact_move(
         Replacement {
             destination,
             label,
-            evidence: Evidence {
+            evidence: Capture::new(
                 source,
-                start_line: passage.start_line,
-                end_line: passage.end_line,
-                symbol: citation.symbol.clone(),
-            },
+                passage.start_line,
+                passage.end_line,
+                citation.symbol.clone(),
+            ),
             wording: None,
-            checked_files: BTreeMap::new(),
         },
         "The captured lines moved intact to a unique location in the same file.".into(),
     ))
@@ -368,6 +441,7 @@ fn investigate(
     body: &str,
     citation: &Citation,
     timeout: Duration,
+    checked_files: &mut BTreeMap<String, String>,
 ) -> Result<(Replacement, String)> {
     let (destination, label) = source_span(body, citation)?;
     let paragraph = &body[citation.block.clone()];
@@ -376,6 +450,7 @@ fn investigate(
         "The claim scope near this citation could not be established."
     );
     let result = research::investigate(repo, kind, settings.clone(), citation, paragraph, timeout)?;
+    *checked_files = result.files;
     let (candidate, corroboration, wording, reason) = match result.finding {
         Finding::Supported {
             evidence,
@@ -398,8 +473,8 @@ fn investigate(
         !reason.trim().is_empty(),
         "The provider did not explain how the code supports its conclusion."
     );
-    let source = verified_quote(repo, &candidate, &result.files)?;
-    verified_quote(repo, &corroboration, &result.files)?;
+    let source = verified_quote(repo, &candidate, checked_files)?;
+    verified_quote(repo, &corroboration, checked_files)?;
     let symbol = citation
         .symbol
         .clone()
@@ -408,14 +483,8 @@ fn investigate(
         Replacement {
             destination,
             label,
-            evidence: Evidence {
-                source,
-                start_line: candidate.start_line,
-                end_line: candidate.end_line,
-                symbol,
-            },
+            evidence: Capture::new(source, candidate.start_line, candidate.end_line, symbol),
             wording,
-            checked_files: result.files,
         },
         concise_reason(&reason),
     ))
@@ -521,6 +590,30 @@ fn propose(tx: &Transaction<'_>, job: &Job, head: i64, op: &str, body: String) -
         .context("Citation proposal is unavailable.")
 }
 
+fn verify_context(
+    repo: EvidenceRepo<'_>,
+    files: &BTreeMap<String, String>,
+    checked: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for (path, expected) in files {
+        let current = match checked.get(path) {
+            Some(hash) => hash,
+            None => {
+                let bytes =
+                    read_working(repo, path)?.context("An investigated file disappeared.")?;
+                checked
+                    .entry(path.clone())
+                    .or_insert_with(|| digest(&bytes))
+            }
+        };
+        ensure!(
+            current == expected,
+            "Investigation context changed before publication."
+        );
+    }
+    Ok(())
+}
+
 fn publish(tx: &Transaction<'_>, job: &Job, body: &str, mut outcomes: Vec<Outcome>) -> Result<()> {
     if outcomes.is_empty() {
         return Ok(());
@@ -532,33 +625,17 @@ fn publish(tx: &Transaction<'_>, job: &Job, body: &str, mut outcomes: Vec<Outcom
     let mut superseded = Vec::new();
     for (index, outcome) in outcomes.iter_mut().enumerate() {
         superseded.push(outcome.entry.href.clone());
+        verify_context(repo, &outcome.checked_files, &mut checked)?;
         let Some(replacement) = outcome.replacement.take() else {
             continue;
         };
-        let evidence = &replacement.evidence;
-        ensure!(
-            inspect(repo, &evidence.source.path)?.revision == evidence.source.revision,
-            "Citation evidence changed before publication."
-        );
-        for (path, expected) in replacement.checked_files {
-            let current = if let Some(hash) = checked.get(&path) {
-                hash
-            } else {
-                let bytes =
-                    read_working(repo, &path)?.context("An investigated file disappeared.")?;
-                checked.entry(path).or_insert_with(|| digest(&bytes))
-            };
-            ensure!(
-                *current == expected,
-                "Investigation context changed before publication."
-            );
-        }
-        let id = store_evidence(tx, repo.path, evidence)?;
+        let evidence = replacement.evidence.evidence(repo)?;
+        let id = store_evidence(tx, repo.path, &evidence)?;
         let href = format!("repo-evidence:{id}");
         let mut edits = vec![(replacement.destination, href.clone())];
         let label = replacement.label.map(|(range, kind)| {
             let kind = if kind == "Proposed change context" {
-                kind
+                kind.as_str()
             } else if evidence.source.revision.committed {
                 "Verified current behavior"
             } else {
