@@ -1,6 +1,16 @@
 import './code-evidence.css'
+import { browserMode } from './transport.js'
 
 const citationId=href=>/^repo-evidence:([a-f0-9]{64})$/.exec(href)?.[1]
+
+function isPortableCodeLink(href) {
+  if (!href || href.startsWith('#') || href.startsWith('//')) return false
+  if (/^https?:\/\/[^/]+\/[^/]+\/[^/]+\/blob\/[a-f0-9]{40,64}\/.+#L\d+(?:-L?\d+)?$/i.test(href)) return true
+  if (/^https?:\/\/[^/]+\/.+\/-\/blob\/[a-f0-9]{40,64}\/.+#L\d+(?:-L?\d+)?$/i.test(href)) return true
+  if (/^https?:\/\/bitbucket\.org\/[^/]+\/[^/]+\/src\/[a-f0-9]{40,64}\/.+#lines-\d+(?::\d+)?$/i.test(href)) return true
+  if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('/')) return false
+  return /#L\d+(?:-L?\d+)?$/.test(href)
+}
 
 function sourceLines(text) {
   const lines=text.split(/\r?\n/)
@@ -17,6 +27,7 @@ export function mountCodeEvidence(root,{call,attach,folder}) {
   const el=id=>root.querySelector('#'+id)
   const dialog=el('code-evidence-dialog'), trigger=el('attach-code')
   const heading=el('code-evidence-heading'), location=el('code-evidence-location'), status=el('code-evidence-status')
+  const remoteLink=el('code-evidence-remote')
   const inspectForm=el('inspect-code-form'), captureForm=el('capture-code-form'), preview=el('code-evidence-preview')
   const path=el('code-path'), first=el('code-start'), last=el('code-end'), symbol=el('code-symbol')
   const options=el('code-path-options'), matchLabel=el('code-symbol-matches'), matches=el('code-symbol-line')
@@ -58,6 +69,10 @@ export function mountCodeEvidence(root,{call,attach,folder}) {
     busy=false
     heading.textContent=title
     location.textContent=metadata
+    if (remoteLink) {
+      remoteLink.hidden=true
+      remoteLink.removeAttribute('href')
+    }
     dialog.classList.toggle('code-evidence-picker',picking)
     inspectForm.hidden=!picking
     captureForm.hidden=true
@@ -194,33 +209,101 @@ export function mountCodeEvidence(root,{call,attach,folder}) {
     }
   }
 
+  function showRemote(url) {
+    if (!remoteLink) return
+    if (url && /^https?:\/\//i.test(url)) {
+      remoteLink.href=url
+      remoteLink.hidden=false
+    } else {
+      remoteLink.hidden=true
+      remoteLink.removeAttribute('href')
+    }
+  }
+
+  if (remoteLink) {
+    remoteLink.onclick=event=>{
+      if (browserMode) return
+      event.preventDefault()
+      call('open_link',{url:remoteLink.href}).catch(error=>report(error.message || String(error)))
+    }
+  }
+
+  function displayEvidence({evidence,sourceAvailable,remoteUrl,notice}) {
+    const {startLine,endLine}=evidence
+    const {path,revision,text}=evidence.source
+    lines=sourceLines(text)
+    const range=startLine===endLine ? startLine : startLine+'–'+endLine
+    location.textContent=path+':'+range+(evidence.symbol ? ' · '+evidence.symbol : '')+' · '+provenance(revision)
+    showRemote(remoteUrl)
+    renderPreview(Math.max(1,startLine-3),Math.min(lines.length,endLine+3))
+    markRange(startLine,endLine)
+    report(notice || (sourceAvailable ? '' : 'The original source is unavailable or has changed. Showing the code captured for this citation.'))
+  }
+
   async function open(id,label) {
     reset('Code evidence',label,false)
     const current=sequence
     report('Opening the captured source…')
     try {
-      const {evidence,sourceAvailable}=await call('open_code_evidence',{id})
+      const result=await call('open_code_evidence',{id})
       if (!dialog.open || current!==sequence) return
-      const {startLine,endLine}=evidence
-      const {path,revision,text}=evidence.source
-      lines=sourceLines(text)
-      const range=startLine===endLine ? startLine : startLine+'–'+endLine
-      location.textContent=path+':'+range+(evidence.symbol ? ' · '+evidence.symbol : '')+' · '+provenance(revision)
-      renderPreview(Math.max(1,startLine-3),Math.min(lines.length,endLine+3))
-      markRange(startLine,endLine)
-      report(sourceAvailable ? '' : 'The original source is unavailable or has changed. Showing the code captured for this citation.')
+      displayEvidence(result)
     } catch(error) {
       if (dialog.open && current===sequence) report(error.message || String(error))
     }
   }
 
+  async function openCitation(href,label) {
+    const external=/^https?:\/\//i.test(href)
+    if (!external) {
+      reset('Code evidence',label,false)
+      const current=sequence
+      report('Opening the cited source…')
+      try {
+        const result=await call('open_code_citation',{href,label})
+        if (!dialog.open || current!==sequence) return
+        if (result.matched) displayEvidence(result)
+        else report('This code citation could not be resolved.')
+      } catch(error) {
+        if (dialog.open && current===sequence) report(error.message || String(error))
+      }
+      return
+    }
+    const request=++sequence
+    try {
+      const result=await call('open_code_citation',{href,label})
+      if (request!==sequence) return
+      if (!result.matched) {
+        await call('open_link',{url:href})
+        return
+      }
+      reset('Code evidence',label,false)
+      displayEvidence(result)
+    } catch(error) {
+      if (request!==sequence) return
+      reset('Code evidence',label,false)
+      showRemote(href)
+      report(error.message || String(error))
+    }
+  }
+
   root.addEventListener('click',event=>{
-    const link=event.target.closest('a[href^="repo-evidence:"]')
-    if (!link) return
-    event.preventDefault()
-    event.stopPropagation()
-    const id=citationId(link.getAttribute('href'))
-    if (id) void open(id,link.textContent)
+    const link=event.target.closest('a[href]')
+    if (!link || link===remoteLink) return
+    if (window.getSelection && !window.getSelection().isCollapsed) return
+    const href=link.getAttribute('href')
+    const id=citationId(href)
+    if (id) {
+      event.preventDefault()
+      event.stopPropagation()
+      void open(id,link.textContent)
+      return
+    }
+    if (isPortableCodeLink(href) && link.closest('.document,#change-queue,.message-body')) {
+      event.preventDefault()
+      event.stopPropagation()
+      void openCitation(href,link.textContent)
+    }
   },{capture:true})
 
   return {open,setAvailability(bound,busy){trigger.hidden=!bound;trigger.disabled=busy}}

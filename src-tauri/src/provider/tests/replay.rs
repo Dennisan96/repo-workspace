@@ -24,7 +24,8 @@ fn launcher_scopes_artifact_tools_to_the_session_and_run() {
             "/data/db",
             kind.as_str(),
             "session",
-            "run"
+            "run",
+            "/repo"
         ]);
         match kind {
             ProviderKind::Codex => {
