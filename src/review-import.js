@@ -1,3 +1,4 @@
+import { legacyArtifactKind } from './legacy-artifact.js'
 import {hydrateDocumentDiagrams,renderDocumentMarkdown} from './markdown.js'
 import {indexReviewText,matchReviewPassages,parseReviewNotes} from './review-passages.js'
 
@@ -110,7 +111,7 @@ export function mountReviewImport(dialog,{getTarget,enqueue,finished}) {
       const match=matches[Number(location.value)]
       const anchor=match ? {key:'body',artifact:target.artifact,start:match.start,text:match.text,
         review:{version:target.version,before:match.before,after:match.after,multiple:matches.length>1}} : null
-      const kind=target.artifact==='document'?'Document':'Event delivery diagram'
+      const kind=target.artifact==='document'?'Document':legacyArtifactKind
       const placement=match?'body at rendered text offset '+match.start:'whole document'
       return {label:kind+' ('+placement+', version '+target.version+')',excerpt:note.quote,anchor,
         comment:note.comment,version:target.version,docId:target.docId,docPath:target.path,docTitle:target.title}

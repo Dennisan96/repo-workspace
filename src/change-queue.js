@@ -1,6 +1,7 @@
 import {labelForHarness} from './harness-catalog.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
+import { legacyChangeLabels } from './legacy-artifact.js'
 import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
 
 const action=(label,className='quiet')=>{
@@ -11,11 +12,7 @@ const action=(label,className='quiet')=>{
   return button
 }
 
-const labels={
-  title:'Title',body:'Document body',router:'Router label',email:'Email worker label',
-  webhook:'Webhook worker label',email_path:'Email delivery arrow',webhook_path:'Webhook delivery arrow',
-  router_pos:'Router position',email_pos:'Email worker position',webhook_pos:'Webhook worker position',
-}
+const labels={title:'Title',body:'Document body',...legacyChangeLabels}
 const keyFor=({proposal,index})=>proposal+':'+index
 const selectionFormat=2
 const selectable=item=>item.status==='ready' || item.status==='replace'
