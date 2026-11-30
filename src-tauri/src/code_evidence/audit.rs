@@ -448,6 +448,7 @@ pub fn check(
     repo: EvidenceRepo<'_>,
     doc_id: &str,
     version: Option<i64>,
+    source_label: Option<&str>,
 ) -> Result<Value> {
     let doc = store::document_meta(db, doc_id)?.context("This document is unavailable.")?;
     ensure!(
@@ -493,6 +494,9 @@ pub fn check(
                 let Some((href, label)) = link.take().filter(|_| image_depth == 0) else {
                     continue;
                 };
+                if source_label.is_some_and(|wanted| wanted != label) {
+                    continue;
+                }
                 if let Some(target) = resolver.target(&href, &label) {
                     link_bytes += href.len() + label.len();
                     ensure!(links.len() < MAX_CITATIONS && link_bytes <= MAX_LINK_BYTES,

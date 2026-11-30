@@ -1,4 +1,5 @@
-.message-body a[data-source-number] {
+.citation-with-word { white-space: nowrap; }
+#body a[data-source-number] {
   position: relative;
   display: inline-block;
   min-width: 24px;

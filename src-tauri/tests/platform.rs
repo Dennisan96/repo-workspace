@@ -397,6 +397,12 @@ fn citation_audit_checks_frozen_revisions_through_workspace_and_mcp_stdio() -> R
         items[1]["current"],
         json!({"startLine":1,"endLine":2,"text":"retry()\nretry()"})
     );
+    let selected = workspace(
+        &data,
+        "check_citations",
+        json!({"docId":doc_id,"version":2,"sourceLabel":items[1]["label"]}),
+    )?;
+    assert_eq!(selected["citations"], json!([items[1]]));
     assert_eq!(
         items[2]["original"],
         json!({"startLine":2,"endLine":3,"text":"retry()\nretry()"})

@@ -383,7 +383,7 @@ test('agents capture code evidence autonomously and export portable citations to
     const sourcesPanel=page.getByRole('dialog',{name:'Sources · Version 2',exact:true})
     assert.equal(await sourcesPanel.isVisible(),false)
     await sourceCheck.click()
-    await sourcesPanel.getByRole('status').getByText('All 3 citations match.',{exact:true}).waitFor()
+    await sourcesPanel.getByRole('status').getByText('All 2 sources match.',{exact:true}).waitFor()
     await page.keyboard.press('Escape')
     assert.equal(await sourceCheck.evaluate(element=>element===document.activeElement),true)
 

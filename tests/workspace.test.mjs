@@ -2269,6 +2269,10 @@ test('Document sources preview captured lines, check committed versions on deman
   const requests=[]
   let responseReady=Promise.withResolvers()
   state.checkCitations=data=>{
+    if (data.sourceLabel) {
+      assert.equal(data.sourceLabel,citations[0].label)
+      return {docId:data.docId,version:data.version,citations:[citations[0]]}
+    }
     requests.push(data)
     return new Promise((resolve,reject)=>responseReady.resolve({data,resolve,reject}))
   }
@@ -2293,7 +2297,7 @@ test('Document sources preview captured lines, check committed versions on deman
   assert.equal(await page.locator('.document-tool-actions').getByText('6 sources').count(),0)
   assert.equal(await dialog.isVisible(),false)
   assert.deepEqual(requests,[])
-  const paragraph=sources.first().locator('..')
+  const paragraph=sources.first().locator('xpath=ancestor::p[1]')
   const prompt=await paragraph.evaluate(element=>{
     const range=document.createRange()
     range.selectNodeContents(element)
@@ -2322,6 +2326,7 @@ test('Document sources preview captured lines, check committed versions on deman
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-reading-desktop.png')})
   await sources.first().press('Space')
   await preview.getByText('Admit the next task',{exact:false}).waitFor()
+  await preview.getByText('The code at this location has changed.',{exact:true}).waitFor()
   assert.equal(await preview.getAttribute('aria-modal'),null)
   assert.equal(await preview.locator('pre').isVisible(),true)
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-preview-desktop.png')})
@@ -2346,7 +2351,11 @@ test('Document sources preview captured lines, check committed versions on deman
   await page.getByRole('searchbox',{name:'Find in document'}).fill('index.js')
   const findMark=page.locator('.document-find-match.active')
   await findMark.waitFor()
-  assert.ok(Math.abs((await findMark.boundingBox()).width-(await sources.first().boundingBox()).width)<1)
+  await page.waitForFunction(()=>{
+    const mark=document.querySelector('.document-find-match.active')
+    const source=document.querySelector('#body [data-source-number="1"]')
+    return mark && source && Math.abs(mark.getBoundingClientRect().width-source.getBoundingClientRect().width)<1
+  })
   await page.getByRole('button',{name:'Close find'}).click()
 
   const reviewed=page.locator('#body').getByRole('heading',{name:'Scheduling case 11',exact:true})
@@ -2370,7 +2379,7 @@ test('Document sources preview captured lines, check committed versions on deman
   const retried=await request()
   assert.equal(requests.length,2)
   assert.deepEqual(requests[1],{docId:committed.doc_id,version:3})
-  retried.resolve({...retried.data,citations})
+  retried.resolve({...retried.data,citations:[...citations,citations[0]]})
   await status.getByText('4 need review · 2 matching (1 moved)',{exact:true}).waitFor()
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-check-summary-desktop.png')})
   assert.equal(await dialog.getByText('Changed',{exact:true}).isVisible(),false)
@@ -2442,7 +2451,7 @@ test('Document sources preview captured lines, check committed versions on deman
   assert.deepEqual(historyRequest.data,{docId:committed.doc_id,version:2})
   historyRequest.resolve({...historyRequest.data,citations:citations.map((citation,index)=>
     index===1 ? citation : {...citation,status:'current',reason:null,original,current:original})})
-  await status.getByText('All 6 citations match (1 moved).',{exact:true}).waitFor()
+  await status.getByText('All 6 sources match (1 moved).',{exact:true}).waitFor()
   lateLatest.resolve({docId:committed.doc_id,version:3,citations:[]})
   await dialog.locator('summary').getByText('View 6 results').click()
   await entry('1 · index.js').click()

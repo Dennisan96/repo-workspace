@@ -13,21 +13,25 @@ export function isPortableCodeLink(href) {
   return /#L\d+(?:-L?\d+)?$/.test(href)
 }
 
-export const citationKey=href=>{
-  try { return decodeURI(href) } catch { return href }
+export function citationKey(href,label) {
+  let url=href
+  try { url=decodeURI(href) } catch {}
+  // A relative export records the captured revision in its label.
+  return /^(?:repo-evidence:|https?:)/i.test(url) ? url : JSON.stringify([url,label])
 }
 
 export function markDocumentCitations(body) {
   const numbers=new Map(), sources=new Set()
-  let canCheck=false
+  let canCheck=false, unknownCount=false
   for (const link of body.querySelectorAll('a[href]')) {
     const href=link.getAttribute('href')
     const captured=href.startsWith('repo-evidence:')
     if (!captured && !isPortableCodeLink(href)) continue
     canCheck=true
     const location=generatedSourceLocation(link.textContent)
-    const key=citationKey(href)
+    const key=citationKey(href,link.textContent)
     if (citationId(href) || location) sources.add(key)
+    else unknownCount=true
     if (!location || link.childElementCount || link.hasAttribute('title')) continue
     if (!numbers.has(key)) numbers.set(key,numbers.size+1)
     const number=numbers.get(key)
@@ -44,8 +48,17 @@ export function markDocumentCitations(body) {
     original.className='citation-original-label'
     original.textContent=link.textContent
     link.replaceChildren(original)
+    const previous=link.previousSibling
+    const tail=previous?.nodeType===Node.TEXT_NODE && previous.textContent.match(/\S+\s*$/u)
+    if (tail && tail[0].length<=40) {
+      const word=previous.splitText(tail.index)
+      const group=document.createElement('span')
+      group.className='citation-with-word'
+      word.before(group)
+      group.append(word,link)
+    }
   }
-  return {numbers,count:sources.size,canCheck}
+  return {numbers,count:unknownCount ? null : sources.size,canCheck}
 }
 
 export function citationRangeRects(range) {
@@ -92,7 +105,7 @@ export function preserveCitationCopy(readingPane,signal) {
       link.textContent=marker.textContent
       marker.replaceWith(link)
     }
-    for (const label of container.querySelectorAll('.citation-original-label')) {
+    for (const label of container.querySelectorAll('.citation-original-label,.citation-with-word')) {
       label.replaceWith(...label.childNodes)
     }
     event.clipboardData.setData('text/plain',selection.toString())

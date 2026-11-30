@@ -29,7 +29,7 @@ function citationItem(citation,number) {
   const item=document.createElement('li')
   const details=document.createElement('details')
   const summary=part('summary','citation-check-row','')
-  const location=citation.path || generatedSourceLocation(citation.label) || citation.label || citation.href
+  const location=generatedSourceLocation(citation.label) || citation.path || citation.label || citation.href
   const label=part('span','citation-check-label',(number ? number+' · ' : '')+location)
   const status=part('span','citation-check-state',statusLabels[citation.status] || statusLabels.unavailable)
   if (needsAttention(citation)) status.classList.add('citation-needs-attention')
@@ -62,7 +62,7 @@ function summarize(citations,attention) {
   const movedNote=moved ? ' ('+moved+' moved)' : ''
   if (attention) return attention+' '+(attention===1?'needs':'need')+' review'+
     (matched ? ' · '+matched+' matching'+movedNote : '')
-  return (count===1 ? '1 citation matches' : 'All '+count+' citations match')+movedNote+'.'
+  return (count===1 ? '1 source matches' : 'All '+count+' sources match')+movedNote+'.'
 }
 
 function previewExcerpt(text,start,end) {
@@ -168,11 +168,16 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
       if (docId!==result.docId || version!==result.version || !Array.isArray(result.citations)) {
         throw new Error('The check returned an unexpected result for this version.')
       }
-      const {citations}=result
+      const unique=new Map()
+      for (const citation of result.citations) {
+        const key=citationKey(citation.href,citation.label)
+        if (!unique.has(key)) unique.set(key,citation)
+      }
+      const citations=[...unique.values()]
       const attention=citations.filter(needsAttention)
       const matching=citations.filter(citation=>!needsAttention(citation))
       results.replaceChildren(...[...attention,...matching].map(citation=>
-        citationItem(citation,sourceMap.numbers.get(citationKey(citation.href)))))
+        citationItem(citation,sourceMap.numbers.get(citationKey(citation.href,citation.label)))))
       disclosure.open=false
       disclosure.hidden=!citations.length
       $('citation-check-disclosure').textContent='View '+citations.length+' '+(citations.length===1?'result':'results')
@@ -189,6 +194,33 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
         retry.hidden=false
         position()
       }
+    }
+  }
+
+  async function comparePreview(opened,href,label) {
+    const {docId,version}=opened.viewed
+    let message='Could not verify these lines against the working tree.'
+    try {
+      const result=await invoke('check_citations',{docId,version,sourceLabel:label})
+      if (result.docId===docId && result.version===version) {
+        const key=citationKey(href,label)
+        const row=result.citations.find(item=>citationKey(item.href,item.label)===key)
+        if (row?.status==='moved' && row.current) {
+          message='Moved to '+rangeLabel(row.current.startLine,row.current.endLine).toLowerCase()+'.'
+        } else if (row?.status==='current') {
+          message='Matches the working tree.'
+        } else if (row?.status==='changed') {
+          message='The code at this location has changed.'
+        } else if (row?.reason) {
+          message=row.reason
+        }
+      }
+    } catch {
+      // The immutable excerpt remains readable if the comparison is unavailable.
+    }
+    if (active===opened) {
+      previewStatus.textContent=message
+      position()
     }
   }
 
@@ -229,8 +261,9 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
       previewHeading.textContent=source.path+':'+(startLine===endLine ? startLine : startLine+'–'+endLine)
       previewCode.textContent=previewExcerpt(source.text,startLine,endLine)
       previewCode.hidden=false
-      previewStatus.textContent=result.sourceAvailable ? '' : 'Showing captured code.'
-      previewStatus.hidden=result.sourceAvailable
+      previewStatus.textContent='Showing captured code.'
+      previewStatus.hidden=false
+      if (opened.viewed?.allowCheck) void comparePreview(opened,href,label)
       openEvidence.textContent='Open code evidence'
       openEvidence.onclick=()=>{
         close(true)

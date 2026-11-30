@@ -510,7 +510,7 @@ fn tool_result(
             path: folder,
             identity: Some(&identity),
         };
-        let result = code_evidence::audit::check(&tx, repo, &doc_id, version)?;
+        let result = code_evidence::audit::check(&tx, repo, &doc_id, version, None)?;
         return Ok(json!({"content":[{"type":"text","text":result.to_string()}]}));
     }
     if params["name"] == "capture_code_evidence" {

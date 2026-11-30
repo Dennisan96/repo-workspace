@@ -729,6 +729,7 @@ pub enum Command {
     CheckCitations {
         doc_id: String,
         version: i64,
+        source_label: Option<String>,
     },
     SaveChat {
         data: String,
@@ -1428,8 +1429,12 @@ pub fn dispatch(
     request: Command,
 ) -> Result<Value, String> {
     let request = match request {
-        Command::CheckCitations { doc_id, version } => {
-            return check_citations(root, session_id, &doc_id, version)
+        Command::CheckCitations {
+            doc_id,
+            version,
+            source_label,
+        } => {
+            return check_citations(root, session_id, &doc_id, version, source_label.as_deref())
                 .map_err(|error| error.to_string());
         }
         Command::TurnAnswer {
@@ -1499,7 +1504,13 @@ pub fn dispatch(
     })
 }
 
-fn check_citations(root: &Path, session_id: &str, doc_id: &str, version: i64) -> Result<Value> {
+fn check_citations(
+    root: &Path,
+    session_id: &str,
+    doc_id: &str,
+    version: i64,
+    source_label: Option<&str>,
+) -> Result<Value> {
     ensure_id(session_id)?;
     let db = store::connect_read_only(&session_store::db_path(root))?;
     let tx = db.unchecked_transaction()?;
@@ -1517,7 +1528,7 @@ fn check_citations(root: &Path, session_id: &str, doc_id: &str, version: i64) ->
         path: Path::new(&folder),
         identity: identity.as_deref(),
     };
-    code_evidence::audit::check(&tx, repo, doc_id, Some(version))
+    code_evidence::audit::check(&tx, repo, doc_id, Some(version), source_label)
 }
 
 fn dispatch_workspace(
