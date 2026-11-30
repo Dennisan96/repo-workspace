@@ -1,6 +1,6 @@
 // One development server owns this host. Tabs share its workspace sessions.
 // EOF shuts down the host when the development server exits.
-use crate::workspace::{self, Command, ProviderRequest, Shared};
+use crate::workspace::{self, Command, ProviderRequest, RepositoryRequest, Shared};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -45,6 +45,14 @@ pub fn serve(root: &Path) -> Result<()> {
             }
         }
     });
+    let (repository, repos) = sync_channel::<(Value, RepositoryRequest)>(4);
+    std::thread::spawn(move || {
+        for (id, job) in repos {
+            if respond(id, job.run()).is_err() {
+                break;
+            }
+        }
+    });
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
         let request_id = message["id"].clone();
@@ -72,6 +80,27 @@ pub fn serve(root: &Path) -> Result<()> {
                         Err("Session discovery has stopped. Reload to reconnect.".into()),
                     )?,
                 },
+            }
+            continue;
+        }
+        if let Some(job) =
+            workspace::repository_request(root, &state, &req.session_id, &req.request)
+        {
+            match job {
+                Err(error) => respond(id, Err(error))?,
+                Ok(job) => {
+                    if let Err(error) = repository.try_send((id, job)) {
+                        let (id, message) = match error {
+                            TrySendError::Full((id, _)) => {
+                                (id, "Repository review is busy. Try again shortly.")
+                            }
+                            TrySendError::Disconnected((id, _)) => {
+                                (id, "Repository review has stopped. Reload to reconnect.")
+                            }
+                        };
+                        respond(id, Err(message.into()))?;
+                    }
+                }
             }
             continue;
         }

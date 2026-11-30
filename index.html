@@ -57,6 +57,7 @@
               <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
               <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
             </div>
+            <button id="repository-git-status" class="repository-git-status" type="button" hidden><span data-icon="router"></span><span id="repository-git-label"></span></button>
             <div id="session-settings" class="session-settings" hidden>
               <span id="active-model"></span><span id="active-permission"></span>
               <select id="permission-mode" aria-label="Permission mode for next turn" hidden></select>
@@ -156,9 +157,20 @@
         <div class="repository-dialog-content">
           <div class="repository-field">
             <label for="repository-search">Find by title or path</label>
-            <input id="repository-search" type="search" placeholder="Search docs/" autocomplete="off" autofocus>
+            <input id="repository-search" type="search" placeholder="Search Markdown files" autocomplete="off" autofocus>
           </div>
+          <details id="repository-preferences">
+            <summary>Preferred folders</summary>
+            <form id="repository-roots-form" class="repository-field">
+              <label for="repository-roots">One workspace-relative folder per line</label>
+              <textarea id="repository-roots" rows="3" spellcheck="false" placeholder="docs&#10;rfcs"></textarea>
+              <p>The first folder is suggested for new files. Use a dot for the workspace root.</p>
+              <button type="submit" class="secondary">Save folders</button>
+              <p id="repository-roots-status" role="status"></p>
+            </form>
+          </details>
           <ul id="repository-document-results" aria-label="Markdown documents"></ul>
+          <button id="repository-load-more" type="button" class="quiet" hidden>More documents</button>
           <p id="repository-documents-status" class="repository-status" role="status"></p>
         </div>
       </dialog>
@@ -179,6 +191,7 @@
               </div>
               <p id="repository-save-description"></p>
               <div class="repository-dialog-actions">
+                <button id="repository-review" type="button" class="quiet" aria-expanded="false" aria-controls="repository-diff">Review diff</button>
                 <button type="submit" id="repository-write" class="secondary">Save Markdown</button>
               </div>
             </form>
@@ -209,7 +222,26 @@
               </div>
             </form>
           </div>
+          <section id="repository-diff" aria-labelledby="repository-diff-heading" hidden>
+            <h3 id="repository-diff-heading">Pre-save comparison</h3>
+            <div class="repository-diff-controls" role="group" aria-label="Compare against">
+              <button type="button" class="quiet" id="repository-diff-disk" aria-pressed="true">Working tree</button>
+              <button type="button" class="quiet" id="repository-diff-head" aria-pressed="false" hidden>HEAD</button>
+            </div>
+            <p id="repository-diff-status" role="status"></p>
+            <div id="repository-diff-lines" role="region" aria-label="Markdown diff" tabindex="0"></div>
+          </section>
           <p id="repository-save-status" class="repository-status" role="status"></p>
+          <details id="repository-handoff" hidden>
+            <summary>Git handoff</summary>
+            <p>Review and commit this Markdown file in your terminal.</p>
+            <pre id="repository-commit-command" tabindex="0"></pre>
+            <button type="button" class="secondary" id="repository-copy-commit">Copy Git commands</button>
+            <p>From a branch you plan to share, open the PR form with GitHub CLI.</p>
+            <pre id="repository-pr-command" tabindex="0"></pre>
+            <button type="button" class="secondary" id="repository-copy-pr">Copy PR command</button>
+            <p id="repository-handoff-status" role="status"></p>
+          </details>
         </div>
       </dialog>
       <aside class="document" aria-label="Session document" hidden>
