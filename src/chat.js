@@ -3,7 +3,7 @@ import { mountAgentSettings } from './agent-settings.js'
 import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { graphIcon } from './icons.js'
-import { readImageFile, renderImages } from './chat-images.js'
+import { readImageFile, mountChatImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
 import { mountToolHistory, toolIsRunning } from './tool-history.js'
 import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
@@ -34,7 +34,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
-  const agentSettings=mountAgentSettings(root,record,call)
+  const agentSettings=mountAgentSettings(root,record,call,syncChannel)
   let toolHistory=mountToolHistory(list)
   const entries=new Map(), cards=new Map(), requests=new Map()
   const openLink=event=>{
@@ -66,12 +66,12 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     submission.references.some(reference=>reference.id===id) ||
     activeTurn(turn) && !turn.accepted && turn.userItem?.references?.some(reference=>reference.id===id)
 
-  const previewImage=id=>call('read_session_image',{id})
+  const chatImages=mountChatImages(id=>call('read_session_image',{id}))
   const attachmentList=$('chat-images'), imageFile=$('image-file')
   function setImages(next) {
     if (sameValue(images,next)) return
     images=next
-    renderImages(attachmentList,images,previewImage,id=>void changeImages(async update=>{
+    chatImages.render(attachmentList,images,id=>void changeImages(async update=>{
       await update(()=>call('remove_session_image',{id}))
       requestAnimationFrame(()=>$('attach-image').focus())
     }))
@@ -135,8 +135,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (next) {
       $('queued-followup-state').textContent=next.reason || (next.sending?'Sending queued message…':'Queued for after this response')
       $('queued-followup-text').textContent=next.text || ''
-      renderImages($('queued-followup-images'),next.images,previewImage)
     }
+    chatImages.render($('queued-followup-images'),next?.images)
     changed()
   }
   async function changeFollowup(send) {
@@ -210,10 +210,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
 
   async function syncDraft(force=false) {
-    if (imagePending || queueMutation || draftSaveError || savingDraftCount>0) return
+    if (disposed || imagePending || queueMutation || draftSaveError || savingDraftCount>0) return
     const version=draft.version
     const next=await call('read_session_draft',force ? {} : {sinceVersion:draft.version}).catch(()=>null)
-    if (!next || imagePending || queueMutation || savingDraftCount>0 || draftSaveError || version!==draft.version) return
+    if (disposed || !next || imagePending || queueMutation || savingDraftCount>0 || draftSaveError || version!==draft.version) return
     if (next.version===draft.version) return
     applyDraft(next)
     changed()
@@ -266,13 +266,14 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   function locateTurn(id) {
     const card=cards.get(id)
-    if (!card) return
+    if (!card) return false
     follow=false
     card.tabIndex=-1
     card.scrollIntoView({block:'nearest'})
     card.focus({preventScroll:true})
+    return true
   }
-  const renderHighlights=mountReferenceHighlights(prompt,draftReferences)
+  const {render:renderHighlights,dispose:disposeHighlights}=mountReferenceHighlights(prompt,draftReferences)
   function removeReference(reference) {
     const remaining=draftReferences().filter(other=>other!==reference)
     const token=tokenFor(reference.number)
@@ -426,6 +427,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?labelForHarness(record.harness):item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
         list.append(card);cards.set(id,card)
       }
+      if (item.kind==='user') chatImages.clear(card.lastChild)
       if(item.kind==='assistant')card.lastChild.innerHTML=markdown.render(item.text || '')
       else if(item.kind==='user' && item.references?.length && item.displayText!==undefined) {
         const body=node('div','sent-draft')
@@ -456,7 +458,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (item.kind==='user' && item.images?.length) {
         const attachments=node('ul','chat-images sent-images')
         attachments.setAttribute('aria-label','Sent images')
-        renderImages(attachments,item.images,previewImage)
+        chatImages.render(attachments,item.images)
         card.lastChild.append(attachments)
       }
     }
@@ -687,14 +689,18 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     })()
   }
 
+  let documentOnly=false,disposed=false
   function applySnapshot(snapshot) {
-    if (!snapshot?.chat || (revision!==undefined && snapshot.revision<=revision)) return
+    if (disposed || !snapshot?.chat || (revision!==undefined && snapshot.revision<=revision)) return
     const {chat,turn:nextTurn}=snapshot
     const parentItems=chat.items.filter(item=>item.kind!=='subagent' && !item.childId)
     revision=snapshot.revision
     nativeHandoff=snapshot.nativeHandoff===true
     const previous=turn
     turn=nextTurn
+    documentOnly=chat.documentOnly===true && !chat.remote && !turn?.accepted
+    record.turnState=turn?.state
+    if (previous?.state!==turn?.state) syncChannel?.postMessage({type:'sessions'})
     if (stopping && (stopping!==turn?.runId || !activeTurn(turn))) stopping=null
     remote=chat.remote
     remoteHarness=remote ? chat.harness : undefined
@@ -720,6 +726,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
     const receivedIds=parentItems.map(item=>item.id)
     if ([...entries.keys()].some((id,index)=>id!==receivedIds[index])) {
+      chatImages.clear(list)
       list.replaceChildren()
       toolHistory=mountToolHistory(list)
       cards.clear()
@@ -756,12 +763,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
 
   async function poll(force=false) {
-    if (polling && !force) return
+    if (disposed || (polling && !force)) return
     if (!force) polling=true
     try {
       void syncDraft(false)
       const uncertain=submission?.uncertain ? submission : null
       const snapshot=await call('turn_snapshot',force || uncertain || revision===undefined ? {} : {since:revision})
+      if (disposed) return
       const recovered=Boolean(connectionProblem)
       connectionProblem=''
       applySnapshot(snapshot)
@@ -843,7 +851,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     try {
       await submitDraft(binding,queue)
     } catch (error) {
-      operationError='Could not prepare your message. Send again to retry. '+messageFor(error)
+      operationError=error.staleFolder ? '' : 'Could not prepare your message. Send again to retry. '+messageFor(error)
       changed()
     } finally {
       preparingSubmit=false
@@ -869,7 +877,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const draftText=raw.trim()
     const references=[...draftReferences()]
     if (nativeHandoff || (!draftText && !references.length && !images.length)) return
-    const {settings,error}=agentSettings.read()
+    const {settings,error}=await agentSettings.read()
+    if (draft.version!==version) return
     if (error) {agentSettings.open();return}
     agentSettings.close()
     mentions.dismiss()
@@ -886,7 +895,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const value=[instruction,context].filter(Boolean).join('\n\n')
     const id=crypto.randomUUID()
     const expectedRevision=revision
-    const title=!record.started ? draftText || references[0]?.label || images[0]?.name : undefined
+    const title=!record.started && !documentOnly ? draftText || references[0]?.label || images[0]?.name : undefined
     const userItem={id,kind:'user',text:value,...(title!==undefined ? {title} : {}),
       ...(contextItems.length ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {}),
       ...(images.length ? {images:[...images]} : {}),
@@ -973,6 +982,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
   return {
     get busy(){return Boolean(submission || activeTurn(turn))},
+    get documentOnly(){return documentOnly},
     get hasConversationIdentity(){return Boolean(remote)},
     get nativeHandoff(){return nativeHandoff},
     get canStop(){return activeTurn(turn) && !stopping},
@@ -1011,7 +1021,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       return reference
     },
     submit,refreshCommands,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
-    dispose:()=>syncChannel?.removeEventListener('message',draftChangedElsewhere),
+    dispose() {
+      disposed=true
+      agentSettings.dispose()
+      disposeHighlights()
+      chatImages.dispose()
+      syncChannel?.removeEventListener('message',draftChangedElsewhere)
+    },
     async setDocumentHarness(harness,binding) {
       applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
     },
@@ -1019,7 +1035,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     async restore() {
       await syncDraft(true)
       const snapshot=await poll(true).catch(()=>null)
-      if (snapshot?.revision!==0 || !record.started || record.nativeChat) return
+      if (disposed || snapshot?.revision!==0 || !record.started || record.nativeChat) return
       const screen=await call('read_screen')
       const items=[]
       if (screen) {

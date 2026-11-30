@@ -110,6 +110,71 @@ fn submission(fixture: &WorkspaceFixture, run: &str, revision: i64) -> Submissio
 }
 
 #[test]
+fn agent_settings_migrate_by_field_and_binding_and_are_removed_on_delete() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let binding = fixture.binding();
+    fixture.call(
+        "upsert_session",
+        json!({"session":{"folder":binding["folder"]}}),
+    )?;
+    let migrate = |model: &str, permission: &str| {
+        fixture.call(
+            "migrate_client_state",
+            json!({"payload":{"agentSettings":[{
+                "sessionId":CHAT, "folder":binding["folder"], "identity":binding["identity"],
+                "harness":"codex", "settings":{"model":model,"permissionMode":permission}
+            }]}}),
+        )
+    };
+    let read = |harness: &str| {
+        fixture.call(
+            "read_agent_settings",
+            json!({"binding":binding,"harness":harness}),
+        )
+    };
+    let set = |field: &str, value: Value| {
+        fixture.call(
+            "set_agent_setting",
+            json!({"binding":binding,"harness":"codex","field":field,"value":value}),
+        )
+    };
+    set("model", json!("newer"))?;
+    migrate("legacy", "untrusted")?;
+    assert_eq!(
+        read("codex")?,
+        json!({"model":"newer","permissionMode":"untrusted"})
+    );
+    assert_eq!(read("claude")?, json!({}));
+    set("permissionMode", Value::Null)?;
+    migrate("legacy", "never")?;
+    assert_eq!(read("codex")?, json!({"model":"newer"}));
+
+    let other = fixture.home.join("other");
+    fs::create_dir(&other)?;
+    let other_binding = fixture.call("bind_folder", json!({"path":other}))?;
+    assert_eq!(
+        fixture.call(
+            "read_agent_settings",
+            json!({"binding":other_binding,"harness":"codex"})
+        )?,
+        json!({})
+    );
+    assert!(set("model", json!("stale folder")).is_err());
+    fixture.call("bind_folder", json!({"path":fixture.repo}))?;
+    assert_eq!(read("codex")?, json!({"model":"newer"}));
+
+    fixture.call("manage_session", json!({"operation":{"kind":"delete"}}))?;
+    migrate("legacy", "never")?;
+    let count: i64 = folders(&fixture.data)?.query_row(
+        "SELECT count(*) FROM session_agent_settings WHERE session=?",
+        [CHAT],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[test]
 fn chat_import_and_turn_claims_are_revision_checked_and_idempotent() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
     let empty = fixture.snapshot()?;

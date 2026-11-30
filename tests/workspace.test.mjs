@@ -51,7 +51,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
   ], folder:dir, bindings:new Map(), screens:new Map(), nativeSelections:0,
     chats:new Map(), submissions:[], answers:[], events:[],
-    sessions:[], prefs:{}, drafts:new Map(), pendingSubmissions:new Map(), docReviews:new Map()}
+    sessions:[], prefs:{}, agentSettings:new Map(), snapshotCounts:new Map(), drafts:new Map(), pendingSubmissions:new Map(), docReviews:new Map()}
   const binding=folder=>({folder,identity:'fixture:'+folder})
   const snapshot=sessionId=>state.chats.get(sessionId) || {revision:0,chat:{remote:null,commands:[],items:[]},turn:null}
   const storeSnapshot=(sessionId,chat,turn)=> {
@@ -146,6 +146,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }
     if(cmd==='read_chat') return state.chats.has(sessionId) ? JSON.stringify(snapshot(sessionId).chat) : null
     if(cmd==='turn_snapshot') {
+      state.snapshotCounts.set(sessionId,(state.snapshotCounts.get(sessionId) || 0)+1)
       await state.beforeSnapshot?.(data)
       const current=snapshot(sessionId)
       return current.revision===data.since ? null : current
@@ -193,7 +194,8 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }
     if(cmd==='list_sessions') {
       return {
-        sessions:state.sessions.map(s=>({...s,draft:state.drafts.get(s.id)?.text ?? s.draft ?? ''})),
+        sessions:state.sessions.map(s=>({...s,draft:state.drafts.get(s.id)?.text ?? s.draft ?? '',
+          turnState:snapshot(s.id).turn?.state})),
         activeSession:state.prefs.activeSession || null,
         sidebarCollapsed:state.prefs.sidebarCollapsed==='true',
       }
@@ -210,7 +212,21 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       if (kind==='rename') Object.assign(record,{title,customTitle:true})
       if (kind==='archive') record.archivedAt=Date.now()
       if (kind==='restore') record.archivedAt=null
+      if (kind==='delete') {
+        state.sessions.splice(state.sessions.indexOf(record),1)
+        return {deleted:true}
+      }
       return {title:record.title,customTitle:record.customTitle,archivedAt:record.archivedAt}
+    }
+    if(cmd==='read_agent_settings' || cmd==='set_agent_setting') {
+      assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
+      const key=JSON.stringify([sessionId,data.binding,data.harness])
+      const saved=state.agentSettings.get(key) || {}
+      if (cmd==='read_agent_settings') return saved
+      if (data.value) saved[data.field]=data.value
+      else delete saved[data.field]
+      state.agentSettings.set(key,saved)
+      return null
     }
     if(cmd==='set_workspace_pref') { state.prefs[data.key]=data.value; return null }
     if(cmd==='migrate_client_state') {
@@ -1309,6 +1325,92 @@ test('old screen snapshots reopen as archived text with a native composer',async
   await page.locator('.archive .message-body').getByText('Earlier response').waitFor()
   assert.equal(await page.locator('.xterm').count(),0)
   assert.equal(await page.locator('#prompt').isVisible(),true)
+})
+
+test('reload restores background activity and idle background chats stop polling',async t=>{
+  const {page,state}=await workspace(t,false)
+  await page.locator('#prompt').fill('Awaiting a decision')
+  await page.locator('#start').click()
+  const {sessionId}=await state.accept(0)
+  state.update(0,{state:'awaiting_input',requests:[{id:'approval',kind:'approval',title:'Approve fixture action'}]})
+  const row=id=>page.locator('[data-session="'+id+'"]')
+  await row(sessionId).locator('.needs-input').waitFor()
+  await page.locator('#new-session').click()
+  await page.reload()
+  await row(sessionId).locator('.needs-input').waitFor()
+  await row(sessionId).click()
+  state.complete(0,[{id:'reply',kind:'assistant',text:'Decision received.'}])
+  await page.getByText('Decision received.',{exact:true}).waitFor()
+  await row(sessionId).locator('.running-dot').waitFor({state:'detached'})
+  await page.locator('#new-session').click()
+  const id=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+  const idleReads=state.snapshotCounts.get(sessionId)
+  const foregroundReads=state.snapshotCounts.get(id) || 0
+  await page.waitForFunction(()=>document.querySelector('#prompt').readOnly===false)
+  await new Promise(resolve=>setTimeout(resolve,1500))
+  assert.equal(state.snapshotCounts.get(sessionId),idleReads)
+  assert.ok(state.snapshotCounts.get(id)>foregroundReads)
+})
+
+test('Find follows focus and deleting a view releases its global listeners and observers',async t=>{
+  const {page,store}=await workspace(t,false)
+  const document=store('create_document',{title:'Delivery contract',markdown:'## Retries\n\nRetry once.',op:'focus-fixture'})
+  store('apply',{head:1,ids:[document.proposal_id]})
+  await page.getByRole('heading',{name:'Delivery contract'}).waitFor()
+  const find=page.getByRole('searchbox',{name:'Find in document'})
+  for (const target of ['#prompt','#messages','#body']) {
+    const handled=await page.locator(target).evaluate((element)=>{
+      element.focus()
+      return !element.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true,bubbles:true,cancelable:true}))
+    })
+    assert.equal(handled,target==='#body')
+  }
+  await find.fill('Retry')
+  await page.getByText('1 of 1',{exact:true}).waitFor()
+  await find.press('Escape')
+  await page.locator('#body').press('Meta+f')
+  await find.waitFor()
+  await find.press('Escape')
+
+  // Track resources allocated by one new view. Aborted listeners are removed natively.
+  await page.evaluate(()=>{
+    const tracked={listeners:[],observers:[]}
+    Object.defineProperty(window,'viewResources',{value:tracked})
+    for (const target of [document,window]) {
+      const added=target.addEventListener.bind(target)
+      const removed=target.removeEventListener.bind(target)
+      target.addEventListener=(type,callback,options)=>{
+        tracked.listeners.push({target,type,callback,signal:options?.signal,removed:false})
+        return added(type,callback,options)
+      }
+      target.removeEventListener=(type,callback,options)=>{
+        for (const item of tracked.listeners) {
+          if (item.target===target && item.type===type && item.callback===callback) item.removed=true
+        }
+        return removed(type,callback,options)
+      }
+    }
+    for (const name of ['ResizeObserver','IntersectionObserver']) {
+      window[name]=class extends window[name] {
+        constructor(callback) {super(callback);tracked.observers.push(this)}
+        disconnect() {this.disconnected=true;super.disconnect()}
+      }
+    }
+  })
+  await page.locator('#new-session').click()
+  const id=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+  await page.locator('[data-actions="'+id+'"]').click()
+  const dialog=page.locator('#session-actions')
+  await dialog.getByRole('button',{name:'Delete…',exact:true}).click()
+  await dialog.getByRole('button',{name:'Delete session',exact:true}).click()
+  await dialog.waitFor({state:'hidden'})
+  const remaining=await page.evaluate(()=>{
+    const {listeners,observers}=window.viewResources
+    return {listeners:listeners.filter(item=>!item.removed && !item.signal?.aborted).map(item=>item.type),
+      observers:observers.map(observer=>observer.disconnected===true)}
+  })
+  assert.deepEqual(remaining.listeners,[])
+  assert.ok(remaining.observers.length>0 && remaining.observers.every(Boolean))
 })
 
 test('a background chat retains a streamed response and exposes a harness command in its composer',async t=>{

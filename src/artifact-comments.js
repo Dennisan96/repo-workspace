@@ -97,7 +97,7 @@ export function mountArtifactComments(root,{
     })
   }
 
-  function commentCard({reference,addresses,resolution,reopened,reply},attached) {
+  function commentCard({reference,addresses,resolution,reply},attached) {
     const card=part('div','comment-card','')
     card.dataset.commentId=reference.id
     card.tabIndex=-1
@@ -111,7 +111,7 @@ export function mountArtifactComments(root,{
     card.append(context,part('p','comment-text',reference.comment))
     const responses=addresses.filter(entry=>entry.reply)
       .map(entry=>[(labelForHarness(entry.author))+' · Version '+entry.version,entry.reply])
-    if ((resolution || reopened) && reply && !responses.length) responses.push(['Agent reply in chat',reply])
+    if (reply && !responses.length) responses.push(['Agent reply in chat',reply])
     for (const [label,text] of responses) {
       const response=part('div','comment-reply','')
       const content=part('div','comment-reply-text','')
@@ -135,7 +135,7 @@ export function mountArtifactComments(root,{
   }
 
   function inlineCommentThreads() {
-    return commentThreads().filter(thread=>!thread.resolution && (thread.answered || thread.reopened))
+    return commentThreads().filter(thread=>!thread.resolution && (thread.answered || thread.reopened || thread.reply))
   }
 
   function commentMarker(key) {
@@ -303,6 +303,7 @@ export function mountArtifactComments(root,{
 
   return {
     sync,close:closeComments,render:renderComments,threads:inlineCommentThreads,
+    openThreads:()=>commentThreads().filter(thread=>!thread.resolution),
     openPeek:openCommentPeek,closePeek:closeCommentPeek,renderPeek:renderCommentPeek,positionPeek:positionCommentPeek,
     get anchor() { return peekAnchor },
     panel:commentPanel,peek:commentPeek,

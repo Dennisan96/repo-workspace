@@ -428,6 +428,15 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS session_agent_settings(
+            session TEXT NOT NULL,
+            folder TEXT NOT NULL,
+            identity TEXT NOT NULL,
+            harness TEXT NOT NULL,
+            field TEXT NOT NULL,
+            value TEXT,
+            PRIMARY KEY(session, folder, identity, harness, field)
+         );
          CREATE TABLE IF NOT EXISTS migrated_sources(
             source TEXT PRIMARY KEY,
             migrated_at INTEGER NOT NULL DEFAULT 0
@@ -1112,6 +1121,64 @@ pub fn sync_chat_comments(db: &Connection, session: &str, chat: &Value) -> Resul
     Ok(())
 }
 
+fn link_chat_comment_reply(db: &Connection, session: &str, snapshot: &Snapshot) -> Result<()> {
+    let Some(turn) = snapshot
+        .turn
+        .as_ref()
+        .filter(|turn| turn.state == Status::Completed)
+    else {
+        return Ok(());
+    };
+    let Some(references) = turn.user_item["references"].as_array() else {
+        return Ok(());
+    };
+    // General assistant text can be attributed only when one comment was the
+    // turn's entire reference context. A staged document reply takes precedence.
+    let [reference] = references.as_slice() else {
+        return Ok(());
+    };
+    let (Some(comment_id), Some(_)) = (
+        reference["id"].as_str(),
+        reference["comment"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty()),
+    ) else {
+        return Ok(());
+    };
+    let prefix = format!("{}:", turn.run_id);
+    let reply = snapshot.chat["items"].as_array().and_then(|items| {
+        items.iter().rev().find_map(|item| {
+            (item["kind"] == "assistant"
+                && item["childId"].is_null()
+                && item["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(&prefix)))
+            .then(|| item["text"].as_str())
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+        })
+    });
+    let Some(reply) = reply else {
+        return Ok(());
+    };
+    let doc_id = reference["docId"]
+        .as_str()
+        .map(str::to_owned)
+        .or(turn_doc_id(db, session, &turn.run_id)?);
+    if let Some(doc_id) = doc_id {
+        db.execute(
+            "UPDATE doc_comments SET fallback_reply = ?
+             WHERE doc_id = ? AND comment_id = ? AND fallback_reply IS NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM doc_proposal_replies r JOIN doc_proposals p ON p.id=r.proposal_id
+                 WHERE p.doc_id=doc_comments.doc_id AND r.comment_id=doc_comments.comment_id
+             )",
+            params![reply, doc_id, comment_id],
+        )?;
+    }
+    Ok(())
+}
+
 fn recorded_harness(root: &Path, id: &str) -> Option<String> {
     if !(id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
         return None;
@@ -1229,11 +1296,14 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
         "SELECT sc.session, coalesce(sm.title, sc.title), coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
                 sc.external, sc.started, sc.native_chat, sc.repo_document,
                 coalesce(sc.active_doc_id, (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = sc.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)),
-                coalesce(sd.text, ''), sm.title IS NOT NULL, sm.archived_at
+                coalesce(sd.text, ''), sm.title IS NOT NULL, sm.archived_at,
+                json_extract(tr.progress, '$.state')
          FROM session_catalog sc
          LEFT JOIN bindings b ON b.session = sc.session
          LEFT JOIN session_drafts sd ON sd.session_id = sc.session
          LEFT JOIN session_management sm ON sm.session = sc.session
+         LEFT JOIN chat_heads ch ON ch.session = sc.session
+         LEFT JOIN turn_runs tr ON tr.run = ch.run
          WHERE sm.deleted_at IS NULL
          ORDER BY sc.sort_order ASC, sc.created_at DESC, sc.rowid DESC",
     )?;
@@ -1252,9 +1322,23 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
             "draft": row.get::<_, String>(10)?,
             "customTitle": row.get::<_, bool>(11)?,
             "archivedAt": row.get::<_, Option<i64>>(12)?,
+            "turnState": row.get::<_, Option<String>>(13)?,
         }))
     })?;
-    let sessions: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
+    let mut sessions: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
+    for record in &mut sessions {
+        if matches!(
+            record["turnState"].as_str(),
+            Some("starting" | "running" | "awaiting_input")
+        ) {
+            let session = record["id"].as_str().expect("session ID");
+            // A stale active row can outlive a crashed process. Opening the chat recovers
+            // its turn, but an unmounted chat should never show phantom activity.
+            if crate::workspace::ensure_id(session).is_ok() && lock(root, session)?.is_some() {
+                record["turnState"] = Value::Null;
+            }
+        }
+    }
     let active_session: Option<String> = db
         .query_row(
             "SELECT value FROM workspace_prefs WHERE key = 'activeSession'",
@@ -1656,6 +1740,62 @@ pub fn save_doc_review_state(
     Ok(current)
 }
 
+const AGENT_SETTING_FIELDS: [&str; 2] = ["model", "permissionMode"];
+
+pub fn read_agent_settings(
+    db: &Connection,
+    session: &str,
+    binding: &FolderBinding,
+    harness: &str,
+) -> Result<Value> {
+    require_binding(db, session, binding)?;
+    let mut stmt = db.prepare(
+        "SELECT field, value FROM session_agent_settings
+         WHERE session=? AND folder=? AND identity=? AND harness=? AND value IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(
+        params![session, binding.folder, binding.identity, harness],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut settings = serde_json::Map::new();
+    for row in rows {
+        let (field, value) = row?;
+        settings.insert(field, json!(value));
+    }
+    Ok(Value::Object(settings))
+}
+
+pub fn set_agent_setting(
+    db: &mut Connection,
+    session: &str,
+    binding: &FolderBinding,
+    harness: &str,
+    field: &str,
+    value: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        AGENT_SETTING_FIELDS.contains(&field),
+        "Invalid agent setting."
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_binding(&tx, session, binding)?;
+    tx.execute(
+        "INSERT INTO session_agent_settings(session, folder, identity, harness, field, value)
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session, folder, identity, harness, field)
+         DO UPDATE SET value=excluded.value",
+        params![
+            session,
+            binding.folder,
+            binding.identity,
+            harness,
+            field,
+            value
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = store::now_ms();
@@ -1724,6 +1864,32 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
                 )?;
                 if changed == 1 {
                     imported_drafts += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(settings) = payload["agentSettings"].as_array() {
+        for entry in settings {
+            let (Some(session), Some(folder), Some(identity), Some(harness)) = (
+                entry["sessionId"].as_str(),
+                entry["folder"].as_str(),
+                entry["identity"].as_str(),
+                entry["harness"].as_str(),
+            ) else {
+                continue;
+            };
+            if crate::workspace::ensure_id(session).is_err() {
+                continue;
+            }
+            for field in AGENT_SETTING_FIELDS {
+                if let Some(value) = entry["settings"][field].as_str().filter(|s| !s.is_empty()) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_agent_settings(session, folder, identity, harness, field, value)
+                         SELECT ?, ?, ?, ?, ?, ?
+                         WHERE NOT EXISTS(SELECT 1 FROM session_management WHERE session=? AND deleted_at IS NOT NULL)",
+                        params![session, folder, identity, harness, field, value, session],
+                    )?;
                 }
             }
         }
@@ -2315,6 +2481,14 @@ pub fn update(
                 )?;
             }
         }
+    }
+    if turn.state == Status::Completed
+        && previous
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.state.active())
+    {
+        link_chat_comment_reply(&tx, session, snapshot)?;
     }
     tx.commit()?;
     snapshot.revision = previous.revision + 1;

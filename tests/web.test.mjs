@@ -29,14 +29,17 @@ test('native composer settings send defaults and apply isolated next-turn select
     server=await createServer({configFile:'vite.web.config.js',server:{port:5284,strictPort:false,hmr:false},logLevel:'error'})
     await server.listen()
     browser=await chromium.launch({channel:'chrome'})
-    const page=await browser.newPage({viewport:{width:1280,height:840}})
+    let page=await browser.newPage({viewport:{width:1280,height:840}})
     await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
     const trigger=page.getByRole('button',{name:/Agent settings/})
     const panel=page.getByRole('dialog',{name:'Agent settings'})
     const model=panel.getByRole('combobox',{name:'Model for next turn'})
     const permission=panel.getByRole('combobox',{name:'Permission mode for next turn'})
-    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
-    const send=async message=>{await prompt.fill(message);await prompt.press('Enter')}
+    const send=async message=>{
+      const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+      await prompt.fill(message)
+      await prompt.press('Enter')
+    }
     const done=()=>page.getByText('Response complete',{exact:true}).waitFor()
     const audit=async()=> (await readFile(join(dir,'settings-audit'),'utf8')).trim().split('\n').map(JSON.parse)
     await chooseWorkspacePath(page,repo)
@@ -65,12 +68,30 @@ test('native composer settings send defaults and apply isolated next-turn select
     await done()
     await page.reload()
     await trigger.getByText('codex-rerouted',{exact:true}).waitFor()
+    const legacy=await page.evaluate(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      const sessionId=sessionStorage.getItem('workspace.activeSession')
+      const {folder,identity}=await invoke('use_folder',{sessionId,sourceId:sessionId})
+      return {key:'workspace.agent-settings.'+sessionId+'.'+JSON.stringify([folder,identity,'codex']),
+        value:JSON.stringify({model:'codex-extra'})}
+    })
+    const peer=await browser.newPage()
+    await peer.addInitScript(({key,value})=>localStorage.setItem(key,value),legacy)
+    const url=page.url()
+    const first=page
+    page=peer
+    await page.goto(url)
+    await page.getByText('Codex received the message.',{exact:true}).waitFor()
+    assert.equal(await page.evaluate(key=>localStorage.getItem(key),legacy.key),null)
     await send('Resume Codex with overrides')
     await page.getByText('Codex received the message.',{exact:true}).nth(1).waitFor()
     await done()
     assert.deepEqual((await audit()).filter(entry=>entry.method==='thread/resume'),[
       {provider:'codex',method:'thread/resume',model:'codex-selected',approvalPolicy:'untrusted',threadId:'70ee0edc-dcc9-4262-a1db-0698dbb0d727'},
     ])
+    await peer.close()
+    page=first
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
 
     await page.getByRole('button',{name:'New agent session',exact:true}).click()
     await chooseWorkspacePath(page,repo)
@@ -474,6 +495,18 @@ createInterface({input:process.stdin}).on('line',line=>{
     await secondTab.goto(page.url())
     const secondAllow=secondTab.getByRole('button',{name:'Allow once',exact:true})
     await secondAllow.waitFor()
+    const activityTab=await browser.newPage({viewport:{width:1280,height:830}})
+    await activityTab.goto(page.url())
+    await activityTab.getByRole('button',{name:'New agent session',exact:true}).click()
+    await activityTab.reload()
+    const waitingRow=activityTab.getByRole('navigation',{name:'Sessions'})
+      .getByRole('button',{name:'Review delivery retries.',exact:true})
+    await waitingRow.locator('.needs-input').waitFor()
+    assert.equal(await waitingRow.getAttribute('aria-current'),'false')
+    if (process.env.CROSS_CLIENT_SCREENSHOT_DIR) {
+      await activityTab.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'11-restored-attention.png')})
+    }
+    await activityTab.close()
     pausePolls=true
     try {
       await secondAllow.click()

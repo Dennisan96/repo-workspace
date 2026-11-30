@@ -22,7 +22,7 @@ function chosenOption(options,value) {
   return options?.find(option=>option.value===value)
 }
 
-export function mountAgentSettings(root,record,call) {
+export function mountAgentSettings(root,record,call,syncChannel) {
   const $=id=>root.querySelector('#'+id)
   const trigger=$('agent-settings-trigger'), panel=$('agent-settings')
   const title=$('agent-settings-label'), status=$('agent-settings-status'), retry=$('retry-agent-settings')
@@ -32,10 +32,43 @@ export function mountAgentSettings(root,record,call) {
     {key:'permissionMode',options:'permissionOptions',select:$('permission-mode'),effective:$('effective-permission')},
   ]
   let view={}, scope, discovery
+  let preferences={}, readError='', writeError='', readRequest=0, disposed=false
+  let writes=Promise.resolve()
 
-  function readPreferences() {
-    return scope ? JSON.parse(localStorage.getItem('workspace.agent-settings.'+record.id+'.'+scope) || '{}') : {}
+  async function readPreferences() {
+    if (!scope || disposed) return {}
+    const request=++readRequest
+    const requestedScope=scope, binding=view.binding, harness=record.harness
+    await writes
+    if (writeError) throw new Error(writeError)
+    const result=await call('read_agent_settings',{binding,harness})
+    if (request===readRequest && !disposed) {
+      preferences=result
+      readError=''
+      paint()
+    }
+    if (requestedScope!==scope || disposed) {
+      throw new Error('The agent or workspace changed. Review your settings before sending.')
+    }
+    return result
   }
+
+  function refreshPreferences() {
+    const requestedScope=scope
+    const request=readRequest+1
+    void readPreferences().catch(error=>{
+      if (disposed || request!==readRequest || requestedScope!==scope || error.staleFolder) return
+      readError=error.message || String(error)
+      paint()
+    })
+  }
+
+  function updatedElsewhere(event) {
+    if (event.data?.type==='agent-settings' && event.data.sessionId===record.id && event.data.scope===scope) {
+      refreshPreferences()
+    }
+  }
+  syncChannel?.addEventListener('message',updatedElsewhere)
 
   function close(restoreFocus=false) {
     if (panel.hidden) return
@@ -59,6 +92,7 @@ export function mountAgentSettings(root,record,call) {
     panel.focus()
     paint()
     load()
+    refreshPreferences()
   }
 
   trigger.onclick=()=>panel.hidden ? open() : close(true)
@@ -87,7 +121,11 @@ export function mountAgentSettings(root,record,call) {
     }
   }
 
-  retry.onclick=()=>void load(true)
+  retry.onclick=()=>{
+    writeError=''
+    refreshPreferences()
+    void load(true)
+  }
 
   function preferencesError(preferences) {
     const invalid=fields.some(({key,options})=>preferences[key] &&
@@ -96,12 +134,23 @@ export function mountAgentSettings(root,record,call) {
   }
 
   for (const {key,select} of fields) select.onchange=()=>{
-    const preferences=readPreferences()
-    if (select.value) preferences[key]=select.value
-    else delete preferences[key]
-    const storageKey='workspace.agent-settings.'+record.id+'.'+scope
-    if (Object.keys(preferences).length) localStorage.setItem(storageKey,JSON.stringify(preferences))
-    else localStorage.removeItem(storageKey)
+    const savedScope=scope, binding=view.binding, harness=record.harness
+    if (!binding || !savedScope) return
+    const value=select.value || null
+    readRequest++
+    writeError=''
+    preferences={...preferences,[key]:value}
+    writes=writes.then(async()=>{
+      try {
+        await call('set_agent_setting',{binding,harness,field:key,value})
+        syncChannel?.postMessage({type:'agent-settings',sessionId:record.id,scope:savedScope})
+      } catch (error) {
+        if (!disposed && scope===savedScope) {
+          writeError='Could not save your agent settings. '+(error.message || String(error))
+          paint()
+        }
+      }
+    })
     paint()
   }
 
@@ -117,7 +166,6 @@ export function mountAgentSettings(root,record,call) {
     trigger.setAttribute('aria-label','Agent settings, '+agent+(effectiveModel ? ', '+effectiveModel : ''))
     if (panel.hidden) return
 
-    const preferences=readPreferences()
     for (const field of fields) {
       const {key,options,select,effective:label}=field
       const choices=catalog[options] || []
@@ -146,19 +194,24 @@ export function mountAgentSettings(root,record,call) {
     const missing=fields.filter(({options})=>!Array.isArray(catalog[options]))
     const unavailable=missing.length===2 ? 'Native options are unavailable.' : missing.length===1 ?
       (missing[0].key==='model' ? 'Model choices are unavailable.' : 'Permission choices are unavailable.') : ''
-    const message=preferencesError(preferences) || (view.enabled ?
+    const message=writeError || readError || preferencesError(preferences) || (view.enabled ?
       (discovery?.loading ? 'Loading native options…' : discovery?.error || unavailable) :
       !scope && view.canChooseAgent ? 'Select a workspace to load options.' : '')
     if (status.textContent!==message) status.textContent=message
     status.hidden=!message
-    retry.hidden=!view.enabled || Boolean(discovery?.loading) || !missing.length
+    retry.hidden=!view.enabled || (!writeError && !readError && (Boolean(discovery?.loading) || !missing.length))
   }
 
   return {
     open,
     close,
-    read() {
-      const settings=readPreferences()
+    dispose() {
+      disposed=true
+      close()
+      syncChannel?.removeEventListener('message',updatedElsewhere)
+    },
+    async read() {
+      const settings=await readPreferences()
       return {settings,error:preferencesError(settings)}
     },
     render(next) {
@@ -166,7 +219,14 @@ export function mountAgentSettings(root,record,call) {
       view=next
       const key=next.binding && JSON.stringify([next.binding.folder,next.binding.identity,record.harness])
       const changed=key!==scope
-      if (changed) {scope=key;discovery=undefined}
+      if (changed) {
+        readRequest++
+        scope=key
+        discovery=undefined
+        preferences={}
+        writeError=readError=''
+        refreshPreferences()
+      }
       if (!panel.hidden && (changed || next.enabled && !previous.enabled)) void load()
       paint()
     },

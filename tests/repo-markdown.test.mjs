@@ -42,6 +42,9 @@ createInterface({input:process.stdin}).on('line',line=>{
         call('create_document',{title:'Backfill plan',operation_id:'new-design',
           markdown:'## Rollout\n\nStart with the oldest jobs.\n'})
         reply='Proposed the backfill plan.'
+      } else if(state?.fields.title==='Backfill plan' || state?.initial_proposal_id){
+        reply=request.startsWith('Consider both comments.') ? 'I considered both comments.' :
+          request.includes('Document context') ? 'Review the backfill in oldest-first order.' : 'The backfill is ready to discuss.'
       } else {
         assert.ok(state.version>=1)
         assert.equal(state.initial_proposal_id,null)
@@ -346,6 +349,108 @@ test('repository documents preserve Markdown through review, save, conflict reco
     else process.env.REPO_WORKSPACE_WEB_DATA=oldData
     await rm(dir,{recursive:true,force:true})
   }
+})
+
+test('an unsaved document keeps its title, shared comments and selected agent across chats', {timeout:90_000}, async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-draft-chat-'))
+  const repo=join(dir,'backfill')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const shots=process.env.REPO_WORKSPACE_MARKDOWN_SCREENSHOTS
+  let browser,server
+  t.after(async()=>{
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  })
+  await mkdir(repo)
+  await writeFile(join(dir,'codex'),harness,{mode:0o700})
+  await writeFile(join(dir,'claude'),await readFile(new URL('./fixtures/native-settings.cjs',import.meta.url)),{mode:0o700})
+  process.env.PATH=dir+':'+oldPath
+  process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+  server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+  await server.listen()
+  browser=await chromium.launch({channel:'chrome'})
+  const page=await browser.newPage({viewport:{width:1320,height:860}})
+  const button=name=>getButton(page,name)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const body=page.locator('#body')
+  const sidebar=page.getByRole('navigation',{name:'Sessions'})
+  const comments=page.getByRole('region',{name:'Comments'})
+  const id=()=>page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+  const row=session=>sidebar.locator('[data-session="'+session+'"]')
+  const send=async message=>{
+    await prompt.fill(message)
+    await button('Send message').click()
+    await page.locator('#messages .user .message-body').filter({hasText:message}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+  }
+  await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+  await chooseWorkspacePath(page,repo)
+  const original=await id()
+  await send('Create a new design.')
+  await page.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  await body.getByText('Start with the oldest jobs.',{exact:true}).click()
+  await getButton(actions,'Comment').click()
+  await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Which jobs should go first?')
+  await button('Save comment').click()
+  await send('Explain the rollout order.')
+  await page.locator('#messages').getByText('Review the backfill in oldest-first order.',{exact:true}).waitFor()
+  await body.getByRole('heading',{name:'Rollout',exact:true}).click()
+  await getButton(actions,'Add to chat').click()
+  await send('Review this heading.')
+  const inDocument=page.getByRole('button',{name:'Read comment on Start with the oldest jobs.',exact:true})
+  await inDocument.waitFor()
+  assert.equal(await page.locator('.document-reference-highlight').count(),2)
+  await inDocument.click()
+  const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
+  await peek.getByText('Review the backfill in oldest-first order.',{exact:true}).waitFor()
+  if (shots) await page.screenshot({path:join(shots,'09-draft-comment-desktop.png')})
+  await button('Close comment preview').click()
+  const ambiguous=['How long is the backfill window?','Should it be split by region?']
+  for (const question of ambiguous) {
+    await body.getByRole('heading',{name:'Rollout',exact:true}).click()
+    await getButton(actions,'Comment').click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill(question)
+    await button('Save comment').click()
+  }
+  await send('Consider both comments.')
+
+  await button('New chat on this document').click()
+  await sidebar.getByRole('button',{name:'Backfill plan',exact:true}).waitFor()
+  const attached=await id()
+  assert.notEqual(attached,original)
+  await page.locator('#harness:enabled').waitFor({state:'attached'})
+  assert.equal(await page.locator('#open').isEnabled(),false)
+  assert.equal(await page.locator('#repo').textContent(),'backfill')
+  await setHarness(page,'claude')
+  await row(original).click()
+  await row(attached).click()
+  assert.equal(await page.locator('#harness').inputValue(),'claude')
+  await send('Review the open backfill draft.')
+  await page.locator('#messages').getByText('Claude received the message.',{exact:true}).waitFor()
+  await page.reload()
+  await row(attached).waitFor()
+  assert.equal(await row(attached).innerText(),'Backfill plan')
+  await page.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
+  assert.equal(await page.locator('#harness').inputValue(),'claude')
+  await page.setViewportSize({width:390,height:844})
+  await button('Comments').click()
+  const card=comments.locator('.comment-card').filter({hasText:'Which jobs should go first?'})
+  await card.getByText('Review the backfill in oldest-first order.',{exact:true}).waitFor()
+  for (const question of ambiguous) {
+    const open=comments.locator('.comment-card').filter({hasText:question})
+    await open.waitFor()
+    assert.equal(await open.locator('.comment-reply').count(),0)
+  }
+  if (shots) await page.screenshot({path:join(shots,'10-shared-draft-comment-compact.png')})
+  await getButton(card,'View in chat').click()
+  await page.waitForFunction(id=>sessionStorage.getItem('workspace.activeSession')===id,original)
+  await page.locator('#messages .chat-item:focus').getByText('Explain the rollout order.',{exact:true}).waitFor()
+  assert.equal(await page.locator('.document').isVisible(),false)
 })
 
 test('multiple chats across harnesses share document history, comments and code evidence while one chat switches documents', async()=>{

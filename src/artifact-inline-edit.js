@@ -52,7 +52,7 @@ export function selectionEditOffset(anchor,scroll) {
 export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referenceTarget}) {
   const $=id=>root.querySelector('#'+id)
   const referencePicker=$('selection-reference')
-  const highlightReferences=mountReferenceHighlights(reviewText,chat.draftReferences)
+  const {render:highlightReferences,dispose}=mountReferenceHighlights(reviewText,chat.draftReferences)
 
   function show(draft,value,markdown) {
     const {mode,key,quote,feedbackId}=draft
@@ -107,5 +107,5 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     referencePicker.value=''
   }
 
-  return {show,position,showReferencePicker,highlightReferences}
+  return {show,position,showReferencePicker,highlightReferences,dispose}
 }

@@ -59,7 +59,7 @@ function rangeRects(range) {
   return rects
 }
 
-export function mountDocumentNavigation(root) {
+export function mountDocumentNavigation(root,signal) {
   const $=id=>root.querySelector('#'+id)
   const tools=$('document-tools'), body=$('body'), title=$('artifact-title')
   const outline=$('document-outline'), outlinePanel=$('document-outline-panel')
@@ -212,14 +212,21 @@ export function mountDocumentNavigation(root) {
     if (event.key.toLowerCase()!=='f' || (!event.metaKey && !event.ctrlKey) || event.altKey ||
       event.shiftKey || event.defaultPrevented || !tools.getClientRects().length ||
       document.querySelector('dialog[open]')) return
+    const focus=document.activeElement
+    const selection=focus===document.body && document.getSelection()
+    if (!root.contains(focus) && !(selection && !selection.isCollapsed && root.contains(selection.anchorNode))) return
     event.preventDefault()
     showFind(true)
-  })
+  },{signal})
   scroll.addEventListener('scroll',scheduleHighlights,true)
   const observer=new ResizeObserver(scheduleHighlights)
   observer.observe(scroll)
   observer.observe(body)
   return {
+    dispose() {
+      observer.disconnect()
+      if (frame) cancelAnimationFrame(frame)
+    },
     render({visible,editable,contentChanged}) {
       tools.hidden=!visible
       $('document-edit-source').hidden=!editable

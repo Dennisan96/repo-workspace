@@ -11,6 +11,8 @@ import { mountRepoMarkdown } from './repo-markdown.js'
 import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
 
 const $ = id => document.getElementById(id)
+const legacySettingsPrefix = 'workspace.agent-settings.'
+const liveTurn = state => ['starting','running','awaiting_input'].includes(state)
 const catalogKey = 'workspace.sessions.v1'
 const activeSessionKey = 'workspace.activeSession'
 const legacyDraftFields = new Set(['body','title','router','email','webhook','email_path','webhook_path'])
@@ -31,7 +33,7 @@ function safeJson(raw, fallback=null) {
 
 function collectLegacyLocalStorage() {
   const keys = []
-  const payload = { sessions: [], drafts: {}, pendingSubmissions: [], docReviewStates: [], prefs: {} }
+  const payload = { sessions: [], drafts: {}, pendingSubmissions: [], docReviewStates: [], agentSettings: [], prefs: {} }
   const reviewBySession = new Map()
   const ensureReview = sessionId => {
     let entry = reviewBySession.get(sessionId)
@@ -63,6 +65,20 @@ function collectLegacyLocalStorage() {
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i)
     if (!key) continue
+    if (key.startsWith(legacySettingsPrefix)) {
+      keys.push(key)
+      const suffix=key.slice(legacySettingsPrefix.length)
+      const dot=suffix.indexOf('.')
+      if (dot<0) continue
+      const sessionId=suffix.slice(0,dot)
+      const scope=safeJson(suffix.slice(dot+1))
+      const settings=safeJson(localStorage.getItem(key))
+      if (Array.isArray(scope) && scope.length===3 && scope.every(value=>typeof value==='string') && settings) {
+        const [folder,identity,harness]=scope
+        payload.agentSettings.push({sessionId,folder,identity,harness,settings})
+      }
+      continue
+    }
     if (key.startsWith('workspace.draft.')) {
       keys.push(key)
       const sessionId = key.slice('workspace.draft.'.length)
@@ -189,7 +205,7 @@ const restoreAction=/** @type {HTMLButtonElement} */ (sessionDialog.querySelecto
 let showArchived=false, managedSession, sessionOperation, managingSession=false, sessionActionAnchor
 
 function sessionLabel(record) {
-  return record.customTitle || record.started || record.repoDocument
+  return record.customTitle || record.started || record.repoDocument || record.activeDocId
     ? record.title : (record.draft || '').trim().split('\n')[0] || 'New session'
 }
 
@@ -238,9 +254,10 @@ function drawSidebar() {
       label.textContent=sessionLabel(record)
       row.append(label)
       row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
-      if (views.get(record.id)?.running) {
+      const view=views.get(record.id)
+      if (view?.running || liveTurn(record.turnState)) {
         const dot=document.createElement('i')
-        const attention=views.get(record.id).attention
+        const attention=view?.attention || record.turnState==='awaiting_input'
         dot.className=attention?'running-dot needs-input':'running-dot'
         dot.title=attention?'Needs your input':'Working'
         dot.setAttribute('aria-hidden','true')
@@ -351,6 +368,7 @@ sessionDialog.onclose=()=>{
   target.focus({preventScroll:true})
 }
 function activate(record) {
+  if (record!==current) views.get(current?.id)?.hide()
   current=record
   showArchived=Boolean(record.archivedAt)
   sessionStorage.setItem(activeSessionKey,record.id)
@@ -372,7 +390,8 @@ async function createChatForDocument(sourceRecord, docId) {
   const defaultAgent=harnesses()[0]
   if (!defaultAgent || !sourceRecord.folder || !docId) return
   const id=crypto.randomUUID()
-  await invoke('use_folder',{sessionId:id,sourceId:sourceRecord.id,expectedFolder:sourceRecord.folder})
+  const folder=await invoke('use_folder',{sessionId:id,sourceId:sourceRecord.id,expectedFolder:sourceRecord.folder})
+  if (folder.available===false) throw new Error('The session folder is unavailable or has changed.')
   const opened=await invoke('open_document',{sessionId:id,docId,harness:defaultAgent.id})
   const record={
     id,
@@ -386,7 +405,8 @@ async function createChatForDocument(sourceRecord, docId) {
     activeDocId:opened.docId,
   }
   records.unshift(record)
-  await save(record)
+  serverRecords.add(id)
+  syncChannel?.postMessage({type:'sessions'})
   activate(record)
 }
 async function refreshCatalog() {
@@ -408,7 +428,10 @@ async function refreshCatalog() {
       else if (!views.has(remote.id)) Object.assign(existing,remote)
       else {
         const wasArchived=Boolean(existing.archivedAt)
-        Object.assign(existing,{title:remote.title,customTitle:remote.customTitle,archivedAt:remote.archivedAt})
+        Object.assign(existing,{
+          title:remote.title,customTitle:remote.customTitle,archivedAt:remote.archivedAt,
+          activeDocId:remote.activeDocId,turnState:remote.turnState,
+        })
         views.get(existing.id).updateControls()
         if (existing===current && !wasArchived && remote.archivedAt) activateAvailable()
       }
@@ -530,7 +553,7 @@ function makeView(record) {
   artifactButton.className='document-button'
   artifactButton.setAttribute('aria-label','Document')
   artifactButton.append(graphIcon('file'),document.createTextNode('Document'),artifactUpdates)
-  let choosing=false, bound=false, archived=false, initializing=true, pendingFeedbackId
+  let choosing=false, bound=false, archived=false, initializing=true, disposed=false, pendingFeedbackId, pendingChatTurn
   const openingFeedback='Opening the document…'
   const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
   let hadArtifact=false
@@ -593,6 +616,7 @@ function makeView(record) {
   const chat=mountChat({record,root,call,trace,syncChannel,saveRecord:fields=>{void save(record,fields)},
     getDocumentComments:()=>artifact?.documentComments || [],
     changed(){
+      if (disposed) return
       if (chat.parentAttention && !hadAttention && root.isConnected) exposeRequest()
       hadAttention=chat.parentAttention
       controls()
@@ -637,15 +661,25 @@ function makeView(record) {
   const previewObserver=new ResizeObserver(schedulePreviewWidth)
   previewObserver.observe(root)
   previewObserver.observe(el('body'))
+  function locateChatTurn(turnId) {
+    if (initializing) {pendingChatTurn=turnId;return}
+    if (!root.isConnected) return
+    root.classList.remove('review-focus')
+    if (!docPane.hidden && matchMedia('(max-width: 800px)').matches) panel(false,'comment_chat')
+    controls()
+    if (!chat.locateTurn(turnId)) {
+      void chat.poll(true).then(()=>{
+        if (root.isConnected) chat.locateTurn(turnId)
+      }).catch(()=>{})
+    }
+  }
+
   artifact=mountArtifact(docPane,call,record.id,attachReference,chat,controls,trace,(turnId,originSessionId)=>{
     if (originSessionId && originSessionId!==record.id) {
       void switchToSession(originSessionId,turnId)
       return
     }
-    root.classList.remove('review-focus')
-    if (matchMedia('(max-width: 800px)').matches) panel(false,'comment_chat')
-    controls()
-    chat.locateTurn(turnId)
+    locateChatTurn(turnId)
   },{
     onNewChatForDocument:docId=>{
       if (bound && !archived && !folderStale && !chat.busy) {
@@ -695,7 +729,7 @@ function makeView(record) {
     prompt.setAttribute('aria-busy',String(initializing))
     const folderTrigger=el('open')
     const locked=record.started || chat.hasConversationIdentity || chat.busy || choosing || initializing
-    folderTrigger.disabled=locked || record.repoDocument || artifact.busy
+    folderTrigger.disabled=locked || chat.documentOnly || record.repoDocument || artifact.busy
     el('folder-recovery').hidden=!folderStale
     el('refresh-folder').disabled=choosing || initializing
     el('harness').disabled=locked || folderStale
@@ -767,6 +801,7 @@ function makeView(record) {
     }
   }
   async function showBinding(current) {
+    if (disposed) return
     archived=current.available===false
     binding=archived ? undefined : {folder:current.folder,identity:current.identity}
     folderStale=false
@@ -857,7 +892,7 @@ function makeView(record) {
   harnessPicker.onchange=async()=>{
     const next=harnessPicker.value
     if (!findHarness(next)) return
-    if (record.repoDocument) {
+    if (chat.documentOnly) {
       choosing=true
       controls()
       try { await chat.setDocumentHarness(next,binding) }
@@ -909,7 +944,7 @@ function makeView(record) {
   async function restore() {
     let chatError
     try {await chat.restore()} catch (error) {chatError=error}
-    if (record.folder) {
+    if (!disposed && record.folder) {
       const current=await call('use_folder',{sourceId:record.id})
       await showBinding(current)
       if (!record.started && !record.repoDocument && artifact.importedTitle) {
@@ -925,8 +960,15 @@ function makeView(record) {
   }
   restore().catch(error=>{status.textContent=String(error)}).finally(()=>{
     initializing=false
-    controls()
-    openPendingFeedback()
+    if (!disposed) {
+      controls()
+      openPendingFeedback()
+      if (pendingChatTurn) {
+        const turnId=pendingChatTurn
+        pendingChatTurn=null
+        locateChatTurn(turnId)
+      }
+    }
   })
   controls()
   return {
@@ -936,12 +978,24 @@ function makeView(record) {
     repositoryButton:repository.button,
     trace,
     updateControls:controls,
-    dispose() {previewObserver.disconnect();chat.dispose()},
-    locateTurn:turnId=>chat.locateTurn(turnId),
+    hide() {
+      folderPicker.close()
+      chat.closeAgentSettings()
+    },
+    dispose() {
+      disposed=true
+      previewObserver.disconnect()
+      if (previewWidthFrame) cancelAnimationFrame(previewWidthFrame)
+      artifact.dispose()
+      repository.dispose()
+      chat.dispose()
+    },
+    locateTurn:locateChatTurn,
     pollChat() {
-      if (!initializing) void chat.poll()
+      if (!initializing && !disposed) void chat.poll()
     },
     get running() {return chat.busy},
+    get needsPoll() {return chat.busy || liveTurn(record.turnState)},
     get attention() {return chat.attention},
     pollGit() {
       if (initializing || folderStale) return
@@ -951,6 +1005,7 @@ function makeView(record) {
       if (!initializing && bound && !folderStale) artifact.invalidate()
     },
     show() {
+      if (!initializing) void chat.poll()
       trace('ui.session_selected')
       if (chat.parentAttention) exposeRequest()
       folderPicker.close()
@@ -999,9 +1054,17 @@ async function openWorkspace() {
 retryStartup.onclick=openWorkspace
 const artifactUpdated=()=>views.get(current?.id)?.artifactUpdated()
 void subscribeArtifactUpdates(artifactUpdated).catch(error=>console.warn('Could not subscribe to workspace documents',error))
-window.addEventListener('focus',artifactUpdated)
+window.addEventListener('focus',()=>{
+  artifactUpdated()
+  views.get(current?.id)?.pollChat()
+  if (current) void refreshCatalog()
+})
 void openWorkspace()
 setInterval(()=>views.get(current?.id)?.pollGit(),900)
 setInterval(()=>{
-  for (const view of views.values()) view.pollChat()
+  for (const view of views.values()) {
+    if (view.needsPoll) view.pollChat()
+  }
 },300)
+setInterval(()=>views.get(current?.id)?.pollChat(),1200)
+setInterval(()=>{if (current) void refreshCatalog()},4000)
