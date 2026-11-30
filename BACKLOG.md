@@ -79,6 +79,8 @@ The central agent maintains the assignment log in the primary checkout of `main`
 - 2026-11-29 · Reviewed provider adapters through `bff6a6d`, session ownership through `501c485`, and the two clients through `4296d1c`. The combined branch at `b73faf3` passed 50 UI, 5 browser bridge, and 44 Rust checks. Signed-in Codex staged a cited document that the author could commit and reopen. The installed, signed-out Claude CLI preserved the exact unsent draft.
 - 2026-11-29 · Changes requested after two-tab review. `client` owns stale folder selection and already-answered approvals on `codex/harness-client-hardening` in `/private/tmp/rw-harness-client-hardening`. `providers` owns first-turn identity following a definite rejection on `codex/harness-identity-fix` in `/private/tmp/rw-harness-identity-fix`. Both start at `b73faf3`. `runtime` is checking the native macOS window on `codex/harness-desktop-qa` in `/private/tmp/rw-harness-desktop-qa` from `219de69`.
 
+- 2026-11-29 · Reviewed and integrated `7c44162` for provisional native identity. `providers` is qualifying explicit recovery from uncertain delivery on `codex/harness-reconcile` in `/private/tmp/rw-harness-reconcile` from that commit. Native QA restored the pending review, draft, and reference after relaunch. `runtime` owns a quit-confirmation correction on `codex/harness-desktop-close` in `/private/tmp/rw-harness-desktop-close` from `b73faf3`. The coordinator verified that an abruptly terminated host loses its document-tool access before another host starts.
+
 ```text
 <task ID> · <status>
 Owner / reviewer:
