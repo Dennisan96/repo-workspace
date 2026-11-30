@@ -2277,8 +2277,17 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   const agent=store('suggest',{author:'codex',base:3,op:'agent-edge-and-prose',edits:[
     {target:'body',value:combined.replace('Send receipt','Send immediately').replace('Evidence expires monthly.','Evidence expires quarterly.')}
   ]})
+  const unrelated=store('suggest',{author:'claude',base:3,op:'unrelated-title',edits:[{target:'title',value:'Archival policy'}]})
+  const unrelatedGroup=queue.locator('.change-group').filter({hasText:'Claude Code · Suggestion '+unrelated.proposal_id})
+  const viewDocument=()=>queue.getByRole('button',{name:'View document',exact:true}).click()
+  await changes.click()
+  await unrelatedGroup.getByRole('button',{name:'Accept',exact:true}).click()
+  await viewDocument()
+
   const preview=id=>page.getByRole('checkbox',{name:'Preview suggestion '+id,exact:true})
-  for (const proposal of store('snapshot').pending) await preview(proposal.id).check()
+  for (const proposal of store('snapshot').pending.filter(item=>item.id!==unrelated.proposal_id)) {
+    await preview(proposal.id).check()
+  }
   const reviewSelected=page.getByRole('button',{name:'Review selected',exact:true})
   await page.locator('#version').getByText('Version 3 · Review selected changes',{exact:true}).waitFor()
   assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Inbox')
@@ -2290,6 +2299,12 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   const agentEdge=agentGroup.getByRole('article').filter({hasText:'Edge label · send'})
   await agentEdge.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
   assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),2)
+  await unrelatedGroup.getByRole('button',{name:'Accept',exact:true}).waitFor()
+  await viewDocument()
+  await changes.click()
+  await unrelatedGroup.getByRole('button',{name:'Accepted',exact:true}).waitFor()
+  await viewDocument()
+  await reviewSelected.click()
   await agentEdge.getByRole('button',{name:'Accept',exact:true}).click()
   await page.evaluate(({proposal})=>{
     const key=Object.keys(localStorage).find(key=>key.startsWith('workspace.change-review.'))
@@ -2311,9 +2326,12 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   await page.getByText('Version 4 saved.',{exact:true}).waitFor()
   assert.equal(store('snapshot').fields.body,combined.replace('Inbox','Receipt intake').replace('Send receipt','Queue receipt')
     .replace('Evidence expires monthly.','Evidence expires quarterly.'))
-  const pending=store('snapshot').pending
-  assert.equal(pending.length,1)
-  await preview(pending[0].id).check()
+  const snapshot=store('snapshot')
+  assert.equal(snapshot.fields.title,'Receipt policy')
+  assert.equal(snapshot.pending.length,2)
+  const staleEdge=snapshot.pending.find(item=>item.author==='codex')
+  assert.ok(snapshot.pending.some(item=>item.id===unrelated.proposal_id))
+  await preview(staleEdge.id).check()
   assert.equal(await part('send').getAttribute('data-diagram-label'),'Queue receipt')
   await page.getByRole('button',{name:'Review update',exact:true}).click()
   const replacement=queue.getByRole('button',{name:'Use proposed change',exact:true})

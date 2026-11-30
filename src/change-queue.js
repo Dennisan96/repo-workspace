@@ -116,7 +116,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   const savedKey='workspace.change-review.'+sessionId
   const olderBodies=new Map()
   const parsed=new Map()
-  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals
+  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals,scopedReview=false
   let showSource=false
 
   function bulkChanges() {
@@ -143,6 +143,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   }
 
   function remember() {
+    if (scopedReview) return
     localStorage.setItem(savedKey,JSON.stringify({format:selectionFormat,head:state?.head,accepted:[...accepted]}))
   }
 
@@ -304,7 +305,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       }
       if (!state || state.head!==latest.head) {
         const saved=JSON.parse(localStorage.getItem(savedKey) || 'null')
-        accepted=new Set(saved?.format===selectionFormat && saved.head===latest.head?saved.accepted:[])
+        accepted=new Set((!scopedReview || reviewProposals) && saved?.format===selectionFormat && saved.head===latest.head?saved.accepted:[])
         attempt=null
       }
       const available=new Set(latest.changes.filter(selectable).map(keyFor))
@@ -312,7 +313,8 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       state=latest
       if (reviewProposals) {
         const candidates=state.changes.filter(item=>reviewProposals.has(item.proposal) && item.status==='ready')
-        const previous=state.changes.filter(item=>accepted.has(keyFor(item)))
+        const previous=state.changes.filter(item=>reviewProposals.has(item.proposal) && accepted.has(keyFor(item)))
+        accepted=new Set(previous.map(keyFor))
         for (const item of candidates) {
           if (!candidates.some(other=>overlap(item,other)) && !previous.some(other=>overlap(item,other))) {
             accepted.add(keyFor(item))
@@ -320,7 +322,6 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         }
         reviewProposals=null
         attempt=null
-        remember()
       }
       parsed.clear()
       render()
@@ -402,17 +403,35 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
     show(proposals){
       if (panel.hidden) feedback.textContent='Loading changes…'
       reviewProposals=proposals?.length ? new Set(proposals) : null
+      if (scopedReview || reviewProposals) {
+        state=null
+        accepted.clear()
+        attempt=null
+      }
+      scopedReview=Boolean(reviewProposals)
       panel.hidden=false
+      if (!state) render()
       heading.focus({preventScroll:true})
       void load()
     },
-    hide(){panel.hidden=true;loading++;reviewProposals=null},
+    hide(){
+      panel.hidden=true
+      loading++
+      reviewProposals=null
+      if (scopedReview) {
+        state=null
+        accepted.clear()
+        attempt=null
+        scopedReview=false
+      }
+    },
     reset(){
       panel.hidden=true
       loading++
       accepted.clear()
       attempt=null
       reviewProposals=null
+      scopedReview=false
       state=null
       showSource=false
       olderBodies.clear()
