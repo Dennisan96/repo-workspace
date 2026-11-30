@@ -26,7 +26,9 @@ npm ci
 npm run desktop
 ```
 
-Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements. For a local macOS application bundle run `npm run package`. Distribution signing and notarization are future work.
+Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements.
+
+Run `npm run package` to build a local macOS application bundle. Without Apple signing settings, Tauri seals the bundle with an ad-hoc signature. For distribution outside the Mac App Store, configure a Developer ID Application identity and notarization credentials before packaging. [Tauri macOS code signing](https://v2.tauri.app/distribute/sign/macos/)
 
 To pick up a saved local conversation, select its original folder and coding agent, then choose **Open existing session** in the composer. The picker lets you read the transcript before choosing **Continue session**. Send a message from the opened chat to resume the original conversation. Close the provider session in the other app first if it is still in use.
 

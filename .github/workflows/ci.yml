@@ -31,6 +31,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: npm run package
+      - run: codesign --verify --deep --strict "src-tauri/target/release/bundle/macos/Repo Workspace.app"
 
   browser-tests:
     name: UI & browser tests
