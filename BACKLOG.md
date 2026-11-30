@@ -76,6 +76,9 @@ The central agent maintains the assignment log in the primary checkout of `main`
 - Foundation coordinator and integration reviewer: harness architecture chat, branch `codex/harness-foundation` in `/private/tmp/rw-harness-foundation`. Base `8918c76`.
 - 2026-11-29 · User approved the shared Rust session service for desktop and web, durable recovery, and qualification on both harnesses. Provider adapters and fixture tests are assigned to `providers` on `codex/harness-providers` in `/private/tmp/rw-harness-providers`. Session ownership and persistence are assigned to `runtime` on `codex/harness-runtime` in `/private/tmp/rw-harness-runtime`. Chat UI and client contract tests are assigned to `client` on `codex/harness-client` in `/private/tmp/rw-harness-client`. All three start at `8918c76`. The coordinator integrates the shared browser host and verifies both entry points. DOC-02 and DOC-04 keep their existing owners.
 
+- 2026-11-29 · Reviewed provider adapters through `bff6a6d`, session ownership through `501c485`, and the two clients through `4296d1c`. The combined branch at `b73faf3` passed 50 UI, 5 browser bridge, and 44 Rust checks. Signed-in Codex staged a cited document that the author could commit and reopen. The installed, signed-out Claude CLI preserved the exact unsent draft.
+- 2026-11-29 · Changes requested after two-tab review. `client` owns stale folder selection and already-answered approvals on `codex/harness-client-hardening` in `/private/tmp/rw-harness-client-hardening`. `providers` owns first-turn identity following a definite rejection on `codex/harness-identity-fix` in `/private/tmp/rw-harness-identity-fix`. Both start at `b73faf3`. `runtime` is checking the native macOS window on `codex/harness-desktop-qa` in `/private/tmp/rw-harness-desktop-qa` from `219de69`.
+
 ```text
 <task ID> · <status>
 Owner / reviewer:
