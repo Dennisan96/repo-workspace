@@ -107,6 +107,7 @@ test('native composer settings send defaults and apply isolated next-turn select
     await panel.getByText('Effective · Plan mode',{exact:true}).waitFor()
     assert.equal(await trigger.innerText(),'Claude Code')
     assert.match(await trigger.getAttribute('aria-label'),/Selected Claude/)
+    assert.equal(await trigger.locator('#agent-settings-provider').evaluate(label=>label.scrollWidth<=label.clientWidth),true)
     assert.equal(await model.inputValue(),'fixture-alias')
     if (screenshots) await page.screenshot({path:join(screenshots,'04-claude-mobile-effective.png')})
     assert.deepEqual((await audit()).filter(entry=>entry.provider==='claude'),[

@@ -577,6 +577,7 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
   .composer-tools .folder-wrap:has(.folder-trigger[data-unbound]) {max-width:100%}
   .folder-trigger[data-unbound] #repo,.folder-trigger[data-unbound] [data-icon='down'] {display:none}
   .folder-trigger[data-unbound] .folder-compact-label {display:inline}
+  #agent-settings-trigger {max-width:46%;padding-inline:5px;gap:4px}
   #agent-settings-label {display:none}
   #agent-settings-provider {display:inline}
   .agent-settings-agent,.agent-setting {grid-template-columns:minmax(0,1fr);gap:4px}
