@@ -931,3 +931,141 @@ test('structural diagram edits review and survive a portable save, fresh reposit
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('document history compares, stages restore and source changes, and navigates long historical and live Markdown', {timeout:120_000}, async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-history-tools-'))
+  const repo=join(dir,'repo')
+  const shots=process.env.DOCUMENT_HISTORY_SCREENSHOTS
+  const previous=process.env.REPO_WORKSPACE_WEB_DATA
+  let server,browser,page
+  const source=[
+    '', '## Overview', '', 'Retry budget is 2.', '', 'Inspect the queue **backlog** before rollout.', '',
+    ...Array.from({length:18},(_,index)=>['## Check '+(index+1),'','Review the deployment gates for this stage.','']).flat(),
+    '## Rollout risk', '', 'A queue backlog may postpone release.', '', '### Recovery', '',
+    'Measure queue backlog after recovery.', '',
+  ].join('\n')
+  const title='Delivery RFC'
+  const laterTitle='Delivery RFC · Updated'
+  const path=join(repo,'delivery.md')
+  const sourceTwo=source.replace('Retry budget is 2.','Retry budget is 4.')
+  const sourceThree=sourceTwo.replace('Retry budget is 4.','Retry budget is 6.')
+  try {
+    await mkdir(repo)
+    execFileSync('git',['init','--quiet',repo])
+    await writeFile(path,'# '+title+'\n'+source)
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    page=await browser.newPage({viewport:{width:1280,height:840},reducedMotion:'reduce'})
+    const errors=[]
+    page.on('pageerror',error=>errors.push(error.message))
+    page.setDefaultTimeout(15_000)
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    await chooseWorkspacePath(page,repo)
+    await getButton(page,'Repository documents').click()
+    await page.getByRole('button',{name:/Delivery RFC.*delivery\.md/}).click()
+    await page.getByRole('heading',{name:title,exact:true}).waitFor()
+    const editor=page.getByRole('dialog',{name:'Edit Markdown',exact:true})
+    const markdown=editor.getByLabel('Markdown source')
+    const queue=page.getByRole('region',{name:'Review changes'})
+    const history=page.getByRole('region',{name:'Version history'})
+    const comparison=page.getByRole('dialog',{name:'Compare versions',exact:true})
+    const compareChanges=comparison.locator('#version-compare-changes')
+    const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
+    const openSource=()=>getButton(page,'Edit Markdown').click()
+    const review=async(text,note,number)=>{
+      await queue.waitFor()
+      await queue.getByText(text,{exact:true}).waitFor()
+      await getButton(queue,'Accept all').click()
+      if (note) await queue.getByLabel('Revision note').fill(note)
+      if (shots && number===2) await page.screenshot({path:join(shots,'02-commit-note.png')})
+      await getButton(queue,'Commit version').click()
+      await version(number)
+    }
+    await version(1)
+    await openSource()
+    assert.equal(await markdown.inputValue(),source)
+    await markdown.fill(sourceTwo)
+    if (shots) await page.screenshot({path:join(shots,'01-edit-markdown.png')})
+    await page.keyboard.press('Escape')
+    await editor.waitFor({state:'hidden'})
+    await openSource()
+    assert.equal(await markdown.inputValue(),sourceTwo)
+    await getButton(editor,'Review changes').click()
+    assert.match(await page.locator('#version').textContent(),/^Version 1\b/)
+    await review('Retry budget is 4.','Expand the retry window.',2)
+
+    await openSource()
+    await editor.getByLabel('Document title').fill(laterTitle)
+    await markdown.fill(sourceThree)
+    await markdown.press('Control+Enter')
+    await review('Retry budget is 6.','',3)
+    await page.getByRole('heading',{name:laterTitle,exact:true}).waitFor()
+
+    await getButton(page,'Version history').click()
+    await history.getByText('Expand the retry window.',{exact:true}).waitFor()
+    await getButton(history,'Compare versions').click()
+    await comparison.getByLabel('From version').selectOption('1')
+    await comparison.getByLabel('To version').selectOption('3')
+    await compareChanges.getByText('Retry budget is 2.',{exact:true}).waitFor()
+    await compareChanges.getByText('Retry budget is 6.',{exact:true}).waitFor()
+    await compareChanges.getByText(laterTitle,{exact:true}).waitFor()
+    if (shots) await page.screenshot({path:join(shots,'03-compare-versions.png')})
+    await getButton(comparison,'Source').click()
+    assert.equal(await getButton(comparison,'Source').getAttribute('aria-pressed'),'true')
+    await page.keyboard.press('Escape')
+    await comparison.waitFor({state:'hidden'})
+
+    await getButton(page,'Outline').click()
+    const outline=page.getByRole('navigation',{name:'Document outline'})
+    await getButton(outline,'Rollout risk').press('Enter')
+    await page.locator('#body h2:focus').getByText('Rollout risk',{exact:true}).waitFor()
+    assert.ok(await page.locator('.document .scroll').evaluate(el=>el.scrollTop)>0)
+    await getButton(page,'Outline').click()
+
+    await page.setViewportSize({width:390,height:844})
+    await getButton(page,'Version history').click()
+    await getButton(history,'Version 1').click()
+    await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
+    assert.equal(await getButton(page,'Edit Markdown').isVisible(),false)
+    await page.keyboard.press('Control+f')
+    const find=page.getByRole('searchbox',{name:'Find in document'})
+    await find.fill('queue backlog')
+    await page.getByText('1 of 3',{exact:true}).waitFor()
+    await find.press('Enter')
+    await page.getByText('2 of 3',{exact:true}).waitFor()
+    await find.press('Shift+Enter')
+    await page.getByText('1 of 3',{exact:true}).waitFor()
+    await page.locator('.document-find-match.active').first().waitFor()
+    if (shots) await page.screenshot({path:join(shots,'04-find-historical-compact.png')})
+    await find.press('Escape')
+    await find.waitFor({state:'hidden'})
+
+    await getButton(page,'Restore as suggestion').click()
+    await queue.waitFor()
+    if (shots) await page.screenshot({path:join(shots,'05-review-restore-compact.png')})
+    await review('Retry budget is 2.','Restore the original rollout.',4)
+    await page.getByRole('heading',{name:title,exact:true}).waitFor()
+    await openSource()
+    assert.equal(await markdown.inputValue(),source)
+    await page.keyboard.press('Escape')
+    await getButton(page,'Version history').click()
+    await history.getByText('Restore the original rollout.',{exact:true}).waitFor()
+    await getButton(history,'Version 3').click()
+    await page.getByRole('heading',{name:laterTitle,exact:true}).waitFor()
+    await page.getByText('Viewing version 3 · Read-only',{exact:true}).waitFor()
+    await getButton(page,'Back to latest').click()
+    await version(4)
+    assert.deepEqual(errors,[])
+  } catch(error) {
+    if (shots && page) await page.screenshot({path:join(shots,'history-fixture-failure.png')}).catch(()=>{})
+    throw error
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if (previous===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=previous
+    await rm(dir,{recursive:true,force:true})
+  }
+})

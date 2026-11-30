@@ -313,10 +313,18 @@ $('new-session').onclick=create
 $('compact-new').onclick=create
 collapse(false,false)
 
+/** @typedef {{prompt:HTMLTextAreaElement,harness:HTMLSelectElement} & Record<'open'|'start'|'stop'|'refresh-folder'|'open-existing-session'|'save-repository-document',HTMLButtonElement>} SessionControls */
+
 function makeView(record) {
-  const root=$('session-template').content.firstElementChild.cloneNode(true)
+  const template=/** @type {HTMLTemplateElement} */ ($('session-template'))
+  const root=/** @type {HTMLElement} */ (template.content.firstElementChild.cloneNode(true))
   paintIcons(root)
-  const el=id=>root.querySelector('#'+id)
+  /**
+   * @template {string} Id
+   * @param {Id} id
+   * @returns {Id extends keyof SessionControls ? SessionControls[Id] : HTMLElement}
+   */
+  const el=id=>/** @type {Id extends keyof SessionControls ? SessionControls[Id] : HTMLElement} */ (root.querySelector('#'+id))
   let binding, folderStale=false
   const scopedCommands=new Set([
     'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','open_repo_document',
@@ -350,7 +358,7 @@ function makeView(record) {
       throw error
     }
   }
-  const docPane=root.querySelector('.document')
+  const docPane=/** @type {HTMLElement} */ (root.querySelector('aside.document'))
   const prompt=el('prompt'), status=el('status')
   const artifactButton=document.createElement('button')
   const artifactUpdates=document.createElement('span')
@@ -664,7 +672,7 @@ function makeView(record) {
   harnessPicker.append(...harnesses().map(agent=>new Option(agent.label,agent.id)))
   function syncHarnessPicker() {
     const value=record.harness || ''
-    const unavailable=harnessPicker.querySelector('[data-unavailable]')
+    const unavailable=/** @type {HTMLOptionElement|null} */ (harnessPicker.querySelector('option[data-unavailable]'))
     if (!findHarness(value) && unavailable?.value!==value) {
       unavailable?.remove()
       const option=new Option(labelForHarness(value)+' (unavailable)',value)
@@ -674,8 +682,8 @@ function makeView(record) {
     }
     harnessPicker.value=value
   }
-  harnessPicker.onchange=async e=>{
-    const next=e.target.value
+  harnessPicker.onchange=async()=>{
+    const next=harnessPicker.value
     if (!findHarness(next)) return
     if (record.repoDocument) {
       choosing=true
@@ -780,7 +788,8 @@ function makeView(record) {
 }
 
 const startupStatus=$('startup-status'), retryStartup=$('retry-startup')
-const newSession=$('new-session'), compactNew=$('compact-new')
+const newSession=/** @type {HTMLButtonElement} */ ($('new-session'))
+const compactNew=/** @type {HTMLButtonElement} */ ($('compact-new'))
 newSession.disabled=compactNew.disabled=true
 async function openWorkspace() {
   retryStartup.hidden=true

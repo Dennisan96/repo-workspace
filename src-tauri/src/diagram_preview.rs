@@ -31,11 +31,13 @@ pub struct Request {
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub enum WidthSource {
-    OpenPanel,
-    ExpectedPanel,
-    DefaultPanel,
+    #[serde(rename = "open_panel")]
+    Open,
+    #[serde(rename = "expected_panel")]
+    Expected,
+    #[serde(rename = "default_panel")]
+    Default,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -64,9 +66,9 @@ pub fn record_width(
         "Invalid document preview width."
     );
     let source = match source {
-        WidthSource::OpenPanel => "open_panel",
-        WidthSource::ExpectedPanel => "expected_panel",
-        WidthSource::DefaultPanel => bail!("The default panel width does not need to be stored."),
+        WidthSource::Open => "open_panel",
+        WidthSource::Expected => "expected_panel",
+        WidthSource::Default => bail!("The default panel width does not need to be stored."),
     };
     db.execute(
         "INSERT INTO diagram_preview_widths VALUES (?, ?, ?, ?, ?)
@@ -106,12 +108,12 @@ fn width_for_session(
         Some((width, source)) if (3..=MAX_WIDTH).contains(&width) => (
             width,
             if source == "open_panel" {
-                WidthSource::OpenPanel
+                WidthSource::Open
             } else {
-                WidthSource::ExpectedPanel
+                WidthSource::Expected
             },
         ),
-        _ => (FALLBACK_WIDTH, WidthSource::DefaultPanel),
+        _ => (FALLBACK_WIDTH, WidthSource::Default),
     })
 }
 
@@ -153,7 +155,7 @@ fn browser() -> Result<PathBuf> {
 fn valid_png(png: &str) -> bool {
     let unpadded = png.trim_end_matches('=');
     png.len() <= MAX_PNG_BYTES
-        && png.len() % 4 == 0
+        && png.len().is_multiple_of(4)
         && png.len() - unpadded.len() <= 2
         && png.starts_with("iVBORw0KGgo")
         && unpadded
@@ -279,9 +281,9 @@ mod tests {
             Ok(serde_json::to_value(width_for_session(&db, session, doc)?)?)
         };
         assert_eq!(width("first", None)?, json!([420, "default_panel"]));
-        record_width(&db, "first", None, 360, WidthSource::ExpectedPanel)?;
-        record_width(&db, "first", Some("design"), 470, WidthSource::OpenPanel)?;
-        record_width(&db, "first", Some("notes"), 700, WidthSource::OpenPanel)?;
+        record_width(&db, "first", None, 360, WidthSource::Expected)?;
+        record_width(&db, "first", Some("design"), 470, WidthSource::Open)?;
+        record_width(&db, "first", Some("notes"), 700, WidthSource::Open)?;
         assert_eq!(width("first", Some("design"))?, json!([470, "open_panel"]));
         assert_eq!(
             width("first", Some("another"))?,

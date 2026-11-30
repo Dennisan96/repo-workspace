@@ -27,11 +27,15 @@ enum Request {
         has_local_draft: bool,
     },
     ListVersions {},
+    ListVersionHistory {},
+    CompareVersions { from: i64, to: i64 },
     ListChanges {},
     CommitChanges {
         head: i64,
         operation: String,
         picks: Vec<review_queue::Pick>,
+        #[serde(rename = "revisionNote")]
+        revision_note: Option<String>,
     },
     ReadVersion {
         version: i64,
@@ -82,12 +86,15 @@ fn main() -> Result<()> {
             op,
         } => store::create_document(&mut db, "codex", &op, &title, &markdown)?,
         Request::ListVersions {} => json!(store::committed_versions(&db)?),
+        Request::ListVersionHistory {} => store::version_history_in(&db, store::DEFAULT_DOC)?,
+        Request::CompareVersions { from, to } => review_queue::compare_versions(&db, store::DEFAULT_DOC, from, to)?,
         Request::ListChanges {} => review_queue::list(&db)?,
         Request::CommitChanges {
             head,
             operation,
             picks,
-        } => json!(review_queue::commit(&mut db, head, &operation, picks)?),
+            revision_note,
+        } => json!(review_queue::commit_doc(&mut db, store::DEFAULT_DOC, head, &operation, picks, revision_note.as_deref())?),
         Request::ReadVersion { version } => store::committed_version(&db, version)?,
         Request::ReadCopyVersion { version } => store::revision_for_copy(&db, version)?,
         Request::ResolveComment {

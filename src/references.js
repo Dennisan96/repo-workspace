@@ -1,3 +1,5 @@
+import { legacyReferenceAnchor } from './legacy-artifact.js'
+
 export const tokenFor=number=>'[@'+number+']'
 export const isReviewItem=reference=>Boolean(reference.comment || reference.suggestion)
 export const referenceLabel=reference=>reference.codeEvidenceId ? reference.label : reference.comment || reference.suggestion?.label || reference.excerpt || reference.label
@@ -9,8 +11,7 @@ export function referenceAnchor(reference) {
     return {artifact:'document',key:document[2] ? 'body' : document[1],text:reference.excerpt,
       ...(document[2] ? {image:Number(document[2])} : {start:Number(document[3] || 0)})}
   }
-  const diagram=reference.label.match(/^Event delivery diagram \((body|router|email|webhook|email_path|webhook_path), version /)
-  return diagram && {artifact:'event-delivery',key:diagram[1],text:reference.excerpt}
+  return legacyReferenceAnchor(reference)
 }
 
 export function referenceNumbers(value) {

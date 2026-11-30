@@ -44,6 +44,10 @@ To add a coding harness, implement its [adapter](src-tauri/src/provider/mod.rs) 
 
 Repository saves write authored diagrams as Mermaid with the editable source embedded in the Markdown file. A Mermaid-capable viewer can render the figure. Reopening a generated figure restores its stable IDs, node positions, groups, and labels.
 
+Use **Outline** to jump between document headings and **Find** or **⌘F** to search the rendered text. Press Enter for the next match or Shift+Enter for the previous one. **Edit Markdown** opens the full title and source and stages your changes for review.
+
+Open **Version history** to view or compare committed revisions. When reviewing changes, you can add a revision note before committing. **Restore as suggestion** stages a historical version for review as a new revision, keeping the later versions available.
+
 ## Review diagrams in a document
 
 1. Ask your agent to create an inline diagram, for example “Create a delivery design doc with a diagram showing the email and webhook paths.” Open **Document**, then click a box or arrow. You can also focus it and press Enter or Space.
@@ -107,6 +111,8 @@ npm test
 ```
 
 Install Google Chrome for the browser suites. See [testing from a worktree](AGENTS.md#test-from-your-worktree) for focused tests and an isolated browser session for visual checks.
+
+Run `npm run check:types` and `npm run check:format` to check the frontend source and code formatting. CI also runs Clippy over all Rust targets with warnings treated as errors.
 
 ## Session diagnostics
 

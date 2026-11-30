@@ -664,6 +664,14 @@ pub enum Command {
     ListVersions {
         doc_id: Option<String>,
     },
+    ListVersionHistory {
+        doc_id: Option<String>,
+    },
+    CompareVersions {
+        from: i64,
+        to: i64,
+        doc_id: Option<String>,
+    },
     ListChanges {
         doc_id: Option<String>,
     },
@@ -671,6 +679,7 @@ pub enum Command {
         head: i64,
         operation: String,
         picks: Vec<crate::review_queue::Pick>,
+        revision_note: Option<String>,
         doc_id: Option<String>,
     },
     ReadVersion {
@@ -983,7 +992,7 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
             "This chat is configured for a different agent. Reopen the chat before sending."
         );
     }
-    let resume = remote.or_else(|| submission.resume.as_deref());
+    let resume = remote.or(submission.resume.as_deref());
     let external = current.chat["external"].as_bool().unwrap_or(false) || submission.external;
     ensure!(
         !external || resume.is_some(),
@@ -1492,6 +1501,19 @@ fn dispatch_workspace(
             };
             Ok(json!(store::committed_versions_in(&db, &id)?))
         }
+        Command::ListVersionHistory { doc_id } => {
+            let db = w.db()?;
+            let Some(id) = resolve_doc_id(&db, w, session_id, doc_id.as_deref())? else {
+                return Ok(json!([]));
+            };
+            store::version_history_in(&db, &id)
+        }
+        Command::CompareVersions { from, to, doc_id } => {
+            let db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            crate::review_queue::compare_versions(&db, &id, from, to)
+        }
         Command::ListChanges { doc_id } => {
             let db = w.db()?;
             let Some(id) = resolve_doc_id(&db, w, session_id, doc_id.as_deref())? else {
@@ -1503,13 +1525,14 @@ fn dispatch_workspace(
             head,
             operation,
             picks,
+            revision_note,
             doc_id,
         } => {
             let mut db = w.db()?;
             let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
                 .context("No active document.")?;
             Ok(json!(crate::review_queue::commit_doc(
-                &mut db, &id, head, &operation, picks
+                &mut db, &id, head, &operation, picks, revision_note.as_deref()
             )?))
         }
         Command::ReadVersion { version, doc_id } => {

@@ -1,6 +1,6 @@
 use crate::{
     code_evidence, diagram, diagram_preview, document_patch, session_store,
-    store::{self, ARTIFACT},
+    store::{self, legacy_artifact},
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::OptionalExtension;
@@ -65,7 +65,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "patches":{"type":"array","minItems":1,"maxItems":document_patch::MAX_PATCHES,"items":patch_item}
         }}},
         {"name":"suggest_changes","description":"Stage edits to the title or Markdown body for review. Use the complete new value for each edited field. Reserve full-body writes for title changes, major restructures, or whole-document rewrites; prefer patch_document for targeted prose edits.","inputSchema":{"type":"object","required":["base_version_id","operation_id","edits"],"properties":{
-            "artifact_id":{"enum":[ARTIFACT,"document"],"type":"string","description":"Defaults to the current artifact. Use event-delivery when explicitly creating the legacy demo."},
+            "artifact_id":{"enum":[legacy_artifact::ID,"document"],"type":"string","description":"Defaults to the current artifact. Use event-delivery when explicitly creating the legacy demo."},
             "base_version_id":{"type":["integer","null"],"minimum":1,"description":"Copy version from read_artifact. Null is only for creating the legacy event-delivery demo."},
             "base_proposal_id":proposal,"operation_id":operation,
             "comment_replies":replies,
@@ -180,7 +180,7 @@ fn call(
                             .find(|e| e["target"] == "title")?["value"]
                             .as_str()
                     })
-                    .unwrap_or("Event delivery");
+                    .unwrap_or(legacy_artifact::TITLE);
                 items.push(json!({
                     "artifact_id": s["artifact_id"],
                     "doc_id": doc_id,
@@ -331,7 +331,7 @@ fn call(
             let expected = if a["base_proposal_id"].is_i64() {
                 json!("document")
             } else if snapshot.is_null() {
-                json!(ARTIFACT)
+                json!(legacy_artifact::ID)
             } else {
                 snapshot["artifact_id"].clone()
             };
@@ -351,7 +351,7 @@ fn call(
                 None => anyhow::bail!("Missing base_version_id"),
             };
             ensure!(
-                base != 0 || a["artifact_id"] == ARTIFACT,
+                base != 0 || a["artifact_id"] == legacy_artifact::ID,
                 "A new Markdown document starts with create_document."
             );
             let op = a["operation_id"].as_str().unwrap_or("");
@@ -360,10 +360,7 @@ fn call(
             let attach = session_run.filter(|_| active.is_none());
             let doc_id = match active {
                 Some(id) => id,
-                None => {
-                    let id = session_store::new_id(db)?;
-                    id
-                }
+                None => session_store::new_id(db)?,
             };
             let repo_path = match session {
                 Some(sid) => session_store::session_folder(db, sid)?.unwrap_or_default(),
@@ -561,10 +558,15 @@ pub fn serve(
         let Some(id) = m.get("id") else { continue };
         let result = match m["method"].as_str() {
             Some("initialize") => {
-                let protocol_version = match m["params"]["protocolVersion"].as_str() {
-                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
-                    _ => "2025-11-25",
-                };
+                let protocol_version = m["params"]["protocolVersion"]
+                    .as_str()
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                        )
+                    })
+                    .unwrap_or("2025-11-25");
                 json!({
                     "protocolVersion": protocol_version,
                     "capabilities": {"tools": {}},
@@ -682,7 +684,7 @@ mod tests {
                 "operation_id":"retry","title":"Delivery policy","markdown":"Retry once."
             }}),
             json!({"name":"suggest_changes","arguments":{
-                "artifact_id":store::ARTIFACT,"operation_id":"retry","base_version_id":null,
+                "artifact_id":legacy_artifact::ID,"operation_id":"retry","base_version_id":null,
                 "edits":[{"target":"body","value":"Retry once."}]
             }}),
         ];
@@ -1333,7 +1335,7 @@ mod tests {
             &mut db,
             "codex",
             &json!({"name":"suggest_changes","arguments":{
-                "artifact_id":ARTIFACT,"base_version_id":null,"operation_id":"legacy-init",
+                "artifact_id":legacy_artifact::ID,"base_version_id":null,"operation_id":"legacy-init",
                 "edits":[{"target":"router","value":"API router"}]
             }}),
         )?;

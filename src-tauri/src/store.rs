@@ -11,7 +11,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const ARTIFACT: &str = "event-delivery";
+#[path = "store/legacy_artifact.rs"]
+pub mod legacy_artifact;
+
 pub const DEFAULT_DOC: &str = "default";
 
 pub fn now_ms() -> i64 {
@@ -52,6 +54,13 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             doc TEXT NOT NULL,
             is_repo_revision INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(doc_id, version)
+         );
+         CREATE TABLE IF NOT EXISTS doc_revision_notes(
+            doc_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            note TEXT NOT NULL,
+            PRIMARY KEY(doc_id, version),
+            FOREIGN KEY(doc_id, version) REFERENCES doc_versions(doc_id, version) ON DELETE CASCADE
          );
          CREATE TABLE IF NOT EXISTS doc_proposals(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -332,14 +341,8 @@ pub fn display_title_in(db: &Connection, doc_id: &str) -> Result<String> {
                     .filter(|v| !v.trim().is_empty())
             })
         })
-        .unwrap_or("Event delivery");
+        .unwrap_or(legacy_artifact::TITLE);
     Ok(title.to_owned())
-}
-
-fn delivery_template() -> Value {
-    json!({"body":"The router sends each event to its delivery worker. Email and webhook deliveries follow separate paths.",
-        "router":"Event router","email":"Email worker","webhook":"Webhook worker","email_path":"Email events","webhook_path":"Webhook events",
-        "router_pos":[85,135],"email_pos":[440,65],"webhook_pos":[440,208]})
 }
 
 pub fn version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
@@ -376,6 +379,23 @@ pub fn committed_versions(db: &Connection) -> Result<Vec<i64>> {
     committed_versions_in(db, DEFAULT_DOC)
 }
 
+pub fn version_history_in(db: &Connection, doc_id: &str) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT v.version, n.note FROM doc_versions v
+         LEFT JOIN doc_revision_notes n ON n.doc_id = v.doc_id AND n.version = v.version
+         WHERE v.doc_id = ? AND (
+            v.is_repo_revision = 1
+            OR v.version IN (SELECT committed FROM doc_proposals WHERE doc_id = ? AND committed IS NOT NULL)
+         ) ORDER BY v.version DESC",
+    )?;
+    let rows = stmt.query_map(params![doc_id, doc_id], |row| {
+        let version = row.get::<_, i64>(0)?;
+        let note = row.get::<_, Option<String>>(1)?;
+        Ok(json!({"version":version,"note":note}))
+    })?;
+    Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+}
+
 pub fn committed_version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
     let fields: Option<String> = db
         .query_row(
@@ -389,11 +409,7 @@ pub fn committed_version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Va
         .optional()?;
     let fields = fields.ok_or_else(|| anyhow::anyhow!("Version {id} is unavailable"))?;
     let fields: Value = serde_json::from_str(&fields)?;
-    let artifact = if fields.get("title").is_some() {
-        "document"
-    } else {
-        ARTIFACT
-    };
+    let artifact = legacy_artifact::artifact_id(&fields);
     Ok(json!({"version":id,"artifact_id":artifact,"fields":fields,"doc_id":doc_id}))
 }
 
@@ -582,7 +598,7 @@ pub fn can_create_artifact_in(db: &Connection, doc_id: &str) -> Result<bool> {
         .map(|latest| serde_json::from_str(&latest))
         .transpose()?;
     Ok(fields.is_none_or(|fields| {
-        fields == delivery_template() || fields == json!({"title":"","body":""})
+        legacy_artifact::is_empty_baseline(&fields)
     }))
 }
 
@@ -644,9 +660,8 @@ pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Res
         pending.push(proposal);
     }
     let fields: Value = serde_json::from_str(&doc)?;
-    let generic = fields.get("title").is_some();
     let baseline = is_repo_rev == 0
-        && (fields == delivery_template() || fields == json!({"title":"","body":""}))
+        && legacy_artifact::is_empty_baseline(&fields)
         && (head == 1
             || !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM doc_proposals WHERE doc_id = ? AND committed IS NOT NULL)",
@@ -678,7 +693,7 @@ pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Res
     Ok(json!({
         "doc_id": doc_id,
         "file_path": file_path,
-        "artifact_id": if generic { "document" } else { ARTIFACT },
+        "artifact_id": legacy_artifact::artifact_id(&fields),
         "version": head,
         "fields": fields,
         "pending": pending,
@@ -830,7 +845,7 @@ pub fn propose_draft_in(
             base,
             edits,
             replies,
-            delivery_template(),
+            legacy_artifact::template(),
             ProposalLinks {
                 draft: Some(draft),
                 ..Default::default()
@@ -922,7 +937,7 @@ pub fn propose_with_replies_tx(
         base,
         edits,
         replies,
-        delivery_template(),
+        legacy_artifact::template(),
         ProposalLinks::default(),
     )
 }
@@ -958,7 +973,7 @@ pub fn replace_suggestion_in(
             base,
             edits,
             Vec::new(),
-            delivery_template(),
+            legacy_artifact::template(),
             ProposalLinks {
                 replaces: Some(previous_id),
                 draft,
@@ -1499,9 +1514,8 @@ pub fn migrate_legacy_artifact_db(
         .iter()
         .any(|(id, _, _, _, _, committed)| committed.is_some() || !dismissed.contains(id));
     let has_non_template_version = versions.iter().any(|(_, doc)| {
-        serde_json::from_str::<Value>(doc).is_ok_and(|fields| {
-            fields != delivery_template() && fields != json!({"title":"","body":""})
-        })
+        serde_json::from_str::<Value>(doc)
+            .is_ok_and(|fields| !legacy_artifact::is_empty_baseline(&fields))
     });
     if binding.is_none()
         && repo_revs.is_empty()
@@ -1879,7 +1893,7 @@ mod tests {
         ensure_document(&db, DEFAULT_DOC, "", "").unwrap();
         db.execute(
             "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, 1, ?, 0)",
-            params![DEFAULT_DOC, delivery_template().to_string()],
+            params![DEFAULT_DOC, legacy_artifact::template().to_string()],
         )
         .unwrap();
         assert!(snapshot(&db).unwrap().is_null());

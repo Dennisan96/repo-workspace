@@ -1,4 +1,5 @@
-import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
+import { diagramFromToken, documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
+import {legacyArtifactTitle,legacyDiagramDefinition} from './legacy-artifact.js'
 
 const PNG_PREFIX='data:image/png;base64,'
 const CODE_FONT='font-family:Courier New,monospace;background-color:#f3f3f3'
@@ -53,14 +54,14 @@ function addPicture(target,src,width,caption) {
 
 export async function prepareDocumentCopy(snapshot,drawLegacy,{includeEvidenceAppendix=true}={}) {
   const generic=snapshot.artifact_id==='document'
-  const title=generic ? snapshot.fields.title || 'Untitled document' : 'Event delivery'
+  const title=generic ? snapshot.fields.title || 'Untitled document' : legacyArtifactTitle
   const source='Repo Workspace · Version '+snapshot.version+' · '+snapshot.source_id
   const content=element('div')
   const tokens=generic ? documentMarkdown.parse(snapshot.fields.body,{}) : []
   if (generic) content.innerHTML=documentMarkdown.renderer.render(tokens,documentMarkdown.options,{})
   else content.append(element('p',snapshot.fields.body))
   const definitions=new Map(tokens.flatMap(token=>{
-    const definition=token.meta?.workspaceDiagram
+    const definition=diagramFromToken(token)
     return definition ? [[definition.id,definition]] : []
   }))
   // The same definitions used by the live document supply the full diagrams.
@@ -97,11 +98,7 @@ export async function prepareDocumentCopy(snapshot,drawLegacy,{includeEvidenceAp
       const figure=element('figure')
       figure.append(drawLegacy(snapshot.fields))
       content.append(figure)
-      const keys=['router','email','webhook']
-      diagrams.push({figure,definition:{title:'Delivery routes',
-        nodes:keys.map(id=>({id,label:snapshot.fields[id]})),
-        edges:keys.slice(1).map(to=>({from:'router',to,label:snapshot.fields[to+'_path']})),
-      }})
+      diagrams.push({figure,definition:legacyDiagramDefinition(snapshot.fields)})
     }
     const rasterize=diagrams.length ? (await import('./diagram-preview.js')).renderDiagramImage : null
     for (const [index,{figure,definition}] of diagrams.entries()) {

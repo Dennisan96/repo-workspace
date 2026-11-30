@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it'
 import { parseDiagram, renderDiagram } from './diagram.js'
+import { textNodes } from './dom.js'
 
 export const markdown=new MarkdownIt({html:false,linkify:false,breaks:false}).disable(['image'])
 
@@ -75,9 +76,8 @@ export function markdownTextSelection(source,range,quote,references) {
   if (scope.textContent.includes(marker)) return null
   const expected=scope.textContent.slice(0,offset)+marker+scope.textContent.slice(offset+quote.length)
 
-  const fragment=document.createTreeWalker(range.cloneContents(),NodeFilter.SHOW_TEXT)
   const pieces=[]
-  for (let node=fragment.nextNode();node;node=fragment.nextNode()) {
+  for (const node of textNodes(range.cloneContents())) {
     if (node.length) pieces.push(node.data)
   }
   if (!pieces.length) return null
@@ -131,9 +131,15 @@ export function hydrateDocumentDiagrams(container,{interactive=true}={}) {
   }
 }
 
+/** @param {{meta?:Record<string,unknown>}} token */
+export function diagramFromToken(token) {
+  // The Markdown core rule attaches only diagrams accepted by parseDiagram.
+  return /** @type {import('./diagram.js').WorkspaceDiagram|undefined} */ (token.meta?.workspaceDiagram)
+}
+
 export function documentDiagram(source,id) {
-  const token=documentMarkdown.parse(source,{}).find(token=>token.meta?.workspaceDiagram?.id===id)
-  return token && {diagram:token.meta.workspaceDiagram,start:token.map[0]}
+  const token=documentMarkdown.parse(source,{}).find(token=>diagramFromToken(token)?.id===id)
+  return token && {diagram:diagramFromToken(token),start:token.map[0]}
 }
 
 export function diagramElement(diagram,kind,id) {
@@ -155,8 +161,8 @@ export function diagramEditSummary(source,proposed,delta,currentBase) {
   if (!currentBase || !oldBlock || !newBlock ||
     oldBlock.map[0]+1!==delta.start || newBlock.map[0]+1!==delta.start ||
     delta.before.includes('\n') || delta.after.includes('\n')) return fallback
-  const before=oldBlock.meta.workspaceDiagram
-  const after=newBlock.meta.workspaceDiagram
+  const before=diagramFromToken(oldBlock)
+  const after=diagramFromToken(newBlock)
   if (before.id!==after.id) return fallback
   const edits=[]
   for (const [kind,list] of [['node','nodes'],['edge','edges']]) {

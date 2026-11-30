@@ -1,7 +1,7 @@
 import {invoke as desktopInvoke} from '@tauri-apps/api/core'
 import {listen} from '@tauri-apps/api/event'
 
-export const browserMode = !window.__TAURI_INTERNALS__
+export const browserMode = !('__TAURI_INTERNALS__' in window && window.__TAURI_INTERNALS__)
 const artifactEvent='workspace-artifact-update'
 const artifactListeners=new Set()
 let connection
