@@ -16,13 +16,65 @@ after(async () => { await browser?.close() })
 async function workspace(t, withArtifact=true, pageOptions) {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-ui-'))
   const db = join(dir, 'artifact.sqlite')
-  const page = await browser.newPage(pageOptions)
+  const context=await browser.newContext(pageOptions)
+  const page=await context.newPage()
   page.setDefaultTimeout(3500)
-  t.after(async () => { await page.close(); await rm(dir, {recursive:true,force:true}) })
+  t.after(async () => { await page.context().close(); await rm(dir, {recursive:true,force:true}) })
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   t.after(() => assert.deepEqual(errors, []))
-  const state = {beforeSuggest:undefined, folder:dir, bindings:new Map(), screens:new Map(), chats:new Map(), writes:[], events:[]}
+  const state = {beforeSuggest:undefined,harnesses:[
+    {id:'codex',label:'Codex',canDiscoverCommands:false,canListSessions:true},
+    {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
+  ], folder:dir, bindings:new Map(), screens:new Map(),
+    chats:new Map(), submissions:[], answers:[], events:[]}
+  const snapshot=sessionId=>state.chats.get(sessionId) || {revision:0,chat:{remote:null,commands:[],items:[]},turn:null}
+  const storeSnapshot=(sessionId,chat,turn)=> {
+    const next={revision:snapshot(sessionId).revision+1,chat,turn}
+    state.chats.set(sessionId,next)
+    return next
+  }
+  const waiting=new Map()
+  state.waitForTurn=index=>{
+    if (state.submissions[index]) return Promise.resolve(state.submissions[index])
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(new Error('No host submission at index '+index)),3500)
+      waiting.set(index,submission=>{clearTimeout(timer);resolve(submission)})
+    })
+  }
+  state.update=(index,{items=[],commands,remote,settings,...change}={})=>{
+    const submission=state.submissions[index]
+    assert.ok(submission,'A fixture update requires a claimed turn')
+    const {sessionId,userItem,runId}=submission
+    const before=snapshot(sessionId)
+    assert.equal(before.turn.runId,runId)
+    const chat=structuredClone(before.chat)
+    const turn={...before.turn,...change}
+    if (remote!==undefined) chat.remote=remote
+    if (commands) chat.commands=commands
+    if (settings) {
+      chat.settings=settings
+      turn.settings=settings
+    }
+    if (turn.accepted && !before.turn.accepted) {
+      chat.items.push(userItem)
+      chat.title ||= (userItem.title ?? userItem.displayText ?? userItem.text).replace(/\s+/g,' ').slice(0,70)
+    }
+    for (const output of items) {
+      const id=runId+':'+output.id
+      const found=chat.items.findIndex(item=>item.id===id)
+      const item={...output,id}
+      if (found===-1) chat.items.push(item)
+      else chat.items[found]=item
+    }
+    return storeSnapshot(sessionId,chat,turn)
+  }
+  state.accept=async(index,change={})=>{
+    const submission=await state.waitForTurn(index)
+    state.update(index,{accepted:true,state:'running',remote:submission.resume || 'fixture-'+index,...change})
+    return submission
+  }
+  state.complete=(index,items=[])=>state.update(index,{state:'completed',requests:[],items})
   const store = (cmd,args) => JSON.parse(execFileSync(resolve('src-tauri/target/debug/examples/test_host'),[db],{
     input:JSON.stringify({cmd,args:args ?? {}}),encoding:'utf8'
   }))
@@ -30,11 +82,11 @@ async function workspace(t, withArtifact=true, pageOptions) {
     const creation=store('suggest',{base:0,op:'fixture',edits:[{target:'body',value:'The router dispatches delivery events.'}]})
     store('apply',{head:1,ids:[creation.proposal_id]})
   }
-  await page.route('https://workspace.test/**', route => {
+  await page.context().route('https://workspace.test/**', route => {
     const name = new URL(route.request().url()).pathname.slice(1) || 'index.html'
     return route.fulfill({path:join(resolve('dist'), name)})
   })
-  await page.exposeFunction('host', async (cmd,args) => {
+  await page.context().exposeFunction('host', async (cmd,args) => {
     const {sessionId, ...data}=args
     if(cmd==='trace_ui'){state.events.push({sessionId,...data});return}
     if(cmd==='choose_repo') {state.bindings.set(sessionId,state.folder);return state.folder}
@@ -45,28 +97,63 @@ async function workspace(t, withArtifact=true, pageOptions) {
       assert.ok(path)
       state.bindings.set(sessionId,path);return path
     }
-    if(cmd==='save_chat') {state.chats.set(sessionId,data.data);return}
-    if(cmd==='read_chat') return state.chats.get(sessionId) || null
-    if(cmd==='list_claude_commands') return state.claudeCommands?.(state.bindings.get(sessionId)) || []
+    if(cmd==='save_chat') {
+      assert.equal(data.expectedRevision,0)
+      assert.equal(snapshot(sessionId).revision,0)
+      return storeSnapshot(sessionId,JSON.parse(data.data),null)
+    }
+    if(cmd==='read_chat') return state.chats.has(sessionId) ? JSON.stringify(snapshot(sessionId).chat) : null
+    if(cmd==='turn_snapshot') {
+      await state.beforeSnapshot?.(data)
+      const current=snapshot(sessionId)
+      return current.revision===data.since ? null : current
+    }
+    if(cmd==='turn_submit') {
+      state.submitAttempts=(state.submitAttempts || 0)+1
+      const current=snapshot(sessionId)
+      if (current.turn?.runId===data.runId) return current
+      if (current.revision!==data.expectedRevision) throw new Error('The chat changed. Refresh it before sending.')
+      if (['starting','running','awaiting_input'].includes(current.turn?.state)) throw new Error('A turn is already active.')
+      assert.ok(state.bindings.get(sessionId))
+      assert.equal(data.userItem.id,data.runId)
+      const chat={...current.chat,harness:data.harness,external:data.external}
+      const next=storeSnapshot(sessionId,chat,{runId:data.runId,state:'starting',accepted:false,requests:[],userItem:data.userItem})
+      const index=state.submissions.length
+      const submission={sessionId,...data}
+      state.submissions.push(submission)
+      waiting.get(index)?.(submission)
+      waiting.delete(index)
+      await state.afterSubmit?.(index)
+      return next
+    }
+    if(cmd==='turn_answer') {
+      const current=snapshot(sessionId)
+      if (current.turn?.runId!==data.runId || !current.turn.requests.some(request=>request.id===data.requestId)) {
+        throw new Error('This request is no longer pending.')
+      }
+      state.answers.push({sessionId,...data})
+      const requests=current.turn.requests.filter(request=>request.id!==data.requestId)
+      return storeSnapshot(sessionId,current.chat,{...current.turn,requests,state:requests.length?'awaiting_input':'running'})
+    }
+    if(cmd==='turn_stop') {
+      const current=snapshot(sessionId)
+      assert.equal(current.turn?.runId,data.runId)
+      return storeSnapshot(sessionId,current.chat,{...current.turn,requests:[],state:'interrupted',error:'Turn stopped.'})
+    }
+    if(cmd==='list_harnesses') return state.getHarnesses ? state.getHarnesses() : state.harnesses
+    if(cmd==='list_harness_commands') return state.discoverCommands?.(state.bindings.get(sessionId),data.harness) || []
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
     if(cmd==='read_external_session') return state.readExternal?.(data)
-    if(cmd==='stop_harness') return
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
-    if(cmd==='write_harness') {state.writes.push({sessionId,...data});state.onWrite?.(data.message);return}
     if(cmd==='take_diagram_preview') return null
     if(cmd==='suggest') await state.beforeSuggest?.()
     if(cmd==='resolve_comment') await state.beforeResolve?.()
     return store(cmd,data)
   })
-  await page.addInitScript(() => {
+  await page.context().addInitScript(() => {
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
       invoke: (cmd,args) => {
-        if (cmd==='start') {
-          window.testLaunches ??= []
-          window.testLaunches.push(args)
-          return Promise.resolve()
-        }
         if(cmd==='workspace_request')return window.host(args.request.command,{sessionId:args.sessionId,...args.request.args})
         return window.host(cmd,args)
       }
@@ -132,24 +219,12 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   const originalTitle='Review delivery retries and fallback ownership'
   await prompt.fill(originalTitle)
-  const sent=new Promise(resolve=>{state.onWrite=message=>{
-    if (message.method==='turn/start') resolve(message.params.input[0].text)
-  }})
   await page.getByRole('button',{name:'Send message'}).click()
-  await page.waitForFunction(()=>window.testLaunches?.length===1)
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'toolbar-thread'}}})
-  })
-  const sharedId=(await sent).match(/Comment ID: ([a-f0-9-]{36})/)?.[1]
+  const {prompt:sent}=await state.accept(0,{remote:'toolbar-thread'})
+  const sharedId=sent.match(/Comment ID: ([a-f0-9-]{36})/)?.[1]
   assert.ok(sharedId)
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({method:'item/agentMessage/delta',params:{threadId:'toolbar-thread',itemId:'compact-chat-answer',
-      delta:'Delivery retries keep one dispatch record per delivery. Timeouts use the fallback queue.'}})
-    emit({method:'turn/completed',params:{threadId:'toolbar-thread',turn:{status:'completed'}}})
-  })
+  state.complete(0,[{id:'compact-chat-answer',kind:'assistant',
+    text:'Delivery retries keep one dispatch record per delivery. Timeouts use the fallback queue.'}])
   await page.locator('#stop').waitFor({state:'hidden'})
   const next=store('suggest',{base:2,op:'toolbar-design-revised',author:'codex',
     edits:[{target:'body',value:markdown+'\n\nReview on Fridays.'}],
@@ -320,13 +395,6 @@ test('saved sessions preview without launching an agent and continue by their or
   const {page,state}=await workspace(t)
   const active={id:'11111111-1111-4111-8111-111111111111',title:'Running analysis',folder:state.folder,source:'cli',active:true}
   const saved={id:'22222222-2222-4222-8222-222222222222',title:'Saved delivery analysis',folder:state.folder,source:'appServer'}
-  async function written(method) {
-    let result
-    while (!(result=state.writes.findLast(({message})=>message.method===method))) {
-      await new Promise(resolve=>{state.onWrite=resolve})
-    }
-    return result.message
-  }
   state.listExternal=({harness,cursor})=>{
     assert.equal(harness,'codex')
     return cursor ? {sessions:[saved],nextCursor:null} : {sessions:[active],nextCursor:'older-sessions'}
@@ -357,10 +425,10 @@ test('saved sessions preview without launching an agent and continue by their or
   assert.deepEqual(await picker.locator('.message-body').allTextContents(),[
     'Earlier question from the CLI','The webhook falls back to email.\n',
   ])
-  assert.equal(await page.evaluate(()=>window.testLaunches?.length || 0),0)
+  assert.equal(state.submissions.length,0)
   await proceed.click()
   await page.locator('#messages').getByText('Earlier question from the CLI').waitFor()
-  assert.equal(await page.evaluate(()=>window.testLaunches?.length || 0),0)
+  assert.equal(state.submissions.length,0)
   const rows=page.getByRole('navigation',{name:'Sessions',exact:true})
   await rows.getByRole('button',{name:'Keep this unsent draft'}).click()
   assert.equal(await prompt.inputValue(),'Keep this unsent draft')
@@ -379,35 +447,23 @@ test('saved sessions preview without launching an agent and continue by their or
   const references=page.getByRole('list',{name:'Document references'})
   await references.getByText('Email events',{exact:true}).waitFor()
   await page.getByRole('button',{name:'Send message'}).click()
-  await page.waitForFunction(()=>window.testLaunches?.length===1)
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{id:1,result:{}}}))
-  const resume=await written('thread/resume')
-  assert.equal(resume.params.threadId,saved.id)
-  assert.equal(resume.params.cwd,state.folder)
+  const rejected=await state.waitForTurn(0)
+  assert.equal(rejected.resume,saved.id)
+  assert.equal(rejected.external,true)
+  assert.equal(state.bindings.get(rejected.sessionId),state.folder)
   assert.equal(await prompt.inputValue(),draft)
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{id:2,error:{message:'Session is already held by another app'}}}))
+  state.update(0,{state:'failed',error:'Session is already held by another app'})
   await page.getByText('Session is already held by another app',{exact:true}).waitFor()
   await page.getByRole('button',{name:'Send message'}).waitFor()
   assert.equal(await prompt.inputValue(),draft)
   assert.equal(await references.getByText('Email events',{exact:true}).count(),1)
-  assert.equal(state.writes.some(({message})=>message.method==='turn/start' || message.method==='thread/start'),false)
+  assert.equal(await page.locator('#messages .user').count(),1)
   await page.getByRole('button',{name:'Send message'}).click()
-  await page.waitForFunction(()=>window.testLaunches?.length===2)
-  await page.evaluate(id=>{
-    const emit=message=>window.testLaunches[1].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id}}})
-  },saved.id)
-  const turn=await written('turn/start')
-  assert.equal(turn.params.threadId,saved.id)
-  assert.match(turn.params.input[0].text,/Follow up on delivery/)
-  assert.match(turn.params.input[0].text,/Email events/)
-  await page.evaluate(id=>{
-    const emit=message=>window.testLaunches[1].events.onmessage({message})
-    emit({id:3,result:{turn:{id:'continued-turn'}}})
-    emit({method:'item/agentMessage/delta',params:{threadId:id,itemId:'answer',delta:'Continuing the saved analysis.'}})
-    emit({method:'turn/completed',params:{threadId:id,turn:{status:'completed'}}})
-  },saved.id)
+  const turn=await state.accept(1)
+  assert.equal(turn.resume,saved.id)
+  assert.match(turn.prompt,/Follow up on delivery/)
+  assert.match(turn.prompt,/Email events/)
+  state.complete(1,[{id:'answer',kind:'assistant',text:'Continuing the saved analysis.'}])
   await page.getByText('Continuing the saved analysis.',{exact:true}).waitFor()
   assert.equal(await prompt.inputValue(),'')
   assert.equal(await references.isVisible(),false)
@@ -526,6 +582,7 @@ test('two running chats route input to separate agents in different folders',asy
   await page.locator('#close-doc').click()
   await page.locator('#prompt').fill('Review delivery retries')
   await page.locator('#prompt').press('Enter')
+  await state.accept(0)
   await page.locator('.session-row').filter({hasText:'Review delivery retries'}).waitFor()
   await page.locator('#new-session').click()
   assert.equal(await page.locator('#repo').innerText(),'Select folder')
@@ -535,11 +592,10 @@ test('two running chats route input to separate agents in different folders',asy
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Explore mobile sync')
   await page.locator('#start').click()
-  await page.waitForFunction(()=>window.testLaunches?.length===2)
-  const launches=await page.evaluate(()=>window.testLaunches.map(({sessionId,harness})=>({sessionId,harness})))
-  assert.deepEqual(launches.map(l=>l.harness),['codex','claude'])
-  assert.notEqual(...launches.map(l=>state.bindings.get(l.sessionId)))
-  await page.evaluate(()=>window.testLaunches[1].events.onmessage({message:{type:'assistant',message:{id:'a1',content:[{type:'text',text:'Mobile response'}]}}}))
+  await state.accept(1,{items:[{id:'a1',kind:'assistant',text:'Mobile response'}]})
+  const launches=state.submissions
+  assert.deepEqual(launches.map(launch=>launch.harness),['codex','claude'])
+  assert.notEqual(...launches.map(launch=>state.bindings.get(launch.sessionId)))
   await page.getByText('Mobile response').waitFor()
   await page.locator('.session-row').filter({hasText:'Explore mobile sync'}).waitFor()
   await page.locator('.session-row').filter({hasText:'Review delivery retries'}).click()
@@ -567,41 +623,31 @@ test('structured replies restore and a follow-up resumes the same agent conversa
   const {page,state}=await workspace(t,false)
   await page.locator('#prompt').fill('Trace queue latency')
   await page.locator('#start').click()
-  await page.locator('.user').waitFor()
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'remote-thread'}}})
-    emit({method:'item/agentMessage/delta',params:{threadId:'remote-thread',itemId:'a',delta:'**Hello**'}})
-    emit({method:'item/completed',params:{threadId:'remote-thread',item:{type:'agentMessage',id:'a',text:'**Hello** world'}}})
-    emit({method:'turn/completed',params:{threadId:'remote-thread',turn:{status:'completed'}}})
-  })
+  await state.accept(0,{remote:'remote-thread',items:[{id:'a',kind:'assistant',text:'**Hello**'}]})
+  await page.locator('.assistant strong').getByText('Hello').waitFor()
+  state.complete(0,[{id:'a',kind:'assistant',text:'**Hello** world'}])
   await page.locator('.assistant strong').getByText('Hello').waitFor()
   await page.locator('#stop').waitFor({state:'hidden'})
   await page.reload()
   await page.getByText('Hello', {exact:true}).waitFor()
   await page.locator('#prompt').fill('Continue')
   await page.locator('#start').click()
+  const continuation=await state.accept(1)
   await page.getByText('Continue',{exact:true}).waitFor()
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{id:1,result:{}}}))
-  await page.waitForTimeout(70)
-  assert.ok(state.writes.some(w=>w.message.method==='thread/resume' && w.message.params.threadId==='remote-thread'))
+  assert.equal(continuation.resume,'remote-thread')
 })
 
 test('tool calls share a collapsed history that updates in place and follows transcript order',async t=>{
-  const {page}=await workspace(t,false)
+  const {page,state}=await workspace(t,false)
   await page.locator('#prompt').fill('Check what changed')
   await page.locator('#start').click()
-  await page.locator('.user').waitFor()
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    const item=(type,id,fields={})=>({id,type,...fields})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'tool-history'}}})
-    emit({method:'item/agentMessage/delta',params:{itemId:'intro',delta:'I’ll check the repository.'}})
-    emit({method:'item/started',params:{item:item('commandExecution','a',{command:'git status --short'})}})
-    emit({method:'item/started',params:{item:item('mcpToolCall','b',{tool:'read_artifact',server:'workspace'})}})
-  })
+  const activity=(id,title,detail='',state='Working')=>({id,kind:'activity',title,detail,state})
+  const reply=(id,text)=>({id,kind:'assistant',text})
+  await state.accept(0,{remote:'tool-history',items:[
+    reply('intro','I’ll check the repository.'),
+    activity('a','Run command','git status --short'),
+    activity('b','read_artifact','workspace'),
+  ]})
 
   const groups=page.locator('#messages > .tool-history')
   const first=groups.first()
@@ -613,16 +659,13 @@ test('tool calls share a collapsed history that updates in place and follows tra
   await command.locator('summary').click()
   await command.getByText('git status --short',{exact:true}).waitFor()
 
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({method:'item/completed',params:{item:{id:'a',type:'commandExecution',command:'git status --short',aggregatedOutput:' M src/theme.js'}}})
-    emit({method:'item/completed',params:{item:{id:'b',type:'mcpToolCall',tool:'read_artifact',server:'workspace',status:'failed'}}})
-    emit({method:'item/agentMessage/delta',params:{itemId:'middle',delta:'The theme changed. I’ll check the diff.'}})
-    emit({method:'item/started',params:{item:{id:'c',type:'commandExecution',command:'git diff --stat'}}})
-    emit({method:'item/completed',params:{item:{id:'c',type:'commandExecution',command:'git diff --stat',aggregatedOutput:'1 file changed'}}})
-    emit({method:'item/agentMessage/delta',params:{itemId:'end',delta:'One file changed.'}})
-    emit({method:'turn/completed',params:{turn:{status:'completed'}}})
-  })
+  state.complete(0,[
+    activity('a','Run command','git status --short\n M src/theme.js','Done'),
+    activity('b','read_artifact','workspace','Failed'),
+    reply('middle','The theme changed. I’ll check the diff.'),
+    activity('c','Run command','git diff --stat\n1 file changed','Done'),
+    reply('end','One file changed.'),
+  ])
 
   await first.getByText('1 needs review',{exact:true}).waitFor()
   await command.getByText('M src/theme.js',{exact:false}).waitFor()
@@ -642,23 +685,15 @@ test('tool calls share a collapsed history that updates in place and follows tra
 })
 
 test('Claude tool results update the same collapsed activity group',async t=>{
-  const {page}=await workspace(t,false)
+  const {page,state}=await workspace(t,false)
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Read the files')
   await page.locator('#start').click()
-  await page.waitForFunction(()=>window.testLaunches?.length===1)
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({type:'assistant',message:{id:'reply',content:[
-      {type:'text',text:'I’ll read the files.'},
-      {type:'tool_use',id:'c1',name:'Read',input:{file_path:'README.md'}},
-      {type:'tool_use',id:'c2',name:'Read',input:{file_path:'package.json'}},
-    ]}})
-    emit({type:'user',message:{content:[
-      {type:'tool_result',tool_use_id:'c1',is_error:false},
-      {type:'tool_result',tool_use_id:'c2',is_error:false},
-    ]}})
-  })
+  await state.accept(0,{items:[
+    {id:'reply',kind:'assistant',text:'I’ll read the files.'},
+    {id:'c1',kind:'activity',title:'Read',detail:'README.md',state:'Done'},
+    {id:'c2',kind:'activity',title:'Read',detail:'package.json',state:'Done'},
+  ]})
   const group=page.locator('.tool-history')
   await group.getByText('2 tool calls',{exact:true}).waitFor()
   assert.equal(await group.locator('.tool-history-status').textContent(),'Done')
@@ -714,26 +749,191 @@ test('a Claude permission request requires a click and keeps the multiline draft
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Review the route')
   await page.locator('#start').click()
-  await page.waitForFunction(()=>window.testLaunches?.length===1)
+  const turn=await state.waitForTurn(0)
   await page.locator('#prompt').fill('First')
   await page.locator('#prompt').press('Shift+Enter')
   await page.keyboard.insertText('Second')
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{type:'control_request',request_id:'review',request:{subtype:'can_use_tool',tool_name:'Read',input:{file_path:'README.md'}}}}))
+  await state.accept(0,{state:'awaiting_input',requests:[
+    {id:'review',kind:'approval',title:'Allow Read',detail:'README.md',allow:true},
+  ]})
   await page.getByText('Allow Read').waitFor()
-  assert.equal(state.writes.filter(w=>w.message.type==='control_response').length,0)
+  await page.getByText('Waiting for your input',{exact:true}).waitFor()
+  assert.equal(state.answers.length,0)
+  await page.reload()
+  await page.getByText('Allow Read').waitFor()
+  await page.getByText('Waiting for your input',{exact:true}).waitFor()
+  assert.equal(state.submissions.length,1)
+  assert.equal(state.answers.length,0)
   await page.getByRole('button',{name:'Allow once'}).click()
-  await page.waitForTimeout(70)
-  assert.equal(state.writes.at(-1).message.response.response.behavior,'allow')
+  await page.getByText('Working…',{exact:true}).waitFor()
+  assert.deepEqual(state.answers,[{sessionId:turn.sessionId,runId:turn.runId,requestId:'review',answer:true}])
   assert.equal(await page.locator('#prompt').inputValue(),'First\nSecond')
   await page.getByRole('button',{name:'Stop response'}).click()
   await page.getByText('Turn stopped.').waitFor()
   assert.equal(await page.locator('.xterm').count(),0)
 })
 
+test('the composer shows confirmed settings and reloads pending approval with the original message',async t=>{
+  const {page,state,store}=await workspace(t)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const send=page.getByRole('button',{name:'Send message'})
+  const labels={
+    untrusted:'Ask for untrusted actions',
+    'on-request':'Ask when requested',
+  }
+  const options=Object.entries(labels).map(([value,label])=>({value,label}))
+  const permission=page.getByRole('combobox',{name:'Permission mode for next turn'})
+  assert.equal(await permission.isVisible(),false)
+  await prompt.fill('Review the route')
+  await send.click()
+  await state.accept(0,{settings:{model:'fixture-codex',permissionMode:'untrusted',permissionOptions:options}})
+  state.complete(0)
+  await page.getByText('Response complete',{exact:true}).waitFor()
+  await page.getByText('Model · fixture-codex',{exact:true}).waitFor()
+  await permission.selectOption('on-request')
+  await page.getByText('Permission · Ask for untrusted actions',{exact:true}).waitFor()
+
+  await page.getByRole('button',{name:'Email events',exact:true}).click()
+  await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat'}).click()
+  await prompt.press('End')
+  await page.keyboard.insertText('Confirm the email fallback.')
+  const draft=await prompt.inputValue()
+  await page.locator('.composer').evaluate(form=>{form.requestSubmit();form.requestSubmit()})
+  const second=await state.waitForTurn(1)
+  assert.equal(state.submitAttempts,2)
+  assert.deepEqual(second.settings,{permissionMode:'on-request'})
+  assert.match(second.prompt,/Email events/)
+  assert.equal(await prompt.inputValue(),draft)
+  await page.getByText('Starting…',{exact:true}).waitFor()
+  await page.reload()
+  await page.getByText('Starting…',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),draft)
+  assert.equal(await page.locator('#chat-references li').count(),1)
+
+  await state.accept(1,{
+    state:'awaiting_input',settings:{model:'fixture-codex',permissionMode:'on-request',permissionOptions:options},
+    requests:[{id:'confirm',kind:'approval',title:'Allow file changes',detail:'docs/delivery.md',allow:true}],
+  })
+  await page.getByText('Waiting for your input',{exact:true}).waitFor()
+  await page.getByText('Permission · Ask when requested',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),'')
+  assert.equal(await page.locator('#chat-references').isVisible(),false)
+  await page.reload()
+  await page.getByRole('button',{name:'Decline',exact:true}).waitFor()
+  assert.equal(state.answers.length,0)
+  if (process.env.HARNESS_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'harness-restored-approval.png')})
+  }
+  await page.getByRole('button',{name:'Decline',exact:true}).click()
+  await page.getByText('Working…',{exact:true}).waitFor()
+  assert.deepEqual(state.answers,[{sessionId:second.sessionId,runId:second.runId,requestId:'confirm',answer:false}])
+  store('suggest',{base:2,op:'agent-reviewed',author:'codex',edits:[{target:'email_path',value:'Email fallback'}]})
+  state.complete(1)
+  await page.getByText('Ready for document review',{exact:true}).waitFor()
+  if (process.env.HARNESS_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'harness-review-ready.png')})
+  }
+})
+
+test('pending questions retain live input and reload without saved secret text',async t=>{
+  const {page,state}=await workspace(t,false)
+  await page.getByRole('textbox',{name:'Message',exact:true}).fill('Confirm the review inputs')
+  await page.getByRole('button',{name:'Send message'}).click()
+  const turn=await state.accept(0,{
+    state:'awaiting_input',
+    requests:[{id:'question',kind:'question',title:'Review inputs',questions:[
+      {id:'secret',question:'Verification phrase',isSecret:true},
+      {id:'targets',question:'Which sections?',multiSelect:true,isOther:true,
+        options:[{label:'Intake'},{label:'Delivery'}]},
+    ]}],
+  })
+  const secret=page.getByLabel('Verification phrase',{exact:true})
+  await secret.fill('fixture secret')
+  assert.equal(await secret.getAttribute('type'),'password')
+  state.update(0,{items:[{id:'progress',kind:'assistant',text:'Waiting for verification.'}]})
+  await page.getByText('Waiting for verification.',{exact:true}).waitFor()
+  assert.equal(await secret.inputValue(),'fixture secret')
+  assert.equal(await page.evaluate(()=>[localStorage,sessionStorage].some(storage=>
+    Object.values(storage).some(value=>value.includes('fixture secret')))),false)
+
+  await page.reload()
+  await secret.waitFor()
+  assert.equal(await secret.inputValue(),'')
+  await secret.fill('fixture secret')
+  await page.getByRole('checkbox',{name:'Delivery'}).check()
+  await page.getByRole('checkbox',{name:'Write my own answer'}).check()
+  await page.getByLabel('Your answer to Which sections?').fill('Review notes')
+  await page.getByRole('button',{name:'Send answer'}).click()
+  await page.getByText('Working…',{exact:true}).waitFor()
+  assert.deepEqual(state.answers,[{sessionId:turn.sessionId,runId:turn.runId,requestId:'question',
+    answer:{secret:'fixture secret',targets:['Delivery','Review notes']}}])
+  assert.ok(state.events.every(event=>!JSON.stringify(event).includes('fixture secret')))
+})
+
+test('two windows cannot claim the same draft and acceptance preserves newer text',async t=>{
+  const {page,state}=await workspace(t,false)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Original draft')
+  const other=await page.context().newPage()
+  other.setDefaultTimeout(3500)
+  await other.goto('https://workspace.test')
+  const send=other.getByRole('button',{name:'Send message'})
+  await send.waitFor()
+  const newer=other.getByRole('textbox',{name:'Message',exact:true})
+  assert.equal(await newer.inputValue(),'Original draft')
+
+  let release
+  const blocked=new Promise(resolve=>{release=resolve})
+  state.beforeSnapshot=async ({since})=>{if (since!==undefined) await blocked}
+  try {
+    await page.getByRole('button',{name:'Send message'}).click()
+    await state.waitForTurn(0)
+    await send.click()
+    await other.getByText('The chat changed. Refresh it before sending.',{exact:true}).waitFor()
+    await newer.fill('A newer edit from the other window')
+    await page.waitForFunction(()=>document.querySelector('#prompt').value==='A newer edit from the other window')
+    await state.accept(0)
+    state.complete(0,[{id:'review',kind:'assistant',text:'The original draft was reviewed.'}])
+  } finally {release()}
+
+  for (const window of [page,other]) {
+    await window.getByText('The original draft was reviewed.',{exact:true}).waitFor()
+    assert.equal(await window.locator('#messages .user').count(),1)
+    assert.equal(await window.locator('#prompt').inputValue(),'A newer edit from the other window')
+  }
+  await other.reload()
+  await other.getByText('The original draft was reviewed.',{exact:true}).waitFor()
+  assert.equal(await newer.inputValue(),'A newer edit from the other window')
+  assert.equal(state.submissions.length,1)
+  assert.equal(state.submitAttempts,2)
+})
+
+test('a lost submit receipt reattaches without retransmitting the message',async t=>{
+  const {page,state}=await workspace(t,false)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  state.afterSubmit=()=>{
+    state.beforeSnapshot=()=>{throw new Error('Connection closed')}
+    throw new Error('Connection closed')
+  }
+  await prompt.fill('Retain the message during reconnect')
+  await page.getByRole('button',{name:'Send message'}).click()
+  await page.getByText('Delivery could not be confirmed. Your draft is saved while chat reconnects.',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),'Retain the message during reconnect')
+  assert.equal(await page.getByRole('button',{name:'Send message'}).isVisible(),false)
+  state.beforeSnapshot=null
+  await state.accept(0)
+  state.complete(0,[{id:'receipt',kind:'assistant',text:'Received once.'}])
+  await page.getByText('Received once.',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),'')
+  assert.equal(await page.locator('#messages .user').count(),1)
+  assert.equal(state.submitAttempts,1)
+})
+
 test('Claude project commands appear before launching a chat',async t=>{
   const {page,state}=await workspace(t,false)
   const folders=[]
-  state.claudeCommands=folder=>{
+  state.discoverCommands=(folder,harness)=>{
+    assert.equal(harness,'claude')
     folders.push(folder)
     return [{name:'review-route'},{name:'review-retries'}]
   }
@@ -751,26 +951,64 @@ test('Claude project commands appear before launching a chat',async t=>{
   await command.press('Enter')
   assert.equal(await prompt.inputValue(),'/review-route ')
   assert.deepEqual(folders,[state.folder])
-  assert.equal(await page.evaluate(()=>window.testLaunches?.length || 0),0)
+  assert.equal(state.submissions.length,0)
+})
+
+test('a registered provider works without UI changes and unavailable sessions keep their provider',async t=>{
+  const {page,state}=await workspace(t,false)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const picker=page.getByRole('combobox',{name:'Coding agent'})
+  state.harnesses.unshift({id:'fixture-agent',label:'Fixture Agent',canDiscoverCommands:true,canListSessions:false})
+  let unavailable=true
+  state.getHarnesses=()=>{
+    if (unavailable) throw new Error('Workspace host unavailable')
+    return state.harnesses
+  }
+  await page.reload()
+  const retry=page.getByRole('button',{name:'Retry connection'})
+  await retry.waitFor()
+  unavailable=false
+  await retry.click()
+  await picker.selectOption('fixture-agent')
+  assert.equal(await page.getByRole('button',{name:'Open existing session'}).isVisible(),false)
+  state.discoverCommands=(folder,harness)=>{
+    assert.equal(harness,'fixture-agent')
+    assert.equal(folder,state.folder)
+    return [{name:'lookup'}]
+  }
+  await prompt.fill('/look')
+  await page.getByRole('button',{name:'/lookup',exact:true}).click()
+  await page.getByRole('button',{name:'Send message'}).click()
+  const received=await state.accept(0)
+  assert.equal(received.harness,'fixture-agent')
+  assert.deepEqual(received.commands,[{name:'lookup'}])
+  state.complete(0,[{id:'reply',kind:'assistant',text:'Lookup complete.'}])
+  await page.getByText('Lookup complete.',{exact:true}).waitFor()
+  await page.locator('.assistant .byline').getByText('Fixture Agent',{exact:true}).waitFor()
+
+  state.harnesses=state.harnesses.filter(agent=>agent.id!=='fixture-agent')
+  await page.reload()
+  await page.getByText('Lookup complete.',{exact:true}).waitFor()
+  assert.equal(await picker.inputValue(),'fixture-agent')
+  assert.equal(await page.getByRole('button',{name:'Send message'}).isDisabled(),true)
+  await page.getByText('fixture-agent is unavailable in this workspace.',{exact:true}).waitFor()
+
+  state.harnesses.unshift({id:'fixture-agent',label:'Fixture Agent',canDiscoverCommands:true,canListSessions:false})
+  await page.reload()
+  await page.getByRole('button',{name:'New agent session'}).click()
+  assert.equal(await picker.inputValue(),'fixture-agent')
 })
 
 test('a signed-out Claude Code turn gives one sign-in message and retries the original draft',async t=>{
-  const {page}=await workspace(t,false)
+  const {page,state}=await workspace(t,false)
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   const send=page.getByRole('button',{name:'Send message',exact:true})
   const draft='Review the route.\nCheck delivery retries too.'
   await page.locator('#harness').selectOption('claude')
   await prompt.fill(draft)
   await send.click()
-  await page.waitForFunction(()=>window.testLaunches?.length===1)
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    const error='Not logged in · Please run /login'
-    emit({type:'system',subtype:'init',session_id:'signed-out'})
-    emit({type:'assistant',error:'authentication_failed',is_api_error_message:true,
-      message:{id:'synthetic',content:[{type:'text',text:error}]}})
-    emit({type:'result',subtype:'success',is_error:true,result:error})
-  })
+  await state.waitForTurn(0)
+  state.update(0,{state:'failed',error:'Run claude auth login in a terminal to sign in to Claude Code, then send your message again.'})
   const login=page.getByText(/Run claude auth login in a terminal/)
   await login.waitFor()
   await send.waitFor()
@@ -778,14 +1016,9 @@ test('a signed-out Claude Code turn gives one sign-in message and retries the or
   assert.equal(await page.locator('#messages .chat-item').count(),0)
   assert.equal(await prompt.inputValue(),draft)
   await send.click()
-  await page.waitForFunction(()=>window.testLaunches?.length===2)
-  assert.equal(await page.evaluate(()=>window.testLaunches[1].resume),null)
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[1].events.onmessage({message})
-    emit({type:'system',subtype:'init',session_id:'authorized'})
-    emit({type:'assistant',message:{id:'reply',content:[{type:'text',text:'Review complete.'}]}})
-    emit({type:'result',is_error:false})
-  })
+  const retry=await state.accept(1,{remote:'authorized'})
+  assert.equal(retry.resume,null)
+  state.complete(1,[{id:'reply',kind:'assistant',text:'Review complete.'}])
   await page.getByText('Review complete.',{exact:true}).waitFor()
   await login.waitFor({state:'hidden'})
   assert.equal(await page.locator('.user .message-body').textContent(),draft)
@@ -808,21 +1041,20 @@ test('old screen snapshots reopen as archived text with a native composer',async
 })
 
 test('a background chat retains a streamed response and exposes a harness command in its composer',async t=>{
-  const {page}=await workspace(t,false)
+  const {page,state}=await workspace(t,false)
   await page.locator('#harness').selectOption('claude')
   await page.locator('#prompt').fill('Check each event')
   await page.locator('#start').click()
-  await page.waitForFunction(()=>window.testLaunches?.length===1)
+  await state.waitForTurn(0)
   await page.locator('#new-session').click()
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({type:'system',subtype:'init',session_id:'test',slash_commands:['review-route']})
-    emit({type:'stream_event',event:{type:'message_start',message:{id:'answer'}}})
-    for(let i=0;i<1200;i++)emit({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text:i+' → 完了\n'}}})
-    emit({type:'result',is_error:false})
-  })
+  await state.accept(0,{remote:'test',commands:[{name:'review-route'}],items:[
+    {id:'answer',kind:'assistant',text:'0 → 完了\n'},
+  ]})
+  state.complete(0,[{id:'answer',kind:'assistant',text:Array.from({length:1200},(_,index)=>index+' → 完了\n').join('')}])
+  const first=page.getByRole('button',{name:'Check each event'})
+  await page.waitForFunction(()=>!document.querySelector('.running-dot'))
   assert.equal(await page.locator('.assistant').count(),0)
-  await page.getByRole('button',{name:'Check each event'}).click()
+  await first.click()
   assert.equal((await page.locator('.assistant .message-body').textContent()).match(/→ 完了/g).length,1200)
   await page.locator('#prompt').fill('/rev')
   await page.getByRole('button',{name:'/review-route'}).click()
@@ -943,25 +1175,13 @@ test('text selection offers comments, chat references and a reviewable Backspace
   assert.match(store('snapshot').fields.body,/^ invoices/)
   await references.getByText('Related to [@2] please explain this too.').waitFor()
   await page.getByRole('button',{name:'Send message'}).click()
-  await page.locator('.user').waitFor()
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'thread'}}})
-  })
-  const sent=await new Promise(resolve=>{
-    const existing=state.writes.find(({message})=>message.method==='turn/start')
-    if(existing)resolve(existing.message.params.input[0].text)
-    else state.onWrite=message=>{if(message.method==='turn/start')resolve(message.params.input[0].text)}
-  })
+  const {prompt:sent}=await state.accept(0,{remote:'thread'})
   assert.match(sent,/In this section \[@1\] can you clarify/)
   assert.match(sent,/\[@2\] Comment on Document/)
   assert.match(sent,/\[@3\] Comment on Document[\s\S]*Related to \[@2\] please explain/)
   assert.doesNotMatch(sent,/\[@4\] Suggestion for Document/)
   await page.locator('.sent-draft mark').getByText('[@1]',{exact:true}).waitFor()
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
-    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
-  }}))
+  state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
   await page.reload()
   await page.locator('#body strong').getByText('Important').click()
@@ -970,16 +1190,8 @@ test('text selection offers comments, chat references and a reviewable Backspace
   await page.getByRole('combobox',{name:'Insert reference into comment'}).selectOption({label:'Earlier · Related to [@2] please explain this too.'})
   await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
   await page.getByRole('button',{name:'Send message'}).click()
+  const {prompt:followUp}=await state.accept(1)
   await page.getByText('Review the queued items below.',{exact:true}).waitFor()
-  const followUpSent=new Promise(resolve=>{
-    state.onWrite=message=>{if(message.method==='turn/start')resolve(message.params.input[0].text)}
-  })
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'thread'}}})
-  })
-  const followUp=await followUpSent
   assert.match(followUp,/A follow-up to \[@1\]/)
   assert.match(followUp,/\[@1\] Comment on Document[\s\S]*Related to \[@2\]/)
   assert.match(followUp,/\[@2\] Comment on Document/)
@@ -1005,7 +1217,7 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   await page.getByRole('button',{name:'Save comment',exact:true}).click()
   const originalComment=composer.getByRole('button',{name:'Edit unsent comment: Explain image limits.',exact:true})
   await originalComment.waitFor()
-  const commentId=await page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.sessions.v1'))[0].references[0].id)
+  const commentId=await page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.draft.'+localStorage.getItem('workspace.activeSession'))).references[0].id)
 
   const anchor=page.locator('.document-reference-highlight').first()
   await anchor.waitFor()
@@ -1038,7 +1250,7 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   await page.locator('#selection-review').getByRole('button',{name:'Save suggestion',exact:true}).click()
   await page.locator('#body p').getByText('Verify each image.',{exact:true}).waitFor()
   const originalSuggestion=store('snapshot').pending.at(-1)
-  const refs=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.sessions.v1'))[0].references)
+  const refs=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.draft.'+localStorage.getItem('workspace.activeSession'))).references)
   const suggestionId=(await refs())[1].id
   const queuedSuggestion=composer.getByRole('button',{name:/Edit unsent suggestion:/})
   const replacement=page.getByRole('textbox',{name:'Replacement text',exact:true})
@@ -1072,16 +1284,9 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   assert.equal(store('snapshot').pending.length,1)
   assert.notEqual(store('snapshot').pending[0].id,originalSuggestion.id)
   await send.click()
+  const {prompt:sent}=await state.accept(0,{remote:'thread'})
   await page.locator('.user').waitFor()
-  const sent=new Promise(resolve=>{state.onWrite=message=>{
-    if (message.method==='turn/start') resolve(message.params.input[0].text)
-  }})
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'thread'}}})
-  })
-  const outgoing=await sent
+  const outgoing=sent
   assert.match(outgoing,/Review this along with my notes\./)
   assert.match(outgoing,/Explain both image dimensions and byte limits\./)
   assert.match(outgoing,/Replace the quoted text with "Decode"/)
@@ -1124,25 +1329,13 @@ test('the @ picker mentions unsent and shared comments at the cursor',async t=>{
     await page.getByRole('textbox',{name:'Comment for the agent'}).fill(note)
     await page.getByRole('button',{name:'Save comment',exact:true}).click()
   }
-  const startTurn=async index=>{
-    const sent=new Promise(resolve=>{state.onWrite=message=>{
-      if (message.method==='turn/start') resolve(message.params.input[0].text)
-    }})
-    await page.evaluate(index=>{
-      const emit=message=>window.testLaunches[index].events.onmessage({message})
-      emit({id:1,result:{}})
-      emit({id:2,result:{thread:{id:'comment-thread'}}})
-    },index)
-    return sent
-  }
+  const startTurn=async index=>(await state.accept(index,{remote:'comment-thread'})).prompt
   await comment('Intake limits','Clarify the maximum file size.')
   await send.click()
-  await page.locator('.user').first().waitFor()
   const first=await startTurn(0)
+  await page.locator('.user').first().waitFor()
   const sharedId=first.match(/Comment ID: ([^\n]+)/)[1]
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
-    method:'turn/completed',params:{threadId:'comment-thread',turn:{status:'completed'}}
-  }}))
+  state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
 
   await comment('Retry policy','Explain which failures we retry.')
@@ -1192,8 +1385,8 @@ test('the @ picker mentions unsent and shared comments at the cursor',async t=>{
   assert.ok((await prompt.inputValue()).endsWith(' @'))
   await prompt.press('Backspace')
   await send.click()
-  await page.locator('.user').nth(1).waitFor()
   const outgoing=await startTurn(1)
+  await page.locator('.user').nth(1).waitFor()
   assert.match(outgoing,/^Compare \[@1\] against the default\. Then compare \[@2\], too\./)
   assert.match(outgoing,/\[@1\] Comment on Document[^\n]*\n> Retry policy\n\nExplain which failures we retry\./)
   assert.match(outgoing,new RegExp('\\[@2\\] Comment on Document[^\\n]*Comment ID: '+sharedId))
@@ -1217,17 +1410,9 @@ test('a diagram edge can be added to the chat composer from its toolbar',{timeou
   assert.equal(await page.locator('.document').isVisible(),false)
   await page.keyboard.type('Rename this edge.')
   await page.getByRole('button',{name:'Send message'}).click()
-  await page.locator('.user').waitFor()
-  const sent=new Promise(resolve=>{
-    state.onWrite=message=>{if(message.method==='turn/start')resolve(message.params.input[0].text)}
-  })
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'thread'}}})
-  })
+  const {prompt:sent}=await state.accept(0,{remote:'thread'})
   await references.waitFor({state:'hidden'})
-  assert.match(await sent,
+  assert.match(sent,
     /\[@2\] Rename this edge\.[\s\S]*\[@1\] Suggestion for Event delivery diagram \(suggestion \d+, base version 2\)[\s\S]*email_path → Email queued[\s\S]*\[@2\] Reference to Event delivery diagram \(email_path, version 2,[^\n]+\)\n> Email queued/)
 })
 
@@ -1401,20 +1586,11 @@ test('comments leave the document on resolution and remain in the collapsed arch
     await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
   }
   await page.getByRole('button',{name:'Send message'}).click()
+  const {prompt:sent}=await state.accept(0,{remote:'thread'})
   await page.locator('.user').waitFor()
-  const sent=new Promise(resolve=>{state.onWrite=message=>{
-    if (message.method==='turn/start') resolve(message.params.input[0].text)
-  }})
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'thread'}}})
-  })
-  const ids=[...(await sent).matchAll(/Comment ID: ([a-f0-9-]{36})/g)].map(match=>match[1])
+  const ids=[...(sent).matchAll(/Comment ID: ([a-f0-9-]{36})/g)].map(match=>match[1])
   assert.equal(ids.length,3)
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
-    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
-  }}))
+  state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
   const panel=page.getByRole('region',{name:'Comments'})
   const toolbar=page.getByRole('button',{name:'Comments',exact:true})
@@ -1537,20 +1713,11 @@ test('resolving a comment in an inline group leaves the other comment open',asyn
     await actions.getByRole('button',{name:'Comment',exact:true}).click()
     await editor.getByRole('textbox').fill(comment)
     await editor.getByRole('button',{name:'Save comment',exact:true}).click()
-    const sent=new Promise(resolve=>{state.onWrite=message=>{
-      if (message.method==='turn/start') resolve(message.params.input[0].text)
-    }})
     await page.getByRole('button',{name:'Send message',exact:true}).click()
-    await page.locator('.user').nth(ids.length).waitFor()
-    await page.evaluate(()=>{
-      const emit=message=>window.testLaunches.at(-1).events.onmessage({message})
-      emit({id:1,result:{}})
-      emit({id:2,result:{thread:{id:'thread'}}})
-    })
-    ids.push((await sent).match(/Comment ID: ([a-f0-9-]{36})/)[1])
-    await page.evaluate(()=>window.testLaunches.at(-1).events.onmessage({message:{
-      method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
-    }}))
+    const index=ids.length
+    const {prompt}=await state.accept(index,{remote:'thread'})
+    ids.push(prompt.match(/Comment ID: ([a-f0-9-]{36})/)[1])
+    state.complete(index)
     await page.locator('#stop').waitFor({state:'hidden'})
   }
   const replies=['Use the Idempotency-Key request header.','Keep the key for 24 hours after the first delivery attempt.']
@@ -1861,23 +2028,13 @@ test('inline diagram references retain their exact node and edge across review, 
   const updated={...delivery,edges:[{...delivery.edges[0],label:'Queue email'},delivery.edges[1]]}
   assert.equal(staged.edits[0].value,before.replace(diagramFence(delivery),diagramFence(updated)))
 
-  const sent=new Promise(resolve=>{state.onWrite=message=>{
-    if (message.method==='turn/start') resolve(message.params.input[0].text)
-  }})
   await page.getByRole('button',{name:'Send message',exact:true}).click()
-  await page.locator('.user').waitFor()
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'thread'}}})
-  })
-  const outgoing=await sent
+  const {prompt:sent}=await state.accept(0,{remote:'thread'})
+  const outgoing=sent
   assert.match(outgoing,/Comment on Document \(diagram delivery, node router, version 2\) · Comment ID:/)
   assert.match(outgoing,/Reference to Document \(diagram recovery, edge route \(router → email\), version 2\)\n> Deliver/)
   assert.match(outgoing,/Suggestion for Document \(diagram delivery, edge route, suggestion \d+, base version 2\)[\s\S]*Change the edge label to "Queue email"\./)
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
-    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
-  }}))
+  state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
 
   const changes=page.getByRole('button',{name:'Changes',exact:true})
@@ -2127,26 +2284,16 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   const editor=page.locator('#selection-review')
   await editor.getByRole('textbox').fill('Name what is being queued.')
   await editor.getByRole('button',{name:'Save comment',exact:true}).click()
-  const outgoing=new Promise(resolve=>{state.onWrite=message=>{
-    if (message.method==='turn/start') resolve(message.params.input[0].text)
-  }})
   await page.getByRole('button',{name:'Send message',exact:true}).click()
-  await page.locator('.user').waitFor()
-  await page.evaluate(()=>{
-    const emit=message=>window.testLaunches[0].events.onmessage({message})
-    emit({id:1,result:{}})
-    emit({id:2,result:{thread:{id:'thread'}}})
-  })
-  const prompt=await outgoing
+  const {prompt:outgoing}=await state.accept(0,{remote:'thread'})
+  const prompt=outgoing
   assert.match(prompt,new RegExp('base_proposal_id: '+original.proposal_id))
   const id=prompt.match(/Comment ID: ([a-f0-9-]{36})/)[1]
   const reply='Named the queued delivery job.'
   store('suggest',{base:1,draft:original.proposal_id,op:'draft-reply',author:'codex',
     edits:[{target:'body',value:text.replace('"label":"Queue"','"label":"Queue delivery job"')}],
     comment_replies:[{comment_id:id,reply}]})
-  await page.evaluate(()=>window.testLaunches[0].events.onmessage({message:{
-    method:'turn/completed',params:{threadId:'thread',turn:{status:'completed'}}
-  }}))
+  state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
   await page.getByRole('button',{name:'Changes',exact:true}).click()
   const queue=page.getByRole('region',{name:'Review changes'})
