@@ -361,13 +361,14 @@ function makeView(record) {
     if(reason==='user') artifact.setPanelState(open?'open':'closed')
     trace('ui.artifact_panel',{open,reason})
   }
-  function editFeedback(reference) {
+  async function editFeedback(reference) {
     if (folderStale) return
     if (initializing) {
       pendingFeedbackId=reference.id
       status.textContent=openingFeedback
       return
     }
+    if (!(await showReferenceDocument(reference))) return
     if (!artifact.exists) {
       status.textContent='The document for this feedback is unavailable.'
       return
@@ -380,12 +381,35 @@ function makeView(record) {
     const reference=chat.pendingFeedback().find(item=>item.id===pendingFeedbackId)
     pendingFeedbackId=null
     if (status.textContent===openingFeedback) status.textContent=''
-    if (reference && (artifact.exists || !status.textContent)) editFeedback(reference)
+    if (reference && (artifact.exists || !status.textContent)) void editFeedback(reference)
   }
   let hadAttention=false
   function exposeRequest() {
     root.classList.remove('review-focus')
     if (!docPane.hidden && matchMedia('(max-width: 800px)').matches) panel(false,'agent_input')
+  }
+  async function showReferenceDocument(reference) {
+    const {docId}=reference
+    if (!docId || docId===artifact.docId) return true
+    if (chat.busy) {
+      status.textContent='Wait for the agent turn to finish before switching documents.'
+      return false
+    }
+    if (artifact.feedbackEditDirty) {
+      if (docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
+      artifact.focusFeedbackEdit()
+      return false
+    }
+    try {
+      await call('open_document',{docId})
+      record.activeDocId=docId
+      await artifact.refresh(true)
+      status.textContent=''
+      return artifact.docId===docId
+    } catch (error) {
+      status.textContent=error.message || String(error)
+      return false
+    }
   }
   let artifact
   const chat=mountChat({record,root,call,trace,syncChannel,saveRecord:fields=>{void save(record,fields)},
@@ -403,16 +427,7 @@ function makeView(record) {
         void codeEvidence.open(reference.codeEvidenceId,reference.label)
         return
       }
-      if (reference.docId && reference.docId!==artifact.docId && !chat.busy) {
-        try {
-          await call('open_document',{docId:reference.docId})
-          record.activeDocId=reference.docId
-          await artifact.refresh(true)
-        } catch (error) {
-          status.textContent=error.message || String(error)
-          return
-        }
-      }
+      if (!(await showReferenceDocument(reference))) return
       if (docPane.hidden && artifact.exists) {panel(true,'locate_reference');controls()}
       if (!artifact.locateReference(reference)) status.textContent='This reference points to content that has changed.'
     },
@@ -455,7 +470,9 @@ function makeView(record) {
     chat.locateTurn(turnId)
   },{
     onNewChatForDocument:docId=>{
-      if (bound && !archived && !folderStale && !chat.busy) void createChatForDocument(record,docId)
+      if (bound && !archived && !folderStale && !chat.busy) {
+        void createChatForDocument(record,docId).catch(error=>{status.textContent=error.message || String(error)})
+      }
     },
     onSwitchChat:sessionId=>{ void switchToSession(sessionId) },
   })

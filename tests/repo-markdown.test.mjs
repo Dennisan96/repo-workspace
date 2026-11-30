@@ -284,7 +284,7 @@ test('repository documents preserve Markdown through review, save, conflict reco
     await fresh.locator('#body').getByText('The worker retries seven times.',{exact:true}).waitFor()
     assert.equal(await fresh.getByRole('link',{name:'Captured source'}).getAttribute('href'),href)
     await fresh.getByRole('link',{name:'Captured source'}).click()
-    await fresh.getByText('This code capture is unavailable in this chat.').waitFor()
+    await fresh.getByText('This code capture is unavailable in this repository.').waitFor()
     await getButton(fresh,'Close code evidence').click()
     assert.equal(await fresh.locator('[data-diagram-element="requeue"]').getAttribute('data-diagram-label'),'Requeue')
     await fresh.locator('[data-diagram-element="worker"]').focus()

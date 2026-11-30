@@ -745,12 +745,7 @@ fn decode_path(encoded: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn relative_link_href(
-    doc_path: Option<&str>,
-    target_path: &str,
-    start: usize,
-    end: usize,
-) -> String {
+fn relative_link_href(doc_path: Option<&str>, target_path: &str, start: usize, end: usize) -> String {
     let from_doc = doc_path.unwrap_or("docs/document.md");
     let from_parts: Vec<_> = from_doc.split('/').collect();
     let from_dirs = &from_parts[..from_parts.len().saturating_sub(1)];
@@ -1052,55 +1047,47 @@ fn scan_markdown_links(markdown: &str) -> Vec<MarkdownLink> {
                     while dest_start < len && matches!(bytes[dest_start], b' ' | b'\t') {
                         dest_start += 1;
                     }
-                    let (href_start, href_end, close) =
-                        if dest_start < len && bytes[dest_start] == b'<' {
-                            let mut k = dest_start + 1;
-                            while k < len && bytes[k] != b'>' && bytes[k] != b'\n' {
-                                k += 1;
-                            }
-                            if k < len && bytes[k] == b'>' {
-                                let mut c = k + 1;
-                                while c < len && bytes[c] != b')' && bytes[c] != b'\n' {
-                                    c += 1;
-                                }
-                                (
-                                    dest_start + 1,
-                                    k,
-                                    (c < len && bytes[c] == b')').then_some(c),
-                                )
-                            } else {
-                                (dest_start, dest_start, None)
-                            }
-                        } else {
-                            let mut k = dest_start;
-                            let mut parens = 0usize;
-                            while k < len {
-                                match bytes[k] {
-                                    b'\\' => k = (k + 2).min(len),
-                                    b'(' => {
-                                        parens += 1;
-                                        k += 1;
-                                    }
-                                    b')' if parens == 0 => break,
-                                    b')' => {
-                                        parens -= 1;
-                                        k += 1;
-                                    }
-                                    b' ' | b'\t' | b'\n' | b'\r' => break,
-                                    _ => k += 1,
-                                }
-                            }
-                            let href_end = k;
-                            let mut c = k;
+                    let (href_start, href_end, close) = if dest_start < len && bytes[dest_start] == b'<'
+                    {
+                        let mut k = dest_start + 1;
+                        while k < len && bytes[k] != b'>' && bytes[k] != b'\n' {
+                            k += 1;
+                        }
+                        if k < len && bytes[k] == b'>' {
+                            let mut c = k + 1;
                             while c < len && bytes[c] != b')' && bytes[c] != b'\n' {
                                 c += 1;
                             }
-                            (
-                                dest_start,
-                                href_end,
-                                (c < len && bytes[c] == b')').then_some(c),
-                            )
-                        };
+                            (dest_start + 1, k, (c < len && bytes[c] == b')').then_some(c))
+                        } else {
+                            (dest_start, dest_start, None)
+                        }
+                    } else {
+                        let mut k = dest_start;
+                        let mut parens = 0usize;
+                        while k < len {
+                            match bytes[k] {
+                                b'\\' => k = (k + 2).min(len),
+                                b'(' => {
+                                    parens += 1;
+                                    k += 1;
+                                }
+                                b')' if parens == 0 => break,
+                                b')' => {
+                                    parens -= 1;
+                                    k += 1;
+                                }
+                                b' ' | b'\t' | b'\n' | b'\r' => break,
+                                _ => k += 1,
+                            }
+                        }
+                        let href_end = k;
+                        let mut c = k;
+                        while c < len && bytes[c] != b')' && bytes[c] != b'\n' {
+                            c += 1;
+                        }
+                        (dest_start, href_end, (c < len && bytes[c] == b')').then_some(c))
+                    };
                     if let Some(close) = close {
                         if href_end > href_start {
                             links.push(MarkdownLink {
