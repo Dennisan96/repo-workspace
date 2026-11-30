@@ -326,7 +326,7 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
   let browser, server
   async function startServer(port) {
     const instance = await createServer({configFile:'vite.web.config.js',
-      server:{port, strictPort:port !== 0}, logLevel:'error'})
+      server:{port, strictPort:port !== 0, hmr:false}, logLevel:'error'})
     await instance.listen()
     return instance
   }

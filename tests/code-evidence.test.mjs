@@ -207,9 +207,12 @@ test('a question and document keep captured code when Git advances or the source
     const failures=await page.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const sessionId=JSON.parse(localStorage.getItem('workspace.sessions.v1')).find(record=>record.started).id
+      const {revision,chat}=await invoke('turn_snapshot',{sessionId})
+      const runId=crypto.randomUUID()
       const errors=await Promise.allSettled([
         invoke('list_external_sessions',{sessionId,harness:'codex'}),
-        invoke('start',{sessionId,runId:crypto.randomUUID(),harness:'codex'}),
+        invoke('turn_submit',{sessionId,runId,harness:'codex',resume:chat.remote,
+          expectedRevision:revision,prompt:'Continue',userItem:{id:runId,kind:'user',text:'Continue'}}),
       ])
       return errors.map(result=>result.reason?.message)
     })
