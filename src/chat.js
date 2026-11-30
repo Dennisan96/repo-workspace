@@ -213,7 +213,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const agent=()=>record.harness==='codex'?'Codex':'Claude Code'
   const items=()=>Array.from(entries.values())
   const savedChat=()=>JSON.stringify({remote,commands,items:items(),harness:record.harness,
-    title:record.started?record.title:undefined,external:record.external})
+    title:record.started || record.repoDocument ? record.title : undefined,external:record.external,
+    repositoryDocument:record.repoDocument,documentOnly:record.repoDocument && !record.started})
   function persist() {
     clearTimeout(timer);timer=null
     const data=savedChat()
@@ -434,7 +435,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     }
     function commitSubmission() {
       if(run!==turn || turn.ending || !turn.submitting)return
-      if(!record.started)record.title=(draft || references[0].label).replace(/\s+/g,' ').slice(0,70)
+      if(!record.started && !record.repoDocument)record.title=(draft || references[0].label).replace(/\s+/g,' ').slice(0,70)
       turn.submitting=null
       record.started=true;record.nativeChat=true
       if(prompt.value.trim()===draft){prompt.value='';record.draft=''}
@@ -508,7 +509,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       insertReference(editor,reference.number)
       return reference
     },
-    submit,refreshCommands,stop(){run?.stop()},
+    submit,persist,refreshCommands,stop(){run?.stop()},
     commandScopeChanged(){commands=[];refreshCommands()},
     async restore() {
       const interrupted=browserMode && sessionStorage.getItem(reloadKey)

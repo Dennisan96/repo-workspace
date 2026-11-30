@@ -54,6 +54,12 @@ After selecting the session folder, choose **Attach code evidence** in the compo
 
 The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Open the citation in the chat's Document panel to see the captured lines. If the original file, Git revision, or session folder becomes unavailable, the citation shows the saved code.
 
+## Open and save repository Markdown
+
+Select the repository folder, then choose **Repository documents** in the header. Find a Markdown file below `docs/` by its title or path. Opening it records a local version in the chat. Suggest and commit edits through **Changes**, then use **Save to repository** and **Save Markdown** to write the latest committed version. A document drafted in the workspace can be saved to a new path below `docs/`.
+
+When the working-tree file changes, Save shows the repository Markdown and the workspace version. Use the repository version, keep the workspace version, or commit a manual merge. If the reconciled workspace differs from the file, choose **Save Markdown** to write it. Start a new chat and use **Repository documents** to reopen a file from the working tree.
+
 ## Copy a document to Google Docs
 
 Commit the changes you want a teammate to review. In **Document**, use **Version history** to choose an older committed version, or stay on the latest. Select **Export** in the document toolbar, then choose **Copy version** in **Copy for Google Docs**. Open a new Google Doc and paste with `⌘V`. The pasted document includes its source version and revision ID.

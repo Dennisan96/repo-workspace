@@ -7,6 +7,7 @@ mod diagram;
 mod diagram_preview;
 mod harness;
 mod mcp;
+mod repo_markdown;
 mod review_queue;
 mod store;
 mod trace;
