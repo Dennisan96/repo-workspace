@@ -380,6 +380,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     page.setDefaultTimeout(30000)
     page.on('dialog', dialog => dialog.accept())
     let pausePolls=false
+    let reviewGate=null
     const blockedPolls=[]
     await page.routeWebSocket('**/api/workspace', socket=>{
       const upstream=socket.connectToServer()
@@ -387,6 +388,8 @@ createInterface({input:process.stdin}).on('line',line=>{
         const {request}=JSON.parse(message)
         if (pausePolls && request.command==='turn_snapshot' && request.args.since!==undefined) {
           blockedPolls.push(()=>upstream.send(message))
+        } else if (reviewGate && request.command==='list_changes') {
+          reviewGate.promise.then(()=>upstream.send(message))
         } else upstream.send(message)
       })
     })
@@ -633,7 +636,16 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.bringToFront()
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
 
-    await page.locator('#document-changes').click()
+    // Opening Changes must not offer the previous version's cached edits while fetching the new ones.
+    reviewGate=Promise.withResolvers()
+    try {
+      await page.locator('#document-changes').click()
+      assert.equal(await page.getByRole('region',{name:'Review changes'}).getByRole('article').count(),0)
+      assert.equal(await page.getByRole('button',{name:'Accept all',exact:true}).isVisible(),false)
+    } finally {
+      reviewGate.resolve()
+      reviewGate=null
+    }
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()

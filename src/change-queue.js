@@ -419,7 +419,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
     show(proposals){
       if (panel.hidden) feedback.textContent='Loading changes…'
       reviewProposals=proposals?.length ? new Set(proposals) : null
-      if (scopedReview || reviewProposals) {
+      if (panel.hidden || scopedReview || reviewProposals) {
         state=null
         accepted.clear()
         attempt=null
