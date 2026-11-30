@@ -104,6 +104,15 @@
   stroke-linejoin: round;
 }
 
+.workspace-diagram-marquee {
+  fill: #7852a51a;
+  stroke: var(--diagram-focus);
+  stroke-dasharray: 4 3;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
 .workspace-diagram-node-box {
   fill: #fff;
   stroke: #bdb7bf;

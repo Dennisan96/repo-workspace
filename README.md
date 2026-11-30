@@ -42,6 +42,8 @@ To add a coding harness, implement its [adapter](src-tauri/src/provider/mod.rs) 
 2. Choose **Add to chat** to insert a reference at the cursor or **Comment** to queue feedback. Double-click a box or arrow label, press **F2** on a focused diagram part, or choose **Suggest edit** to rename it. Use **Changes** to review and commit the labels you accept.
 3. A reference includes the diagram ID, element kind, element ID, and document version. The reference still finds the element after a label change if its IDs stay the same. For full diagram edits, ask the agent to keep the IDs on surviving elements.
 
+To comment on several components together, start a mouse drag on the diagram background. The selection box highlights the nodes and arrows it touches. Release and choose **Comment** to queue one note for the group. The agent receives the selected IDs and labels, arrow endpoints, and the document revision. Click a highlighted component, the numbered marker, or the composer entry to reopen an unsent group comment.
+
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 
 Both harnesses discover document tools on the session's `workspace_artifacts` server. `create_document` opens a draft, `read_artifact` reads the current document, and `suggest_changes` stages prose edits. `preview_diagram` checks a candidate, and `suggest_diagram` stages either a full graph or a single node or arrow label edit.
