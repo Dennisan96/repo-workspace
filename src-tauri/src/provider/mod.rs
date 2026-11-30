@@ -31,6 +31,7 @@ pub enum Action {
     Settings(Value),
     // The harness explicitly rejected the prompt before accepting it.
     Rejected(String),
+    Interrupted(String),
     Finished { error: Option<String> },
 }
 

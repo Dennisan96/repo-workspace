@@ -361,6 +361,7 @@ impl Worker {
                     self.snapshot.turn_mut().settings = Some(settings.clone());
                     self.snapshot.chat["settings"] = settings;
                 }
+                Action::Interrupted(reason) => self.snapshot.lost(reason),
                 Action::Rejected(error) => {
                     if self.stopping.is_some() {
                         self.snapshot

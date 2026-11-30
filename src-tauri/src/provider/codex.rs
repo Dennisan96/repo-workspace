@@ -275,7 +275,10 @@ impl Codex {
         }
         let error = match turn["status"].as_str() {
             Some("completed") => None,
-            Some("interrupted") => Some(codex_error(&turn["error"], "Turn stopped.")),
+            Some("interrupted") => {
+                cx.end(Action::Interrupted(codex_error(&turn["error"], "Turn stopped.")), out);
+                return;
+            }
             Some("failed") => Some(codex_error(
                 &turn["error"],
                 "Codex could not finish the turn.",

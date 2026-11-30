@@ -309,7 +309,7 @@ fn codex_interrupts_with_the_accepted_turn_id_even_when_stop_arrives_before_ack(
     );
     assert!(provider.receive(json!({"id":5,"result":{}})).is_empty());
     let finished = provider.receive(json!({"method":"turn/completed","params":{"threadId":CODEX_THREAD,"turn":{"id":"turn-to-stop","status":"interrupted"}}}));
-    assert_eq!(error(&finished), "Turn stopped.");
+    assert_eq!(finished, vec![Action::Interrupted("Turn stopped.".into())]);
 
     let mut resumed = adapter(ProviderKind::Codex, Some(CODEX_THREAD), None);
     codex_initialized(&mut resumed);
