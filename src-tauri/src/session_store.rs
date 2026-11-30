@@ -851,13 +851,12 @@ pub fn turn_doc_id(db: &Connection, session: &str, run: &str) -> Result<Option<S
 }
 
 pub fn set_turn_doc(
-    db: &Connection,
+    tx: &Transaction,
     session: &str,
     run: &str,
     previous: Option<&str>,
     doc_id: &str,
 ) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
     ensure!(
         tx.execute(
             "UPDATE turn_runs SET intent=json_set(intent, '$.documentId', ?)
@@ -866,12 +865,11 @@ pub fn set_turn_doc(
         )? == 1,
         "The turn's document changed. Read the artifact and try again."
     );
-    if active_doc_id(&tx, session)?.as_deref() == previous {
-        set_active_doc(&tx, session, doc_id)?;
+    if active_doc_id(tx, session)?.as_deref() == previous {
+        set_active_doc(tx, session, doc_id)?;
     } else {
-        set_active_doc_if_unset(&tx, session, doc_id)?;
+        set_active_doc_if_unset(tx, session, doc_id)?;
     }
-    tx.commit()?;
     Ok(())
 }
 
