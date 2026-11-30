@@ -159,7 +159,9 @@ function makeView(record) {
       if (saving) trace('artifact.'+name,{error:String(error)})
       if (String(error).includes('The session folder changed in another window.')) {
         const message=error.message || String(error)
-        if (requestedBinding===binding) {
+        // Periodic Git reads should retire the badge without dismissing an
+        // open picker or taking over the existing folder recovery flow.
+        if (name!=='repo_git_status' && requestedBinding===binding) {
           folderStale=true
           folderPicker.close()
           if (!docPane.hidden) panel(false,'folder_changed')
