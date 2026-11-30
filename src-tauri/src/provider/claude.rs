@@ -28,6 +28,7 @@ pub(super) struct Claude {
     early_events: Vec<Value>,
     task_tools: HashMap<String, String>,
     root_tools: HashSet<String>,
+    resume_tools: HashSet<String>,
     children: HashMap<String, ClaudeChild>,
     child_events: HashMap<String, Vec<Value>>,
     child_event_count: usize,
@@ -236,6 +237,8 @@ impl Claude {
                     self.root_tools.insert(tool.into());
                     if matches!(part["name"].as_str(), Some("Agent" | "Task")) {
                         self.register_child(tool, &part["input"], out);
+                    } else if part["name"] == "SendMessage" {
+                        self.resume_tools.insert(tool.into());
                     }
                     if let Some(events) = self.child_events.remove(tool) {
                         self.child_event_count -= events.len();
@@ -252,6 +255,9 @@ impl Claude {
                     let Some(id) = string(&result["tool_use_id"]) else {
                         continue;
                     };
+                    if self.resume_tools.remove(id) && result["is_error"] != true {
+                        self.resume_child(&m["tool_use_result"], out);
+                    }
                     if let Some(child) = self.children.get_mut(id) {
                         if result["is_error"] == true {
                             child.view.header(None, None, Some("Failed"), out);
@@ -326,6 +332,19 @@ impl Claude {
         child.view.header(name, task, None, out);
     }
 
+    fn resume_child(&mut self, result: &Value, out: &mut Vec<Action>) {
+        if result["success"] != true {
+            return;
+        }
+        if let Some(child) = string(&result["resumedAgentId"])
+            .and_then(|agent| self.task_tools.get(agent))
+            .and_then(|tool| self.children.get_mut(tool))
+            .filter(|child| child.view.is_terminal())
+        {
+            child.view.header(None, None, Some("Running"), out);
+        }
+    }
+
     fn task(&mut self, cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
         let Some(task) = string(&m["task_id"]) else {
             return;
@@ -364,7 +383,7 @@ impl Claude {
             Some("failed") => Some("Failed"),
             Some("stopped" | "killed" | "interrupted" | "cancelled") => Some("Interrupted"),
             Some("paused") if !terminal => Some("Paused"),
-            Some("running" | "pending") => Some("Running"),
+            Some("running" | "pending") if !terminal => Some("Running"),
             _ if started && !terminal => Some("Running"),
             _ => None,
         };
@@ -416,6 +435,7 @@ impl ClaudeChild {
         }
         if out.len() > start {
             self.view.route(&mut out[start..]);
+            self.view.started_by_activity(out);
         }
     }
 }

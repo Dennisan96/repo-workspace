@@ -41,6 +41,19 @@ impl Child {
         });
     }
 
+    pub fn task_label(&self, label: &str, out: &mut Vec<Action>) {
+        out.push(Action::Item {
+            item: json!({"id":self.id,"kind":"subagent","taskLabel":label}),
+            append: false,
+        });
+    }
+
+    pub fn started_by_activity(&mut self, out: &mut Vec<Action>) {
+        if self.state.is_none() {
+            self.header(None, None, Some("Running"), out);
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self.state, Some("Done" | "Failed" | "Interrupted"))
     }

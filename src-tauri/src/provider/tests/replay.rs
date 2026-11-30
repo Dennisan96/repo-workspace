@@ -231,14 +231,14 @@ fn codex_replays_skill_selection_confirmed_settings_approvals_questions_and_comp
     );
     assert!(!item(&full_text, "answer").1);
     assert!(provider.receive(replay[14].clone()).is_empty());
+    let spawned = provider.receive(replay[15].clone());
     assert_eq!(
-        item(
-            &provider.receive(replay[15].clone()),
-            r#"subagent:"child-thread""#
-        )
-        .0["state"],
+        item(&spawned, r#"subagent:"child-thread""#).0["state"],
         "Running"
     );
+    assert!(spawned.iter().any(
+        |action| matches!(action, Action::Item {item, ..} if item["taskLabel"] == "/root/review")
+    ));
     assert_eq!(
         item(
             &provider.receive(replay[16].clone()),
@@ -584,4 +584,32 @@ fn claude_attributes_early_child_messages_and_only_the_verified_child_request() 
     let answer = provider.answer(request_id, json!(true)).unwrap();
     assert_eq!(write(&answer)["response"]["request_id"], "accept-read");
     assert!(provider.answer(request_id, json!(true)).is_err());
+
+    let event = |status| {
+        json!({"type":"system","session_id":CLAUDE_SESSION,"subtype":"task_updated",
+            "task_id":"agent-1","patch":{"status":status}
+        })
+    };
+    let done = provider.receive(event("completed"));
+    assert_eq!(item(&done, child_id).0["state"], "Done");
+    assert!(provider.receive(event("running")).is_empty());
+    provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "message":{"id":"followup","content":[{"type":"tool_use","id":"send","name":"SendMessage","input":{"to":"agent-1","message":"Continue the review"}}]}
+    }));
+    let resumed = provider.receive(json!({"type":"user","session_id":CLAUDE_SESSION,
+        "message":{"content":[{"type":"tool_result","tool_use_id":"send","content":"Resumed"}]},
+        "tool_use_result":{"success":true,"resumedAgentId":"agent-1"}
+    }));
+    assert_eq!(item(&resumed, child_id).0["state"], "Running");
+
+    provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "message":{"id":"new","content":[{"type":"tool_use","id":"new-tool","name":"Agent","input":{"name":"Second reviewer"}}]}
+    }));
+    let active_without_status = provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "parent_tool_use_id":"new-tool","message":{"id":"answer","content":[{"type":"text","text":"Starting the second review."}]}
+    }));
+    assert_eq!(
+        item(&active_without_status, r#"subagent:"new-tool""#).0["state"],
+        "Running"
+    );
 }

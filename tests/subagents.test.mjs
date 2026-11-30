@@ -62,7 +62,8 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
 
       await subagents.click()
       const dialog=page.locator('.subagent-dialog')
-      const metrics=dialog.getByRole('button',{name:/Sable.*Done.*Check the metrics contract/})
+      const metrics=dialog.getByRole('button',{name:provider==='codex'
+        ? /Sable.*Done.*Task path.*check-metrics-contract/ : /Sable.*Done.*Check the metrics contract/})
       const reviewer=dialog.getByRole('button',{name:/Marin.*Needs input.*Check the retry policy/})
       await reviewer.waitFor()
       if (shots) await page.screenshot({path:join(shots,provider+'-list.png')})

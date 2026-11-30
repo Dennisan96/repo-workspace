@@ -4,6 +4,7 @@ import { mountToolHistory } from './tool-history.js'
 
 const element=(tag,className,text='')=>Object.assign(document.createElement(tag),{className,textContent:text})
 const statusFor=(child,pending)=>pending ? 'Needs input' : child.state || 'Status unavailable'
+const taskFor=child=>child.task && child.task!==child.name ? child.task : child.taskLabel ? 'Task path · '+child.taskLabel : child.task ? '' : 'Task description unavailable'
 const statusStyle=state=>state==='Needs input' ? 'attention' : state==='Running' ? 'running' : ''
 
 function displayStatus(node,state) {
@@ -47,8 +48,8 @@ export function mountSubagents(root,openLink) {
 
   function drawTranscript(child) {
     heading.textContent=child.name
-    task.textContent=child.task || ''
-    task.hidden=!child.task
+    task.textContent=taskFor(child)
+    task.hidden=!task.textContent
     displayStatus(nameState,child.status)
     const entries=child.entries
     empty.hidden=entries.length>0
@@ -139,7 +140,8 @@ export function mountSubagents(root,openLink) {
         rows.set(id,row)
       }
       row.title.textContent=child.name
-      row.description.textContent=child.task || 'Task description unavailable'
+      row.description.textContent=taskFor(child)
+      row.description.hidden=!row.description.textContent
       displayStatus(row.state,child.status)
     }
     for (const [id,row] of rows) {

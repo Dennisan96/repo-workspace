@@ -410,6 +410,13 @@ impl Codex {
                 let name = if child.saw_name { None } else { path };
                 let state = state.filter(|state| *state != "Running" || !child.view.is_terminal());
                 child.view.header(name, None, state, out);
+                // V2 publishes the canonical task path. The full assignment can
+                // be protected inter-agent content and may not be available.
+                if i["kind"] == "started" {
+                    if let Some(path) = string(&i["agentPath"]) {
+                        child.view.task_label(path, out);
+                    }
+                }
             }
             Some("collabAgentToolCall") if i["senderThreadId"].as_str() == parent => {
                 let spawn = i["tool"] == "spawnAgent" && i["status"] != "failed";

@@ -53,8 +53,13 @@ function codex() {
       }
       send({id,result:{turn:{id:turn}}})
       for (const child of children) {
-        item(parent,turn,{type:'collabAgentToolCall',id:'spawn-'+child.id,tool:'spawnAgent',status:'completed',
-          senderThreadId:parent,receiverThreadIds:[child.id],prompt:child.task,agentsStates:{[child.id]:{status:'running'}}})
+        if (child===metrics) {
+          item(parent,turn,{type:'subAgentActivity',id:'call-metrics',kind:'started',
+            agentThreadId:child.id,agentPath:'/root/check-metrics-contract'})
+        } else {
+          item(parent,turn,{type:'collabAgentToolCall',id:'spawn-'+child.id,tool:'spawnAgent',status:'completed',
+            senderThreadId:parent,receiverThreadIds:[child.id],prompt:child.task,agentsStates:{[child.id]:{status:'running'}}})
+        }
         send({method:'thread/started',params:{thread:{id:child.id,parentThreadId:parent,agentNickname:child.name,status:{type:'active',activeFlags:[]}}}})
         event('turn/started',child.id,{turn:{id:'turn-'+child.id,status:'inProgress',items:[]}})
         item(child.id,'turn-'+child.id,{type:'agentMessage',id:'response',text:child.reply})
@@ -110,6 +115,7 @@ function claude() {
       assistant(reviewer.tool,'read',[{type:'tool_use',id:'scan',name:'Read',input:{file_path:'docs/design.md'}}])
       event({type:'user',parent_tool_use_id:reviewer.tool,message:{content:[{type:'tool_result',tool_use_id:'scan',content:'Retry section found'}]}})
       done(metrics)
+      event({type:'system',subtype:'task_updated',task_id:metrics.id,patch:{status:'running'}})
       event({type:'assistant',session_id:'4f301230-f302-4eed-a038-cd951740ed93',parent_tool_use_id:reviewer.tool,
         message:{id:'unrelated',content:[{type:'text',text:'Unrelated child transcript.'}]}})
       when('request-input',()=>send({type:'control_request',request_id:'ask-reviewer',request:{
