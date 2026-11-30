@@ -210,6 +210,12 @@ fn recovery_keeps_ambiguous_delivery_distinct_from_an_accepted_partial_turn() ->
         drop(claim);
         drop(db);
 
+        // A killed host leaves the file behind, but the OS releases its lock.
+        // Late document calls must fail even before a new host recovers the run.
+        let abandoned_tools = fixture.data.join("turn-locks").join(format!("{RUN}.tools"));
+        fs::write(&abandoned_tools, [])?;
+        assert!(session_store::ToolLease::check(&fixture.data, RUN).is_err());
+
         let restarted = Shared::default();
         let recovered = fixture.call_from(
             &restarted,
@@ -221,6 +227,7 @@ fn recovery_keeps_ambiguous_delivery_distinct_from_an_accepted_partial_turn() ->
             if accepted { "interrupted" } else { "uncertain" }
         );
         assert_eq!(recovered["turn"]["accepted"], accepted);
+        assert!(!abandoned_tools.exists());
         assert_eq!(recovered["turn"]["requests"], json!([]));
         assert_eq!(recovered["turn"]["userItem"], submission.user_item);
         assert_eq!(recovered["chat"]["remote"], "original");
