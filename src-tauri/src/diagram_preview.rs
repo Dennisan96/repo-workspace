@@ -347,8 +347,18 @@ mod tests {
                 "#!/bin/sh\nfor arg do\n  case \"$arg\" in --user-data-dir=*) profile=${{arg#*=}};; esac\ndone\nmkdir -p \"$profile\"\nsleep 60 &\nprintf '%s\\n%s\\n' \"$!\" \"$profile\" > \"$0.started.tmp\"\nmv \"$0.started.tmp\" \"$0.started\"\n{action}\n"
             ))?;
             fs::set_permissions(&browser, fs::Permissions::from_mode(0o700))?;
-            let result = render_headless(&browser, &json!({}), Duration::from_secs(1), || {
-                ensure!(expected != "Canceled" || !marker.exists(), "Canceled");
+            let timeout = Duration::from_secs(if expected == "timed out" { 1 } else { 10 });
+            let startup_deadline = Instant::now() + Duration::from_secs(10);
+            let result = render_headless(&browser, &json!({}), timeout, || {
+                // Exercise cleanup after the fixture has created its profile and child.
+                while !marker.is_file() {
+                    ensure!(
+                        Instant::now() < startup_deadline,
+                        "Browser fixture did not start for the {expected} case."
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                ensure!(expected != "Canceled", "Canceled");
                 Ok(())
             });
             let Err(error) = result else {
@@ -358,7 +368,8 @@ mod tests {
                 error.to_string().contains(expected),
                 "Unexpected preview error: {error}"
             );
-            let started = fs::read_to_string(&marker)?;
+            let started =
+                fs::read_to_string(&marker).context("Read the fixture child PID and profile")?;
             let (pid, profile) = started.trim_end().split_once('\n').unwrap();
             assert!(!Path::new(profile).parent().unwrap().exists());
             let deadline = Instant::now() + Duration::from_secs(3);
