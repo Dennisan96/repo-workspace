@@ -302,7 +302,7 @@ export function mountArtifactComments(root,{
   }
 
   return {
-    sync,open:openComments,close:closeComments,render:renderComments,threads:inlineCommentThreads,
+    sync,close:closeComments,render:renderComments,threads:inlineCommentThreads,
     openPeek:openCommentPeek,closePeek:closeCommentPeek,renderPeek:renderCommentPeek,positionPeek:positionCommentPeek,
     get anchor() { return peekAnchor },
     panel:commentPanel,peek:commentPeek,

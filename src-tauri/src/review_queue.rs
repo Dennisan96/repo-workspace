@@ -1136,7 +1136,7 @@ mod tests {
         let wrapped = format!("````md\n{original}\n````");
         let wraps_graph = stage_body(&mut db, ("codex", "wraps", wrapped.as_str()))?;
         assert!(commit(&mut db, 2, "wraps-graph", vec![first, wraps_graph]).is_err());
-        store::dismiss(&mut db, wraps_graph.proposal)?;
+        store::dismiss(&db, wraps_graph.proposal)?;
         let first_prose = format!("{original}\n\nFirst section.\n");
         let second_prose = format!("{original}\n\nSecond section.\n");
         let first_prose_pick = stage_body(&mut db, ("You", "first-prose", first_prose.as_str()))?;
