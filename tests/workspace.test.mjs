@@ -204,6 +204,14 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       else state.sessions.unshift({id:sessionId,title:'New session',folder:null,harness:'codex',started:false,nativeChat:false,repoDocument:false,activeDocId:null,...data.session})
       return state.sessions.find(s=>s.id===sessionId)
     }
+    if(cmd==='manage_session') {
+      const record=state.sessions.find(session=>session.id===sessionId)
+      const {kind,title}=data.operation
+      if (kind==='rename') Object.assign(record,{title,customTitle:true})
+      if (kind==='archive') record.archivedAt=Date.now()
+      if (kind==='restore') record.archivedAt=null
+      return {title:record.title,customTitle:record.customTitle,archivedAt:record.archivedAt}
+    }
     if(cmd==='set_workspace_pref') { state.prefs[data.key]=data.value; return null }
     if(cmd==='migrate_client_state') {
       const p=data.payload || {}
@@ -502,7 +510,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     })
     assert.equal(layout.scrollX,0)
     assert.ok(layout.nav.every(([,fits])=>fits),JSON.stringify(layout.nav))
-    assert.deepEqual(layout.tools.map(([id])=>id),['open','agent-settings-trigger','open-existing-session','attach-code','start'])
+    assert.deepEqual(layout.tools.map(([id])=>id),['open','agent-settings-trigger','open-existing-session','attach-code','attach-image','start'])
     assert.ok(layout.tools.every(([,fits])=>fits),JSON.stringify(layout.tools))
     assert.ok(layout.prompt>=160 && layout.reading>=180 && layout.toolRows<=2,JSON.stringify(layout))
     assert.match(await documentToggle.innerText(),/Document\s*Changes/)
@@ -594,13 +602,13 @@ test('saved sessions preview without launching an agent and continue by their or
   await page.locator('#messages').getByText('Earlier question from the CLI').waitFor()
   assert.equal(state.submissions.length,0)
   const rows=page.getByRole('navigation',{name:'Sessions',exact:true})
-  await rows.getByRole('button',{name:'Keep this unsent draft'}).click()
+  await rows.getByRole('button',{name:'Keep this unsent draft',exact:true}).click()
   assert.equal(await prompt.inputValue(),'Keep this unsent draft')
   await open.click()
   await picker.getByRole('button',{name:'More sessions'}).click()
   await picker.getByRole('button',{name:/Saved delivery analysis/}).click()
   await proceed.click()
-  assert.equal(await rows.getByRole('button',{name:'Saved delivery analysis'}).count(),1)
+  assert.equal(await rows.getByRole('button',{name:'Saved delivery analysis',exact:true}).count(),1)
   await page.reload()
   await page.locator('#messages').getByText('The webhook falls back to email.').waitFor()
 
@@ -1314,7 +1322,7 @@ test('a background chat retains a streamed response and exposes a harness comman
     {id:'answer',kind:'assistant',text:'0 → 完了\n'},
   ]})
   state.complete(0,[{id:'answer',kind:'assistant',text:Array.from({length:1200},(_,index)=>index+' → 完了\n').join('')}])
-  const first=page.getByRole('button',{name:'Check each event'})
+  const first=page.getByRole('button',{name:'Check each event',exact:true})
   await page.waitForFunction(()=>!document.querySelector('.running-dot'))
   assert.equal(await page.locator('.assistant').count(),0)
   await first.click()
@@ -3142,4 +3150,31 @@ test('legacy localStorage sessions, drafts, references and review selections mig
   await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Review [@1] soon')
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
   assert.equal(await page.locator('#sidebar').isHidden(),true)
+})
+
+test('the desktop bridge renames, archives, and restores the selected chat and its draft by keyboard', async t=>{
+  const {page,state}=await workspace(t,false)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const sidebar=page.getByRole('navigation',{name:'Sessions'})
+  const dialog=page.locator('#session-actions')
+  const button=(name,scope=page)=>scope.getByRole('button',{name,exact:true})
+  await prompt.fill('Draft for tomorrow')
+  await button('Actions for Draft for tomorrow',sidebar).press('Enter')
+  await button('Rename',dialog).press('Enter')
+  await dialog.getByRole('textbox',{name:'Session name'}).fill('Tomorrow’s discussion')
+  await button('Save name',dialog).press('Enter')
+  await dialog.waitFor({state:'hidden'})
+  await button('Tomorrow’s discussion',sidebar).waitFor()
+  await button('Actions for Tomorrow’s discussion',sidebar).press('Enter')
+  await button('Archive…',dialog).press('Enter')
+  await button('Archive session',dialog).press('Enter')
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(state.sessions.find(session=>session.title==='Tomorrow’s discussion').archivedAt>0,true)
+  await button('Archived').press('Enter')
+  await button('Tomorrow’s discussion',sidebar).press('Enter')
+  await button('Restore session').waitFor()
+  assert.equal(await prompt.isVisible(),false)
+  await button('Restore session').press('Enter')
+  await prompt.waitFor()
+  assert.equal(await prompt.inputValue(),'Draft for tomorrow')
 })

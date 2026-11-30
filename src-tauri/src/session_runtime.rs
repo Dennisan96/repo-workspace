@@ -100,6 +100,7 @@ pub struct Start {
     pub command: Result<Command>,
     pub snapshot: Snapshot,
     pub claims: (File, Option<File>),
+    pub after_turn: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub fn start(start: Start) -> Result<Handle> {
@@ -146,6 +147,7 @@ fn run(
         command,
         snapshot,
         claims,
+        after_turn,
         folder,
         identity,
     } = start;
@@ -171,6 +173,12 @@ fn run(
     let result = worker.run(&root, command, &prompt, &events, &receiver, &shutdown);
     drop(worker);
     drop(claims);
+    if !shutdown.load(Ordering::Acquire) {
+        if let Some(after_turn) = after_turn {
+            // The next turn replaces and joins this worker's handle.
+            thread::spawn(after_turn);
+        }
+    }
     result
 }
 

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use crate::{
     code_evidence, diagram_preview,
     provider::{Provider, ProviderKind},
-    repo_markdown,
+    repo_markdown, session_followup,
     session_runtime::{self, Control},
     session_store::{self, FolderBinding, Intent, Submission},
     store, trace,
@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Default)]
@@ -25,7 +25,7 @@ pub struct Workspace {
     db: Option<PathBuf>,
     turn: Option<session_runtime::Handle>,
 }
-pub type Shared = Mutex<HashMap<String, Workspace>>;
+pub type Shared = Arc<Mutex<HashMap<String, Workspace>>>;
 
 fn with<T>(
     state: &Shared,
@@ -570,6 +570,14 @@ pub enum Command {
         expected_revision: Option<i64>,
     },
     TurnSubmit(Submission),
+    QueueFollowup(session_followup::Request),
+    RestoreFollowup {
+        id: String,
+    },
+    SendFollowup {
+        id: String,
+        run_id: String,
+    },
     TurnSnapshot {
         since: Option<i64>,
     },
@@ -586,6 +594,9 @@ pub enum Command {
     },
     ListSavedChats {},
     ListSessions {},
+    ManageSession {
+        operation: crate::session_management::Operation,
+    },
     UpsertSession {
         session: Value,
     },
@@ -604,6 +615,15 @@ pub enum Command {
         text_id: String,
         references: Value,
         version: String,
+    },
+    AddSessionImage {
+        image: crate::session_images::Upload,
+    },
+    RemoveSessionImage {
+        id: String,
+    },
+    ReadSessionImage {
+        id: String,
     },
     SavePendingSubmission {
         run_id: String,
@@ -947,9 +967,17 @@ pub fn bound_provider_request(
     }))
 }
 
-fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission) -> Result<Value> {
+fn submit(
+    root: &Path,
+    state: &Shared,
+    w: &mut Workspace,
+    session: &str,
+    mut submission: Submission,
+    followup: Option<&session_followup::Claim<'_>>,
+) -> Result<Value> {
     ensure_id(&submission.run_id)?;
     let mut db = folders(root)?;
+    let images = crate::session_images::submission_images(&db, session, &mut submission.user_item)?;
     if session_store::duplicate(&db, session, &submission)? {
         return Ok(serde_json::to_value(session_store::recover(
             &mut db, root, session,
@@ -958,20 +986,27 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
     w.refresh_binding(root, session)?;
     let claim =
         session_store::lock(root, session)?.context("Another turn is active in this chat.")?;
+    crate::session_management::require_open(&db, session)?;
     let folder = w.visible_folder(&submission.binding)?.to_owned();
     let current = session_store::recover_locked(&mut db, root, session)?;
     ensure!(
         submission.expected_revision == current.revision,
         "The chat changed. Refresh it before sending."
     );
-    ensure!(
-        !submission.prompt.trim().is_empty()
-            && submission.user_item["id"] == submission.run_id
-            && submission.user_item["kind"] == "user"
-            && submission.user_item["text"].is_string()
-            && submission.commands.is_array(),
-        "Invalid agent turn."
-    );
+    if followup.is_none() {
+        let queued = session_followup::queued(&db, session)?;
+        ensure!(
+            !queued.is_some_and(|queued| queued.attempt_run.is_none()
+                && queued.blocked.is_none()
+                && current
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.run_id == queued.after_run
+                        && turn.state == session_store::Status::Completed)),
+            "This chat is sending its queued message."
+        );
+    }
+    session_followup::validate_item(&submission)?;
     let kind =
         ProviderKind::try_from(submission.harness.as_str()).map_err(|error| anyhow!(error))?;
     let remote = current.chat["remote"].as_str().filter(|id| !id.is_empty());
@@ -1016,6 +1051,7 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
         submission.settings.clone(),
     )
     .map_err(|error| anyhow!(error))?;
+    let provider = provider.with_images(images);
     let snapshot = session_store::claim(
         &mut db,
         session,
@@ -1027,12 +1063,23 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
             resume,
             external,
         },
+        followup,
     )?;
     let command = binary(kind).and_then(|binary| {
         let app = std::env::current_exe()?;
         Ok(provider.launch(&binary, &app, &artifact_db, session, &submission.run_id))
     });
     let initial = serde_json::to_value(&snapshot)?;
+    let after_turn = {
+        let state = Arc::downgrade(state);
+        let root = root.to_path_buf();
+        let session = session.to_owned();
+        move || {
+            if let Some(state) = state.upgrade() {
+                continue_followup(&root, &state, &session);
+            }
+        }
+    };
     w.turn = Some(session_runtime::start(session_runtime::Start {
         db,
         root: root.to_owned(),
@@ -1044,10 +1091,99 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
         command,
         snapshot,
         claims: (claim, native_claim),
+        after_turn: Some(Box::new(after_turn)),
         folder,
         identity,
     })?);
     Ok(initial)
+}
+
+fn continue_followup(root: &Path, state: &Shared, session: &str) {
+    if let Err(error) = with(state, session, |w| {
+        let mut db = folders(root)?;
+        let Some(queued) = session_followup::queued(&db, session)? else {
+            return Ok(());
+        };
+        if queued.attempt_run.is_some()
+            || queued.blocked.is_some()
+            || crate::session_management::require_open(&db, session).is_err()
+        {
+            return Ok(());
+        }
+        let snapshot = session_store::recover(&mut db, root, session)?;
+        if !snapshot.turn.as_ref().is_some_and(|turn| {
+            turn.run_id == queued.after_run && turn.state == session_store::Status::Completed
+        }) {
+            return Ok(());
+        }
+        let id = queued.submission.run_id.clone();
+        if snapshot.native_handoff {
+            session_followup::block(
+                &db,
+                session,
+                &id,
+                "Return from the terminal to send your queued message.",
+            )?;
+            return Ok(());
+        }
+        let mut submission = queued.submission.clone();
+        submission.expected_revision = snapshot.revision;
+        let claim = queued.claim(&id);
+        if let Err(error) = submit(root, state, w, session, submission, Some(&claim)) {
+            // A different host can acquire the chat after recovery. Let its
+            // worker pick up the follow-up unless this attempt has a real error.
+            if session_store::lock(root, session)?.is_some() {
+                session_followup::block(&db, session, &id, &error.to_string())?;
+            }
+        }
+        Ok(())
+    }) {
+        eprintln!("Could not continue a queued message: {error}");
+    }
+}
+
+pub fn recover_followups(root: &Path, state: &Shared) {
+    let root = root.to_path_buf();
+    let state = Arc::downgrade(state);
+    std::thread::spawn(move || match session_followup::automatic_sessions(&root) {
+        Ok(sessions) => {
+            for session in sessions {
+                let Some(state) = state.upgrade() else { break };
+                continue_followup(&root, &state, &session);
+            }
+        }
+        Err(error) => eprintln!("Could not recover queued messages: {error}"),
+    });
+}
+
+fn send_followup(
+    root: &Path,
+    state: &Shared,
+    w: &mut Workspace,
+    session: &str,
+    id: &str,
+    run_id: &str,
+) -> Result<Value> {
+    ensure_id(run_id)?;
+    let mut db = folders(root)?;
+    let queued = session_followup::queued(&db, session)?.context("There is no queued message.")?;
+    ensure!(
+        queued.submission.run_id == id,
+        "The queued message changed."
+    );
+    let snapshot = session_store::recover(&mut db, root, session)?;
+    let mut submission = queued.submission.clone();
+    submission.expected_revision = snapshot.revision;
+    submission.run_id = run_id.to_owned();
+    submission.user_item["id"] = json!(run_id);
+    submit(
+        root,
+        state,
+        w,
+        session,
+        submission,
+        Some(&queued.claim(run_id)),
+    )
 }
 
 fn control(
@@ -1101,12 +1237,13 @@ fn control(
 }
 
 fn turn_state(root: &Path, session: &str, since: Option<i64>) -> Result<Value> {
-    Ok(serde_json::to_value(session_store::snapshot(
-        &mut folders(root)?,
-        root,
-        session,
-        since,
-    )?)?)
+    let mut db = folders(root)?;
+    let mut value = serde_json::to_value(session_store::snapshot(&mut db, root, session, since)?)?;
+    let followup = session_followup::view(&db, session)?;
+    if !followup.is_null() {
+        value["followup"] = followup;
+    }
+    Ok(value)
 }
 
 pub fn dispatch(
@@ -1157,9 +1294,14 @@ pub fn dispatch(
             Command::ListFolders { .. }
                 | Command::ListSavedChats {}
                 | Command::ListSessions {}
+                | Command::ManageSession { .. }
                 | Command::UpsertSession { .. }
                 | Command::SetWorkspacePref { .. }
                 | Command::MigrateClientState { .. }
+                | Command::AddSessionImage { .. }
+                | Command::RemoveSessionImage { .. }
+                | Command::ReadSessionImage { .. }
+                | Command::RestoreFollowup { .. }
                 | Command::ReadSessionDraft { .. }
                 | Command::SaveSessionDraft { .. }
                 | Command::SavePendingSubmission { .. }
@@ -1172,12 +1314,13 @@ pub fn dispatch(
         ) {
             w.restore_binding(root, session_id)?;
         }
-        dispatch_workspace(root, w, session_id, request)
+        dispatch_workspace(root, state, w, session_id, request)
     })
 }
 
 fn dispatch_workspace(
     root: &Path,
+    state: &Shared,
     w: &mut Workspace,
     session_id: &str,
     request: Command,
@@ -1191,7 +1334,11 @@ fn dispatch_workspace(
             w.refresh_binding(root, session_id)?;
             w.visible_folder(&binding)?;
             crate::native_handoff::request(
-                root, session_id, &binding, crate::native_handoff::Action::Inspect, None,
+                root,
+                session_id,
+                &binding,
+                crate::native_handoff::Action::Inspect,
+                None,
             )
         }
         Command::ListExternalSessions { .. }
@@ -1379,7 +1526,16 @@ fn dispatch_workspace(
             &data,
             expected_revision,
         )?)?),
-        Command::TurnSubmit(submission) => submit(root, w, session_id, submission),
+        Command::TurnSubmit(submission) => submit(root, state, w, session_id, submission, None),
+        Command::QueueFollowup(request) => {
+            session_followup::enqueue(&mut folders(root)?, session_id, request)
+        }
+        Command::RestoreFollowup { id } => {
+            session_followup::restore_draft(&mut folders(root)?, session_id, &id)
+        }
+        Command::SendFollowup { id, run_id } => {
+            send_followup(root, state, w, session_id, &id, &run_id)
+        }
         Command::TurnSnapshot { .. }
         | Command::TurnAnswer { .. }
         | Command::TurnStop { .. }
@@ -1388,6 +1544,13 @@ fn dispatch_workspace(
         }
         Command::ListSavedChats {} => saved_chats(root),
         Command::ListSessions {} => session_store::list_sessions(&folders(root)?, root),
+        Command::ManageSession { operation } => {
+            let result = crate::session_management::manage(root, session_id, operation)?;
+            if result["deleted"] == true {
+                *w = Workspace::default();
+            }
+            Ok(result)
+        }
         Command::UpsertSession { session } => {
             session_store::upsert_session(&folders(root)?, session_id, &session)
         }
@@ -1416,6 +1579,15 @@ fn dispatch_workspace(
                 &version,
             )?;
             Ok(Value::Null)
+        }
+        Command::AddSessionImage { image } => {
+            crate::session_images::add(&mut folders(root)?, session_id, image)
+        }
+        Command::RemoveSessionImage { id } => {
+            crate::session_images::remove(&mut folders(root)?, session_id, &id)
+        }
+        Command::ReadSessionImage { id } => {
+            crate::session_images::read(&folders(root)?, session_id, &id)
         }
         Command::SavePendingSubmission {
             run_id,
@@ -1532,7 +1704,12 @@ fn dispatch_workspace(
             let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
                 .context("No active document.")?;
             Ok(json!(crate::review_queue::commit_doc(
-                &mut db, &id, head, &operation, picks, revision_note.as_deref()
+                &mut db,
+                &id,
+                head,
+                &operation,
+                picks,
+                revision_note.as_deref()
             )?))
         }
         Command::ReadVersion { version, doc_id } => {
@@ -1644,7 +1821,9 @@ fn dispatch_workspace(
             event,
             detail,
         } => {
-            trace::Trace::new(root, session_id, run_id.as_deref())?.record(&event, detail)?;
+            if !crate::session_management::is_deleted(&folders(root)?, session_id)? {
+                trace::Trace::new(root, session_id, run_id.as_deref())?.record(&event, detail)?;
+            }
             Ok(Value::Null)
         }
     }

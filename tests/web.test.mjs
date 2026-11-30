@@ -144,16 +144,23 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
     browser=await chromium.launch({channel:'chrome'})
     const page=await browser.newPage({viewport:{width:1280,height:840}})
     let holdHome
+    const initialDraft=Promise.withResolvers()
+    let waitingForDraft=true
     await page.routeWebSocket('**/api/workspace',socket=>{
       const upstream=socket.connectToServer()
-      let homeRequest
+      let homeRequest,draftRequest
       socket.onMessage(message=>{
         const {id,request}=JSON.parse(message)
         if (holdHome && request.command==='list_folders' && request.args.path==='~') homeRequest=id
+        if (waitingForDraft && request.command==='read_session_draft') draftRequest=id
         upstream.send(message)
       })
       upstream.onMessage(message=>{
-        if (holdHome && JSON.parse(message).id===homeRequest) {
+        const {id}=JSON.parse(message)
+        if (waitingForDraft && id===draftRequest && draftRequest!==undefined) {
+          waitingForDraft=false
+          initialDraft.resolve(()=>socket.send(message))
+        } else if (holdHome && id===homeRequest) {
           holdHome(()=>socket.send(message))
           holdHome=undefined
         } else socket.send(message)
@@ -164,6 +171,14 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
     const prompt=page.getByRole('textbox',{name:'Message'})
     const draft='Trace where the API retries requests.'
     const switcher=page.getByRole('dialog',{name:'Recent workspaces'})
+    const releaseDraft=await initialDraft.promise
+    try {
+      assert.equal(await prompt.getAttribute('aria-busy'),'true')
+      await prompt.press('a')
+      await prompt.press('Enter')
+      assert.equal(await prompt.inputValue(),'')
+      assert.equal(await page.getByRole('dialog',{name:'Open folder',exact:true}).isVisible(),false)
+    } finally {releaseDraft()}
     await prompt.fill(draft)
     // Sending a new draft also opens the picker without submitting or binding it.
     await prompt.press('Enter')

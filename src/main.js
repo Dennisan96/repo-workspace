@@ -19,6 +19,8 @@ const startupId = crypto.randomUUID()
 const records = []
 const views = new Map()
 const saveChains = new Map()
+const serverRecords = new Set()
+let catalogRequest=0
 let current
 paintIcons(document)
 
@@ -142,9 +144,10 @@ function save(record, fields=record) {
   const previous = saveChains.get(record.id) || Promise.resolve()
   const next = previous
     .then(() => invoke('upsert_session', { sessionId: record.id, session: payload }))
-    .then(() => { syncChannel?.postMessage({ type: 'sessions' }) })
+    .then(() => { serverRecords.add(record.id);syncChannel?.postMessage({ type: 'sessions' }) })
     .catch(err => console.warn('Could not save session record', err))
   saveChains.set(record.id, next)
+  void next.then(()=>{if (saveChains.get(record.id)===next) saveChains.delete(record.id)})
   return next
 }
 
@@ -176,29 +179,180 @@ function documentPreviewSize(root) {
   try {return {width:content.clientWidth,source:'expected_panel'}}
   finally {probe.remove()}
 }
+const searchSessions=/** @type {HTMLInputElement} */ ($('session-search'))
+const repositoryFilter=/** @type {HTMLSelectElement} */ ($('session-repository'))
+const archiveFilter=$('session-archives')
+const sessionDialog=/** @type {HTMLDialogElement} */ ($('session-actions'))
+const renameInput=/** @type {HTMLInputElement} */ ($('session-name'))
+const archiveAction=/** @type {HTMLButtonElement} */ (sessionDialog.querySelector('[data-session-operation="archive"]'))
+const restoreAction=/** @type {HTMLButtonElement} */ (sessionDialog.querySelector('[data-session-operation="restore"]'))
+let showArchived=false, managedSession, sessionOperation, managingSession=false, sessionActionAnchor
+
+function sessionLabel(record) {
+  return record.customTitle || record.started || record.repoDocument
+    ? record.title : (record.draft || '').trim().split('\n')[0] || 'New session'
+}
+
 function drawSidebar() {
-  $('sessions').replaceChildren(...records.map(record=>{
-    const row=document.createElement('button')
-    row.className='session-row'
-    row.setAttribute('aria-current',String(record===current))
-    row.append(graphIcon('chat'))
-    const label=document.createElement('span')
-    label.textContent=(record.started || record.repoDocument) ? record.title : (record.draft || '').trim().split('\n')[0] || 'New session'
-    row.append(label)
-    row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
-    if (views.get(record.id)?.running) {
-      const dot=document.createElement('i')
-      const attention=views.get(record.id).attention
-      dot.className=attention?'running-dot needs-input':'running-dot'; dot.title=attention?'Needs your input':'Working';dot.setAttribute('aria-label',dot.title)
-      row.append(dot)
+  const nav=$('sessions')
+  const active=document.activeElement
+  const focused=active instanceof HTMLElement && nav.contains(active) ? active.dataset : null
+  const previousFolder=repositoryFilter.value
+  const available=records.filter(record=>Boolean(record.archivedAt)===showArchived)
+  const folders=[...new Set(available.map(record=>record.folder).filter(Boolean))].sort()
+  if (JSON.stringify(folders)!==JSON.stringify(Array.from(repositoryFilter.options).slice(1).map(option=>option.value))) {
+    repositoryFilter.replaceChildren(new Option('All workspaces',''),...folders.map(folder=>{
+      const name=workspaceName(folder)
+      const label=folders.some(other=>other!==folder && workspaceName(other)===name) ? folder : name
+      const option=new Option(label,folder)
+      option.title=folder
+      return option
+    }))
+    if (folders.includes(previousFolder)) repositoryFilter.value=previousFolder
+  }
+  const search=searchSessions.value.trim().toLocaleLowerCase()
+  const groups=new Map()
+  for (const record of available) {
+    if (repositoryFilter.value && record.folder!==repositoryFilter.value) continue
+    if (search && ![sessionLabel(record),record.folder].some(value=>value?.toLocaleLowerCase().includes(search))) continue
+    const folder=record.folder || ''
+    if (!groups.has(folder)) groups.set(folder,[])
+    groups.get(folder).push(record)
+  }
+  nav.replaceChildren()
+  for (const [folder,sessions] of groups) {
+    const heading=document.createElement('h3')
+    heading.className='session-group'
+    heading.textContent=workspaceName(folder) || 'No workspace'
+    heading.title=folder
+    nav.append(heading)
+    for (const record of sessions) {
+      const line=document.createElement('div')
+      line.className='session-line'
+      const row=document.createElement('button')
+      row.className='session-row'
+      row.dataset.session=record.id
+      row.setAttribute('aria-current',String(record===current))
+      row.append(graphIcon('chat'))
+      const label=document.createElement('span')
+      label.textContent=sessionLabel(record)
+      row.append(label)
+      row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
+      if (views.get(record.id)?.running) {
+        const dot=document.createElement('i')
+        const attention=views.get(record.id).attention
+        dot.className=attention?'running-dot needs-input':'running-dot'
+        dot.title=attention?'Needs your input':'Working'
+        dot.setAttribute('aria-hidden','true')
+        row.setAttribute('aria-description',dot.title)
+        row.append(dot)
+      }
+      row.onclick=()=>activate(record)
+      const actions=document.createElement('button')
+      actions.className='icon-button session-actions-trigger'
+      actions.dataset.actions=record.id
+      actions.setAttribute('aria-label','Actions for '+label.textContent)
+      actions.setAttribute('aria-haspopup','dialog')
+      actions.textContent='···'
+      actions.onclick=()=>openSessionActions(record,actions)
+      line.append(row,actions)
+      nav.append(line)
+      if (focused?.session===record.id) row.focus({preventScroll:true})
+      if (focused?.actions===record.id) actions.focus({preventScroll:true})
     }
-    row.onclick=()=>activate(record)
-    return row
-  }))
+  }
+  if (!groups.size && current) {
+    const empty=document.createElement('p')
+    empty.className='session-group'
+    empty.textContent=search || repositoryFilter.value ? 'No matching sessions' : 'No archived sessions'
+    nav.append(empty)
+  }
+  archiveFilter.setAttribute('aria-pressed',String(showArchived))
   $('session-title').textContent=current?.title || ''
+}
+searchSessions.oninput=drawSidebar
+repositoryFilter.onchange=drawSidebar
+archiveFilter.onclick=()=>{showArchived=!showArchived;drawSidebar()}
+
+function openSessionActions(record,anchor) {
+  managedSession=record
+  sessionActionAnchor=anchor
+  renderSessionAction()
+  sessionDialog.showModal()
+}
+function renderSessionAction(kind) {
+  sessionOperation=kind
+  const confirm=$('session-action-confirm')
+  $('session-actions-title').textContent=kind==='rename'?'Rename session':kind==='delete'?'Delete session':kind==='archive'?'Archive session':sessionLabel(managedSession)
+  $('session-actions-menu').hidden=Boolean(kind)
+  $('session-name-field').hidden=kind!=='rename'
+  $('session-delete-description').hidden=kind!=='delete'
+  $('session-archive-description').hidden=kind!=='archive'
+  $('session-action-error').hidden=true
+  $('session-action-cancel').textContent=kind?'Cancel':'Close'
+  confirm.hidden=!kind
+  confirm.textContent=kind==='rename'?'Save name':kind==='archive'?'Archive session':'Delete session'
+  archiveAction.hidden=Boolean(managedSession.archivedAt)
+  restoreAction.hidden=!managedSession.archivedAt
+  if (kind==='rename') {renameInput.value=sessionLabel(managedSession);renameInput.focus();renameInput.select()}
+  if (kind==='delete' || kind==='archive') $('session-action-cancel').focus()
+}
+async function changeSession(record,operation) {
+  await saveChains.get(record.id)
+  const result=await invoke('manage_session',{sessionId:record.id,operation})
+  if (result.deleted) forgetSession(record)
+  else {
+    Object.assign(record,result)
+    views.get(record.id)?.updateControls()
+    if (operation.kind==='archive' && current===record) activateAvailable()
+    if (operation.kind==='restore' && current===record) showArchived=false
+  }
+  drawSidebar()
+  syncChannel?.postMessage({type:'sessions'})
+}
+function forgetSession(record) {
+  records.splice(records.indexOf(record),1)
+  serverRecords.delete(record.id)
+  views.get(record.id)?.dispose()
+  views.delete(record.id)
+  saveChains.delete(record.id)
+  if (current===record) activateAvailable()
+}
+function activateAvailable() {
+  const next=records.find(record=>!record.archivedAt)
+  if (next) activate(next)
+  else create()
+}
+async function submitSessionAction(kind) {
+  if (managingSession || !kind) return
+  managingSession=true
+  try {
+    const operation=kind==='rename' ? {kind,title:renameInput.value} : {kind}
+    await changeSession(managedSession,operation)
+    sessionDialog.close()
+  } catch (error) {
+    const status=$('session-action-error')
+    status.textContent=error.message || String(error)
+    status.hidden=false
+  } finally {managingSession=false}
+}
+$('session-actions-menu').onclick=event=>{
+  const clicked=event.target instanceof HTMLElement ? event.target.closest('button') : null
+  const kind=clicked?.dataset.sessionOperation
+  if (['rename','archive','delete'].includes(kind)) renderSessionAction(kind)
+  else void submitSessionAction(kind)
+}
+$('session-actions-form').onsubmit=event=>{event.preventDefault();void submitSessionAction(sessionOperation)}
+$('session-action-cancel').onclick=()=>{if (!managingSession) sessionDialog.close()}
+sessionDialog.oncancel=event=>{if (managingSession) event.preventDefault()}
+sessionDialog.onclose=()=>{
+  const currentTrigger=Array.from($('sessions').querySelectorAll('button.session-actions-trigger')).find(item=>item.getAttribute('data-actions')===managedSession?.id)
+  const target=sessionActionAnchor?.isConnected ? sessionActionAnchor : currentTrigger || $('new-session')
+  target.focus({preventScroll:true})
 }
 function activate(record) {
   current=record
+  showArchived=Boolean(record.archivedAt)
   sessionStorage.setItem(activeSessionKey,record.id)
   invoke('set_workspace_pref',{sessionId:record.id,key:'activeSession',value:record.id}).catch(()=>{})
   let view=views.get(record.id)
@@ -237,21 +391,29 @@ async function createChatForDocument(sourceRecord, docId) {
 }
 async function refreshCatalog() {
   try {
+    const request=++catalogRequest
+    const before=new Set(serverRecords)
     const data=await invoke('list_sessions',{sessionId:current?.id || startupId})
+    if (request!==catalogRequest) return
+    const remoteRecords=data?.sessions || []
     const known=new Map(records.map(r=>[r.id,r]))
-    let changed=false
-    for (const remote of data?.sessions || []) {
+    const remoteIds=new Set(remoteRecords.map(record=>record.id))
+    for (const record of [...records]) {
+      if (before.has(record.id) && !remoteIds.has(record.id) && !saveChains.has(record.id)) forgetSession(record)
+    }
+    for (const remote of remoteRecords) {
+      serverRecords.add(remote.id)
       const existing=known.get(remote.id)
-      if (!existing) {
-        records.push(remote)
-        known.set(remote.id,remote)
-        changed=true
-      } else if (!views.has(remote.id)) {
-        Object.assign(existing,remote)
-        changed=true
+      if (!existing) records.push(remote)
+      else if (!views.has(remote.id)) Object.assign(existing,remote)
+      else {
+        const wasArchived=Boolean(existing.archivedAt)
+        Object.assign(existing,{title:remote.title,customTitle:remote.customTitle,archivedAt:remote.archivedAt})
+        views.get(existing.id).updateControls()
+        if (existing===current && !wasArchived && remote.archivedAt) activateAvailable()
       }
     }
-    if (changed) drawSidebar()
+    drawSidebar()
   } catch {}
 }
 async function switchToSession(sessionId, turnId=null) {
@@ -360,6 +522,7 @@ function makeView(record) {
   }
   const docPane=/** @type {HTMLElement} */ (root.querySelector('aside.document'))
   const prompt=el('prompt'), status=el('status')
+  const promptPlaceholder=prompt.placeholder
   const artifactButton=document.createElement('button')
   const artifactUpdates=document.createElement('span')
   artifactUpdates.className='document-updates'
@@ -524,16 +687,22 @@ function makeView(record) {
   })
   function controls() {
     const agent=findHarness(record.harness)
+    const sessionArchived=Boolean(record.archivedAt)
+    el('archived-session').hidden=!sessionArchived
+    prompt.closest('form').hidden=sessionArchived
+    prompt.readOnly=initializing || sessionArchived || chat.composerLocked
+    prompt.placeholder=initializing ? 'Restoring draft…' : promptPlaceholder
+    prompt.setAttribute('aria-busy',String(initializing))
     const folderTrigger=el('open')
     const locked=record.started || chat.hasConversationIdentity || chat.busy || choosing || initializing
     folderTrigger.disabled=locked || record.repoDocument || artifact.busy
     el('folder-recovery').hidden=!folderStale
     el('refresh-folder').disabled=choosing || initializing
     el('harness').disabled=locked || folderStale
-    el('open-existing-session').hidden=!bound || archived || folderStale || !agent?.canListSessions
+    el('open-existing-session').hidden=sessionArchived || !bound || archived || folderStale || !agent?.canListSessions
     el('open-existing-session').disabled=chat.busy || choosing || initializing
     handoff.setAvailability({
-      visible:chat.hasConversationIdentity && Boolean(agent?.canResumeInTerminal),
+      visible:!sessionArchived && chat.hasConversationIdentity && Boolean(agent?.canResumeInTerminal),
       commandReady:bound && !archived && !folderStale && !initializing && !choosing,
       documentReady:!artifact.busy,
     })
@@ -542,6 +711,9 @@ function makeView(record) {
     el('start').disabled=archived || folderStale || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
     el('start').hidden=chat.busy
+    el('queue-followup').hidden=!chat.busy
+    const queueButton=/** @type {HTMLButtonElement} */ (el('queue-followup'))
+    queueButton.disabled=archived || folderStale || !agent || !chat.canSubmit || !chat.canQueue || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
@@ -560,7 +732,7 @@ function makeView(record) {
     el('document-unsent').setAttribute('aria-label','Show '+unsent+' unsent feedback '+(unsent===1?'item':'items')+' in chat')
     folderTrigger.title=record.folder || 'Select workspace'
     repository.setAvailability({
-      context:bound && !archived && !folderStale && !choosing && !initializing,
+      context:!sessionArchived && bound && !archived && !folderStale && !choosing && !initializing,
       open:bound && !archived && !folderStale && artifact.loaded,
       save:bound && !archived && !folderStale && !!artifact.markdownTitle,
       disabled:initializing || choosing || artifact.busy,
@@ -719,9 +891,12 @@ function makeView(record) {
     return chat.addReference(reference)
   }
   el('stop').onclick=()=>chat.stop()
+  el('restore-session').onclick=()=>changeSession(record,{kind:'restore'}).then(()=>prompt.focus()).catch(error=>{status.textContent=String(error)})
   root.querySelector('form').onsubmit=e=>{
     e.preventDefault()
-    if(initializing || choosing || archived || folderStale || !findHarness(record.harness) || chat.busy || !chat.canSubmit || artifact.savingFeedback)return
+    const queue=chat.busy
+    if(initializing || record.archivedAt || choosing || archived || folderStale || !findHarness(record.harness) ||
+      !chat.canSubmit || (queue && !chat.canQueue) || artifact.savingFeedback)return
     if(artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
@@ -729,7 +904,7 @@ function makeView(record) {
     }
     if(!bound){folderPicker.open();return}
     const expected=binding
-    void recordPreviewWidth(true).then(()=>chat.submit(expected))
+    void recordPreviewWidth(true).then(()=>chat.submit(expected,queue))
   }
   async function restore() {
     let chatError
@@ -760,6 +935,8 @@ function makeView(record) {
     subagentButton:chat.subagentButton,
     repositoryButton:repository.button,
     trace,
+    updateControls:controls,
+    dispose() {previewObserver.disconnect();chat.dispose()},
     locateTurn:turnId=>chat.locateTurn(turnId),
     pollChat() {
       if (!initializing) void chat.poll()
@@ -781,7 +958,8 @@ function makeView(record) {
       controls()
       if (!initializing && bound && !folderStale) artifact.invalidate()
       schedulePreviewWidth()
-      prompt.focus()
+      if (record.archivedAt) el('restore-session').focus()
+      else prompt.focus()
       openPendingFeedback()
     },
   }
@@ -804,11 +982,12 @@ async function openWorkspace() {
     }
     const stored=await invoke('list_sessions',{sessionId:startupId})
     records.length=0
-    for (const item of stored?.sessions || []) records.push(item)
+    serverRecords.clear()
+    for (const item of stored?.sessions || []) {records.push(item);serverRecords.add(item.id)}
     collapse(Boolean(stored?.sidebarCollapsed),false)
     newSession.disabled=compactNew.disabled=false
     const preferredId=sessionStorage.getItem(activeSessionKey) || stored?.activeSession
-    const active=records.find(record=>record.id===preferredId) || records[0]
+    const active=records.find(record=>record.id===preferredId) || records.find(record=>!record.archivedAt)
     if (active) activate(active)
     else create()
   } catch (error) {

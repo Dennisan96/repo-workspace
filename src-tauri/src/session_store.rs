@@ -362,6 +362,12 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             updated_at INTEGER NOT NULL DEFAULT 0,
             sort_order INTEGER NOT NULL DEFAULT 0
          );
+         CREATE TABLE IF NOT EXISTS session_management(
+            session TEXT PRIMARY KEY,
+            title TEXT,
+            archived_at INTEGER,
+            deleted_at INTEGER
+         );
          CREATE TABLE IF NOT EXISTS session_documents(
             session_id TEXT NOT NULL,
             doc_id TEXT NOT NULL,
@@ -377,6 +383,25 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             references_json TEXT NOT NULL DEFAULT '[]',
             version TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS session_images(
+            session TEXT NOT NULL,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            bytes BLOB NOT NULL,
+            draft INTEGER NOT NULL,
+            added_at INTEGER NOT NULL,
+            PRIMARY KEY(session,id)
+         );
+         CREATE TABLE IF NOT EXISTS session_followups(
+            session TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            after_run TEXT NOT NULL,
+            submission TEXT NOT NULL,
+            draft TEXT NOT NULL,
+            attempt_run TEXT,
+            blocked TEXT
          );
          CREATE TABLE IF NOT EXISTS pending_submissions(
             run_id TEXT PRIMARY KEY,
@@ -437,7 +462,22 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             UPDATE artifact_revision SET revision=revision+1 WHERE id=1;
          END;",
     )?;
-    store::track_artifact_tables(db, &["session_documents"])?;
+    store::track_artifact_tables(db, &["session_documents", "session_management"])?;
+    for (table, key) in [
+        ("session_catalog", "session"),
+        ("bindings", "session"),
+        ("chats", "session"),
+        ("session_drafts", "session_id"),
+        ("pending_submissions", "session_id"),
+        ("doc_review_state", "session_id"),
+        ("session_documents", "session_id"),
+    ] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS reject_deleted_{table} BEFORE INSERT ON {table}
+             WHEN EXISTS(SELECT 1 FROM session_management WHERE session=new.{key} AND deleted_at IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT,'This session was deleted.'); END;"
+        ))?;
+    }
     Ok(())
 }
 
@@ -977,11 +1017,12 @@ fn set_active_doc_if_unset(db: &Connection, session: &str, doc_id: &str) -> Resu
 pub fn attached_sessions(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT sd.session_id,
-                coalesce(nullif(sc.title, ''), nullif(json_extract(c.data, '$.title'), ''), 'New session'),
+                coalesce(sm.title, nullif(sc.title, ''), nullif(json_extract(c.data, '$.title'), ''), 'New session'),
                 coalesce(nullif(sc.harness, ''), nullif(json_extract(c.data, '$.harness'), ''), 'codex'),
                 coalesce(sc.started, CASE WHEN json_extract(c.data, '$.documentOnly') = 1 THEN 0 WHEN c.data IS NOT NULL THEN 1 ELSE 0 END)
          FROM session_documents sd
          LEFT JOIN session_catalog sc ON sc.session = sd.session_id
+         LEFT JOIN session_management sm ON sm.session = sd.session_id
          LEFT JOIN chats c ON c.session = sd.session_id
          WHERE sd.doc_id = ?
          ORDER BY sd.last_opened_at DESC, sd.rowid DESC",
@@ -1185,13 +1226,15 @@ fn backfill_catalog_from_chats(db: &Connection, root: &Path) -> Result<()> {
 pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
     backfill_catalog_from_chats(db, root)?;
     let mut stmt = db.prepare(
-        "SELECT sc.session, sc.title, coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
+        "SELECT sc.session, coalesce(sm.title, sc.title), coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
                 sc.external, sc.started, sc.native_chat, sc.repo_document,
                 coalesce(sc.active_doc_id, (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = sc.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)),
-                coalesce(sd.text, '')
+                coalesce(sd.text, ''), sm.title IS NOT NULL, sm.archived_at
          FROM session_catalog sc
          LEFT JOIN bindings b ON b.session = sc.session
          LEFT JOIN session_drafts sd ON sd.session_id = sc.session
+         LEFT JOIN session_management sm ON sm.session = sc.session
+         WHERE sm.deleted_at IS NULL
          ORDER BY sc.sort_order ASC, sc.created_at DESC, sc.rowid DESC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -1207,6 +1250,8 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
             "repoDocument": row.get::<_, i64>(8)? != 0,
             "activeDocId": row.get::<_, Option<String>>(9)?,
             "draft": row.get::<_, String>(10)?,
+            "customTitle": row.get::<_, bool>(11)?,
+            "archivedAt": row.get::<_, Option<i64>>(12)?,
         }))
     })?;
     let sessions: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
@@ -1397,6 +1442,7 @@ pub fn read_session_draft(
             "text": "",
             "textId": "initial",
             "references": [],
+            "images": [],
             "version": ""
         }));
     };
@@ -1408,6 +1454,7 @@ pub fn read_session_draft(
         "text": text,
         "textId": text_id,
         "references": references,
+        "images": crate::session_images::draft_images(db, session_id)?,
         "version": version
     }))
 }
@@ -2069,7 +2116,12 @@ pub fn duplicate(db: &Connection, session: &str, submission: &Submission) -> Res
     Ok(true)
 }
 
-pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<Snapshot> {
+pub fn claim(
+    db: &mut Connection,
+    session: &str,
+    intent: &Intent<'_>,
+    followup: Option<&crate::session_followup::Claim<'_>>,
+) -> Result<Snapshot> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut current = read(&tx, session)?;
     ensure!(!current.active(), "Another turn is active in this chat.");
@@ -2114,6 +2166,10 @@ pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<
                 params![serde_json::to_string(&current.chat)?, session],
             )?;
         }
+    }
+    crate::session_images::require_available(&tx, session, &intent.submission.user_item)?;
+    if let Some(followup) = followup {
+        followup.record(&tx, session)?;
     }
     let run = &intent.submission.run_id;
     let turn = Turn {
@@ -2182,6 +2238,13 @@ pub fn update(
         )? == 1,
         "The agent turn is unavailable."
     );
+    if turn.accepted && !previous.turn.as_ref().is_some_and(|turn| turn.accepted) {
+        crate::session_images::set_draft(&tx, session, &turn.user_item, false)?;
+        tx.execute(
+            "DELETE FROM session_followups WHERE session=? AND attempt_run=?",
+            params![session, turn.run_id],
+        )?;
+    }
     if previous.chat != snapshot.chat {
         tx.execute(
             "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
