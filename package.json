@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vite build",
+    "build": "vite build && node scripts/build-diagram-preview.mjs",
     "check:types": "tsc --noEmit",
     "check:format": "node scripts/check-format.mjs",
     "desktop": "npm run build && tauri dev",

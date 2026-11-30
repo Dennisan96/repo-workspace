@@ -1,16 +1,22 @@
-use crate::diagram::Diagram;
+use crate::{diagram::Diagram, store};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    env, fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(12);
-const POLL_INTERVAL: Duration = Duration::from_millis(60);
+const SHELL: &str = include_str!("../../dist/diagram-preview-shell.html");
+const TIMEOUT: Duration = Duration::from_secs(16);
 const MAX_SCROLL: u32 = 100_000;
+const MAX_WIDTH: u32 = 10_000;
+const FALLBACK_WIDTH: u32 = 420;
 const MAX_PNG_BYTES: usize = 6 * 1024 * 1024;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
 
@@ -24,6 +30,14 @@ pub struct Request {
     scroll_y: u32,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidthSource {
+    OpenPanel,
+    ExpectedPanel,
+    DefaultPanel,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preview {
@@ -31,126 +45,109 @@ pub struct Preview {
     pub report: Value,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
+#[serde(untagged)]
 enum Outcome {
-    Rendered(Preview),
-    Failed(String),
+    Rendered { preview: Preview },
+    Failed { error: String },
 }
 
-fn now() -> Result<i64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64)
-}
-
-pub fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS diagram_previews (
-            session TEXT NOT NULL,
-            run TEXT NOT NULL,
-            id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
-            request TEXT NOT NULL,
-            expires_at INTEGER NOT NULL,
-            claimed INTEGER NOT NULL DEFAULT 0,
-            outcome TEXT,
-            PRIMARY KEY (session, run)
-        );",
-    )?;
-    prune(db)
-}
-
-fn prune(db: &Connection) -> Result<()> {
-    db.pragma_update(None, "secure_delete", true)?;
-    db.execute(
-        "DELETE FROM diagram_previews WHERE expires_at <= ?",
-        [now()?],
-    )?;
-    Ok(())
-}
-
-pub fn discard_run(db: &Connection, session: &str, run: &str) -> Result<()> {
-    db.pragma_update(None, "secure_delete", true)?;
-    db.execute(
-        "DELETE FROM diagram_previews WHERE session = ? AND run = ?",
-        params![session, run],
-    )?;
-    Ok(())
-}
-
-pub fn render(db: &Connection, session: &str, run: &str, request: Request) -> Result<Preview> {
-    request.diagram.validate()?;
+pub fn record_width(
+    db: &Connection,
+    session: &str,
+    doc_id: Option<&str>,
+    width: u32,
+    source: WidthSource,
+) -> Result<()> {
     ensure!(
-        request.scroll_x <= MAX_SCROLL && request.scroll_y <= MAX_SCROLL,
-        "Scroll offsets must be within 0–{MAX_SCROLL} CSS pixels."
+        (3..=MAX_WIDTH).contains(&width),
+        "Invalid document preview width."
     );
-    let start = Instant::now();
-    prune(db)?;
-    let request =
-        json!({"diagram": request.diagram,"scrollX": request.scroll_x,"scrollY": request.scroll_y});
-    let id: String = db.query_row(
-        "INSERT INTO diagram_previews (session, run, request, expires_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (session, run) DO NOTHING RETURNING id",
-        params![session, run, request.to_string(), now()? + TIMEOUT.as_millis() as i64],
-        |row| row.get(0),
-    ).optional()?.context("This turn already has a diagram preview in progress. Wait for it to finish before retrying.")?;
-    let result = wait(db, session, run, &id, start);
-    // Also remove failed, unclaimed and timed-out requests. Match the unique ID so a late
-    // response or a retry cannot erase another request from the same turn.
+    let source = match source {
+        WidthSource::OpenPanel => "open_panel",
+        WidthSource::ExpectedPanel => "expected_panel",
+        WidthSource::DefaultPanel => bail!("The default panel width does not need to be stored."),
+    };
     db.execute(
-        "DELETE FROM diagram_previews WHERE session = ? AND run = ? AND id = ?",
-        params![session, run, id],
+        "INSERT INTO diagram_preview_widths VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(session, doc_id) DO UPDATE SET
+           width=excluded.width, source=excluded.source, updated_at=excluded.updated_at
+         WHERE width!=excluded.width OR source!=excluded.source",
+        params![
+            session,
+            doc_id.unwrap_or_default(),
+            width,
+            source,
+            store::now_ms()
+        ],
     )?;
-    result
+    Ok(())
 }
 
-fn wait(db: &Connection, session: &str, run: &str, id: &str, start: Instant) -> Result<Preview> {
-    while start.elapsed() < TIMEOUT {
-        let outcome: Option<Option<String>> = db
-            .query_row(
-                "SELECT outcome FROM diagram_previews WHERE session = ? AND run = ? AND id = ?",
-                params![session, run, id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match outcome {
-            Some(Some(value)) => match serde_json::from_str(&value)? {
-                Outcome::Rendered(preview) => return Ok(preview),
-                Outcome::Failed(error) => {
-                    bail!("The document panel could not render the preview. {error}")
-                }
+fn width_for_session(
+    db: &Connection,
+    session: &str,
+    doc_id: Option<&str>,
+) -> Result<(u32, WidthSource)> {
+    let saved = db
+        .query_row(
+            "SELECT width, source FROM diagram_preview_widths
+         WHERE (session=?1 AND doc_id IN ('', ?2)) OR (doc_id=?2 AND doc_id!='')
+         ORDER BY CASE
+           WHEN session=?1 AND doc_id=?2 THEN 0
+           WHEN session=?1 THEN 1
+           ELSE 2
+         END, updated_at DESC, session LIMIT 1",
+            params![session, doc_id.unwrap_or_default()],
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    Ok(match saved {
+        Some((width, source)) if (3..=MAX_WIDTH).contains(&width) => (
+            width,
+            if source == "open_panel" {
+                WidthSource::OpenPanel
+            } else {
+                WidthSource::ExpectedPanel
             },
-            Some(None) => thread::sleep(POLL_INTERVAL),
-            None => bail!("The diagram preview expired or its workspace session ended."),
-        }
-    }
-    bail!("The diagram preview timed out. Keep this session open in the workspace and retry.")
+        ),
+        _ => (FALLBACK_WIDTH, WidthSource::DefaultPanel),
+    })
 }
 
-pub fn take(db: &Connection, session: &str, run: &str) -> Result<Value> {
-    let time = now()?;
-    // Most polls have no work. Only acquire a write lock when a claim is possible.
-    let id: Option<String> = db
-        .query_row(
-            "SELECT id FROM diagram_previews WHERE session = ? AND run = ? AND claimed = 0 AND expires_at > ?",
-            params![session, run, time],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(id) = id else {
-        return Ok(Value::Null);
-    };
-    let request: Option<String> = db
-        .query_row(
-            "UPDATE diagram_previews SET claimed = 1
-             WHERE session = ? AND run = ? AND id = ? AND claimed = 0 AND expires_at > ? RETURNING request",
-            params![session, run, id, time],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(request) = request else {
-        return Ok(Value::Null);
-    };
-    let mut request: Value = serde_json::from_str(&request)?;
-    request["id"] = json!(id);
-    Ok(request)
+fn executable(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn browser() -> Result<PathBuf> {
+    if let Some(path) =
+        env::var_os("REPO_WORKSPACE_PREVIEW_BROWSER").filter(|path| !path.is_empty())
+    {
+        let path = PathBuf::from(path);
+        ensure!(executable(&path), "Set REPO_WORKSPACE_PREVIEW_BROWSER to the absolute path of a Chrome or Chromium executable.");
+        return Ok(path);
+    }
+
+    let names = [
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Chromium.app/Contents/MacOS/Chromium",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ];
+    let system = PathBuf::from("/Applications");
+    let user = env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications"));
+    let apps = std::iter::once(system)
+        .chain(user)
+        .flat_map(|dir| names.map(|name| dir.join(name)));
+    let path = env::var_os("PATH").unwrap_or_default();
+    let commands = env::split_paths(&path).flat_map(|dir| {
+        ["google-chrome", "chromium", "chromium-browser", "msedge"].map(|name| dir.join(name))
+    });
+    apps.chain(commands).find(|path| executable(path)).context(
+        "Diagram preview needs Chrome or Chromium. Install a browser or set REPO_WORKSPACE_PREVIEW_BROWSER to its executable.",
+    )
 }
 
 fn valid_png(png: &str) -> bool {
@@ -164,176 +161,134 @@ fn valid_png(png: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 
-pub fn finish(
+pub fn render(
     db: &Connection,
     session: &str,
-    run: &str,
-    id: &str,
-    preview: Option<Preview>,
-    error: Option<String>,
-) -> Result<()> {
-    let outcome = match (preview, error) {
-        (Some(preview), None)
-            if valid_png(&preview.png)
-                && preview.report.is_object()
-                && serde_json::to_vec(&preview.report)?.len() <= MAX_REPORT_BYTES =>
-        {
-            Outcome::Rendered(preview)
+    doc_id: Option<&str>,
+    request: Request,
+) -> Result<Preview> {
+    request.diagram.validate()?;
+    ensure!(
+        request.scroll_x <= MAX_SCROLL && request.scroll_y <= MAX_SCROLL,
+        "Scroll offsets must be within 0–{MAX_SCROLL} CSS pixels."
+    );
+    let (width, source) = width_for_session(db, session, doc_id)?;
+    let payload = json!({
+        "diagram":request.diagram, "scrollX":request.scroll_x, "scrollY":request.scroll_y,
+        "panelWidth":width, "widthSource":source,
+    });
+    render_headless(&browser()?, &payload)
+}
+
+fn render_headless(browser: &Path, payload: &Value) -> Result<Preview> {
+    let scratch = tempfile::Builder::new()
+        .prefix("workspace-preview-")
+        .tempdir()?;
+    let input = scratch.path().join("preview.html");
+    let output = scratch.path().join("result.html");
+    let profile = scratch.path().join("profile");
+    let html = SHELL.replacen(
+        "<!-- diagram preview input -->",
+        &format!(
+            r#"<script id="preview-input" type="application/json">{}</script>"#,
+            payload.to_string().replace('<', "\\u003c")
+        ),
+        1,
+    );
+    fs::write(&input, html)?;
+    let url = tauri::Url::from_file_path(&input)
+        .map_err(|()| anyhow::anyhow!("Could not open the local diagram renderer."))?;
+    let mut child = Command::new(browser)
+        .args([
+            "--headless",
+            "--disable-gpu",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--virtual-time-budget=8000",
+            "--dump-dom",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&output)?)
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Could not start the headless diagram renderer.")?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ensure!(
+                    status.success(),
+                    "The headless diagram renderer exited before completing."
+                );
+                break;
+            }
+            Ok(None) if start.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(30)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                result.context("Could not wait for the headless diagram renderer.")?;
+                bail!("The headless diagram preview timed out. Try again with a smaller diagram.");
+            }
         }
-        (None, Some(error)) if !error.trim().is_empty() => {
-            Outcome::Failed(error.chars().take(512).collect())
+    }
+    ensure!(
+        fs::metadata(&output)?.len() as usize
+            <= SHELL.len() + MAX_PNG_BYTES + MAX_REPORT_BYTES + 24 * 1024,
+        "The rendered diagram is too large for a preview."
+    );
+    let result = fs::read_to_string(output)?;
+    let result = result
+        .split_once(r#"<script id="preview-result" type="application/json">"#)
+        .and_then(|(_, tail)| tail.split_once("</script>"))
+        .map(|(json, _)| json.trim())
+        .filter(|json| !json.is_empty())
+        .context("The headless browser returned no diagram preview. Check its installation and try again.")?;
+    match serde_json::from_str::<Outcome>(result)
+        .context("The headless browser returned an invalid diagram preview.")?
+    {
+        Outcome::Rendered { preview } => {
+            ensure!(
+                valid_png(&preview.png)
+                    && preview.report.is_object()
+                    && serde_json::to_vec(&preview.report)?.len() <= MAX_REPORT_BYTES,
+                "The headless browser returned an invalid diagram preview."
+            );
+            Ok(preview)
         }
-        _ => Outcome::Failed("The workspace returned an invalid diagram preview.".to_owned()),
-    };
-    db.execute(
-        "UPDATE diagram_previews SET outcome = ? WHERE session = ? AND run = ? AND id = ?
-         AND claimed = 1 AND outcome IS NULL AND expires_at > ?",
-        params![serde_json::to_string(&outcome)?, session, run, id, now()?],
-    )?;
-    Ok(())
+        Outcome::Failed { error } => {
+            bail!("The document renderer could not preview this diagram. {error}")
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    // Real connection boundaries matter because the MCP and workspace run separately.
-    #[test]
-    fn round_trip_claims_once_and_consumes_the_preview_without_changing_the_document() -> Result<()>
-    {
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "repo-workspace-preview-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        )));
-        std::fs::create_dir(&dir.0)?;
-        let path = dir.0.join("artifact.sqlite");
-        let mcp = crate::store::open(&path)?;
-        initialize(&mcp)?;
-        let peer = thread::spawn(move || -> Result<()> {
-            let workspace = crate::store::connect(&path)?;
-            let start = Instant::now();
-            let claimed = loop {
-                let request = take(&workspace, "chat", "turn")?;
-                if !request.is_null() {
-                    break request;
-                }
-                ensure!(
-                    start.elapsed() < Duration::from_secs(4),
-                    "No preview was queued"
-                );
-                thread::sleep(Duration::from_millis(10));
-            };
-            assert_eq!(claimed["scrollX"], 0);
-            assert_eq!(claimed["scrollY"], 200);
-            assert_eq!(claimed["diagram"]["nodes"][0]["label"], "Start");
-            assert!(take(&workspace, "chat", "turn")?.is_null());
-            let id = claimed["id"].as_str().unwrap();
-            finish(
-                &workspace,
-                "another chat",
-                "turn",
-                id,
-                None,
-                Some("unrelated".into()),
-            )?;
-            finish(
-                &workspace,
-                "chat",
-                "another turn",
-                id,
-                None,
-                Some("stale run".into()),
-            )?;
-            finish(
-                &workspace,
-                "chat",
-                "turn",
-                "stale id",
-                None,
-                Some("stale request".into()),
-            )?;
-            finish(&workspace, "chat", "turn", id, Some(Preview {
-                png: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2QAAAAASUVORK5CYII=".into(),
-                report: json!({"viewport":{"width":420},"observations":[]}),
-            }), None)?;
-            finish(
-                &workspace,
-                "chat",
-                "turn",
-                id,
-                None,
-                Some("duplicate response".into()),
-            )?;
-            Ok(())
-        });
-        let preview = render(
-            &mcp,
-            "chat",
-            "turn",
-            serde_json::from_value(json!({
-                "diagram":{"id":"preview","nodes":[{"id":"start","label":"Start"}],"edges":[]},
-                "scroll_y":200
-            }))?,
-        );
-        peer.join().expect("workspace renderer panicked")?;
-        assert_eq!(preview?.report["viewport"]["width"], 420);
-        let entries: i64 =
-            mcp.query_row("SELECT count(*) FROM diagram_previews", [], |r| r.get(0))?;
-        assert_eq!(entries, 0);
-        assert!(crate::store::snapshot(&mcp)?.is_null());
-        Ok(())
-    }
 
     #[test]
-    fn expired_and_unclaimed_previews_cannot_receive_image_data() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        initialize(&db)?;
-        db.execute(
-            "INSERT INTO diagram_previews (session, run, id, request, expires_at)
-             VALUES ('chat', 'turn', 'old', '{}', 0), ('chat', 'next', 'new', '{}', ?)",
-            [now()? + 10_000],
-        )?;
-        assert!(take(&db, "chat", "turn")?.is_null());
-        finish(&db, "chat", "next", "new", None, Some("unclaimed".into()))?;
-        let outcome: Option<String> = db.query_row(
-            "SELECT outcome FROM diagram_previews WHERE id = 'new'",
-            [],
-            |r| r.get(0),
-        )?;
-        assert!(outcome.is_none());
-        initialize(&db)?;
+    fn preview_width_prefers_the_pinned_document_then_the_chat_layout() -> Result<()> {
+        let db = store::open(Path::new(":memory:"))?;
+        crate::session_store::ensure_schema(&db)?;
+        let width = |session, doc| -> Result<Value> {
+            Ok(serde_json::to_value(width_for_session(&db, session, doc)?)?)
+        };
+        assert_eq!(width("first", None)?, json!([420, "default_panel"]));
+        record_width(&db, "first", None, 360, WidthSource::ExpectedPanel)?;
+        record_width(&db, "first", Some("design"), 470, WidthSource::OpenPanel)?;
+        record_width(&db, "first", Some("notes"), 700, WidthSource::OpenPanel)?;
+        assert_eq!(width("first", Some("design"))?, json!([470, "open_panel"]));
         assert_eq!(
-            db.query_row("SELECT id FROM diagram_previews", [], |r| r
-                .get::<_, String>(0))?,
-            "new"
+            width("first", Some("another"))?,
+            json!([360, "expected_panel"])
         );
-        assert!(!take(&db, "chat", "next")?.is_null());
-        finish(
-            &db,
-            "chat",
-            "next",
-            "new",
-            Some(Preview {
-                png: "invalid".into(),
-                report: json!({}),
-            }),
-            None,
-        )?;
-        assert!(wait(&db, "chat", "next", "new", Instant::now())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("invalid diagram preview"));
-        discard_run(&db, "chat", "next")?;
-        assert!(take(&db, "chat", "next")?.is_null());
+        assert_eq!(width("second", Some("design"))?, json!([470, "open_panel"]));
+        assert_eq!(width("second", None)?, json!([420, "default_panel"]));
         Ok(())
     }
 }

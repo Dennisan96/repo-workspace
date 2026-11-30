@@ -777,7 +777,10 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
     if (!move) return
     const {node,context,stage,svg,figure,pointer,active,original,position}=move
     move=null
-    if (!active) return
+    if (!active) {
+      ended(context)
+      return
+    }
     node.classList.remove('moving-node-target')
     stage.classList.remove('moving-diagram-node')
     drawDiagram(svg,figureDiagrams.get(figure),true,{keepFrame:true})

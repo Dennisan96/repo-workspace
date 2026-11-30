@@ -110,8 +110,41 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             repo_path TEXT NOT NULL,
             evidence_id TEXT NOT NULL REFERENCES code_evidence(id),
             PRIMARY KEY(repo_path, evidence_id)
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS artifact_revision(
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            revision INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT OR IGNORE INTO artifact_revision(id) VALUES(1);",
     )?;
+    track_artifact_tables(db, &[
+        "documents", "doc_versions", "doc_proposals", "doc_dismissed",
+        "doc_proposal_drafts", "doc_proposal_replacements", "doc_proposal_replies",
+        "doc_comments", "doc_resolved_comments", "doc_reopened_comments",
+    ])?;
+    Ok(())
+}
+
+pub fn track_artifact_tables(db: &Connection, tables: &[&str]) -> Result<()> {
+    let Some(last) = tables.last() else { return Ok(()) };
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?)",
+        [format!("invalidate_artifact_{last}_DELETE")],
+        |row| row.get(0),
+    )?;
+    if installed {
+        return Ok(());
+    }
+    for table in tables {
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS invalidate_artifact_{table}_{operation}
+                 AFTER {operation} ON {table} BEGIN
+                   UPDATE artifact_revision SET revision=revision+1 WHERE id=1;
+                 END;"
+            ))?;
+        }
+    }
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 use crate::{
-    diagram_preview, harness,
+    harness,
     provider::{Action, Provider},
     session_store::{self, Snapshot, Status},
-    store, trace,
+    trace,
 };
 use anyhow::{anyhow, Context, Result};
 use rusqlite::Connection;
@@ -90,7 +90,6 @@ impl Drop for Handle {
 pub struct Start {
     pub db: Connection,
     pub root: PathBuf,
-    pub artifact_db: PathBuf,
     pub folder: PathBuf,
     pub identity: String,
     pub session: String,
@@ -139,7 +138,6 @@ fn run(
     let Start {
         db,
         root,
-        artifact_db,
         session,
         harness,
         external,
@@ -154,7 +152,6 @@ fn run(
     let run_id = snapshot.turn.as_ref().expect("claimed turn").run_id.clone();
     let mut worker = Worker {
         db,
-        artifact_db,
         session,
         run_id,
         harness,
@@ -179,7 +176,6 @@ fn run(
 
 struct Worker {
     db: Connection,
-    artifact_db: PathBuf,
     session: String,
     run_id: String,
     harness: String,
@@ -422,9 +418,6 @@ impl Worker {
             self.tools.take();
             self.writer.take();
             self.process.take();
-            if let Ok(db) = store::connect(&self.artifact_db) {
-                let _ = diagram_preview::discard_run(&db, &self.session, &self.run_id);
-            }
             if let Some(trace) = &self.trace {
                 trace.note(
                     "harness.exit",

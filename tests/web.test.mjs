@@ -330,8 +330,8 @@ createInterface({input:process.stdin}).on('line',line=>{
       fs.watchFile(gate,{interval:40},stat=>{
         if(!stat.size)return
         fs.unwatchFile(gate)
-        let outcome='Rendered without a view.'
-        try { artifact('preview_diagram',{diagram}) } catch(error){ outcome=error.message }
+        let outcome
+        try { outcome='Rendered without a view at '+preview('open_panel')+' px.' } catch(error){ outcome=error.message }
         send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'preview',delta:outcome}})
         send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
         fs.writeFileSync(${JSON.stringify(join(dir,'preview-outcome'))},outcome)
@@ -508,6 +508,28 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#start').click()
     await page.getByText('Previewed the open document at '+narrowWidth+' px.',{exact:true}).waitFor()
 
+    const peer=await browser.newPage()
+    let peerSocket,peerOffline=false,peerSnapshots=0,peerUpdates=0
+    await peer.routeWebSocket('**/api/workspace',socket=>{
+      if (peerOffline) {socket.close();return}
+      peerSocket=socket
+      const upstream=socket.connectToServer()
+      socket.onMessage(message=>{
+        if (JSON.parse(message).request.command==='snapshot') peerSnapshots++
+        upstream.send(message)
+      })
+      upstream.onMessage(message=>{
+        if (JSON.parse(message).event==='workspace-artifact-update') peerUpdates++
+        socket.send(message)
+      })
+    })
+    await peer.goto(page.url())
+    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    const peerReads=peerSnapshots
+    await new Promise(resolve=>setTimeout(resolve,1100))
+    assert.equal(peerSnapshots,peerReads,'The second tab should not poll the document')
+    const updates=peerUpdates
+    await page.bringToFront()
     await page.locator('#prompt').fill('Clarify the delivery arrow.')
     await page.locator('#start').click()
     await page.getByText('The new arrow label is ready to review.').waitFor()
@@ -636,6 +658,10 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.bringToFront()
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
 
+    await peer.getByRole('button',{name:'Changes',exact:true}).waitFor()
+    assert.ok(peerUpdates>updates,'The second tab must receive the artifact push')
+    peerOffline=true
+    peerSocket.close()
     // Opening Changes must not offer the previous version's cached edits while fetching the new ones.
     reviewGate=Promise.withResolvers()
     try {
@@ -649,6 +675,11 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
+    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    peerOffline=false
+    await peer.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await peer.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
+    await peer.close()
     await openCopy(3)
     assert.notEqual(await pasteRevision(3,'Queue webhook delivery'),firstRevision)
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
@@ -668,9 +699,10 @@ createInterface({input:process.stdin}).on('line',line=>{
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     await fresh.locator('#version').getByText('Version 3',{exact:true}).waitFor()
     await fresh.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
-    // A preview needs a connected document panel. After every view closes, only
-    // the preview should time out; the provider can still finish the same turn.
+    // The renderer keeps using the captured panel width after every view closes.
     await fresh.close()
+    await page.bringToFront()
+    const rememberedWidth=await page.locator('#body').evaluate(node=>node.clientWidth)
     await page.locator('#prompt').fill('Preview after the last view closes.')
     await page.getByRole('button',{name:'Send message',exact:true}).click()
     await page.getByText('Waiting for the preview.',{exact:true}).waitFor()
@@ -686,11 +718,14 @@ createInterface({input:process.stdin}).on('line',line=>{
       await events.return()
     }
     const outcome = await readFile(join(dir,'preview-outcome'),'utf8')
-    assert.match(outcome,/preview timed out/i)
+    assert.equal(outcome,'Rendered without a view at '+rememberedWidth+' px.')
     const reopened = await browserContext.newPage()
     await reopened.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await reopened.getByText(outcome,{exact:true}).waitFor()
     await reopened.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    if (process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR) {
+      await reopened.screenshot({path:join(process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR,'headless-preview-reopened.png')})
+    }
   } finally {
     await browser?.close()
     await server?.close()
@@ -1026,6 +1061,17 @@ test('authored diagram drag previews, preserves anchors and reviews competing mo
     const page=await browser.newPage({viewport:{width:1280,height:840},hasTouch:true,reducedMotion:'reduce'})
     const pageErrors=[]
     page.on('pageerror',error=>pageErrors.push(error.message))
+    let workspaceSocket,artifactReads=0
+    page.on('websocket',socket=>{
+      if (!socket.url().endsWith('/api/workspace')) return
+      workspaceSocket=socket
+      socket.on('framesent',({payload})=>{
+        if (JSON.parse(payload).request.command==='snapshot') artifactReads++
+      })
+    })
+    const nextArtifactPush=()=>workspaceSocket.waitForEvent('framereceived',{
+      predicate:({payload})=>JSON.parse(payload).event==='workspace-artifact-update',
+    })
     await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
     await chooseWorkspacePath(page,repo)
     const send=async (message,reply)=>{
@@ -1088,11 +1134,32 @@ test('authored diagram drag previews, preserves anchors and reviews competing mo
     assert.notDeepEqual(await point('router'),router)
     assert.equal(await figure.locator('.moving-node-target').count(),1)
     assert.notEqual(await wire.getAttribute('d'),originalPath)
+    const movedDuringPush=await point('router')
+    const reads=artifactReads
+    const pushed=nextArtifactPush()
+    const unrelated=await page.evaluate(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      return invoke('suggest',{
+        sessionId:sessionStorage.getItem('workspace.activeSession'),
+        base:2,op:'during-node-move',edits:[{target:'title',value:'Updated title'}],
+      })
+    })
+    await pushed
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    assert.equal(artifactReads,reads,'A push should defer document reads while the diagram gesture is active')
+    assert.deepEqual(await point('router'),movedDuringPush)
+    assert.equal(await figure.locator('.moving-node-target').count(),1)
     // Esc during a gesture restores the original scene without staging.
     await page.keyboard.press('Escape')
     await page.mouse.up()
     assert.deepEqual(await point('router'),router)
     assert.equal(await undo.isVisible(),false)
+    await changes.waitFor()
+    await page.evaluate(async proposalId=>{
+      const {invoke}=await import('/src/transport.js')
+      await invoke('dismiss',{sessionId:sessionStorage.getItem('workspace.activeSession'),id:proposalId})
+    },unrelated.proposal_id)
+    await changes.waitFor({state:'hidden'})
 
     await dragRouter(72,35)
     if (screenshots) await page.screenshot({path:join(screenshots,'01-moving-node.png')})
@@ -1100,7 +1167,9 @@ test('authored diagram drag previews, preserves anchors and reviews competing mo
     await status.getByText('Previewing move for Router.',{exact:true}).waitFor()
     assert.notDeepEqual(await point('router'),router)
     await actions.waitFor({state:'hidden'})
+    const undoPush=nextArtifactPush()
     await undo.click()
+    await undoPush
     await page.getByText('Move undone.',{exact:true}).waitFor()
     assert.deepEqual(await point('router'),router)
     assert.equal(await wire.getAttribute('d'),originalPath)

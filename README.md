@@ -17,6 +17,8 @@ Vite picks up frontend changes. The first workspace connection starts a local Ru
 
 The web app saves chats and documents in `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. Opening the same web instance in another browser recovers saved chats from that directory. Unsent drafts and the active chat stay in browser storage for this URL. Run `npm run test:web` for the browser reload and recovery regression with headless Chrome.
 
+For a direct `cargo test --manifest-path src-tauri/Cargo.toml` on a fresh checkout, first run `npm ci` and `npm run build` to generate the frontend assets and bundled renderer. `npm test` builds the assets before running the suites.
+
 ## Run on macOS
 
 Install the Xcode command line tools, Rust, Node.js 22.12 or newer, and a coding CLI. From this directory run:
@@ -60,7 +62,9 @@ Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an 
 
 Both harnesses discover document tools on the session's `workspace_artifacts` server. `create_document` opens a draft, `read_artifact` reads the current document, and `suggest_changes` stages prose edits. `preview_diagram` checks a candidate, and `suggest_diagram` stages either a full graph or a single node or arrow label edit.
 
-During a live workspace turn, Codex and Claude Code can call `preview_diagram` with an unsaved candidate. The tool returns a PNG and observations about label truncation, clipping, horizontal overflow, and possible arrow crossings through boxes. It uses the open document's width or measures the space the panel will have when it opens. Agents can pass `scroll_x` or `scroll_y` to inspect another part of a large diagram and use the regular artifact tools to stage the result for review.
+During a workspace turn, Codex and Claude Code can call `preview_diagram` with an unsaved candidate, even after the last workspace tab closes. The tool returns a PNG and observations about label truncation, clipping, horizontal overflow, and possible arrow crossings through boxes. It uses the last measured width for the document and chat, the anticipated width for a chat without an open document, or 420 CSS pixels when there is no measurement. Agents can pass `scroll_x` or `scroll_y` to inspect another part of a large diagram and use the regular artifact tools to stage the result for review.
+
+Diagram previews use the renderer bundled with Repo Workspace and an installed Chrome, Chromium, or Edge executable. The host checks macOS Applications directories and PATH. Set `REPO_WORKSPACE_PREVIEW_BROWSER` to an absolute executable path to select a different installation. The preview runs in an isolated headless browser profile.
 
 Use `layout.main_path` with an ordered list of connected arrow IDs to align a diagram's primary flow. Use `layout.return_edges` with arrow IDs to route loops away from that flow. Both hints are optional. An authored node can also have a `position` pair `[x, y]` for its center in diagram coordinates. Nodes without a position stay in the automatic layout. Keep complex stages in separate diagrams when readers need an overview and a detailed view.
 
