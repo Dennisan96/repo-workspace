@@ -47,7 +47,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   let submission,stopping,polling,connectionProblem='',operationError=''
   let requestedMode='',renderedOptions
   let draft={text:record.draft || '',textId:'initial',references:record.references || [],version:''}
-  let saveDraftPromise=Promise.resolve(), savingDraftCount=0
+  let saveDraftPromise=Promise.resolve(), savingDraftCount=0, draftSaveError='', preparingSubmit=false
   const dirty=new Set()
   const referenceList=$('chat-references')
   const reviewQueue=$('chat-review-queue')
@@ -65,8 +65,18 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     draft={text:record.draft,references:record.references,textId:draft.textId,version:crypto.randomUUID()}
     const payload={text:draft.text,textId:draft.textId,references:draft.references,version:draft.version}
     const run=()=>call('save_session_draft',payload)
-      .then(()=>{ syncChannel?.postMessage({type:'draft',sessionId:record.id,version:payload.version}) })
-      .catch(()=>{})
+      .then(()=>{
+        if (draft.version===payload.version && draftSaveError) {
+          draftSaveError=''
+          changed()
+        }
+        syncChannel?.postMessage({type:'draft',sessionId:record.id,version:payload.version})
+      })
+      .catch(error=>{
+        if (draft.version!==payload.version) return
+        draftSaveError='Draft could not be saved. Edit or send again to retry. '+messageFor(error)
+        changed()
+      })
     const idle=savingDraftCount===0
     savingDraftCount++
     saveDraftPromise=(idle ? run() : saveDraftPromise.then(run))
@@ -92,9 +102,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
 
   async function syncDraft(force=false) {
-    if (!force && savingDraftCount>0) return
+    if (draftSaveError || savingDraftCount>0) return
+    const version=draft.version
     const next=await call('read_session_draft',force ? {} : {sinceVersion:draft.version}).catch(()=>null)
-    if (!next || (!force && savingDraftCount>0)) return
+    if (!next || savingDraftCount>0 || draftSaveError || version!==draft.version) return
     if (next.version===draft.version) return
     applyDraft(next)
     changed()
@@ -669,7 +680,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       ? ' Review delivery before sending another message.' : ''
     const unavailable=!findHarness(record.harness) ?
       labelForHarness(record.harness)+' is unavailable in this workspace.' : ''
-    const error=operationError || connectionProblem || unavailable || ((turnError || '')+uncertain).trim()
+    const error=draftSaveError || operationError || connectionProblem || unavailable || ((turnError || '')+uncertain).trim()
     if (turnMessage.textContent!==error) turnMessage.textContent=error
     turnMessage.hidden=!error
     const recovery=$('review-uncertain-delivery')
@@ -702,9 +713,27 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     changed()
   }
   async function submit(binding) {
-    if (!binding || submission || activeTurn(turn) || requiresDeliveryReview(turn) || revision===undefined) return
+    if (!binding || preparingSubmit || submission || activeTurn(turn) || requiresDeliveryReview(turn) || revision===undefined) return
+    preparingSubmit=true
+    try {
+      await submitDraft(binding)
+    } catch (error) {
+      operationError='Could not prepare your message. Send again to retry. '+messageFor(error)
+      changed()
+    } finally {
+      preparingSubmit=false
+    }
+  }
+  async function submitDraft(binding) {
     await saveDraftPromise
-    const latestDraft=await call('read_session_draft',{}).catch(()=>null)
+    if (draftSaveError || !draft.version) {
+      saveDraft()
+      await saveDraftPromise
+      if (draftSaveError) return
+    }
+    const version=draft.version
+    const latestDraft=await call('read_session_draft',{})
+    if (draft.version!==version) return
     if (latestDraft && latestDraft.version && latestDraft.version!==draft.version) {
       applyDraft(latestDraft)
       operationError='The draft changed in another window. Review it before sending.'
@@ -732,13 +761,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const userItem={id,kind:'user',text:value,...(contextItems.length
       ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})}
     if (!record.started) userItem.title=draftText || references[0].label
-    if (!draft.version) {
-      saveDraft()
-      await saveDraftPromise
-    }
+    const sent={text:raw,textId:draft.textId,references}
+    await call('save_pending_submission',{runId:id,...sent})
     submission={id,references}
-    localSubmissions.set(id,{text:raw,textId:draft.textId,references})
-    await call('save_pending_submission',{runId:id,text:raw,textId:draft.textId,references}).catch(()=>{})
+    localSubmissions.set(id,sent)
     follow=true
     commandsDismissed=true;menu.hidden=true
     operationError=''

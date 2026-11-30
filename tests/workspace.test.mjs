@@ -209,6 +209,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       if (data.sinceVersion!==undefined && data.sinceVersion===stored.version) return null
       return stored
     }
+    if(cmd===state.failWrite) throw new Error('Fixture storage failure')
     if(cmd==='save_session_draft') {
       state.drafts.set(sessionId,{text:data.text,textId:data.textId,references:data.references,version:data.version})
       return null
@@ -1026,6 +1027,29 @@ test('pending questions retain live input and reload without saved secret text',
   assert.deepEqual(state.answers,[{sessionId:turn.sessionId,runId:turn.runId,requestId:'question',
     answer:{secret:'fixture secret',targets:['Delivery','Review notes']}}])
   assert.ok(state.events.every(event=>!JSON.stringify(event).includes('fixture secret')))
+})
+
+test('failed draft and submission writes keep the typed message available to retry',async t=>{
+  const {page,state}=await workspace(t,false)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const send=page.getByRole('button',{name:'Send message'})
+  await prompt.fill('Earlier draft')
+  await page.reload()
+  await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Earlier draft')
+  state.failWrite='save_session_draft'
+  await prompt.fill('Keep this newer edit')
+  await page.getByText(/Draft could not be saved/).waitFor()
+  await send.click()
+  assert.equal(await prompt.inputValue(),'Keep this newer edit')
+  state.failWrite='save_pending_submission'
+  await send.click()
+  await page.getByText(/Could not prepare your message/).waitFor()
+  assert.equal(state.submissions.length,0)
+  assert.equal(await prompt.inputValue(),'Keep this newer edit')
+  state.failWrite=null
+  await send.click()
+  const turn=await state.waitForTurn(0)
+  assert.equal(turn.userItem.text,'Keep this newer edit')
 })
 
 test('two windows cannot claim the same draft and acceptance preserves newer text',async t=>{
