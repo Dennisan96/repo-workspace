@@ -54,6 +54,12 @@ pub fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+pub fn connect_read_only(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+
 const SCHEMA_VERSION: i64 = 1;
 
 pub fn schema_version(db: &Connection) -> Result<i64> {
@@ -437,19 +443,33 @@ pub fn version_history_in(db: &Connection, doc_id: &str) -> Result<Value> {
     Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
 }
 
-pub fn committed_version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
-    let fields: Option<String> = db
+pub fn read_committed_revision(
+    db: &Connection,
+    doc_id: &str,
+    version: Option<i64>,
+) -> Result<(i64, Value)> {
+    let revision: Option<(i64, String)> = db
         .query_row(
-            "SELECT doc FROM doc_versions WHERE doc_id = ? AND version = ? AND (
+            "SELECT version, doc FROM doc_versions v WHERE doc_id = ?1 AND (
                 is_repo_revision = 1
-                OR EXISTS (SELECT 1 FROM doc_proposals WHERE doc_id = ? AND committed = ?)
-             )",
-            params![doc_id, id, doc_id, id],
-            |row| row.get(0),
+                OR EXISTS (SELECT 1 FROM doc_proposals WHERE doc_id = ?1 AND committed = v.version)
+             ) AND version <= coalesce(?2, 9223372036854775807)
+             ORDER BY version DESC LIMIT 1",
+            params![doc_id, version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let fields = fields.ok_or_else(|| anyhow::anyhow!("Version {id} is unavailable"))?;
-    let fields: Value = serde_json::from_str(&fields)?;
+    let (id, fields) = revision
+        .filter(|(id, _)| version.is_none_or(|requested| *id == requested))
+        .ok_or_else(|| match version {
+            Some(id) => anyhow::anyhow!("Version {id} is unavailable"),
+            None => anyhow::anyhow!("This document has no committed version."),
+        })?;
+    Ok((id, serde_json::from_str(&fields)?))
+}
+
+pub fn committed_version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
+    let (id, fields) = read_committed_revision(db, doc_id, Some(id))?;
     let artifact = legacy_artifact::artifact_id(&fields);
     Ok(json!({"version":id,"artifact_id":artifact,"fields":fields,"doc_id":doc_id}))
 }

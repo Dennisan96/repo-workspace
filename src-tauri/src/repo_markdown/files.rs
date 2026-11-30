@@ -216,28 +216,48 @@ impl Repository {
         read_at(&directory, &c_path(filename))
     }
 
-    pub fn open_regular(&self, path: &str) -> Result<File> {
+    pub fn read_regular(&self, path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         let parts =
             relative_file_parts(path).context("Choose a file path inside the session folder.")?;
         let (filename, directories) = parts.split_last().unwrap();
-        let directory = self
+        let Some(directory) = self
             .directory(directories, false)
             .context("Choose a file inside the session folder without symbolic links.")?
-            .context("This file is unavailable in the session folder.")?;
-        let file = raw_open(&directory, &c_path(filename), READ_FILE, 0).map_err(|error| {
-            let message = match error.raw_os_error() {
-                Some(libc::ELOOP) => {
-                    "Choose a file inside the session folder without symbolic links."
-                }
-                _ => "This file is unavailable in the session folder.",
-            };
-            anyhow::Error::new(error).context(message)
-        })?;
+        else {
+            return Ok(None);
+        };
+        let filename = c_path(filename);
+        let mut file = match raw_open(&directory, &filename, READ_FILE, 0) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .context("Choose a file inside the session folder without symbolic links.")
+            }
+        };
+        let before = file.metadata()?;
         ensure!(
-            file.metadata()?.is_file(),
+            before.is_file(),
             "Choose a regular file inside the session folder."
         );
-        Ok(file)
+        ensure!(
+            before.len() <= limit as u64,
+            "The source exceeds {limit} bytes."
+        );
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= limit, "The source exceeds {limit} bytes.");
+        let current = raw_open(&directory, &filename, READ_FILE, 0)
+            .context("The file changed while it was being read. Try again.")?;
+        ensure!(
+            before.len() == bytes.len() as u64
+                && same_state(&before, &file.metadata()?)
+                && same_state(&before, &current.metadata()?),
+            "The file changed while it was being read. Try again."
+        );
+        Ok(Some(bytes))
     }
 
     pub fn path(&self) -> Result<&Path> {
