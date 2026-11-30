@@ -25,8 +25,8 @@ function overlap(a,b) {
   }
   if (!a.range || !b.range) return true
   const [start,end]=a.range, [otherStart,otherEnd]=b.range
-  if (start===end) return otherStart<=start && start<=otherEnd
-  if (otherStart===otherEnd) return start<=otherStart && otherStart<=end
+  if (start===end) return a.diagram_adjacent && b.diagram ? otherStart<start && start<otherEnd : otherStart<=start && start<=otherEnd
+  if (otherStart===otherEnd) return b.diagram_adjacent && a.diagram ? start<otherStart && otherStart<end : start<=otherStart && otherStart<=end
   return start<otherEnd && otherStart<end
 }
 
