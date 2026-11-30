@@ -54,13 +54,22 @@ createInterface({input:process.stdin}).on('line',line=>{
         assert.ok(state.fields.body.includes('"id":"retry-flow"'))
         if(request.includes('Propose')){
           const first=state.fields.body.includes('three times')
-          call('suggest_changes',{base_version_id:state.version,operation_id:'change-'+state.version,
+          call('suggest_changes',{doc_id:state.doc_id,base_version_id:state.version,operation_id:'change-'+state.version,
             edits:[{target:'body',value:state.fields.body.replace(first?'three times':'five times',first?'five times':'seven times')}]})
           reply='Proposed the retry limit.'
         } else {
           assert.equal(state.version,1)
           assert.ok(state.fields.body.includes('three times'))
           assert.equal(call('list_artifacts')[0].version,1)
+          const list=call('list_documents')
+          const current=list.documents.find(doc=>doc.file_path==='docs/architecture/retry-worker.md')
+          assert.equal(current.doc_id,state.doc_id)
+          assert.equal(list.pinned_doc_id,current.doc_id)
+          const explicit=call('read_artifact',{doc_id:current.doc_id})
+          assert.deepEqual(explicit,state)
+          assert.deepEqual(explicit.source.lines[1],{line:2,text:'The worker retries three times.'})
+          assert.ok(explicit.source.outline.some(section=>section.start_line===4 &&
+            section.path.join(' > ')==='Operational signals'))
           reply='Read the imported design at version 1.'
         }
       }

@@ -3,15 +3,26 @@ use crate::{
     store::{self, legacy_artifact},
 };
 use anyhow::{ensure, Context, Result};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, Write},
     path::Path,
 };
+mod comments;
+
+fn document_id_schema() -> Value {
+    json!({
+        "type":"string",
+        "minLength":1,
+        "description":"Stable document ID from list_documents or a document reference. Requires a bound workspace. Omit to use the document pinned to this turn."
+    })
+}
+
 fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
+    let doc_id = document_id_schema();
     let label = json!({"type":"string","maxLength":160});
     let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
     let version = json!({"type":"integer","minimum":1,"description":"Copy version from read_artifact, or the version identified by the user's reference."});
@@ -35,6 +46,31 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
         }}
     }});
+    let mut add_node = diagram["properties"]["nodes"]["items"].clone();
+    let mut add_edge = diagram["properties"]["edges"]["items"].clone();
+    for (schema, name) in [(&mut add_node, "add_node"), (&mut add_edge, "add_edge")] {
+        schema["required"].as_array_mut().unwrap().push(json!("op"));
+        schema["properties"]["op"] = json!({"const":name});
+    }
+    let diagram_operations = json!({
+        "type":"object","required":["diagram_id","edits"],"additionalProperties":false,
+        "description":"Supply an object with diagram_id and an edits array. Each edit has an op and stable element IDs. Edits run in order and the entire batch must leave a valid graph. Copy the latest document version, preserve other elements, and reuse operation_id on retry.",
+        "properties":{
+            "diagram_id":id,
+            "edits":{"type":"array","minItems":1,"maxItems":diagram::MAX_OPERATIONS,"items":{"oneOf":[
+                add_node,
+                add_edge,
+                {"type":"object","required":["op","id","from","to"],"additionalProperties":false,
+                    "description":"Reconnect an existing edge while keeping its ID and label. The existing layout hints must still be valid.",
+                    "properties":{"op":{"const":"reconnect_edge"},"id":id,"from":id,"to":id}},
+                {"type":"object","required":["op","id"],"additionalProperties":false,
+                    "description":"Update an existing group. Supply its label, its complete node list, or both. Omitted fields are kept.",
+                    "anyOf":[{"required":["label"]},{"required":["nodes"]}],
+                    "properties":{"op":{"const":"update_group"},"id":id,"label":label,
+                        "nodes":diagram["properties"]["groups"]["items"]["properties"]["nodes"]}}
+            ]}}
+        }
+    });
     let patch_item = json!({
         "oneOf":[
             {"type":"object","description":"Replace a unique exact text match in the Markdown body.","required":["kind","find","replace"],"additionalProperties":false,"properties":{
@@ -59,20 +95,23 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     });
     let mut list = json!([
         {"name":"create_document","description":"Open a new editable document in the side panel. Supply its title and complete Markdown body. For a standalone diagram, include a workspace-diagram fence in the body.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":operation}}},
-        {"name":"read_artifact","description":"Read this chat's document, version, and pending proposals. Returns null before creation. Before the first commit, read the Markdown from the pending proposal identified by initial_proposal_id.","annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":empty},
+        {"name":"read_artifact","description":"Read a document, its version, and pending proposals. Markdown documents include source with a section outline and numbered lines usable with patch_document. For a fresh draft, source identifies the initial proposal as its base. Returns null when no document is pinned.","annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":{"type":"object","additionalProperties":false,"properties":{"doc_id":doc_id}}},
         {"name":"patch_document","description":"Stage targeted edits to a Markdown document body without rewriting untouched sections. Supports one or more non-overlapping patches by exact unique anchor text, 1-indexed line range, or Markdown section heading, applied atomically against the base document.","inputSchema":{"type":"object","required":["base_version_id","operation_id","patches"],"additionalProperties":false,"properties":{
-            "base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
+            "doc_id":doc_id,"base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
             "patches":{"type":"array","minItems":1,"maxItems":document_patch::MAX_PATCHES,"items":patch_item}
         }}},
         {"name":"suggest_changes","description":"Stage edits to the title or Markdown body for review. Use the complete new value for each edited field. Reserve full-body writes for title changes, major restructures, or whole-document rewrites; prefer patch_document for targeted prose edits.","inputSchema":{"type":"object","required":["base_version_id","operation_id","edits"],"properties":{
+            "doc_id":doc_id,
             "artifact_id":{"enum":[legacy_artifact::ID,"document"],"type":"string","description":"Defaults to the current artifact. Use event-delivery when explicitly creating the legacy demo."},
             "base_version_id":{"type":["integer","null"],"minimum":1,"description":"Copy version from read_artifact. Null is only for creating the legacy event-delivery demo."},
             "base_proposal_id":proposal,"operation_id":operation,
             "comment_replies":replies,
             "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string","description":"Use title or body for Markdown documents, or a field from an existing legacy diagram."},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}},
-        {"name":"suggest_diagram","description":"Stage a diagram edit for review. Supply exactly one of diagram or label_edit.","inputSchema":{"type":"object","required":["base_version_id","operation_id"],"additionalProperties":false,"properties":{
+        {"name":"suggest_diagram","description":"Stage a diagram edit for review. Supply exactly one of diagram, label_edit, or operations.","inputSchema":{"type":"object","required":["base_version_id","operation_id"],"additionalProperties":false,"oneOf":[{"required":["diagram"]},{"required":["label_edit"]},{"required":["operations"]}],"properties":{
             "base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
+            "doc_id":doc_id,
             "diagram":diagram,
+            "operations":diagram_operations,
             "label_edit":{"description":"Rename a single node or arrow. Copy its IDs and kind from the user's reference.","type":"object","required":["diagram_id","element_kind","element_id","label"],"additionalProperties":false,"properties":{
                 "diagram_id":id,"element_kind":{"enum":["node","edge"]},"element_id":id,"label":label
             }}
@@ -80,11 +119,18 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     ]);
     if workspace_available {
         if capture_available {
+            list.as_array_mut().unwrap().extend(comments::tools());
+            list.as_array_mut().unwrap().push(json!({
+                "name":"list_documents",
+                "description":"List documents in the bound workspace, including ones opened in other chats. Returns stable doc_id values, titles, file paths, versions, pending counts, and the document pinned to this turn. Does not open or select a document.",
+                "annotations":{"readOnlyHint":true,"openWorldHint":false},
+                "inputSchema":empty
+            }));
             list.as_array_mut().unwrap().push(json!({
                 "name":"check_citations",
-                "description":"Compare the committed Markdown document pinned to this turn with the bound working tree, including uncommitted edits. Returns citation statuses, captured excerpts, and current excerpts where available. Omit version to check the latest committed version.",
+                "description":"Compare a committed Markdown document with the bound working tree, including uncommitted edits. Returns citation statuses, captured excerpts, and current excerpts where available. Omit version to check the latest committed version.",
                 "annotations":{"readOnlyHint":true,"openWorldHint":false},
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"version":version}}
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"doc_id":doc_id,"version":version}}
             }));
             list.as_array_mut().unwrap().push(json!({
                 "name":"capture_code_evidence",
@@ -110,15 +156,105 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
         list.as_array_mut().unwrap().push(json!({
             "name":"preview_diagram",
-            "description":"Inspect an unsaved diagram candidate. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. An open workspace window is optional. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
+            "description":"Preview a full diagram or the same operations and base you will pass to suggest_diagram. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. An open workspace window is optional. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
-            "inputSchema":{"type":"object","required":["diagram"],"additionalProperties":false,"properties":{
-                "diagram":diagram,"scroll_x":offset,"scroll_y":offset
-            }}
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "oneOf":[{"required":["diagram"],"not":{"anyOf":[{"required":["base_version_id"]},{"required":["base_proposal_id"]},{"required":["operations"]}]}},
+                         {"required":["operations","base_version_id"],"not":{"required":["diagram"]}}],
+                "properties":{"doc_id":doc_id,"diagram":diagram,"operations":diagram_operations,
+                    "base_version_id":version,"base_proposal_id":proposal,"scroll_x":offset,"scroll_y":offset}
+            }
         }));
     }
     list
 }
+
+fn bound_document_folder(db: &Connection, session_run: Option<(&str, &str)>) -> Result<String> {
+    let (session, run) =
+        session_run.context("Document targeting needs a bound Repo Workspace turn.")?;
+    db.query_row(
+        "SELECT b.folder FROM turn_runs t JOIN bindings b ON b.session = t.session
+         WHERE t.session = ? AND t.run = ? AND b.folder <> ''
+         AND b.folder = json_extract(t.intent, '$.folder')",
+        [session, run],
+        |row| row.get(0),
+    )
+    .optional()?
+    .context("Document targeting needs a bound Repo Workspace turn.")
+}
+
+fn resolve_document(
+    db: &Connection,
+    arguments: &Value,
+    session_run: Option<(&str, &str)>,
+) -> Result<Option<String>> {
+    let Some(explicit) = arguments.get("doc_id") else {
+        return match session_run {
+            Some((sid, run)) => session_store::turn_doc_id(db, sid, run),
+            None => Ok(Some(store::DEFAULT_DOC.to_owned())),
+        };
+    };
+    let doc_id = explicit
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .context("Supply a non-empty doc_id from list_documents or a document reference.")?;
+    let folder = bound_document_folder(db, session_run)?;
+    ensure!(
+        store::document_meta(db, doc_id)?.is_some_and(|doc| doc.repo_path == folder),
+        "Document is unavailable in the bound workspace."
+    );
+    Ok(Some(doc_id.to_owned()))
+}
+
+fn list_documents(db: &Connection, session_run: Option<(&str, &str)>) -> Result<Value> {
+    let folder = bound_document_folder(db, session_run)?;
+    let (session, run) =
+        session_run.context("Document targeting needs a bound Repo Workspace turn.")?;
+    let list = session_store::list_workspace_documents(db, session, &folder)?;
+    let documents: Vec<_> = list["documents"]
+        .as_array()
+        .expect("workspace documents array")
+        .iter()
+        .map(|doc| {
+            json!({
+                "doc_id": doc["id"],
+                "title": doc["title"],
+                "file_path": doc["filePath"],
+                "version": doc["version"],
+                "pending_count": doc["pendingCount"],
+            })
+        })
+        .collect();
+    let pinned = session_store::turn_doc_id(db, session, run)?
+        .filter(|id| documents.iter().any(|doc| doc["doc_id"] == *id));
+    Ok(json!({ "documents": documents, "pinned_doc_id": pinned }))
+}
+
+fn markdown_body(snapshot: &Value, proposal_id: Option<i64>) -> Option<&str> {
+    match proposal_id {
+        None => snapshot["fields"]["body"].as_str(),
+        Some(id) => snapshot["pending"]
+            .as_array()?
+            .iter()
+            .find(|p| p["id"].as_i64() == Some(id) && p["base"] == snapshot["version"])?["edits"]
+            .as_array()?
+            .iter()
+            .find(|edit| edit["target"] == "body")?["value"]
+            .as_str(),
+    }
+}
+
+fn read_artifact(db: &Connection, doc_id: &str) -> Result<Value> {
+    let mut snapshot = store::snapshot_doc(db, doc_id, false)?;
+    if snapshot["artifact_id"] == "document" {
+        let proposal_id = &snapshot["initial_proposal_id"];
+        if let Some(body) = markdown_body(&snapshot, proposal_id.as_i64()) {
+            snapshot["source"] = document_patch::source(body, &snapshot["version"], proposal_id);
+        }
+    }
+    Ok(snapshot)
+}
+
 fn call(
     db: &mut rusqlite::Connection,
     author: &str,
@@ -127,12 +263,6 @@ fn call(
 ) -> Result<Value> {
     let a = &p["arguments"];
     let session = session_run.map(|(sid, _)| sid);
-    let resolve_active = |db: &rusqlite::Connection| -> Result<Option<String>> {
-        match session_run {
-            Some((sid, run)) => session_store::turn_doc_id(db, sid, run),
-            None => Ok(Some(store::DEFAULT_DOC.to_owned())),
-        }
-    };
     match p["name"].as_str() {
         Some("create_document") => {
             let op = a["operation_id"].as_str().unwrap_or("");
@@ -146,7 +276,7 @@ fn call(
                             tx, &existing, "", author, op, title, markdown,
                         );
                     }
-                    let active = resolve_active(tx)?;
+                    let active = session_store::turn_doc_id(tx, sid, run)?;
                     let repo_path = session_store::session_folder(tx, sid)?.unwrap_or_default();
                     let target = match active.as_deref() {
                         Some(active) if store::can_create_artifact_in(tx, active)? => {
@@ -197,13 +327,14 @@ fn call(
             }
             Ok(json!(items))
         }
-        Some("read_artifact") => match resolve_active(db)? {
-            Some(doc_id) => store::snapshot_doc(db, &doc_id, false),
+        Some("list_documents") => list_documents(db, session_run),
+        Some("read_artifact") => match resolve_document(db, a, session_run)? {
+            Some(doc_id) => read_artifact(db, &doc_id),
             None => Ok(Value::Null),
         },
         Some("patch_document") => {
-            let doc_id =
-                resolve_active(db)?.context("Create a document with create_document first.")?;
+            let doc_id = resolve_document(db, a, session_run)?
+                .context("Create a document with create_document first.")?;
             let base = a["base_version_id"]
                 .as_i64()
                 .filter(|version| *version > 0)
@@ -267,25 +398,26 @@ fn call(
             } else {
                 a.get("label_edit")
             };
+            let operations = a.get("operations");
             ensure!(
-                graph.is_some() ^ label.is_some(),
-                "Pass exactly one of diagram or label_edit."
+                [graph, label, operations].into_iter().flatten().count() == 1,
+                "Pass exactly one of diagram, label_edit, or operations."
             );
-            let doc_id = resolve_active(db)?
+            let doc_id = resolve_document(db, a, session_run)?
                 .ok_or_else(|| anyhow::anyhow!("Create a document with create_document first."))?;
             let base = a["base_version_id"]
                 .as_i64()
                 .filter(|version| *version > 0)
                 .ok_or_else(|| anyhow::anyhow!("Expected a document version"))?;
             let op = a["operation_id"].as_str().unwrap_or("");
-            let draft = store::edit_draft_in(
-                db,
-                &doc_id,
-                author,
-                op,
-                base,
-                a["base_proposal_id"].as_i64(),
-            )?;
+            let requested_draft = a["base_proposal_id"].as_i64();
+            if operations.is_some() && a.get("base_proposal_id").is_some() {
+                ensure!(
+                    requested_draft.is_some_and(|id| id > 0),
+                    "Expected a positive base_proposal_id."
+                );
+            }
+            let draft = store::edit_draft_in(db, &doc_id, author, op, base, requested_draft)?;
             let accepted;
             let fields = if let Some((_, fields)) = &draft {
                 fields
@@ -302,6 +434,8 @@ fn call(
                 .ok_or_else(|| anyhow::anyhow!("The selected version has no Markdown body"))?;
             let updated = if let Some(graph) = graph {
                 diagram::upsert(body, serde_json::from_value(graph.clone())?)?
+            } else if let Some(operations) = operations {
+                diagram::apply_operations(body, parse_diagram_operations(operations.clone())?)?
             } else {
                 let label = label.unwrap();
                 diagram::relabel(
@@ -323,13 +457,25 @@ fn call(
                 Some((id, fields)) => store::propose_draft_in(
                     db, &doc_id, author, op, base, id, fields, edits, replies,
                 ),
+                None if operations.is_some() => store::proposal_transaction(db, |tx| {
+                    // Compare the head in the same transaction that stages a new proposal.
+                    // A retry still needs the stored receipt through normal proposal validation.
+                    ensure!(
+                        store::next_version_in(tx, &doc_id)? - 1 == base
+                            || store::find_proposal_doc(tx, author, op, std::slice::from_ref(&doc_id))?.is_some(),
+                        "The document version changed. Read the current version and retry with a new operation ID."
+                    );
+                    store::propose_with_replies_tx(
+                        tx, &doc_id, "", author, op, base, edits, replies,
+                    )
+                }),
                 None => store::propose_with_replies_in(
                     db, &doc_id, "", author, op, base, edits, replies,
                 ),
             }
         }
         Some("suggest_changes") => {
-            let active = resolve_active(db)?;
+            let active = resolve_document(db, a, session_run)?;
             let snapshot = match &active {
                 Some(doc_id) => store::snapshot_doc(db, doc_id, false)?,
                 None => Value::Null,
@@ -357,8 +503,8 @@ fn call(
                 None => anyhow::bail!("Missing base_version_id"),
             };
             ensure!(
-                base != 0 || a["artifact_id"] == legacy_artifact::ID,
-                "A new Markdown document starts with create_document."
+                base != 0 || (a.get("doc_id").is_none() && a["artifact_id"] == legacy_artifact::ID),
+                "Use an existing base version with doc_id. A new Markdown document starts with create_document."
             );
             let op = a["operation_id"].as_str().unwrap_or("");
             let edits = serde_json::from_value(a["edits"].clone())?;
@@ -465,6 +611,54 @@ fn bound_evidence_repo<'a>(
     Ok((folder, identity.to_owned()))
 }
 
+fn parse_diagram_operations(value: Value) -> Result<diagram::DiagramOperations> {
+    ensure!(
+        value.is_object(),
+        "Pass operations as an object with diagram_id and an edits array."
+    );
+    Ok(serde_json::from_value(value)?)
+}
+
+fn preview_request(
+    db: &Connection,
+    doc_id: Option<&str>,
+    mut arguments: Value,
+) -> Result<diagram_preview::Request> {
+    let args = arguments
+        .as_object_mut()
+        .context("Supply diagram preview arguments.")?;
+    args.remove("doc_id");
+    if let Some(operations) = args.remove("operations") {
+        ensure!(
+            !args.contains_key("diagram"),
+            "Supply either diagram or operations."
+        );
+        let doc_id = doc_id.context("Choose an existing document for diagram operations.")?;
+        let snapshot = store::snapshot_doc(db, doc_id, false)?;
+        let base = args
+            .remove("base_version_id")
+            .and_then(|v| v.as_i64())
+            .filter(|id| *id > 0)
+            .context("Supply the current base_version_id to preview operations.")?;
+        ensure!(snapshot["artifact_id"] == "document" && snapshot["version"].as_i64() == Some(base),
+            "The document version changed or is unavailable. Read the current document before previewing.");
+        let draft = args
+            .remove("base_proposal_id")
+            .map(|v| {
+                v.as_i64()
+                    .filter(|id| *id > 0)
+                    .context("Supply a positive base_proposal_id.")
+            })
+            .transpose()?
+            .or(snapshot["initial_proposal_id"].as_i64());
+        let body = markdown_body(&snapshot, draft)
+            .context("The selected document or draft has no current Markdown body.")?;
+        let candidate = diagram::preview_operations(body, parse_diagram_operations(operations)?)?;
+        args.insert("diagram".to_owned(), serde_json::to_value(candidate)?);
+    }
+    Ok(serde_json::from_value(arguments)?)
+}
+
 fn tool_result(
     db: &mut rusqlite::Connection,
     author: &str,
@@ -473,6 +667,24 @@ fn tool_result(
     folder: Option<&FolderGuard<'_>>,
     root: Option<&Path>,
 ) -> Result<Value> {
+    if matches!(
+        params["name"].as_str(),
+        Some("list_comments" | "reply_to_comment")
+    ) {
+        let session_run =
+            session_run.context("Comment tools need an active Repo Workspace turn.")?;
+        let guard = folder.context("Comment tools need a bound Repo Workspace folder.")?;
+        let (folder, identity) = guard.require(Some(session_run))?;
+        let binding = session_store::FolderBinding {
+            folder: folder
+                .to_str()
+                .context("Invalid workspace folder.")?
+                .to_owned(),
+            identity,
+        };
+        let receipt = comments::call(db, author, params, session_run, &binding)?;
+        return Ok(json!({"content":[{"type":"text","text":receipt.to_string()}]}));
+    }
     if params["name"] == "check_citations" {
         let mut version = None;
         if let Some(args) = params.get("arguments") {
@@ -480,8 +692,9 @@ fn tool_result(
                 .as_object()
                 .context("Pass citation check arguments as an object.")?;
             ensure!(
-                args.keys().all(|key| key == "version"),
-                "Only version may be specified."
+                args.keys()
+                    .all(|key| matches!(key.as_str(), "version" | "doc_id")),
+                "Only version and doc_id may be specified."
             );
             version = args
                 .get("version")
@@ -504,7 +717,7 @@ fn tool_result(
             FolderGuard::Verified { folder, identity } => (folder, identity.to_owned()),
         };
         let tx = db.unchecked_transaction()?;
-        let doc_id = session_store::turn_doc_id(&tx, session, run)?
+        let doc_id = resolve_document(&tx, &params["arguments"], session_run)?
             .context("This turn has no pinned document.")?;
         let repo = code_evidence::EvidenceRepo {
             path: folder,
@@ -576,8 +789,8 @@ fn tool_result(
                 "Diagram preview needs an active Repo Workspace chat with a bound folder."
             )
         })?;
-        let request = serde_json::from_value(params["arguments"].clone())?;
-        let doc_id = session_store::turn_doc_id(db, session, run)?;
+        let doc_id = resolve_document(db, &params["arguments"], session_run)?;
+        let request = preview_request(db, doc_id.as_deref(), params["arguments"].clone())?;
         let root = root.context("Diagram preview needs a workspace data directory.")?;
         let preview = diagram_preview::render(db, session, doc_id.as_deref(), request, root, run)?;
         return Ok(json!({"content":[
@@ -749,6 +962,133 @@ mod tests {
     }
 
     #[test]
+    fn explicit_targets_are_bound_and_fresh_draft_source_is_patchable() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        session_store::ensure_schema(&db)?;
+        db.execute("INSERT INTO bindings VALUES ('chat', '/repo')", [])?;
+        for (id, repo, title) in [
+            ("observer", "/repo", "Counters"),
+            ("target", "/repo", "Queue"),
+            ("elsewhere", "/private", "Private notes"),
+        ] {
+            store::create_document_in(
+                &mut db, id, repo, "codex", "create", title,
+                "Dispatch\r\n========\r\n\r\n## Admission\r\nCheck queue size.\r\n\r\n```text\r\n# ignored\r\n```\r\n\r\n# Completion\r\nRelease one slot.",
+            )?;
+        }
+        const TURN: Option<(&str, &str)> = Some(("chat", "turn"));
+        db.execute(
+            "INSERT INTO turn_runs VALUES ('turn', 'chat', ?, '{}', 0)",
+            [json!({"folder":"/repo","documentId":"observer"}).to_string()],
+        )?;
+        session_store::set_active_doc(&db, "chat", "observer")?;
+        let list = super::call(&mut db, "codex", &json!({"name":"list_documents"}), TURN)?;
+        assert_eq!(list["pinned_doc_id"], "observer");
+        let mut ids: Vec<_> = list["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|doc| doc["doc_id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["observer", "target"]);
+        assert_eq!(
+            list["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|doc| doc["doc_id"] == "target")
+                .unwrap()["title"],
+            "Queue"
+        );
+
+        let mut patch = json!({"name":"patch_document","arguments":{
+            "operation_id":"targeted",
+            "patches":[{"kind":"line_range","start_line":5,"content":"Check the active count."}]
+        }});
+        for id in ["elsewhere", "unknown"] {
+            patch["arguments"]["doc_id"] = json!(id);
+            let read = json!({"name":"read_artifact","arguments":{"doc_id":id}});
+            for request in [&read, &patch] {
+                let err = super::call(&mut db, "codex", request, TURN).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "Document is unavailable in the bound workspace."
+                );
+            }
+        }
+        assert!(resolve_document(&db, &json!({"doc_id":null}), TURN).is_err());
+        assert!(resolve_document(&db, &json!({"doc_id":"target"}), None).is_err());
+
+        let request = json!({"name":"read_artifact","arguments":{"doc_id":"target"}});
+        let read = super::call(&mut db, "codex", &request, TURN)?;
+        assert_eq!(read["fields"]["body"], "");
+        assert_eq!(read["source"]["base_version_id"], read["version"]);
+        assert_eq!(
+            read["source"]["base_proposal_id"],
+            read["initial_proposal_id"]
+        );
+        assert!(read["initial_proposal_id"].is_i64());
+        assert_eq!(read["source"]["line_count"], 12);
+        assert_eq!(
+            read["source"]["outline"],
+            json!([
+                {"level":1,"title":"Dispatch","path":["Dispatch"],"start_line":1,"end_line":10},
+                {"level":2,"title":"Admission","path":["Dispatch","Admission"],"start_line":4,"end_line":10},
+                {"level":1,"title":"Completion","path":["Completion"],"start_line":11,"end_line":12}
+            ])
+        );
+        assert_eq!(
+            read["source"]["lines"][4],
+            json!({"line":5,"text":"Check queue size."})
+        );
+
+        patch["arguments"]["doc_id"] = json!("target");
+        patch["arguments"]["base_version_id"] = read["source"]["base_version_id"].clone();
+        patch["arguments"]["base_proposal_id"] = read["source"]["base_proposal_id"].clone();
+        let staged = super::call(&mut db, "codex", &patch, TURN)?;
+        assert_eq!(staged["doc_id"], "target");
+        let version = store::apply_in(
+            &mut db,
+            "target",
+            read["version"].as_i64().unwrap(),
+            &[staged["proposal_id"].as_i64().unwrap()],
+        )?;
+        assert!(
+            store::committed_version_in(&db, "target", version)?["fields"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("## Admission\r\nCheck the active count.\r\n")
+        );
+        patch["arguments"]["operation_id"] = json!("stale");
+        let err = super::call(&mut db, "codex", &patch, TURN).unwrap_err();
+        assert!(err.to_string().contains("The draft changed"), "{err}");
+        assert_eq!(
+            store::snapshot_doc(&db, "target", false)?["pending"],
+            json!([])
+        );
+        assert_eq!(
+            store::snapshot_doc(&db, "observer", false)?["pending"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            session_store::active_doc_id(&db, "chat")?.as_deref(),
+            Some("observer")
+        );
+        assert_eq!(
+            session_store::turn_doc_id(&db, "chat", "turn")?.as_deref(),
+            Some("observer")
+        );
+        let committed = super::call(&mut db, "codex", &request, TURN)?;
+        assert!(committed["source"]["base_proposal_id"].is_null());
+        assert_eq!(committed["source"]["base_version_id"], version);
+        Ok(())
+    }
+
+    #[test]
     fn failed_turn_attachment_rolls_back_document_creation_before_retry() -> Result<()> {
         let requests = [
             json!({"name":"create_document","arguments":{
@@ -808,11 +1148,12 @@ mod tests {
         };
         assert!(!names(&tools(false, false)).iter().any(|name| matches!(
             name.as_str(),
-            "preview_diagram" | "capture_code_evidence" | "check_citations"
+            "list_documents" | "preview_diagram" | "capture_code_evidence" | "check_citations"
         )));
-        assert!(!names(&tools(true, false))
-            .iter()
-            .any(|name| matches!(name.as_str(), "capture_code_evidence" | "check_citations")));
+        assert!(!names(&tools(true, false)).iter().any(|name| matches!(
+            name.as_str(),
+            "list_documents" | "capture_code_evidence" | "check_citations"
+        )));
         let listed = tools(true, true);
         assert_eq!(
             names(&listed),
@@ -822,6 +1163,9 @@ mod tests {
                 "patch_document",
                 "suggest_changes",
                 "suggest_diagram",
+                "list_comments",
+                "reply_to_comment",
+                "list_documents",
                 "check_citations",
                 "capture_code_evidence",
                 "inspect_code_evidence",
@@ -1069,6 +1413,140 @@ mod tests {
     }
 
     #[test]
+    fn diagram_operations_stage_atomically_and_retry_against_the_original_version() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let graph = json!({
+            "id":"delivery","title":"Delivery","nodes":[
+                {"id":"a","label":"Router","kind":"service","position":[-40,100]},
+                {"id":"b","label":"Worker"}
+            ],
+            "edges":[{"id":"send","from":"a","to":"b","label":"Send"}],
+            "groups":[{"id":"cluster","label":"Cluster","nodes":["b"]}],
+            "layout":{"main_path":["send"]}
+        });
+        let before = format!(
+            "Intro.\r\n\r\n```workspace-diagram\r\n{graph}\r\n```  \r\n\r\nUnchanged.\n\n```workspace-diagram\n{}\n```",
+            json!({"id":"other","nodes":[{"id":"x","label":"Outside"}],"edges":[]})
+        );
+        let created = store::create_document(&mut db, "codex", "create", "Delivery", &before)?;
+        let initial = created["proposal_id"].as_i64().unwrap();
+        assert_eq!(store::apply(&mut db, 1, &[initial])?, 2);
+        let operations = json!({"diagram_id":"delivery","edits":[
+            {"op":"add_node","id":"c","label":"Buffer","position":[-40,200]},
+            {"op":"add_edge","id":"drain","from":"c","to":"b","label":"Drain"},
+            {"op":"reconnect_edge","id":"send","from":"a","to":"c"},
+            {"op":"update_group","id":"cluster","nodes":["b","c"]}
+        ]});
+        let request = |base, op, edits: Value| {
+            json!({"name":"suggest_diagram","arguments":{
+                "base_version_id":base,"operation_id":op,"operations":edits
+            }})
+        };
+        for (invalid, expected) in [
+            (
+                json!({"op":"add_node","id":"c","label":"Duplicate"}),
+                "duplicate node ID",
+            ),
+            (
+                json!({"op":"add_edge","id":"send","from":"a","to":"c"}),
+                "duplicate edge ID",
+            ),
+            (
+                json!({"op":"reconnect_edge","id":"send","from":"a","to":"missing"}),
+                "unknown node",
+            ),
+            (
+                json!({"op":"reconnect_edge","id":"missing","from":"a","to":"c"}),
+                "Unknown edge missing",
+            ),
+            (
+                json!({"op":"reconnect_edge","id":"send","from":"a","to":"a"}),
+                "Main path cannot revisit",
+            ),
+            (
+                json!({"op":"update_group","id":"cluster","nodes":["c","c"]}),
+                "repeated",
+            ),
+            (
+                json!({"op":"update_group","id":"missing","label":"No group"}),
+                "Unknown group missing",
+            ),
+            (
+                json!({"op":"update_group","id":"cluster","label":null}),
+                "invalid type",
+            ),
+            (
+                json!({"op":"add_edge","id":"extra","from":"a","to":"c","typo":true}),
+                "unknown field",
+            ),
+        ] {
+            let mut batch = operations.clone();
+            batch["edits"].as_array_mut().unwrap().push(invalid);
+            let error = call(&mut db, "codex", &request(2, "batch", batch)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let mut wrong_graph = operations.clone();
+        wrong_graph["diagram_id"] = json!("missing");
+        assert!(call(&mut db, "codex", &request(2, "batch", wrong_graph)).is_err());
+        assert_eq!(store::snapshot(&db)?["pending"], json!([]));
+        assert_eq!(store::snapshot(&db)?["fields"]["body"], before);
+
+        let proposal = request(2, "batch", operations.clone());
+        let staged = call(&mut db, "codex", &proposal)?;
+        assert_eq!(call(&mut db, "codex", &proposal)?, staged);
+        let mut changed = operations.clone();
+        changed["edits"][0]["label"] = json!("Different buffer");
+        assert!(call(&mut db, "codex", &request(2, "batch", changed))
+            .unwrap_err()
+            .to_string()
+            .contains("Operation ID already used"));
+        let id = staged["proposal_id"].as_i64().unwrap();
+        let queue = crate::review_queue::list(&db)?;
+        assert_eq!(queue["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(queue["changes"][0]["diagram"], true);
+        let picks = serde_json::from_value(json!([{"proposal":id,"index":0}]))?;
+        assert_eq!(
+            crate::review_queue::commit(&mut db, 2, "commit-batch", picks)?,
+            3
+        );
+        let snapshot = store::snapshot(&db)?;
+        let body = snapshot["fields"]["body"].as_str().unwrap();
+        let (prefix, suffix) = before.split_once(&graph.to_string()).unwrap();
+        let mut expected = graph;
+        expected["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c","label":"Buffer","position":[-40,200]}));
+        expected["edges"][0]["to"] = json!("c");
+        expected["edges"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"drain","from":"c","to":"b","label":"Drain"}));
+        expected["groups"][0]["nodes"] = json!(["b", "c"]);
+        let revised = body
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix(suffix)
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(revised)?, expected);
+        assert_eq!(call(&mut db, "codex", &proposal)?["status"], "applied");
+        assert!(
+            call(&mut db, "codex", &request(2, "stale", operations.clone()))
+                .unwrap_err()
+                .to_string()
+                .contains("document version changed")
+        );
+        assert!(
+            call(&mut db, "codex", &request(3, "duplicate-ids", operations))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate node ID")
+        );
+        assert_eq!(store::snapshot(&db)?["pending"], json!([]));
+        Ok(())
+    }
+
+    #[test]
     fn diagram_tools_stage_reviewable_edits_and_publish_comment_replies() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         let created = call(
@@ -1106,7 +1584,7 @@ mod tests {
         }});
         assert_eq!(
             call(&mut db, "codex", &ambiguous).unwrap_err().to_string(),
-            "Pass exactly one of diagram or label_edit."
+            "Pass exactly one of diagram, label_edit, or operations."
         );
         let receipt = call(&mut db, "codex", &label)?;
         assert_eq!(call(&mut db, "codex", &label)?, receipt);
