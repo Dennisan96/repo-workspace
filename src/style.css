@@ -631,3 +631,19 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
   .subagent-trigger-label {display:none}
   .subagent-dialog .existing-session-header {gap:5px;padding-inline:13px}
 }
+
+.conversation-status {display:flex;align-items:center;width:min(100%,730px);min-height:0;flex:none}
+.conversation-status > #turn-state {min-width:0;width:auto;flex:1}
+.conversation-status > #open-native-handoff {flex:none;margin:0 4px 2px auto;min-width:28px;min-height:26px}
+#open-native-handoff svg {width:14px;height:14px}
+#open-native-handoff[data-active] {background:var(--wash);color:var(--ink)}
+.native-handoff-content {display:grid;gap:12px;min-height:0;overflow:auto;padding:14px 18px 16px;font-size:12px;color:var(--muted)}
+.native-handoff-content dl {display:grid;grid-template-columns:auto 1fr;gap:2px 8px;margin:0}
+.native-handoff-content dt,.native-handoff-document h3 {font-size:12px;font-weight:590;color:var(--ink)}
+.native-handoff-content dd,.native-handoff-content code {margin:0;font:11px/1.5 var(--mono);overflow-wrap:anywhere;user-select:text}
+.native-handoff-document {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:7px;padding:9px 10px;border:1px solid var(--line);border-radius:8px}
+.native-handoff-document p {margin:3px 0}
+.native-handoff-document button {background:var(--wash);white-space:nowrap}
+#native-handoff-shell {margin:7px 0;padding:9px 10px;background:var(--wash);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font:11px/1.55 var(--mono);color:var(--ink)}
+#native-handoff .existing-session-footer {flex-wrap:wrap;justify-content:flex-end}
+#native-handoff .existing-session-footer > p:not(:empty) {flex-basis:100%}

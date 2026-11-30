@@ -180,6 +180,23 @@ pub fn list(exe: &Path, folder: &Path, cursor: Option<&str>) -> Result<Value> {
     Ok(json!({"sessions":sessions,"nextCursor":result["nextCursor"].as_str()}))
 }
 
+pub fn confirm_resume(exe: &Path, folder: &Path, id: &str) -> Result<()> {
+    // Read-only discovery can report a thread as unloaded even when a
+    // separate Codex process owns its writer. Resume without starting a turn.
+    // Dropping this short-lived app server releases the writer before returning.
+    let mut server = AppServer::launch(exe, folder)?;
+    let result = server.request(
+        2,
+        "thread/resume",
+        json!({"threadId":id,"excludeTurns":true}),
+    )?;
+    ensure!(
+        result["thread"]["id"] == id,
+        "Codex returned a different thread."
+    );
+    Ok(())
+}
+
 fn message(turn: &str, item: &Value) -> Option<Value> {
     let id = item["id"].as_str().filter(|id| !id.is_empty())?;
     let (kind, text) = match item["type"].as_str()? {

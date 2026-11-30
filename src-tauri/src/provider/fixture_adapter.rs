@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) static REGISTRATION: Registration = Registration {
+    terminal_resume: None,
+    confirm_resume: None,
     id: "fixture-stream",
     label: "Fixture Stream",
     different_session: "Fixture Stream returned the wrong review ID.",

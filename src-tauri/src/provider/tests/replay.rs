@@ -482,9 +482,9 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
     assert_eq!(
         catalog(),
         json!([
-            {"id":"codex","label":"Codex","canDiscoverCommands":false,"canListSessions":true},
-            {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true},
-            {"id":"fixture-stream","label":"Fixture Stream","canDiscoverCommands":false,"canListSessions":false}
+            {"id":"codex","label":"Codex","canDiscoverCommands":false,"canListSessions":true,"canResumeInTerminal":true},
+            {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
+            {"id":"fixture-stream","label":"Fixture Stream","canDiscoverCommands":false,"canListSessions":false,"canResumeInTerminal":false}
         ])
     );
     assert_eq!(

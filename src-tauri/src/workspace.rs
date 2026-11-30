@@ -466,7 +466,7 @@ impl Workspace {
         Ok(())
     }
 }
-fn binary(kind: ProviderKind) -> Result<PathBuf> {
+pub(crate) fn binary(kind: ProviderKind) -> Result<PathBuf> {
     let name = kind.as_str();
     let mut dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
@@ -648,6 +648,11 @@ pub enum Command {
         cursor: Option<String>,
         binding: FolderBinding,
     },
+    NativeHandoff {
+        action: crate::native_handoff::Action,
+        handoff_id: Option<String>,
+        binding: FolderBinding,
+    },
     Snapshot {
         has_local_draft: Option<bool>,
         doc_id: Option<String>,
@@ -821,6 +826,13 @@ enum ProviderQuery {
         upstream_id: Option<String>,
         cursor: Option<String>,
     },
+    NativeHandoff {
+        root: PathBuf,
+        session: String,
+        binding: FolderBinding,
+        action: crate::native_handoff::Action,
+        handoff_id: Option<String>,
+    },
 }
 
 impl ProviderRequest {
@@ -847,6 +859,19 @@ impl ProviderRequest {
                     ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
                 kind.discover_sessions(folder, upstream_id.as_deref(), cursor.as_deref(), binary)
             }
+            ProviderQuery::NativeHandoff {
+                root,
+                session,
+                binding,
+                action,
+                handoff_id,
+            } => crate::native_handoff::request(
+                &root,
+                &session,
+                &binding,
+                action,
+                handoff_id.as_deref(),
+            ),
         })();
         result.map_err(|err| err.to_string())
     }
@@ -887,6 +912,20 @@ pub fn bound_provider_request(
                 harness: harness.clone(),
                 upstream_id: Some(upstream_id.clone()),
                 cursor: cursor.clone(),
+            },
+            binding,
+        ),
+        Command::NativeHandoff {
+            action,
+            handoff_id,
+            binding,
+        } if !matches!(action, crate::native_handoff::Action::Inspect) => (
+            ProviderQuery::NativeHandoff {
+                root: root.to_path_buf(),
+                session: session_id.to_owned(),
+                binding: binding.clone(),
+                action: *action,
+                handoff_id: handoff_id.clone(),
             },
             binding,
         ),
@@ -958,6 +997,9 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
     if let Some(id) = resume {
         kind.validate_resume(id).map_err(|error| anyhow!(error))?;
     }
+    let native_claim = resume
+        .map(|id| crate::native_handoff::claim_turn(root, &db, kind, id))
+        .transpose()?;
     let artifact_db = w.db.clone().context("Choose a folder first")?;
     let identity = w
         .folder_identity
@@ -998,7 +1040,7 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
         provider,
         command,
         snapshot,
-        claim,
+        claims: (claim, native_claim),
         folder,
         identity,
     })?);
@@ -1138,8 +1180,20 @@ fn dispatch_workspace(
     request: Command,
 ) -> Result<Value> {
     match request {
+        Command::NativeHandoff {
+            action: crate::native_handoff::Action::Inspect,
+            binding,
+            ..
+        } => {
+            w.refresh_binding(root, session_id)?;
+            w.visible_folder(&binding)?;
+            crate::native_handoff::request(
+                root, session_id, &binding, crate::native_handoff::Action::Inspect, None,
+            )
+        }
         Command::ListExternalSessions { .. }
         | Command::ReadExternalSession { .. }
+        | Command::NativeHandoff { .. }
         | Command::ListHarnessSettings { .. }
         | Command::ListHarnessCommands { .. } => {
             Err(anyhow!("Provider discovery requires a provider reader"))

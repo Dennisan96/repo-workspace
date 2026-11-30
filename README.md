@@ -32,6 +32,8 @@ Run `npm run package` to build a local macOS application bundle. Without Apple s
 
 To pick up a saved local conversation, select its original folder and coding agent, then choose **Open existing session** in the composer. The picker lets you read the transcript before choosing **Continue session**. Send a message from the opened chat to resume the original conversation. Close the provider session in the other app first if it is still in use.
 
+To take a saved chat to Codex or Claude Code, choose **Continue in terminal** in the composer. Save the committed document to Markdown from this dialog when needed, then give the agent the displayed repository path. Prepare and copy the command into a local terminal to open the saved conversation in its original folder. Exit the terminal session and choose **Return to chat** to bring new messages into the same chat. Repo Workspace pauses chat sends during the handoff and keeps your draft and attachments. Close independently opened copies of the provider conversation before switching clients. If the provider transcript is missing or has changed, **End handoff** releases the handoff and keeps the saved conversation ID.
+
 ## How coding harnesses connect
 
 The [Rust session service](src-tauri/src/session_runtime.rs) owns the running process, the native conversation ID, and delivery of approval answers. Both clients send the same workspace commands and read a versioned snapshot. The service records a submission before sending it. The composer keeps the draft and references until the harness accepts the turn. Refreshing a browser tab reattaches to the same running process. Restarting the host restores the saved state and retires outstanding approval buttons.
