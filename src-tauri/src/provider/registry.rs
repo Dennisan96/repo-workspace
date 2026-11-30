@@ -1,13 +1,10 @@
-use super::{claude, codex};
+use super::{claude, codex, Adapter};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderKind {
-    Codex,
-    Claude,
-}
+pub struct ProviderKind(&'static str);
 
 type DiscoverCommands = fn(&Path, &Path) -> Result<Value>;
 type NativeList = fn(&Path, &Path, Option<&str>) -> Result<Value>;
@@ -15,43 +12,27 @@ type NativeRead = fn(&Path, &Path, &str, Option<&str>) -> Result<Value>;
 type LocalList = fn(&Path, Option<&str>) -> Result<Value>;
 type LocalRead = fn(&Path, &str, Option<&str>) -> Result<Value>;
 
-enum SessionDiscovery {
+pub(super) enum SessionDiscovery {
     Native { list: NativeList, read: NativeRead },
     Local { list: LocalList, read: LocalRead },
 }
 
-struct Registration {
-    kind: ProviderKind,
-    id: &'static str,
-    label: &'static str,
-    valid_resume_id: fn(&str) -> bool,
-    discover_commands: Option<DiscoverCommands>,
-    sessions: Option<SessionDiscovery>,
+pub(super) struct Registration {
+    pub(super) id: &'static str,
+    pub(super) label: &'static str,
+    pub(super) different_session: &'static str,
+    pub(super) valid_resume_id: fn(&str) -> bool,
+    pub(super) permission_modes: &'static [(&'static str, &'static str)],
+    pub(super) adapter: fn() -> Box<dyn Adapter>,
+    pub(super) discover_commands: Option<DiscoverCommands>,
+    pub(super) sessions: Option<SessionDiscovery>,
 }
 
-const PROVIDERS: &[Registration] = &[
-    Registration {
-        kind: ProviderKind::Codex,
-        id: "codex",
-        label: "Codex",
-        valid_resume_id: codex::valid_resume_id,
-        discover_commands: None,
-        sessions: Some(SessionDiscovery::Native {
-            list: crate::codex_sessions::list,
-            read: crate::codex_sessions::read,
-        }),
-    },
-    Registration {
-        kind: ProviderKind::Claude,
-        id: "claude",
-        label: "Claude Code",
-        valid_resume_id: claude::valid_resume_id,
-        discover_commands: Some(crate::claude_commands::list),
-        sessions: Some(SessionDiscovery::Local {
-            list: crate::claude_sessions::list,
-            read: crate::claude_sessions::read,
-        }),
-    },
+const PROVIDERS: &[&Registration] = &[
+    &codex::REGISTRATION,
+    &claude::REGISTRATION,
+    #[cfg(test)]
+    &super::fixture_adapter::REGISTRATION,
 ];
 
 pub fn catalog() -> Value {
@@ -69,18 +50,24 @@ pub fn catalog() -> Value {
 }
 
 impl ProviderKind {
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const Codex: Self = Self(codex::REGISTRATION.id);
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const Claude: Self = Self(claude::REGISTRATION.id);
+
     pub fn all() -> impl Iterator<Item = Self> {
-        PROVIDERS.iter().map(|entry| entry.kind)
+        PROVIDERS.iter().map(|entry| Self(entry.id))
     }
 
     pub fn as_str(self) -> &'static str {
-        self.registration().id
+        self.0
     }
 
-    fn registration(self) -> &'static Registration {
+    pub(super) fn registration(self) -> &'static Registration {
         PROVIDERS
             .iter()
-            .find(|entry| entry.kind == self)
+            .copied()
+            .find(|entry| entry.id == self.0)
             .expect("registered provider")
     }
 
