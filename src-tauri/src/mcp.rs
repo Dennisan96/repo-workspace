@@ -20,10 +20,16 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let diagram = json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
         "id":id,"title":label,
         "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label,
+            "kind":{"enum":["service","database","queue","external"],"description":"Optional semantic node kind."},
             "position":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-diagram::MAX_NODE_COORDINATE,"maximum":diagram::MAX_NODE_COORDINATE},
                 "description":"Optional [x, y] for the node center in diagram coordinates. Omit to place the node automatically. Preserve existing positions when replacing a graph unless changing its layout."}
         }}},
         "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}},
+        "groups":{"type":"array","maxItems":24,"description":"Labeled boundaries around nodes, such as services or trust zones. Each node may appear in one group.","items":{
+            "type":"object","required":["id","label","nodes"],"additionalProperties":false,"properties":{
+                "id":id,"label":label,"nodes":{"type":"array","minItems":1,"maxItems":24,"uniqueItems":true,"items":id}
+            }
+        }},
         "layout":{"type":"object","additionalProperties":false,"properties":{
             "main_path":{"type":"array","maxItems":23,"uniqueItems":true,"items":id,"description":"Ordered edge IDs forming a contiguous path without revisiting nodes. Aligns its steps in one column."},
             "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
