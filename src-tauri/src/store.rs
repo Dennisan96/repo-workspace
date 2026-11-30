@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Result};
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[path = "store/legacy_artifact.rs"]
@@ -24,16 +24,56 @@ pub fn now_ms() -> i64 {
 
 pub fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
-         PRAGMA foreign_keys=ON;",
-    )?;
+    let timeout = Duration::from_secs(5);
+    db.busy_timeout(timeout)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let configured = (|| {
+            let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            if journal != "wal" && journal != "memory" {
+                db.pragma_update(None, "journal_mode", "WAL")?;
+            }
+            db.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+        })();
+        match configured {
+            Ok(()) => break,
+            // The first switch to WAL can return BUSY without invoking SQLite's
+            // timeout handler when another opener is switching at the same time.
+            Err(error)
+                if Instant::now() < deadline
+                    && matches!(
+                        error.sqlite_error_code(),
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                    ) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(db)
 }
 
+const SCHEMA_VERSION: i64 = 1;
+
+pub fn schema_version(db: &Connection) -> Result<i64> {
+    Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
 pub fn ensure_schema(db: &Connection) -> Result<()> {
+    if schema_version(db)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    if schema_version(&tx)? < SCHEMA_VERSION {
+        initialize_schema(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn initialize_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS documents(
             id TEXT PRIMARY KEY,
@@ -102,6 +142,7 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             PRIMARY KEY(doc_id, comment_id)
          );
          CREATE INDEX IF NOT EXISTS idx_doc_comments_doc ON doc_comments(doc_id);
+         CREATE INDEX IF NOT EXISTS idx_doc_comments_turn ON doc_comments(session_id, turn_id, comment_id);
          CREATE TABLE IF NOT EXISTS doc_resolved_comments(
             doc_id TEXT NOT NULL,
             comment_id TEXT NOT NULL,
@@ -280,8 +321,8 @@ pub fn record_comment(
     )?;
     if let Some(reply) = fallback_reply.filter(|text| !text.trim().is_empty()) {
         db.execute(
-            "UPDATE doc_comments SET fallback_reply = coalesce(fallback_reply, ?)
-             WHERE doc_id = ? AND comment_id = ?",
+            "UPDATE doc_comments SET fallback_reply = ?
+             WHERE doc_id = ? AND comment_id = ? AND fallback_reply IS NULL",
             params![reply, doc_id, comment_id],
         )?;
     }

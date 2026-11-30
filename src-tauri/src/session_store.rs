@@ -329,8 +329,24 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
+const SCHEMA_VERSION: i64 = 2;
+const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
+
 pub fn ensure_schema(db: &Connection) -> Result<()> {
+    if store::schema_version(db)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
     store::ensure_schema(db)?;
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    if store::schema_version(&tx)? < SCHEMA_VERSION {
+        initialize_schema(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn initialize_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS chats(session TEXT PRIMARY KEY, data TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS bindings(session TEXT PRIMARY KEY, folder TEXT NOT NULL);
@@ -482,10 +498,17 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
 }
 
 pub fn open(root: &Path) -> Result<Connection> {
-    std::fs::create_dir_all(root)?;
-    let mut db = store::open(&db_path(root))?;
+    if !root.is_dir() {
+        std::fs::create_dir_all(root)?;
+    }
+    let mut db = store::connect(&db_path(root))?;
     ensure_schema(&db)?;
-    migrate_legacy_files(root, &mut db)?;
+    if !source_migrated(&db, LEGACY_MIGRATION)? {
+        migrate_legacy_files(root, &mut db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        mark_migrated(&tx, LEGACY_MIGRATION)?;
+        tx.commit()?;
+    }
     Ok(db)
 }
 
@@ -1063,50 +1086,85 @@ pub fn sync_chat_comments(db: &Connection, session: &str, chat: &Value) -> Resul
             }
         }
     }
-    let active = active_doc_id(db, session)?;
     for item in items {
-        if item["kind"] != "user" {
-            continue;
-        }
-        let Some(turn_id) = item["id"].as_str() else {
+        let Some(turn_id) = item["id"].as_str().filter(|_| item["kind"] == "user") else {
             continue;
         };
-        let Some(references) = item["references"].as_array() else {
-            continue;
-        };
-        let comment_refs: Vec<&Value> = references
-            .iter()
-            .filter(|r| r["comment"].as_str().is_some_and(|c| !c.trim().is_empty()))
-            .collect();
-        if comment_refs.is_empty() {
-            continue;
-        }
-        let has_comment_ids = item["hasCommentIds"].as_bool().unwrap_or(false);
-        let fallback = if comment_refs.len() == 1 && !has_comment_ids {
+        sync_comment_item(db, session, turn_id, item, || {
             assistant_replies.get(turn_id).copied()
-        } else {
-            None
+        })?;
+    }
+    Ok(())
+}
+
+fn sync_turn_comments(db: &Connection, session: &str, turn: &Turn, chat: &Value) -> Result<()> {
+    if !turn.accepted {
+        return Ok(());
+    }
+    sync_comment_item(db, session, &turn.run_id, &turn.user_item, || {
+        let prefix = format!("{}:", turn.run_id);
+        chat["items"]
+            .as_array()?
+            .iter()
+            .rev()
+            .take_while(|item| {
+                item["id"]
+                    .as_str()
+                    .is_some_and(|id| id == turn.run_id || id.starts_with(&prefix))
+            })
+            .find_map(|item| {
+                (item["kind"] == "assistant")
+                    .then(|| item["text"].as_str())
+                    .flatten()
+            })
+    })
+}
+
+fn sync_comment_item<'a>(
+    db: &Connection,
+    session: &str,
+    turn_id: &str,
+    item: &Value,
+    assistant_reply: impl FnOnce() -> Option<&'a str>,
+) -> Result<()> {
+    let Some(references) = item["references"].as_array() else {
+        return Ok(());
+    };
+    let comment_refs: Vec<&Value> = references
+        .iter()
+        .filter(|r| r["comment"].as_str().is_some_and(|c| !c.trim().is_empty()))
+        .collect();
+    if comment_refs.is_empty() {
+        return Ok(());
+    }
+    let has_comment_ids = item["hasCommentIds"].as_bool().unwrap_or(false);
+    let fallback = if comment_refs.len() == 1 && !has_comment_ids {
+        assistant_reply()
+    } else {
+        None
+    };
+    let pinned = turn_doc_id(db, session, turn_id)?;
+    let active = active_doc_id(db, session)?;
+    for reference in comment_refs {
+        let Some(comment_id) = reference["id"].as_str() else {
+            continue;
         };
-        for reference in comment_refs {
-            let Some(comment_id) = reference["id"].as_str() else {
-                continue;
-            };
-            let existing: Option<String> = db.query_row(
+        let existing: Option<String> = db
+            .query_row(
                 "SELECT doc_id FROM doc_comments WHERE session_id=? AND turn_id=? AND comment_id=?",
                 [session, turn_id, comment_id],
                 |row| row.get(0),
-            ).optional()?;
-            let pinned = turn_doc_id(db, session, turn_id)?;
-            let doc_id = existing
-                .as_deref()
-                .or(reference["docId"].as_str().filter(|s| !s.is_empty()))
-                .or(pinned.as_deref())
-                .or(active.as_deref());
-            if let Some(doc_id) = doc_id {
-                store::record_comment(
-                    db, doc_id, comment_id, session, turn_id, reference, fallback,
-                )?;
-            }
+            )
+            .optional()?;
+        let doc_id = existing
+            .as_deref()
+            .or(reference["docId"].as_str().filter(|s| !s.is_empty()))
+            .or(pinned.as_deref())
+            .or(active.as_deref());
+        if let Some(doc_id) = doc_id {
+            store::record_comment(
+                db, doc_id, comment_id, session, turn_id, reference, fallback,
+            )?;
         }
     }
     Ok(())
@@ -2250,7 +2308,7 @@ pub fn update(
             "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
             params![session, serde_json::to_string(&snapshot.chat)?],
         )?;
-        sync_chat_comments(&tx, session, &snapshot.chat)?;
+        sync_turn_comments(&tx, session, turn, &snapshot.chat)?;
         let title = snapshot.chat["title"].as_str();
         let harness = snapshot.chat["harness"].as_str();
         let remote = snapshot.chat["remote"].as_str();

@@ -2,15 +2,19 @@
 // EOF shuts down the host when the development server exits.
 use crate::{
     artifact_updates,
-    workspace::{self, Command, ProviderRequest, RepositoryRequest, Shared},
+    workspace::{self, Command, ProviderRequest, Shared},
 };
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::{HashMap, VecDeque},
     io::{self, BufRead, Write},
     path::Path,
-    sync::mpsc::{sync_channel, SyncSender, TrySendError},
+    sync::{
+        mpsc::{sync_channel, SyncSender, TrySendError},
+        Arc, Mutex,
+    },
 };
 
 #[derive(Deserialize)]
@@ -48,6 +52,113 @@ fn provider_worker() -> SyncSender<(Value, ProviderRequest)> {
     send
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Default)]
+struct SessionWorkers(Arc<Mutex<HashMap<String, VecDeque<Job>>>>);
+
+impl SessionWorkers {
+    fn enqueue(&self, session: String, job: Job) -> Result<(), String> {
+        let mut sessions = self.0.lock().unwrap();
+        if let Some(queue) = sessions.get_mut(&session) {
+            if queue.len() >= 32 {
+                return Err("This session is busy. Try again shortly.".into());
+            }
+            queue.push_back(job);
+            return Ok(());
+        }
+        if sessions.len() >= 64 {
+            return Err("The workspace is busy. Try again shortly.".into());
+        }
+
+        sessions.insert(session.clone(), VecDeque::new());
+        let workers = self.clone();
+        let key = session.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("web-session".into())
+            .spawn(move || {
+                job();
+                loop {
+                    let next = {
+                        let mut sessions = workers.0.lock().unwrap();
+                        let next = sessions.get_mut(&key).unwrap().pop_front();
+                        if next.is_none() {
+                            sessions.remove(&key);
+                        }
+                        next
+                    };
+                    let Some(next) = next else { break };
+                    next();
+                }
+            })
+        {
+            sessions.remove(&session);
+            return Err(format!("Could not start a workspace worker: {error}"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Dispatcher {
+    root: std::path::PathBuf,
+    state: Shared,
+    discovery: SyncSender<(Value, ProviderRequest)>,
+    handoffs: SyncSender<(Value, ProviderRequest)>,
+    repository: SessionWorkers,
+}
+
+impl Dispatcher {
+    fn dispatch(&self, req: Request) -> Result<()> {
+        let id = json!(req.id);
+        let root = &self.root;
+        let state = &self.state;
+        if let Some(job) =
+            workspace::bound_provider_request(root, state, &req.session_id, &req.request)
+        {
+            let (worker, label) = if matches!(&req.request, Command::NativeHandoff { .. }) {
+                (&self.handoffs, "Terminal handoff")
+            } else {
+                (&self.discovery, "Session discovery")
+            };
+            return match job {
+                Err(err) => respond(id, Err(err)),
+                Ok(job) => match worker.try_send((id, job)) {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError::Full((id, _))) => {
+                        respond(id, Err(format!("{label} is busy. Try again shortly.")))
+                    }
+                    Err(TrySendError::Disconnected((id, _))) => respond(
+                        id,
+                        Err(format!("{label} has stopped. Reload to reconnect.")),
+                    ),
+                },
+            };
+        }
+        if let Some(job) = workspace::repository_request(root, state, &req.session_id, &req.request)
+        {
+            let job = match job {
+                Err(error) => return respond(id, Err(error)),
+                Ok(job) => job,
+            };
+            let response_id = id.clone();
+            if let Err(error) = self.repository.enqueue(
+                req.session_id,
+                Box::new(move || {
+                    let _ = respond(response_id, job.run());
+                }),
+            ) {
+                return respond(id, Err(error));
+            }
+            return Ok(());
+        }
+        respond(
+            id,
+            workspace::dispatch(root, state, &req.session_id, req.request),
+        )
+    }
+}
+
 pub fn serve(root: &Path) -> Result<()> {
     let state = Shared::default();
     let _artifact_watcher = match artifact_updates::watch(root, |revision| {
@@ -60,18 +171,16 @@ pub fn serve(root: &Path) -> Result<()> {
         }
     };
     workspace::recover_followups(root, &state);
-    // Keep live turns responsive during provider discovery. Terminal handoffs
-    // also have their own queue so background settings reads cannot block them.
-    let discovery = provider_worker();
-    let handoffs = provider_worker();
-    let (repository, repos) = sync_channel::<(Value, RepositoryRequest)>(4);
-    std::thread::spawn(move || {
-        for (id, job) in repos {
-            if respond(id, job.run()).is_err() {
-                break;
-            }
-        }
-    });
+    // Discovery and repository reads run after capturing their inputs in session
+    // order, leaving chat controls available during those read-only jobs.
+    let dispatch = Dispatcher {
+        root: root.to_owned(),
+        state: state.clone(),
+        discovery: provider_worker(),
+        handoffs: provider_worker(),
+        repository: SessionWorkers::default(),
+    };
+    let workers = SessionWorkers::default();
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
         let request_id = message["id"].clone();
@@ -82,54 +191,64 @@ pub fn serve(root: &Path) -> Result<()> {
                 continue;
             }
         };
-        let id = json!(req.id);
-        if let Some(job) =
-            workspace::bound_provider_request(root, &state, &req.session_id, &req.request)
-        {
-            let is_handoff = matches!(&req.request, Command::NativeHandoff { .. });
-            let (worker, label) = if is_handoff {
-                (&handoffs, "Terminal handoff")
-            } else {
-                (&discovery, "Session discovery")
-            };
-            match job {
-                Err(err) => respond(id, Err(err))?,
-                Ok(job) => match worker.try_send((id, job)) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full((id, _))) => {
-                        respond(id, Err(format!("{label} is busy. Try again shortly.")))?
-                    }
-                    Err(TrySendError::Disconnected((id, _))) => respond(
-                        id,
-                        Err(format!("{label} has stopped. Reload to reconnect.")),
-                    )?,
-                },
-            }
-            continue;
+        let session = req.session_id.clone();
+        let dispatch = dispatch.clone();
+        if let Err(error) = workers.enqueue(
+            session,
+            Box::new(move || {
+                let _ = dispatch.dispatch(req);
+            }),
+        ) {
+            respond(request_id, Err(error))?;
         }
-        if let Some(job) =
-            workspace::repository_request(root, &state, &req.session_id, &req.request)
-        {
-            match job {
-                Err(error) => respond(id, Err(error))?,
-                Ok(job) => {
-                    if let Err(error) = repository.try_send((id, job)) {
-                        let (id, message) = match error {
-                            TrySendError::Full((id, _)) => {
-                                (id, "Repository review is busy. Try again shortly.")
-                            }
-                            TrySendError::Disconnected((id, _)) => {
-                                (id, "Repository review has stopped. Reload to reconnect.")
-                            }
-                        };
-                        respond(id, Err(message.into()))?;
-                    }
-                }
-            }
-            continue;
-        }
-        let result = workspace::dispatch(root, &state, &req.session_id, req.request);
-        respond(id, result)?;
     }
+    state.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc::channel, time::Duration};
+
+    #[test]
+    fn web_workers_keep_session_order_without_blocking_other_sessions() -> Result<()> {
+        let workers = SessionWorkers::default();
+        let (release, wait) = channel();
+        let (send, completed) = channel();
+        let first = send.clone();
+        let second = send.clone();
+        workers
+            .enqueue(
+                "first".into(),
+                Box::new(move || {
+                    let _ = wait.recv();
+                    let _ = first.send("first");
+                }),
+            )
+            .map_err(anyhow::Error::msg)?;
+        workers
+            .enqueue(
+                "first".into(),
+                Box::new(move || {
+                    let _ = second.send("same session");
+                }),
+            )
+            .map_err(anyhow::Error::msg)?;
+        workers
+            .enqueue(
+                "other".into(),
+                Box::new(move || {
+                    let _ = send.send("other session");
+                }),
+            )
+            .map_err(anyhow::Error::msg)?;
+
+        let timeout = Duration::from_secs(2);
+        assert_eq!(completed.recv_timeout(timeout)?, "other session");
+        release.send(())?;
+        assert_eq!(completed.recv_timeout(timeout)?, "first");
+        assert_eq!(completed.recv_timeout(timeout)?, "same session");
+        Ok(())
+    }
 }

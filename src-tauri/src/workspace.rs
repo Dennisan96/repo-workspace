@@ -25,16 +25,80 @@ pub struct Workspace {
     db: Option<PathBuf>,
     turn: Option<session_runtime::Handle>,
 }
-pub type Shared = Arc<Mutex<HashMap<String, Workspace>>>;
+pub struct SessionRegistry {
+    sessions: Mutex<Option<HashMap<String, Arc<Session>>>>,
+}
+
+#[derive(Default)]
+struct Session {
+    workspace: Mutex<Workspace>,
+    desktop_order: Arc<tauri::async_runtime::Mutex<()>>,
+}
+
+pub type Shared = Arc<SessionRegistry>;
+
+impl SessionRegistry {
+    fn session(&self, id: &str) -> Result<Arc<Session>, String> {
+        ensure_id(id).map_err(|e| e.to_string())?;
+        let mut registry = self.sessions.lock().map_err(|e| e.to_string())?;
+        let sessions = registry.as_mut().ok_or("The workspace is closing.")?;
+        Ok(sessions.entry(id.to_owned()).or_default().clone())
+    }
+
+    pub fn desktop_order(&self, id: &str) -> Result<Arc<tauri::async_runtime::Mutex<()>>, String> {
+        Ok(self.session(id)?.desktop_order.clone())
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        // A command may be starting a turn. Keep the quit check off the
+        // blocking session lock until the user chooses to stop.
+        self.sessions.lock().ok().map_or(1, |registry| {
+            registry.as_ref().map_or(0, |sessions| {
+                sessions
+                    .values()
+                    .filter(|session| session.workspace.try_lock().map_or(true, |w| w.running()))
+                    .count()
+            })
+        })
+    }
+
+    pub fn shutdown(&self) {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        for session in sessions.into_iter().flatten().map(|(_, session)| session) {
+            let turn = session
+                .workspace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .turn
+                .take();
+            drop(turn);
+        }
+    }
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(Some(HashMap::new())),
+        }
+    }
+}
 
 fn with<T>(
     state: &Shared,
     id: &str,
     f: impl FnOnce(&mut Workspace) -> Result<T>,
 ) -> Result<T, String> {
-    ensure_id(id).map_err(|e| e.to_string())?;
-    let mut sessions = state.lock().map_err(|e| e.to_string())?;
-    f(sessions.entry(id.to_owned()).or_default()).map_err(|e| e.to_string())
+    let session = state.session(id)?;
+    let mut workspace = session.workspace.lock().map_err(|e| e.to_string())?;
+    if state.sessions.lock().map_err(|e| e.to_string())?.is_none() {
+        return Err("The workspace is closing.".into());
+    }
+    f(&mut workspace).map_err(|e| e.to_string())
 }
 pub(crate) fn ensure_id(id: &str) -> Result<()> {
     ensure!(

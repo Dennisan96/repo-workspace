@@ -1,6 +1,8 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
+import {existsSync} from 'node:fs'
+import {setTimeout as delay} from 'node:timers/promises'
 import {mkdir,mkdtemp,readFile,rm,stat,symlink,writeFile} from 'node:fs/promises'
 import {basename,join} from 'node:path'
 import {tmpdir} from 'node:os'
@@ -108,6 +110,34 @@ test('repository documents preserve Markdown through review, save, conflict reco
     git(repo,'add','docs')
     git(repo,'commit','--quiet','-m','Add design documents')
     await writeFile(join(dir,'codex'),harness,{mode:0o700})
+    const gitGate=join(dir,'hold-next-save'), gitStarted=join(dir,'save-reached-git')
+    const gitRelease=join(dir,'release-save')
+    const gitExecutable=execFileSync('which',['git'],{encoding:'utf8'}).trim()
+    await writeFile(join(dir,'git'),`#!/usr/bin/env node
+const {spawnSync}=require('node:child_process')
+const {existsSync,renameSync}=require('node:fs')
+const args=process.argv.slice(2)
+const complete=()=>{
+  const real=spawnSync(${JSON.stringify(gitExecutable)},args,{stdio:'inherit'})
+  process.exit(real.status??1)
+}
+const gate=${JSON.stringify(gitGate)}, started=${JSON.stringify(gitStarted)}
+const released=${JSON.stringify(gitRelease)}
+let held=false
+if (args.includes('check-ignore') && existsSync(gate)) {
+  try { renameSync(gate,started); held=true } catch (error) {
+    if (error.code!=='ENOENT') throw error
+  }
+}
+if (!held) complete()
+else {
+  const deadline=Date.now()+20_000
+  const wait=setInterval(()=>{
+    if (existsSync(released)) { clearInterval(wait); complete() }
+    else if (Date.now()>deadline) process.exit(1)
+  },10)
+}
+`,{mode:0o700})
     process.env.PATH=dir+':'+oldPath
     process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
     server=await createServer({configFile:'vite.web.config.js',server:{port:5197,strictPort:false},logLevel:'error'})
@@ -196,7 +226,28 @@ test('repository documents preserve Markdown through review, save, conflict reco
     await page.locator('#body').getByText('The worker retries five times.',{exact:true}).waitFor()
     assert.equal(await content(),original)
     dialog=await save(page)
-    await getButton(dialog,'Save Markdown').click()
+    const peer=await browser.newPage()
+    peer.setDefaultTimeout(10_000)
+    await peer.goto(url)
+    await peer.getByRole('heading',{name:'Retry worker design',exact:true}).waitFor()
+    await getButton(peer,'New agent session').click()
+    await choose(peer,repo)
+    await writeFile(gitGate,'')
+    try {
+      await getButton(dialog,'Save Markdown').click()
+      const deadline=Date.now()+10_000
+      while (!existsSync(gitStarted) && Date.now()<deadline) await delay(10)
+      assert.ok(existsSync(gitStarted),'the save reached the gated Git path check')
+      await getButton(peer,'Repository documents').click()
+      const peerPicker=peer.getByRole('dialog',{name:'Repository documents'})
+      await peerPicker.getByLabel('Find by title or path').fill('Separate design')
+      await peerPicker.getByRole('button',{name:/Separate design.*docs\/unrelated\.md/}).click()
+      await peer.getByRole('heading',{name:'Separate design',exact:true}).waitFor()
+      assert.equal(await content(),original)
+    } finally {
+      await writeFile(gitRelease,'')
+      await peer.close()
+    }
     await dialog.getByText('Saved version 2 to '+relative+'.').waitFor()
     await closeSave(page)
     const published=expectPortable(original.replace('three times','five times'),[

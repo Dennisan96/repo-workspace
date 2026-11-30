@@ -39,19 +39,23 @@ async fn workspace_request(
     request: Command,
 ) -> Result<Value, String> {
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    if let Some(job) = workspace::bound_provider_request(&root, &state, &session_id, &request) {
-        let job = job?;
-        return tauri::async_runtime::spawn_blocking(move || job.run())
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    if let Some(job) = workspace::repository_request(&root, &state, &session_id, &request) {
-        let job = job?;
-        return tauri::async_runtime::spawn_blocking(move || job.run())
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    workspace::dispatch(&root, &state, &session_id, request)
+    let state = state.inner().clone();
+    let order = state.desktop_order(&session_id)?.lock_owned().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(job) = workspace::bound_provider_request(&root, &state, &session_id, &request) {
+            drop(order);
+            return job?.run();
+        }
+        if let Some(job) = workspace::repository_request(&root, &state, &session_id, &request) {
+            drop(order);
+            return job?.run();
+        }
+        let result = workspace::dispatch(&root, &state, &session_id, request);
+        drop(order);
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -88,15 +92,6 @@ fn open_link(url: String) -> Result<(), String> {
 #[derive(Default)]
 struct QuitPrompt(AtomicBool);
 
-fn active_sessions(app: &tauri::AppHandle) -> usize {
-    app.state::<Shared>().lock().ok().map_or(1, |sessions| {
-        sessions
-            .values()
-            .filter(|workspace| workspace.running())
-            .count()
-    })
-}
-
 fn confirm_quit(app: &tauri::AppHandle, count: usize) {
     if app.state::<QuitPrompt>().0.swap(true, Ordering::AcqRel) {
         return;
@@ -124,13 +119,7 @@ fn confirm_quit(app: &tauri::AppHandle, count: usize) {
             let shutdown = app.clone();
             // Joining workers can wait for a final SQLite commit. Leave the desktop event loop free.
             let _ = tauri::async_runtime::spawn_blocking(move || {
-                let sessions = std::mem::take(
-                    &mut *shutdown
-                        .state::<Shared>()
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()),
-                );
-                drop(sessions);
+                shutdown.state::<Shared>().shutdown();
             })
             .await;
         }
@@ -237,14 +226,14 @@ fn main() -> Result<()> {
             event: tauri::WindowEvent::CloseRequested { api, .. },
             ..
         } => {
-            let count = active_sessions(app);
+            let count = app.state::<Shared>().active_sessions();
             if count > 0 {
                 api.prevent_close();
                 confirm_quit(app, count);
             }
         }
         tauri::RunEvent::ExitRequested { api, .. } => {
-            let count = active_sessions(app);
+            let count = app.state::<Shared>().active_sessions();
             if count > 0 {
                 api.prevent_exit();
                 confirm_quit(app, count);

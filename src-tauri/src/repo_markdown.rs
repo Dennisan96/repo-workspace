@@ -8,14 +8,14 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 struct Format {
     prefix: String,
     title: String,
     heading: Option<Heading>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 struct Heading {
     before: String,
     after: String,
@@ -386,6 +386,7 @@ pub enum Resolution {
     Merge { markdown: String },
 }
 
+#[derive(PartialEq)]
 struct Binding {
     path: String,
     expected: Option<String>,
@@ -460,6 +461,17 @@ pub fn open_doc(
     path: &str,
     new_doc_id: &str,
 ) -> Result<Value> {
+    // Existing documents can be reopened even when the file has moved.
+    let source = crate::store::find_document_by_file(db, repo_path, path)?
+        .is_none()
+        .then(|| {
+            check_path(repo, path)?;
+            let source = repo
+                .read(path)?
+                .context("This Markdown file is missing. Refresh the document list.")?;
+            let (fields, format) = parse(path, &source.text);
+            Ok::<_, anyhow::Error>((source, fields, format))
+        });
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(existing_id) = crate::store::find_document_by_file(&tx, repo_path, path)? {
         let (version, fields) = workspace_in(&tx, &existing_id)?;
@@ -473,11 +485,7 @@ pub fn open_doc(
             "existing": true
         }));
     }
-    check_path(repo, path)?;
-    let source = repo
-        .read(path)?
-        .context("This Markdown file is missing. Refresh the document list.")?;
-    let (fields, format) = parse(path, &source.text);
+    let (source, fields, format) = source.context("The document changed. Open it again.")??;
     let now = crate::store::now_ms();
     tx.execute(
         "INSERT INTO documents(id, repo_path, file_path, title, expected_hash, format, created_at, updated_at)
@@ -505,16 +513,27 @@ pub fn open_doc(
 }
 
 fn workspace_in(db: &Connection, doc_id: &str) -> Result<(i64, Value)> {
-    let version = crate::store::committed_versions_in(db, doc_id)?
-        .first()
-        .copied()
-        .context("Commit the document before saving to the repository.")?;
+    let version = workspace_head(db, doc_id)?;
     let fields = crate::store::committed_version_in(db, doc_id, version)?["fields"].take();
     ensure!(
         fields["title"].is_string(),
         "This document does not have a Markdown source."
     );
     Ok((version, fields))
+}
+
+fn workspace_head(db: &Connection, doc_id: &str) -> Result<i64> {
+    db.query_row(
+        "SELECT version FROM doc_versions WHERE doc_id = ?1 AND (
+            is_repo_revision = 1 OR version IN (
+                SELECT committed FROM doc_proposals WHERE doc_id = ?1 AND committed IS NOT NULL
+            )
+         ) ORDER BY version DESC LIMIT 1",
+        [doc_id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .context("Commit the document before saving to the repository.")
 }
 
 fn current_hash(source: Option<&Source>) -> Option<&str> {
@@ -564,8 +583,7 @@ fn render_for_repo(
 }
 
 pub fn status_doc(db: &Connection, doc_id: &str, repo: &Repository) -> Result<Value> {
-    let (version, fields) = workspace_in(db, doc_id)?;
-    let bound = binding_in(db, doc_id)?;
+    let (version, fields, bound) = workspace_state(db, doc_id)?;
     let disk = match &bound {
         Some(bound) => repo.read(&bound.path)?,
         None => None,
@@ -594,26 +612,21 @@ pub fn save_doc(
     version: i64,
     path: &str,
 ) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (head, fields) = workspace_in(&tx, doc_id)?;
-    ensure!(
-        head == version,
-        "The workspace has a newer committed version. Review it before saving."
-    );
-    let bound = binding_in(&tx, doc_id)?;
+    let (head, fields, bound) = workspace_state(db, doc_id)?;
+    ensure_current_version(version, head)?;
     if let Some(bound) = &bound {
         ensure!(
             bound.path == path,
             "The document path changed. Reopen Save to repository."
         );
-    } else if let Some(other) = crate::store::find_document_by_file(&tx, repo_path, path)? {
+    } else if let Some(other) = crate::store::find_document_by_file(db, repo_path, path)? {
         ensure!(
             other == doc_id,
             "A file already exists at this path. Choose another path to create a document."
         );
     }
     let markdown = render_for_repo(
-        &tx,
+        db,
         repo,
         Some(path),
         &fields,
@@ -625,25 +638,62 @@ pub fn save_doc(
     );
     check_path(repo, path)?;
     let expected = bound.as_ref().and_then(|bound| bound.expected.as_deref());
-    if !repo.write(path, expected, &markdown)? {
-        if bound.is_none() {
-            bail!("A file already exists at this path. Choose another path to create a document.");
+    let prepared = repo.prepare_write(path, expected, &markdown)?;
+    let saved_hash = hash(&markdown);
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_current_version(version, workspace_head(&tx, doc_id)?)?;
+    if binding_in(&tx, doc_id)? != bound {
+        drop(tx);
+        let mut result = status_doc(db, doc_id, repo)?;
+        if result["saved"] != true
+            || result["path"] != path
+            || result["version"] != version
+            || result.get("conflict").is_some()
+        {
+            result["changed"] = json!(true);
         }
-        let current = repo.read(path)?;
-        // An outside writer may have restored the expected bytes already.
-        let mut result = state(doc_id, head, bound.as_ref(), current.as_ref(), &markdown);
-        result["changed"] = json!(true);
         return Ok(result);
     }
-    set_binding_in(
-        &tx,
-        doc_id,
-        path,
-        Some(&hash(&markdown)),
-        bound.as_ref().and_then(|bound| bound.format.as_ref()),
-    )?;
+    if let Some(prepared) = prepared {
+        // Check the binding constraint before installing the file. Roll back
+        // the metadata if an outside writer wins the atomic install race.
+        set_binding_in(
+            &tx,
+            doc_id,
+            path,
+            Some(&saved_hash),
+            bound.as_ref().and_then(|bound| bound.format.as_ref()),
+        )?;
+        if prepared.install()? {
+            tx.commit().context("The Markdown was written, but its workspace metadata could not be saved. Reopen the repository document to recover.")?;
+            return Ok(json!({"docId": doc_id, "path": path, "version": version, "saved": true}));
+        }
+    }
+    drop(tx);
+    if bound.is_none() {
+        bail!("A file already exists at this path. Choose another path to create a document.");
+    }
+    let current = repo.read(path)?;
+    let mut result = state(doc_id, head, bound.as_ref(), current.as_ref(), &markdown);
+    result["changed"] = json!(true);
+    Ok(result)
+}
+
+fn ensure_current_version(requested: i64, head: i64) -> Result<()> {
+    ensure!(
+        requested == head,
+        "The workspace has a newer committed version. Review it before saving."
+    );
+    Ok(())
+}
+
+fn workspace_state(db: &Connection, doc_id: &str) -> Result<(i64, Value, Option<Binding>)> {
+    let tx = db.unchecked_transaction()?;
+    let (version, fields) = workspace_in(&tx, doc_id)?;
+    let bound = binding_in(&tx, doc_id)?;
     tx.commit()?;
-    Ok(json!({"docId": doc_id, "path": path, "version": version, "saved": true}))
+    Ok((version, fields, bound))
 }
 
 pub fn reconcile_doc(
@@ -654,12 +704,11 @@ pub fn reconcile_doc(
     observed: Option<&str>,
     choice: Resolution,
 ) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (head, fields) = workspace_in(&tx, doc_id)?;
-    let bound = binding_in(&tx, doc_id)?.context("This document has no repository path.")?;
+    let (head, fields, bound) = workspace_state(db, doc_id)?;
+    let bound = bound.context("This document has no repository path.")?;
     let disk = repo.read(&bound.path)?;
     let current = current_hash(disk.as_ref());
-    let previous = render_for_repo(&tx, repo, Some(&bound.path), &fields, bound.format.as_ref())?;
+    let previous = render_for_repo(db, repo, Some(&bound.path), &fields, bound.format.as_ref())?;
     if version != head || observed != current || current == bound.expected.as_deref() {
         let mut result = state(doc_id, head, Some(&bound), disk.as_ref(), &previous);
         result["changed"] = json!(true);
@@ -686,16 +735,27 @@ pub fn reconcile_doc(
         markdown.len() as u64 <= LIMIT && !markdown.contains('\0'),
         "Use UTF-8 Markdown up to {LIMIT} bytes."
     );
-    let (revision, format) = if markdown == previous && !matches!(choice, Resolution::Repository) {
-        (head, bound.format)
-    } else {
-        let (updated, format) = parse(&bound.path, markdown);
+    let parsed = (markdown != previous || matches!(choice, Resolution::Repository))
+        .then(|| parse(&bound.path, markdown));
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if workspace_head(&tx, doc_id)? != head
+        || binding_in(&tx, doc_id)?.as_ref() != Some(&bound)
+        || !repo.still_current(&bound.path, disk.as_ref())?
+    {
+        drop(tx);
+        let mut result = status_doc(db, doc_id, repo)?;
+        result["changed"] = json!(true);
+        return Ok(result);
+    }
+    let (revision, format) = if let Some((updated, format)) = parsed {
         let revision = if fields == updated {
             head
         } else {
             new_revision_in(&tx, doc_id, &updated)?
         };
         (revision, Some(format))
+    } else {
+        (head, bound.format)
     };
     let saved = disk.as_ref().is_some_and(|disk| disk.text == markdown);
     set_binding_in(&tx, doc_id, &bound.path, current, format.as_ref())?;
@@ -712,6 +772,53 @@ pub fn reconcile_doc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_saves_keep_a_concurrent_edit_and_retry_after_metadata_failure() -> Result<()> {
+        use std::{fs, os::unix::fs::MetadataExt, path::Path};
+
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let directory = fs::metadata(&root)?;
+        let repo = Repository::open(&root, &format!("{}:{}", directory.dev(), directory.ino()))?;
+        let folder = root.to_str().unwrap();
+        let path = "design.md";
+        let file = root.join(path);
+        let original = "# Original\n\nOriginal design.\n";
+        let competing = "# Competing edit\n";
+        fs::write(&file, original)?;
+
+        let expected = hash(original);
+        let first = repo
+            .prepare_write(path, Some(&expected), competing)?
+            .unwrap();
+        let second = repo
+            .prepare_write(path, Some(&expected), "# Stale edit\n")?
+            .unwrap();
+        assert!(first.install()?);
+        assert!(!second.install()?);
+        assert_eq!(fs::read_to_string(&file)?, competing);
+
+        let mut db = crate::store::open(Path::new(":memory:"))?;
+        open_doc(&mut db, &repo, folder, path, "document")?;
+        let saved = "# New workspace revision\n";
+        let (fields, _) = parse(path, saved);
+        let version = new_revision_in(&db, "document", &fields)?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_markdown_binding BEFORE UPDATE OF expected_hash ON documents
+             BEGIN SELECT RAISE(ABORT, 'forced metadata failure'); END;",
+        )?;
+        assert!(save_doc(&mut db, "document", folder, &repo, version, path).is_err());
+        assert_eq!(fs::read_to_string(&file)?, competing);
+        assert_eq!(fs::read_dir(&root)?.count(), 1);
+        db.execute_batch("DROP TRIGGER fail_markdown_binding;")?;
+        assert_eq!(
+            save_doc(&mut db, "document", folder, &repo, version, path)?["saved"],
+            true
+        );
+        assert_eq!(fs::read_to_string(file)?, saved);
+        Ok(())
+    }
 
     #[test]
     fn headings_and_other_markdown_round_trip_without_reformatting() -> Result<()> {

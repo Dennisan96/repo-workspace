@@ -59,8 +59,8 @@ impl WorkspaceFixture {
     ) -> Result<(rusqlite::Connection, File, session_store::Snapshot)> {
         let mut db = folders(&self.data)?;
         let claim = session_store::lock(&self.data, CHAT)?.context("chat lock")?;
-        let sessions = self.host.lock().unwrap();
-        let workspace = sessions.get(CHAT).unwrap();
+        let session = self.host.session(CHAT).unwrap();
+        let workspace = session.workspace.lock().unwrap();
         let snapshot = session_store::claim(
             &mut db,
             CHAT,
@@ -95,7 +95,7 @@ impl WorkspaceFixture {
 
 impl Drop for WorkspaceFixture {
     fn drop(&mut self) {
-        self.host.lock().unwrap().clear();
+        self.host.shutdown();
         let _ = fs::remove_dir_all(&self.home);
     }
 }
@@ -252,9 +252,67 @@ fn recovery_keeps_ambiguous_delivery_distinct_from_an_accepted_partial_turn() ->
 }
 
 #[test]
+fn concurrent_store_open_upgrades_legacy_schema_and_reopens_during_a_write() -> Result<()> {
+    for legacy in [false, true] {
+        let root = tempfile::tempdir()?;
+        if legacy {
+            let db = store::connect(&session_store::db_path(root.path()))?;
+            db.execute_batch(
+                "CREATE TABLE chats (session TEXT PRIMARY KEY, data TEXT NOT NULL);
+                 INSERT INTO chats VALUES ('old-chat', '{\"items\":[]}');",
+            )?;
+        }
+        let barrier = std::sync::Barrier::new(8);
+        thread::scope(|scope| -> Result<()> {
+            let opens: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| -> Result<()> {
+                        barrier.wait();
+                        let db = folders(root.path())?;
+                        assert!(session_store::read(&db, "old-chat")?.chat["items"].is_array());
+                        Ok(())
+                    })
+                })
+                .collect();
+            for opened in opens {
+                opened.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+
+        let mut db = folders(root.path())?;
+        let writer = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let reopened = folders(root.path())?;
+        let saved: bool = reopened.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE session='old-chat')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(saved, legacy);
+        writer.commit()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
-    let submission = submission(&fixture, RUN, 0);
+    let setup = folders(&fixture.data)?;
+    let imported = json!({"items":[
+        {"id":"old","kind":"user","references":[{"id":"older-note","docId":"old-doc","comment":"Prior note"}]},
+        {"id":"old:reply","kind":"assistant","text":"Prior reply"}
+    ]});
+    let imported = fixture.call(
+        "save_chat",
+        json!({"data":imported.to_string(),"expectedRevision":0}),
+    )?;
+    setup.execute_batch(
+        "CREATE TRIGGER reject_history_rescan BEFORE INSERT ON doc_comments
+         WHEN new.turn_id='old' BEGIN SELECT RAISE(ABORT, 'old chat was synchronized again'); END;",
+    )?;
+    let mut submission = submission(&fixture, RUN, imported["revision"].as_i64().unwrap());
+    submission.user_item["references"] =
+        json!([{"id":"streaming-note","docId":"streaming-doc","comment":"Review this."}]);
     let (db, claim, snapshot) = fixture.claim(&submission)?;
     let gate = fixture.home.join("client-saw-partial");
     let counter = fixture.home.join("native-answers");
@@ -283,8 +341,8 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
     let provider = Provider::new(ProviderKind::Codex, fixture.repo.clone(), None, json!({}))
         .map_err(|error| anyhow!(error))?;
     {
-        let mut sessions = fixture.host.lock().unwrap();
-        let workspace = sessions.get_mut(CHAT).unwrap();
+        let session = fixture.host.session(CHAT).unwrap();
+        let mut workspace = session.workspace.lock().unwrap();
         workspace.turn = Some(session_runtime::start(session_runtime::Start {
             db,
             root: fixture.data.clone(),
@@ -302,9 +360,14 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
         })?);
     }
     let streaming =
-        fixture.wait(|shot| shot["chat"]["items"][1]["text"] == "Streaming before input.")?;
+        fixture.wait(|shot| shot["chat"]["items"][3]["text"] == "Streaming before input.")?;
     assert_eq!(streaming["turn"]["state"], "running");
-    assert_eq!(streaming["chat"]["items"][0], submission.user_item);
+    let reply: String = setup.query_row(
+        "SELECT fallback_reply FROM doc_comments WHERE doc_id='streaming-doc' AND comment_id='streaming-note'",
+        [], |row| row.get(0)
+    )?;
+    assert_eq!(reply, "Streaming before input.");
+    assert_eq!(streaming["chat"]["items"][2], submission.user_item);
     assert_eq!(
         fixture.call("use_folder", json!({"sourceId":CHAT}))?["folder"],
         json!(fixture.repo),
@@ -333,7 +396,7 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
     let stopped = fixture.wait(|shot| shot["turn"]["state"] == "interrupted")?;
     assert_eq!(fs::read_to_string(counter)?, "accepted\n");
     assert_eq!(
-        stopped["chat"]["items"][1]["text"],
+        stopped["chat"]["items"][3]["text"],
         "Streaming before input."
     );
     assert_eq!(stopped["turn"]["accepted"], true);
@@ -361,7 +424,7 @@ fn start_identity_fixture(
     submission: &Submission,
     native_reply: &str,
 ) -> Result<()> {
-    fixture.wait(|_| !fixture.host.lock().unwrap().get(CHAT).unwrap().running())?;
+    fixture.wait(|_| fixture.host.active_sessions() == 0)?;
     let (db, claim, snapshot) = fixture.claim(submission)?;
     let gate = fixture.home.join("release-turn-ack");
     let pending = fixture.home.join("native-received-prompt");
@@ -411,8 +474,8 @@ fn start_identity_fixture(
         submission.settings.clone(),
     )
     .map_err(anyhow::Error::msg)?;
-    let mut sessions = fixture.host.lock().unwrap();
-    let workspace = sessions.get_mut(CHAT).unwrap();
+    let session = fixture.host.session(CHAT).unwrap();
+    let mut workspace = session.workspace.lock().unwrap();
     workspace.turn = Some(session_runtime::start(session_runtime::Start {
         db,
         root: fixture.data.clone(),

@@ -291,32 +291,103 @@ impl Repository {
         Ok(paths)
     }
 
-    pub fn write(&self, path: &str, expected: Option<&str>, markdown: &str) -> Result<bool> {
+    pub fn still_current(&self, path: &str, source: Option<&Source>) -> Result<bool> {
+        self.path()?;
+        let parts = components(path)?;
+        let (name, directories) = parts.split_last().unwrap();
+        let observed = match self.directory(directories, false)? {
+            Some(directory) => named_metadata(&directory, &c_path(name))?,
+            None => None,
+        };
+        Ok(match (source, observed) {
+            (None, None) => true,
+            (Some(source), Some(metadata)) => same_state(&source.metadata, &metadata),
+            _ => false,
+        })
+    }
+
+    pub fn prepare_write<'a>(
+        &'a self,
+        path: &'a str,
+        expected: Option<&str>,
+        markdown: &'a str,
+    ) -> Result<Option<PreparedWrite<'a>>> {
         let parts = components(path)?;
         let (filename, directories) = parts.split_last().unwrap();
+        // Check the expected contents before staging. Directory creation is
+        // deferred until there is actually a new file to prepare.
         let Some(directory) = self.directory(directories, expected.is_none())? else {
-            return Ok(false);
+            return Ok(None);
         };
         let name = c_path(filename);
         let current = read_at(&directory, &name)?;
         if current.as_ref().map(|source| source.hash.as_str()) != expected {
-            return Ok(false);
+            return Ok(None);
         }
-        if current
+        let staged = if current
             .as_ref()
             .is_some_and(|source| source.text == markdown)
         {
-            return Ok(true);
-        }
+            None
+        } else {
+            let mut staged = Staged::new(&directory)?;
+            staged.file.write_all(markdown.as_bytes())?;
+            if let Some(current) = &current {
+                staged
+                    .file
+                    .set_permissions(current.metadata.permissions())?;
+            }
+            staged.file.sync_all()?;
+            Some(staged)
+        };
+        Ok(Some(PreparedWrite {
+            repo: self,
+            directories: directories.to_vec(),
+            directory,
+            name,
+            current,
+            staged,
+            markdown,
+        }))
+    }
+}
 
-        let mut staged = Staged::new(&directory)?;
-        let staged_file = &mut staged.file;
-        staged_file.write_all(markdown.as_bytes())?;
-        if let Some(current) = &current {
-            staged_file.set_permissions(current.metadata.permissions())?;
-        }
-        staged_file.sync_all()?;
-        let connected = self.directory(directories, false)?.is_some_and(|folder| {
+fn named_metadata(directory: &File, name: &CStr) -> Result<Option<Metadata>> {
+    match raw_open(
+        directory,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(file) => Ok(Some(file.metadata()?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("The Markdown file changed. Try again."),
+    }
+}
+
+pub struct PreparedWrite<'a> {
+    repo: &'a Repository,
+    directories: Vec<&'a str>,
+    directory: File,
+    name: CString,
+    current: Option<Source>,
+    staged: Option<Staged>,
+    markdown: &'a str,
+}
+
+impl PreparedWrite<'_> {
+    pub fn install(self) -> Result<bool> {
+        self.repo.path()?;
+        let Self {
+            directories,
+            directory,
+            name,
+            current,
+            staged,
+            markdown,
+            repo,
+        } = self;
+        let connected = repo.directory(&directories, false)?.is_some_and(|folder| {
             folder
                 .metadata()
                 .ok()
@@ -327,6 +398,18 @@ impl Repository {
             connected,
             "The Markdown folder moved during the save. Try again."
         );
+        let before_swap = named_metadata(&directory, &name)?;
+        let unchanged = match (&current, before_swap) {
+            (None, None) => true,
+            (Some(current), Some(metadata)) => same_state(&current.metadata, &metadata),
+            _ => false,
+        };
+        if !unchanged {
+            return Ok(false);
+        }
+        let Some(mut staged) = staged else {
+            return Ok(true);
+        };
         let dir = directory.as_raw_fd();
         let from = staged.name.as_ptr();
         let to = name.as_ptr();
@@ -339,12 +422,6 @@ impl Repository {
                 Err(error) => Err(error).context("Could not create the Markdown file."),
             };
         };
-        let before_swap = read_at(&directory, &name)?;
-        if !before_swap.as_ref().is_some_and(|observed| {
-            same_state(&current.metadata, &observed.metadata) && current.hash == observed.hash
-        }) {
-            return Ok(false);
-        }
         match swap(dir, from, to) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -357,7 +434,7 @@ impl Repository {
         if displaced.as_ref().is_ok_and(|value| {
             value.as_ref().is_some_and(|value| {
                 same_content_state(&current.metadata, &value.metadata)
-                    && Some(value.hash.as_str()) == expected
+                    && value.hash == current.hash
                     && current
                         .file
                         .metadata()
@@ -430,23 +507,24 @@ fn entries(directory: File) -> io::Result<Vec<(String, u8)>> {
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-struct Staged<'a> {
-    directory: &'a File,
+struct Staged {
+    directory: File,
     name: CString,
     file: File,
     cleanup: bool,
 }
 
-impl<'a> Staged<'a> {
-    fn new(directory: &'a File) -> Result<Self> {
+impl Staged {
+    fn new(directory: &File) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let name = c_path(&format!(
             ".workspace-save-{}-{now:x}-{id}",
             std::process::id()
         ));
+        let directory = directory.try_clone()?;
         let file = raw_open(
-            directory,
+            &directory,
             &name,
             libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
             0o600,
@@ -460,7 +538,7 @@ impl<'a> Staged<'a> {
     }
 }
 
-impl Drop for Staged<'_> {
+impl Drop for Staged {
     fn drop(&mut self) {
         if self.cleanup {
             unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
