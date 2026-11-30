@@ -1,12 +1,17 @@
 import { markdown } from './markdown.js'
-import { browserMode } from './transport.js'
-import { connectHarness } from './harness.js'
+import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { graphIcon } from './icons.js'
 import { mountToolHistory, toolIsRunning } from './tool-history.js'
 import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
+const activeTurn=turn=>['starting','running','awaiting_input'].includes(turn?.state)
+const requiresDeliveryReview=turn=>turn?.state==='uncertain' && !turn.uncertainAcknowledged
+const sameValue=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+const messageFor=error=>String(error?.message || error)
+
+export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
 
 function formatReference({id,number,label,excerpt,comment,suggestion,baseProposalId,codeEvidenceId}, includeId=false) {
   const quote=excerpt ? '\n'+excerpt.split('\n').map(line=>'> '+line).join('\n') : ''
@@ -20,18 +25,56 @@ function formatReference({id,number,label,excerpt,comment,suggestion,baseProposa
 export function mountChat({record,root,call,changed,saveRecord,trace,referencesChanged,locateReference,editFeedback}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
-  const toolHistory=mountToolHistory(list)
+  const turnStatus=$('turn-state'), turnMessage=$('turn-message'), permissionChoice=$('permission-mode')
+  let toolHistory=mountToolHistory(list)
   const entries=new Map(), cards=new Map(), requests=new Map()
-  let run,remote=null,commands=[],timer,saveQueue=Promise.resolve(),frame,follow=true
+  let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true
+  let submission,stopping,polling,connectionProblem='',operationError=''
+  let requestedMode='',renderedOptions
+  const draftKey=chatDraftKey(record.id)
+  const pendingKey=id=>'workspace.submission.'+record.id+'.'+id
+  const storedDraft=()=>JSON.parse(localStorage.getItem(draftKey) || 'null')
+  let draft=storedDraft() || {text:record.draft,textId:'legacy',references:record.references || []}
   const dirty=new Set()
   const referenceList=$('chat-references')
   const reviewQueue=$('chat-review-queue')
-  const restoredDraft=compactDraft(record.references || [],record.draft)
+  const restoredDraft=compactDraft(draft.references,draft.text)
   record.references=restoredDraft.items
   record.draft=restoredDraft.value
+  prompt.value=record.draft
   const draftReferences=()=>record.references
   const pendingFeedback=()=>draftReferences().filter(item=>isReviewItem(item) && !item.reused)
-  const sending=id=>run?.submitting?.has(id)
+  const sending=id=>submission && (submission.id!==turn?.runId || !turn.accepted) &&
+    submission.references.some(reference=>reference.id===id) ||
+    activeTurn(turn) && !turn.accepted && turn.userItem?.references?.some(reference=>reference.id===id)
+
+  function saveDraft() {
+    draft={text:record.draft,references:record.references,textId:draft.textId,version:crypto.randomUUID()}
+    localStorage.setItem(draftKey,JSON.stringify(draft))
+  }
+
+  function applyDraft(next) {
+    if (!next || next.version===draft.version) return
+    const numbers=new Map(record.references.map(item=>[item.number,
+      next.references.find(reference=>reference.id===item.id)?.number ?? null]))
+    const selection=[prompt.selectionStart,prompt.selectionEnd,prompt.selectionDirection]
+    draft=next
+    record.draft=next.text
+    record.references=next.references
+    if (prompt.value!==next.text) {
+      prompt.value=next.text
+      prompt.setSelectionRange(...selection)
+    }
+    renderReferences()
+    refreshCommands()
+    referencesChanged(numbers)
+  }
+
+  window.addEventListener('storage',event=>{
+    if (event.key!==draftKey) return
+    applyDraft(storedDraft())
+    changed()
+  })
 
   function sentReferences() {
     return [...new Map(Array.from(entries.values()).flatMap(item=>item.references || [])
@@ -156,7 +199,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       record.references=[...draftReferences(),reference]
     }
     renderReferences()
-    saveRecord()
+    saveDraft()
     referencesChanged()
     return reference
   }
@@ -184,7 +227,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     prompt.setSelectionRange(...selection)
     record.references=compacted.items
     renderReferences()
-    saveRecord()
+    saveDraft()
     referencesChanged(numbers)
   }
   function useReference(id,editor=prompt,range) {
@@ -206,37 +249,12 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const reference=importReference(id)
     if (!reference) return
     renderReferences()
-    saveRecord()
+    saveDraft()
     referencesChanged()
     insertReference(editor,reference.number,range)
   }
-  const agent=()=>record.harness==='codex'?'Codex':'Claude Code'
   const items=()=>Array.from(entries.values())
-  const savedChat=()=>JSON.stringify({remote,commands,items:items(),harness:record.harness,
-    title:record.started || record.repoDocument ? record.title : undefined,external:record.external,
-    repositoryDocument:record.repoDocument,documentOnly:record.repoDocument && !record.started})
-  function persist() {
-    clearTimeout(timer);timer=null
-    const data=savedChat()
-    saveQueue=saveQueue.then(()=>call('save_chat',{data})).catch(e=>{status.textContent='Could not save chat. '+e})
-    return saveQueue
-  }
-  // A reload disconnects the client driving the harness protocol. Preserve
-  // the last streamed text even when the normal debounced save is pending.
-  const reloadKey='workspace.interrupted.'+record.id
-  if(browserMode) {
-    window.addEventListener('beforeunload', event=>{
-      if(run){event.preventDefault();event.returnValue=''}
-    })
-    window.addEventListener('pagehide', ()=>{
-      if(run && record.started) {
-        const notice={id:run.id+':reload',kind:'notice',text:'Reload interrupted this turn. Send a message to continue.'}
-        sessionStorage.setItem(reloadKey,JSON.stringify({remote,commands,items:[...items(),notice]}))
-      }
-    })
-  }
   function paint() {
-    frame=null
     for(const id of dirty) {
       const item=entries.get(id)
       if(item.kind==='activity') {
@@ -246,7 +264,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       let card=cards.get(id)
       if(!card) {
         card=node('div','chat-item '+item.kind)
-        card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?agent():item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
+        card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?labelForHarness(record.harness):item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
         list.append(card);cards.set(id,card)
       }
       if(item.kind==='assistant')card.lastChild.innerHTML=markdown.render(item.text || '')
@@ -287,33 +305,52 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const link=e.target.closest('a')
     if(link){e.preventDefault();if(/^https?:\/\//i.test(link.href))call('open_link',{url:link.href}).catch(err=>{status.textContent=String(err)})}
   }
-  function put(item,append=false) {
-    const old=entries.get(item.id)
-    if(append && old)item.text=(old.text || '')+item.text
-    entries.set(item.id,{...old,...item});dirty.add(item.id)
-    if(!frame)frame=requestAnimationFrame(paint)
-    if(!timer)timer=setTimeout(persist,250)
+  function put(item) {
+    if (sameValue(entries.get(item.id),item)) return false
+    entries.set(item.id,item);dirty.add(item.id)
+    return true
   }
-  function clearRequests(){
-    requests.clear();$('requests').replaceChildren()
+
+  function restoreItem(item,legacy) {
+    if (legacy && toolIsRunning(item)) item.state='Interrupted'
+    if(item.references?.some(reference=>!reference.id)) {
+      const ids=new Map(item.references.map(reference=>[reference.number,reference.id || item.id+'-'+reference.number]))
+      for (const reference of item.references) {
+        reference.id=ids.get(reference.number)
+        reference.links=Object.fromEntries(referenceNumbers(reference.comment || '')
+          .filter(number=>ids.has(number)).map(number=>[number,ids.get(number)]))
+      }
+    }
+    return put(item)
   }
+
+  function syncRequests(next) {
+    const expected=new Map((next?.requests || []).map(request=>[request.id,request]))
+    for (const [id,view] of requests) {
+      if (view.runId===next?.runId && sameValue(view.request,expected.get(id))) continue
+      view.card.remove()
+      requests.delete(id)
+    }
+    for (const request of expected.values()) if (!requests.has(request.id)) showRequest(next.runId,request)
+  }
+
   const menu=$('commands')
-  let claudeDiscovery,commandsDismissed=false
+  let commandDiscovery,commandsDismissed=false
   function refreshCommands(){
     const query=prompt.value
     menu.replaceChildren()
     if(!commandsDismissed && /^\/[^\s]*$/.test(query)) {
       let available=commands
-      if(record.harness==='claude' && !commands.length && record.folder) {
-        if(claudeDiscovery?.folder!==record.folder) {
-          const request={folder:record.folder,commands:[]}
-          claudeDiscovery=request
-          call('list_claude_commands').then(list=>{
+      if(findHarness(record.harness)?.canDiscoverCommands && !commands.length && record.folder) {
+        if(commandDiscovery?.folder!==record.folder || commandDiscovery?.harness!==record.harness) {
+          const request={folder:record.folder,harness:record.harness,commands:[]}
+          commandDiscovery=request
+          call('list_harness_commands',{harness:request.harness}).then(list=>{
             request.commands=list
-            if(claudeDiscovery===request)refreshCommands()
+            if(commandDiscovery===request)refreshCommands()
           }).catch(()=>{request.failed=true})
         }
-        available=claudeDiscovery.commands
+        available=commandDiscovery.commands
       }
       for(const command of available.filter(c=>('/'+c.name).startsWith(query)).slice(0,12)){
         const pick=node('button','','/'+command.name)
@@ -326,7 +363,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   prompt.addEventListener('input',()=>{
     commandsDismissed=false
-    if(claudeDiscovery?.failed && !prompt.value.startsWith('/'))claudeDiscovery=null
+    if(commandDiscovery?.failed && !prompt.value.startsWith('/'))commandDiscovery=null
     refreshCommands()
   })
   prompt.addEventListener('keydown',e=>{
@@ -343,41 +380,286 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       target.focus()
     }
   }
-  function ask(id,title,detail,reply,allow=true,questions=null) {
-    trace('chat.input_requested',{request:id,title},run?.id)
+  function questionInput(card,question) {
+    const {question:title,options,isOther,isSecret,multiSelect}=question
+    if (!options?.length || isSecret) {
+      const label=node('label','',title)
+      const input=document.createElement('input')
+      input.type=isSecret?'password':'text'
+      if (isSecret) input.autocomplete='off'
+      label.append(input)
+      card.append(label)
+      return {read:()=>input.value,clear:()=>{if (isSecret) input.value=''}}
+    }
+
+    const group=node('fieldset','approval-options')
+    group.append(node('legend','',title))
+    const name=crypto.randomUUID()
+    const choices=options.map(option=>{
+      const choice=document.createElement('input')
+      choice.type=multiSelect?'checkbox':'radio'
+      choice.name=name
+      const label=node('label','approval-option')
+      const text=node('span','',option.label)
+      if (option.description) text.append(node('small','',option.description))
+      label.append(choice,text)
+      group.append(label)
+      return {choice,value:()=>option.label}
+    })
+    if (isOther) {
+      const label=node('label','approval-option')
+      const choice=document.createElement('input')
+      choice.type=multiSelect?'checkbox':'radio'
+      choice.name=name
+      label.append(choice,node('span','','Write my own answer'))
+      const custom=document.createElement('input')
+      custom.setAttribute('aria-label','Your answer to '+title)
+      custom.hidden=true
+      group.addEventListener('change',()=>{custom.hidden=!choice.checked})
+      group.append(label,custom)
+      choices.push({choice,value:()=>custom.value.trim()})
+    }
+    card.append(group)
+    return {
+      read(){
+        const values=choices.filter(option=>option.choice.checked).map(option=>option.value())
+        return multiSelect ? values.filter(Boolean) : values[0] || ''
+      }
+    }
+  }
+
+  function showRequest(runId,request) {
+    const {id,title,detail,allow,questions}=request
+    trace('chat.input_requested',{request:id,title},runId)
     const card=node('section','approval')
     card.append(node('strong','',title))
     if(detail)card.append(node('pre','',detail))
-    const inputs=new Map()
-    for(const q of questions || []) {
-      const label=node('label','',q.question)
-      const input=document.createElement(q.options?.length&&!q.isOther?'select':'input')
-      if(input.tagName==='SELECT')for(const opt of q.options)input.add(new Option(opt.label,opt.label))
-      else input.type=q.isSecret?'password':'text'
-      label.append(input);card.append(label);inputs.set(q.id,input)
-    }
+    const inputs=new Map((questions || []).map(question=>[question.id,questionInput(card,question)]))
     const actions=node('div','approval-actions')
-    const choices=questions?[['Send answer',true]]:[['Decline',false],...(allow?[['Allow once',true]]:[])]
+    const choices=request.kind==='question' ? [['Send answer',true]] :
+      [['Decline',false],...(allow ? [['Allow once',true]] : [])]
+    const view={card,request,runId,answering:false}
     for(const [label,decision] of choices) {
       const button=node('button','secondary',label)
-      button.onclick=()=>{
-        if(!requests.has(id))return
-        const answers=Object.fromEntries([...inputs].map(([key,input])=>[key,input.value]))
-        if(questions && Object.values(answers).some(s=>!s.trim()))return
-        trace('chat.input_answered',{request:id,decision:questions?'answered':decision?'allow':'decline'},run?.id)
-        requests.delete(id);card.remove();changed()
-        reply(questions?answers:decision)
+      button.type='button'
+      button.onclick=async()=>{
+        if(view.answering || requests.get(id)!==view) return
+        const answers=Object.fromEntries([...inputs].map(([key,input])=>[key,input.read()]))
+        if (Object.values(answers).some(value=>Array.isArray(value) ? !value.length : !value.trim())) return
+        view.answering=true
+        for (const control of actions.children) control.disabled=true
+        operationError=''
+        changed()
+        trace('chat.input_answered',{request:id,decision:questions?'answered':decision?'allow':'decline'},runId)
+        try {
+          applySnapshot(await call('turn_answer',{runId,requestId:id,answer:questions?answers:decision}))
+        } catch (error) {
+          const latest=await poll(true).catch(()=>null)
+          const closed=latest && (latest.turn?.runId!==runId ||
+            !latest.turn.requests.some(pending=>pending.id===id))
+          operationError=closed ? 'This request was already answered or closed.' :
+            'Could not confirm the answer. '+messageFor(error)
+        } finally {
+          for (const input of inputs.values()) input.clear?.()
+          view.answering=false
+          for (const control of actions.children) control.disabled=false
+          changed()
+        }
       }
       actions.append(button)
     }
-    card.append(actions);$('requests').append(card);requests.set(id,card);changed()
+    card.append(actions)
+    $('requests').append(card)
+    requests.set(id,view)
   }
-  async function submit() {
-    const draft=prompt.value.trim()
+
+  function consumeSubmission(id) {
+    const key=pendingKey(id)
+    const sent=JSON.parse(localStorage.getItem(key) || 'null')
+    if (!sent) return
+    applyDraft(storedDraft())
+    const before=record.references
+    const submitted=new Map(sent.references.map(reference=>[reference.id,reference]))
+    const original=reference=>{
+      const matching=submitted.get(reference.id)
+      return matching && sameValue({ ...reference,number:matching.number },matching)
+    }
+    const clearText=draft.textId===sent.textId && record.draft===sent.text
+    const text=clearText ? '' : record.draft
+    const retained=new Set(before.filter(reference=>!original(reference)))
+    const byNumber=new Map(before.map(reference=>[reference.number,reference]))
+    const retainLinks=value=>{
+      for (const number of referenceNumbers(value)) {
+        const reference=byNumber.get(number)
+        if (reference) retained.add(reference)
+      }
+    }
+    retainLinks(text)
+    for (const reference of retained) retainLinks(reference.comment || '')
+    const compacted=compactDraft(before.filter(reference=>retained.has(reference)).map(reference=>
+      original(reference) ? {...reference,reused:true} : reference),text)
+    const next={text:compacted.value,references:compacted.items,
+      textId:clearText ? crypto.randomUUID() : draft.textId,version:crypto.randomUUID()}
+    if (next.text!==draft.text || !sameValue(next.references,draft.references)) {
+      localStorage.setItem(draftKey,JSON.stringify(next))
+      applyDraft(next)
+    }
+    localStorage.removeItem(key)
+  }
+
+  function applySnapshot(snapshot) {
+    if (!snapshot || (revision!==undefined && snapshot.revision<=revision)) return
+    const {chat,turn:nextTurn}=snapshot
+    revision=snapshot.revision
+    const previous=turn
+    turn=nextTurn
+    if (stopping && (stopping!==turn?.runId || !activeTurn(turn))) stopping=null
+    remote=chat.remote
+    remoteHarness=remote ? chat.harness : undefined
+    settings=turn?.settings || chat.settings || {}
+    if (!sameValue(commands,chat.commands || [])) {
+      commands=chat.commands || []
+      refreshCommands()
+    }
+
+    const metadata={}
+    if (chat.harness && record.harness!==chat.harness) metadata.harness=chat.harness
+    if (chat.title && record.title!==chat.title) metadata.title=chat.title
+    if (remote && record.upstreamId!==remote) metadata.upstreamId=remote
+    if (chat.external && !record.external) metadata.external=true
+    if (turn?.accepted || chat.items.some(item=>item.kind==='user') || chat.external) {
+      if (!record.started) metadata.started=true
+      if (!record.nativeChat) metadata.nativeChat=true
+    }
+    if (Object.keys(metadata).length) {
+      Object.assign(record,metadata)
+      saveRecord(metadata)
+    }
+
+    const receivedIds=chat.items.map(item=>item.id)
+    if ([...entries.keys()].some((id,index)=>id!==receivedIds[index])) {
+      list.replaceChildren()
+      toolHistory=mountToolHistory(list)
+      cards.clear()
+      entries.clear()
+    }
+    let transcriptChanged=false
+    for (const item of chat.items) {
+      if (item.kind==='user' && !entries.has(item.id)) consumeSubmission(item.id)
+      transcriptChanged=restoreItem(item,!turn) || transcriptChanged
+    }
+    if (turn && !activeTurn(turn) && !turn.accepted) localStorage.removeItem(pendingKey(turn.runId))
+    syncRequests(turn)
+    if (transcriptChanged) {
+      paint()
+      renderHighlights()
+      mentions.refresh()
+      referencesChanged()
+    }
+    if (previous?.state!==turn?.state || previous?.runId!==turn?.runId || previous?.accepted!==turn?.accepted) {
+      renderReferences()
+      if (turn && !activeTurn(turn)) trace('chat.finish',{state:turn.state,accepted:turn.accepted},turn.runId)
+    }
+    changed()
+  }
+
+  async function poll(force=false) {
+    if (polling && !force) return
+    if (!force) polling=true
+    try {
+      const uncertain=submission?.uncertain ? submission : null
+      const snapshot=await call('turn_snapshot',force || uncertain || revision===undefined ? {} : {since:revision})
+      const recovered=Boolean(connectionProblem)
+      connectionProblem=''
+      applySnapshot(snapshot)
+      if (uncertain && submission===uncertain) {
+        submission=null
+        if (snapshot?.turn?.runId!==uncertain.id && !snapshot?.chat?.items?.some(item=>item.id===uncertain.id)) {
+          localStorage.removeItem(pendingKey(uncertain.id))
+          operationError='No turn was started. Your draft is ready to send.'
+        } else operationError=''
+        renderReferences()
+        changed()
+      }
+      if (recovered) changed()
+      return snapshot
+    } catch (error) {
+      if (!connectionProblem) {
+        connectionProblem='Chat connection lost. Reconnecting…'
+        changed()
+      }
+      if (force) throw error
+    } finally {
+      if (!force) polling=false
+    }
+  }
+
+  function renderState(reviewReady,enabled) {
+    const state=turn?.state
+    const reviewDelivery=requiresDeliveryReview(turn)
+    const interrupted=turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
+    const sending=Boolean(submission && (!turn || submission.id!==turn.runId))
+    const label=stopping ? 'Stopping…' : sending ? 'Starting…' : ({
+      starting:'Starting…',running:'Working…',awaiting_input:'Waiting for your input',
+      completed:reviewReady ? 'Ready for document review' : 'Response complete',
+      failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
+    })[state]
+    turnStatus.hidden=!label
+    turnStatus.dataset.state=sending ? 'starting' : state || ''
+    const archivedError=entries.get(turn?.runId+':error')?.text
+    const headline=label===archivedError ? label?.replace(/\.$/,'') : label
+    if (turnStatus.textContent!==(headline || '')) turnStatus.textContent=headline || ''
+    const turnError=!sending && !archivedError && turn?.error!==label ? turn?.error : ''
+    const uncertain=!sending && reviewDelivery
+      ? ' Review delivery before sending another message.' : ''
+    const unavailable=!findHarness(record.harness) ?
+      labelForHarness(record.harness)+' is unavailable in this workspace.' : ''
+    const error=operationError || connectionProblem || unavailable || ((turnError || '')+uncertain).trim()
+    if (turnMessage.textContent!==error) turnMessage.textContent=error
+    turnMessage.hidden=!error
+    const recovery=$('review-uncertain-delivery')
+    recovery.parentElement.hidden=!reviewDelivery
+    recovery.disabled=Boolean(connectionProblem || submission)
+
+    const pane=$('session-settings'), model=$('active-model'), permission=$('active-permission')
+    pane.hidden=!enabled && !record.started && !settings.model && !settings.permissionMode
+    model.textContent=settings.model ? 'Model · '+settings.model : 'Model awaits confirmation'
+    const options=settings.permissionOptions || []
+    const confirmed=options.find(option=>option.value===settings.permissionMode)
+    permission.textContent=settings.permissionMode ?
+      'Permission · '+(confirmed?.label || settings.permissionMode) : 'Permission awaits confirmation'
+    if (!sameValue(renderedOptions,options)) {
+      permissionChoice.replaceChildren(new Option('Use provider setting',''),
+        ...options.map(option=>new Option(option.label,option.value)))
+      renderedOptions=options
+    }
+    if (requestedMode && !options.some(option=>option.value===requestedMode)) requestedMode=''
+    permissionChoice.value=requestedMode
+    permissionChoice.hidden=!options.length
+    permissionChoice.disabled=!enabled || Boolean(submission || activeTurn(turn) || connectionProblem)
+  }
+
+  permissionChoice.onchange=()=>{requestedMode=permissionChoice.value}
+  prompt.oninput=()=>{
+    if (record.draft!==prompt.value) draft.textId=crypto.randomUUID()
+    record.draft=prompt.value
+    saveDraft()
+    changed()
+  }
+  async function submit(binding) {
+    const latestDraft=storedDraft()
+    if (latestDraft && latestDraft.version!==draft.version) {
+      applyDraft(latestDraft)
+      operationError='The draft changed in another window. Review it before sending.'
+      changed()
+      return
+    }
+    const raw=prompt.value
+    const draftText=raw.trim()
     const references=[...draftReferences()]
-    if(run || (!draft && !references.length))return
+    if (!binding || submission || activeTurn(turn) || requiresDeliveryReview(turn) || (!draftText && !references.length) || revision===undefined) return
     mentions.dismiss()
-    const instruction=draft || (references.some(isReviewItem) ? 'Review the queued items below.' : '')
+    const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : '')
     const ids=new Map(references.map(item=>[item.number,item.id]))
     const contextItems=references.map(item=>({...item,links:Object.fromEntries(
       referenceNumbers(item.comment || '').filter(number=>ids.has(number)).map(number=>[number,ids.get(number)])
@@ -386,103 +668,81 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const context=contextItems.length ? contextTitle+' (reference numbers apply to this message)\n\n'+
       contextItems.map(item=>formatReference(item,true)).join('\n\n') : ''
     const value=[instruction,context].filter(Boolean).join('\n\n')
-    const turn={id:crypto.randomUUID(),ending:false,submitting:new Set(references.map(reference=>reference.id))}
-    run=turn;follow=true
-    if (references.length) renderReferences()
-    trace('chat.submit',{harness:record.harness,characters:value.length},turn.id)
-    let queue=Promise.resolve()
-    async function finish(error='',showInComposer=false) {
-      if(run!==turn || turn.ending)return
-      turn.ending=true
-      clearRequests()
-      if(turn.stopping)error='Turn stopped.'
-      trace('chat.finish',{error},turn.id)
-      if(error && showInComposer)status.textContent=error
-      else if(error)put({id:turn.id+':error',kind:'notice',text:error})
-      for(const item of entries.values())if(item.id.startsWith(turn.id+':') && toolIsRunning(item))put({...item,state:error?'Interrupted':'Ended'})
-      try {await call('stop_harness',{runId:turn.id})}
-      catch(e){status.textContent=String(e)}
-      await persist()
-      run=null
-      if (turn.submitting) renderReferences()
-      changed()
-    }
-    const protocol=connectHarness({
-      harness:record.harness,folder:record.folder,prompt:value,remote,
-      commands:()=>commands,discover(list){commands=list;refreshCommands()},
-      write(message){
-        queue=queue.then(()=>{if(!turn.ending)return call('write_harness',{runId:turn.id,message})}).catch(e=>{void finish(String(e))})
-        return queue
-      },
-      publish(item,append){put({...item,id:turn.id+':'+item.id},append)},
-      identify(id){remote=id;record.upstreamId=id;saveRecord();trace('chat.thread',{thread:id},turn.id);persist()},
-      submitted:commitSubmission,requireOriginalSession:record.external===true,
-      finish,ask
-    })
-    turn.stop=()=>{
-      if(turn.ending || turn.stopping)return
-      turn.stopping=true
-      protocol.interrupt()
-      setTimeout(()=>finish('Turn stopped.'),800)
-    }
+    const id=crypto.randomUUID()
+    const expectedRevision=revision
+    const userItem={id,kind:'user',text:value,...(contextItems.length
+      ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})}
+    if (!record.started) userItem.title=draftText || references[0].label
+    if (!draft.version) saveDraft()
+    submission={id,references}
+    localStorage.setItem(pendingKey(id),JSON.stringify({text:raw,textId:draft.textId,references}))
+    follow=true
     commandsDismissed=true;menu.hidden=true
-    const channel=event=>{
-      if(run!==turn || turn.ending)return
-      try {
-        if(event.ended)void finish(event.error || agent()+' disconnected before finishing.')
-        else protocol.receive(event.message)
-      } catch(e){void finish(String(e))}
-    }
-    function commitSubmission() {
-      if(run!==turn || turn.ending || !turn.submitting)return
-      if(!record.started && !record.repoDocument)record.title=(draft || references[0].label).replace(/\s+/g,' ').slice(0,70)
-      turn.submitting=null
-      record.started=true;record.nativeChat=true
-      if(prompt.value.trim()===draft){prompt.value='';record.draft=''}
-      if(references.length){
-        const submitted=new Set(references.map(reference=>reference.id))
-        const current=draftReferences()
-        const byNumber=new Map(current.map(reference=>[reference.number,reference]))
-        const retained=new Set(current.filter(reference=>!submitted.has(reference.id)))
-        const retainLinks=text=>{
-          for (const number of referenceNumbers(text)) {
-            const item=byNumber.get(number)
-            if (item) retained.add(item)
-          }
-        }
-        retainLinks(prompt.value)
-        for (const item of retained) retainLinks(item.comment || '')
-        const remaining=current.filter(reference=>retained.has(reference)).map(reference=>
-          submitted.has(reference.id) ? {...reference,reused:true} : reference)
-        const compacted=compactDraft(remaining,prompt.value)
-        record.references=compacted.items
-        prompt.value=compacted.value
-        record.draft=compacted.value
-        renderReferences()
-        const changes=new Map(current.map(item=>[item.number,compacted.numbers.get(item.number) ?? null]))
-        referencesChanged(changes)
-      }
-      saveRecord()
-      put({id:turn.id,kind:'user',text:value,...(contextItems.length
-        ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})})
-      referencesChanged()
-      changed()
-    }
-    // An external session can fail to resume after the harness process launches.
-    // Keep the message and queued references until the provider accepts the turn.
-    changed();status.textContent=''
+    operationError=''
+    renderReferences()
+    trace('chat.submit',{harness:record.harness,characters:value.length},id)
+    changed()
     try {
-      await call('start',{harness:record.harness,runId:turn.id,resume:remote,events:channel})
-      if(turn.ending || run!==turn){await call('stop_harness',{runId:turn.id});return}
-      if(!record.external && record.harness!=='claude')commitSubmission()
-      await protocol.start()
-    } catch(e) {
-      trace('chat.start_failed',{error:String(e)},turn.id)
-      if(run===turn){run=null;renderReferences();clearRequests();status.textContent=String(e);changed()}
+      const snapshot=await call('turn_submit',{runId:id,harness:record.harness,resume:remote,
+        external:record.external===true,prompt:value,userItem,binding,commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
+        ...(requestedMode ? {settings:{permissionMode:requestedMode}} : {})})
+      applySnapshot(snapshot)
+    } catch (error) {
+      trace('chat.start_failed',{},id)
+      try {
+        const latest=await poll(true)
+        if (latest?.turn?.runId!==id && !latest?.chat?.items?.some(item=>item.id===id)) {
+          localStorage.removeItem(pendingKey(id))
+          operationError=error.staleFolder ? '' : messageFor(error)
+        }
+      } catch {
+        submission.uncertain=true
+        operationError='Delivery could not be confirmed. Your draft is saved while chat reconnects.'
+      }
+    } finally {
+      if (!submission?.uncertain) submission=null
+      renderReferences()
+      changed()
     }
   }
+
+  async function stop() {
+    if (!activeTurn(turn) || stopping) return
+    const runId=turn.runId
+    stopping=runId
+    operationError=''
+    changed()
+    try {
+      applySnapshot(await call('turn_stop',{runId}))
+    } catch (error) {
+      await poll(true).catch(()=>{})
+      if (turn?.runId===runId && activeTurn(turn)) operationError='Could not confirm the stop request. '+messageFor(error)
+      stopping=null
+    } finally {
+      changed()
+    }
+  }
+
+  function deliveryReview() {
+    if (!requiresDeliveryReview(turn)) return null
+    const runId=turn.runId
+    const harness=remoteHarness || record.harness
+    return {
+      folder:record.folder,harness,agent:labelForHarness(harness),
+      upstreamId:remote,canRead:Boolean(findHarness(harness)?.canListSessions),
+      async acknowledge() {
+        applySnapshot(await call('turn_acknowledge_uncertain',{runId}))
+      },
+    }
+  }
+
   return {
-    get busy(){return Boolean(run)},get attention(){return requests.size>0},get runId(){return run?.id},
+    get busy(){return Boolean(submission || activeTurn(turn))},
+    get hasConversationIdentity(){return Boolean(remote)},
+    get canStop(){return activeTurn(turn) && !stopping},
+    get canSubmit(){return revision!==undefined && !connectionProblem && !requiresDeliveryReview(turn)},
+    get attention(){return requests.size>0},
+    get runId(){return activeTurn(turn) ? turn.runId : undefined},
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
     pendingFeedback,saveFeedback,reconcileSuggestions,commentReferences,
     canEditFeedback(id){return !sending(id) && pendingFeedback().some(item=>item.id===id)},
@@ -505,53 +765,33 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       renderReferences()
       referencesChanged()
       referenceList.scrollTop=referenceList.scrollHeight
-      saveRecord()
+      saveDraft()
       insertReference(editor,reference.number)
       return reference
     },
-    submit,persist,refreshCommands,stop(){run?.stop()},
-    commandScopeChanged(){commands=[];refreshCommands()},
+    submit,refreshCommands,stop,poll,renderState,deliveryReview,
+    async setDocumentHarness(harness,binding) {
+      applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
+    },
+    commandScopeChanged(){commands=[];settings={};requestedMode='';commandDiscovery=null;refreshCommands()},
     async restore() {
-      const interrupted=browserMode && sessionStorage.getItem(reloadKey)
-      const saved=interrupted || await call('read_chat')
-      if(saved) {
-        const data=JSON.parse(saved);remote=data.remote;commands=data.commands || []
-        if (remote && record.upstreamId!==remote) {
-          record.upstreamId=remote
-          saveRecord()
-        }
-        for(const item of data.items){
-          if(toolIsRunning(item))item.state='Interrupted'
-          if(item.references?.some(reference=>!reference.id)) {
-            const ids=new Map(item.references.map(reference=>[reference.number,reference.id || item.id+'-'+reference.number]))
-            for (const reference of item.references) {
-              reference.id=ids.get(reference.number)
-              reference.links=Object.fromEntries(referenceNumbers(reference.comment || '')
-                .filter(number=>ids.has(number)).map(number=>[number,ids.get(number)]))
-            }
-          }
-          entries.set(item.id,item);dirty.add(item.id)
-        }
-        paint()
-        renderHighlights()
-        mentions.refresh()
-        referencesChanged()
-        if(interrupted){await call('save_chat',{data:savedChat()});sessionStorage.removeItem(reloadKey)}
-      } else if(record.started && !record.nativeChat) {
-        const screen=await call('read_screen')
-        if(screen) {
-          // Historical snapshots are terminal state. Decode them once to read-only text.
-          const {Terminal}=await import('@xterm/xterm')
-          const decoder=new Terminal({cols:200,rows:50,scrollback:10000})
-          await new Promise(done=>decoder.write(screen,done))
-          const buf=decoder.buffer.active, lines=[]
-          for(let i=0;i<buf.length;i++)lines.push(buf.getLine(i).translateToString(true))
-          decoder.dispose()
-          put({id:'legacy',kind:'archive',text:lines.join('\n').trim()})
-        }
-        put({id:'legacy-notice',kind:'notice',text:'This is an archived session. Your next message starts a new agent conversation.'})
-        await persist()
+      const snapshot=await poll(true).catch(()=>null)
+      if (snapshot?.revision!==0 || !record.started || record.nativeChat) return
+      const screen=await call('read_screen')
+      const items=[]
+      if (screen) {
+        // Historical snapshots are terminal state. Decode them once to read-only text.
+        const {Terminal}=await import('@xterm/xterm')
+        const decoder=new Terminal({cols:200,rows:50,scrollback:10000})
+        await new Promise(done=>decoder.write(screen,done))
+        const buf=decoder.buffer.active, lines=[]
+        for(let i=0;i<buf.length;i++)lines.push(buf.getLine(i).translateToString(true))
+        decoder.dispose()
+        items.push({id:'legacy',kind:'archive',text:lines.join('\n').trim()})
       }
+      items.push({id:'legacy-notice',kind:'notice',text:'This is an archived session. Your next message starts a new agent conversation.'})
+      const data=JSON.stringify({remote:null,commands:[],items,harness:record.harness,title:record.title})
+      applySnapshot(await call('save_chat',{data,expectedRevision:0}))
     }
   }
 }

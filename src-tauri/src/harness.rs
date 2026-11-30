@@ -1,112 +1,117 @@
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read},
-    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
 };
-pub struct Session {
-    pub child: Child,
-    pub writer: ChildStdin,
-    pub run_id: String,
+pub enum Output {
+    Message(Value),
+    Exited(String),
 }
-impl Drop for Session {
+
+pub struct Process(Child);
+
+impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // The harness owns tool and MCP children. Stop the group before releasing the
+        // chat claim, including when the harness has exited with tools still running.
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
-pub fn launch(
-    exe: &Path,
-    folder: &Path,
-    app: &Path,
-    db: &Path,
-    harness: &str,
-    resume: Option<String>,
-    session_id: &str,
-    run_id: &str,
-    emit: impl Fn(Value) -> Result<()> + Send + 'static,
-) -> Result<Session> {
-    let args = json!(["--artifact-mcp", db, harness, session_id, run_id]);
-    let mut cmd = Command::new(exe);
-    cmd.current_dir(folder)
+pub fn spawn(
+    mut cmd: Command,
+    emit: impl Fn(Output) -> Result<()> + Send + 'static,
+) -> Result<(Process, ChildStdin)> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if harness == "codex" {
-        cmd.arg("app-server")
-            .arg("-c")
-            .arg(format!(
-                "mcp_servers.workspace_artifacts.command={}",
-                json!(app)
-            ))
-            .arg("-c")
-            .arg(format!("mcp_servers.workspace_artifacts.args={args}"));
-    } else {
-        cmd.args([
-            "--append-system-prompt",
-            include_str!("artifact-instructions.txt"),
-        ]);
-        cmd.args([
-            "-p",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--include-partial-messages",
-            "--permission-prompt-tool",
-            "stdio",
-            "--mcp-config",
-        ])
-        .arg(json!({"mcpServers":{"workspace_artifacts":{"command":app,"args":args}}}).to_string());
-        if let Some(id) = resume {
-            cmd.arg("--resume").arg(id);
-        }
-    }
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let writer = child.stdin.take().unwrap();
-    let session = Session {
-        child,
-        writer,
-        run_id: run_id.to_owned(),
-    };
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let writer = child.stdin.take().expect("piped stdin");
+    let tail = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(2048)));
+    let diagnostics = Arc::clone(&tail);
     std::thread::spawn(move || {
-        // Drain stderr independently even when the harness produces no protocol events.
-        let diagnostics = std::thread::spawn(move || {
-            let mut tail = std::collections::VecDeque::with_capacity(2048);
-            for byte in BufReader::new(stderr).bytes().map_while(Result::ok) {
-                if tail.len() == 2048 {
-                    tail.pop_front();
-                }
-                tail.push_back(byte);
+        let mut chunk = [0; 1024];
+        while let Ok(length) = stderr.read(&mut chunk) {
+            if length == 0 {
+                break;
             }
-            String::from_utf8_lossy(tail.make_contiguous())
-                .trim()
-                .to_owned()
-        });
+            let mut tail = diagnostics.lock().expect("stderr tail");
+            let discard = (tail.len() + length).saturating_sub(2048);
+            tail.drain(..discard);
+            tail.extend(&chunk[..length]);
+        }
+    });
+    std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if line.trim().is_empty() {
                 continue;
             }
             match serde_json::from_str::<Value>(&line) {
                 Ok(message) => {
-                    if emit(json!({"message":message})).is_err() {
+                    if emit(Output::Message(message)).is_err() {
                         return;
                     }
                 }
                 Err(_) => {
-                    let _ = emit(
-                        json!({"ended":true,"error":"The harness returned an unreadable message."}),
-                    );
+                    let _ = emit(Output::Exited(
+                        "The harness returned an unreadable message.".into(),
+                    ));
                     return;
                 }
             }
         }
-        let _ = emit(json!({"ended":true,"error":diagnostics.join().unwrap_or_default()}));
+        // A child of the harness can keep stderr open after stdout has closed.
+        let error = String::from_utf8_lossy(tail.lock().expect("stderr tail").make_contiguous())
+            .trim()
+            .to_owned();
+        let _ = emit(Output::Exited(error));
     });
-    Ok(session)
+    Ok((Process(child), writer))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn ending_a_turn_stops_its_tool_subprocesses() -> Result<()> {
+        let (send, receive) = mpsc::channel();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r#"sleep 60 & printf '{"tool":%s}\n' "$!"; wait"#]);
+        let (process, _stdin) = spawn(command, move |output| {
+            send.send(output)
+                .map_err(|_| anyhow::anyhow!("Test receiver closed"))?;
+            Ok(())
+        })?;
+        let Output::Message(started) = receive.recv_timeout(Duration::from_secs(5))? else {
+            anyhow::bail!("The harness exited before its tool started");
+        };
+        let tool = started["tool"]
+            .as_i64()
+            .expect("fixture returns its tool PID") as libc::pid_t;
+        assert_eq!(
+            unsafe { libc::getpgid(tool) },
+            process.0.id() as libc::pid_t
+        );
+        drop(process);
+        // The tool inherited stdout. EOF proves it released that pipe too.
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(3))?,
+            Output::Exited(_)
+        ));
+        Ok(())
+    }
 }

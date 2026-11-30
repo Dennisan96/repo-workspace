@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, mkdir, readFile, realpath, watch, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'vite'
@@ -20,9 +21,11 @@ test('the browser bridge resumes a chat, previews an unsaved diagram, and recove
     await writeFile(join(dir, 'codex'), `#!/usr/bin/env node
 const {createInterface}=require('node:readline')
 const {spawnSync}=require('node:child_process')
+const {existsSync}=require('node:fs')
 const thread='11111111-1111-1111-1111-111111111111'
 let resumed=false
 const send=msg=>console.log(JSON.stringify(msg))
+const audit=value=>require('node:fs').appendFileSync(${JSON.stringify(join(dir,'provider-actions'))},value+'\\n')
 const config=key=>{
   const prefix='mcp_servers.workspace_artifacts.'+key+'='
   return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
@@ -52,7 +55,15 @@ function preview(source){
 }
 
 createInterface({input:process.stdin}).on('line',line=>{
-  const {id,method,params}=JSON.parse(line)
+  const {id,method,params,result}=JSON.parse(line)
+  if(id===751 && !method){
+    audit('approval '+result.decision)
+    const timer=setInterval(()=>{
+      if (!existsSync(${JSON.stringify(join(dir,'finish-approval'))})) return
+      clearInterval(timer)
+      send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
+    },25)
+  }
   if(method==='initialize')send({id,result:{}})
   if(method==='skills/list')send({id,result:{data:[]}})
   if(method==='thread/start'||method==='thread/resume'){
@@ -60,6 +71,23 @@ createInterface({input:process.stdin}).on('line',line=>{
     send({id,result:{thread:{id:thread}}})
   }
   if(method==='turn/start'){
+    audit('prompt '+params.input[0].text)
+    if(params.input[0].text==='Preview after the last view closes.'){
+      send({id,result:{turn:{id:'turn'}}})
+      send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'waiting',delta:'Waiting for the preview.'}})
+      const fs=require('node:fs')
+      const gate=${JSON.stringify(join(dir,'start-preview'))}
+      fs.watchFile(gate,{interval:40},stat=>{
+        if(!stat.size)return
+        fs.unwatchFile(gate)
+        let outcome='Rendered without a view.'
+        try { artifact('preview_diagram',{diagram}) } catch(error){ outcome=error.message }
+        send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'preview',delta:outcome}})
+        send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
+        fs.writeFileSync(${JSON.stringify(join(dir,'preview-outcome'))},outcome)
+      })
+      return
+    }
     let message=resumed?'Resumed after reload.':'Streaming the first turn.'
     try {
       if(params.input[0].text==='Create a design document.'){
@@ -86,6 +114,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     }
     send({id,result:{turn:{id:'turn'}}})
     send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:message}})
+    if(!resumed)send({id:751,method:'item/commandExecution/requestApproval',params:{
+      threadId:thread,turnId:'turn',itemId:'check',command:'check delivery fixture',availableDecisions:['accept','decline']}})
     if(resumed)send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
   }
 })
@@ -99,6 +129,17 @@ createInterface({input:process.stdin}).on('line',line=>{
     const page = await browserContext.newPage()
     page.setDefaultTimeout(30000)
     page.on('dialog', dialog => dialog.accept())
+    let pausePolls=false
+    const blockedPolls=[]
+    await page.routeWebSocket('**/api/workspace', socket=>{
+      const upstream=socket.connectToServer()
+      socket.onMessage(message=>{
+        const {request}=JSON.parse(message)
+        if (pausePolls && request.command==='turn_snapshot' && request.args.since!==undefined) {
+          blockedPolls.push(()=>upstream.send(message))
+        } else upstream.send(message)
+      })
+    })
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await page.locator('#open').click()
     await page.getByRole('button',{name:'Browse folders…'}).click()
@@ -113,15 +154,64 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#folder-path').fill(join(dir,'missing'))
     await page.getByRole('button',{name:'Open folder',exact:true}).click()
     await page.getByText('Could not open folder',{exact:false}).waitFor()
+    const staleFolderTab=await browserContext.newPage()
+    await staleFolderTab.goto(page.url())
+    await staleFolderTab.locator('#repo').getByText(basename(checkout),{exact:true}).waitFor()
     await page.locator('#folder-path').fill(repo)
     await page.locator('#folder-path').press('Enter')
     await page.getByText(basename(repo),{exact:true}).waitFor()
+    const staleDraft=staleFolderTab.getByRole('textbox',{name:'Message',exact:true})
+    await staleDraft.fill('Draft for the old folder')
+    await staleFolderTab.getByRole('button',{name:'Send message'}).click()
+    await staleFolderTab.getByText('The session folder changed in another window.',{exact:false}).waitFor()
+    assert.equal(await staleDraft.inputValue(),'Draft for the old folder')
+    assert.equal(await staleFolderTab.locator('#repo').innerText(),basename(checkout))
+    assert.equal(await staleFolderTab.getByRole('button',{name:'Send message'}).isDisabled(),true)
+    await assert.rejects(readFile(join(dir,'provider-actions')), {code:'ENOENT'})
+    if (process.env.CROSS_CLIENT_SCREENSHOT_DIR) {
+      await staleFolderTab.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'stale-folder-refused.png')})
+    }
+    await staleFolderTab.getByRole('button',{name:'Refresh folder',exact:true}).click()
+    await staleFolderTab.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+    await staleFolderTab.getByText('Folder refreshed. Review your draft before sending.',{exact:true}).waitFor()
+    assert.equal(await staleDraft.inputValue(),'Draft for the old folder')
+    await assert.rejects(readFile(join(dir,'provider-actions')), {code:'ENOENT'})
+    await staleFolderTab.reload()
+    await staleFolderTab.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+    assert.equal(await staleDraft.inputValue(),'Draft for the old folder')
+    await staleFolderTab.close()
     await page.locator('#prompt').fill('Review delivery retries.')
     await page.locator('#start').click()
     await page.getByText('Streaming the first turn.').waitFor()
     await page.reload()
-    await page.getByText('Reload interrupted this turn. Send a message to continue.').waitFor()
+    const allow=page.getByRole('button',{name:'Allow once',exact:true})
+    await allow.waitFor()
     assert.equal(await page.getByText('Streaming the first turn.').count(),1)
+    const secondTab=await browserContext.newPage()
+    await secondTab.goto(page.url())
+    const secondAllow=secondTab.getByRole('button',{name:'Allow once',exact:true})
+    await secondAllow.waitFor()
+    pausePolls=true
+    try {
+      await secondAllow.click()
+      await secondAllow.waitFor({state:'hidden'})
+      await page.getByRole('button',{name:'Decline',exact:true}).click()
+      await page.getByText('This request was already answered or closed.',{exact:true}).waitFor()
+      await allow.waitFor({state:'hidden'})
+      assert.equal(await page.getByText('Working…',{exact:true}).isVisible(),true)
+      if (process.env.CROSS_CLIENT_SCREENSHOT_DIR) {
+        await page.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'stale-approval-closed.png')})
+      }
+    } finally {
+      pausePolls=false
+      for (const forward of blockedPolls.splice(0)) forward()
+      await writeFile(join(dir,'finish-approval'),'')
+    }
+    await page.locator('#stop').waitFor({state:'hidden'})
+    await secondTab.close()
+    assert.deepEqual((await readFile(join(dir,'provider-actions'),'utf8')).trim().split('\n'),[
+      'prompt Review delivery retries.', 'approval accept',
+    ])
     await page.locator('#prompt').fill('Continue.')
     await page.locator('#start').click()
     await page.getByText('Resumed after reload.').waitFor()
@@ -294,6 +384,29 @@ createInterface({input:process.stdin}).on('line',line=>{
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     await fresh.locator('#version').getByText('Version 3',{exact:true}).waitFor()
     await fresh.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
+    // A preview needs a connected document panel. After every view closes, only
+    // the preview should time out; the provider can still finish the same turn.
+    await fresh.close()
+    await page.locator('#prompt').fill('Preview after the last view closes.')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    await page.getByText('Waiting for the preview.',{exact:true}).waitFor()
+    await page.close()
+    const events = watch(dir, {signal:AbortSignal.timeout(30_000)})
+    try {
+      const finished = (async () => {
+        for await (const event of events) if (event.filename==='preview-outcome') break
+      })()
+      await writeFile(join(dir,'start-preview'),'ready')
+      await finished
+    } finally {
+      await events.return()
+    }
+    const outcome = await readFile(join(dir,'preview-outcome'),'utf8')
+    assert.match(outcome,/preview timed out/i)
+    const reopened = await browserContext.newPage()
+    await reopened.goto('http://127.0.0.1:' + server.httpServer.address().port)
+    await reopened.getByText(outcome,{exact:true}).waitFor()
+    await reopened.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   } finally {
     await browser?.close()
     await server?.close()
@@ -301,5 +414,78 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
     else process.env.REPO_WORKSPACE_WEB_DATA = oldData
     await rm(dir, {recursive:true,force:true})
+  }
+})
+
+test('Claude approval expires on host restart and the resumed turn reuses the staged proposal', {timeout:120_000}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workspace-claude-restart-'))
+  const repo = join(dir, 'delivery')
+  const oldPath = process.env.PATH
+  const oldData = process.env.REPO_WORKSPACE_WEB_DATA
+  let browser, server
+  async function startServer(port) {
+    const instance = await createServer({configFile:'vite.web.config.js',
+      server:{port, strictPort:port !== 0, hmr:false}, logLevel:'error'})
+    await instance.listen()
+    return instance
+  }
+  try {
+    await mkdir(repo)
+    await writeFile(join(dir,'claude'),await readFile(new URL('./fixtures/claude-review.cjs',import.meta.url)),{mode:0o700})
+    process.env.PATH = dir + ':' + oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA = join(dir,'data')
+    server = await startServer(0)
+    const port = server.httpServer.address().port
+    browser = await chromium.launch({channel:'chrome'})
+    const page = await browser.newPage()
+    await page.goto('http://127.0.0.1:'+port)
+    await page.locator('#open').click()
+    await page.locator('#folder-path').fill(repo)
+    await page.locator('#folder-path').press('Enter')
+    await page.locator('#harness').selectOption('claude')
+    await page.locator('#prompt').fill('Prepare the delivery decision.')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    const decline = page.getByRole('button',{name:'Decline',exact:true})
+    await decline.waitFor()
+    await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
+
+    await server.close()
+    server = await startServer(port)
+    await page.reload()
+    await page.getByText('Staged the delivery decision.',{exact:true}).waitFor()
+    await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
+    await page.getByRole('button',{name:'Send message',exact:true}).waitFor()
+    assert.equal(await decline.count(),0)
+    await page.locator('#prompt').fill('Resume the decision review.')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    await decline.waitFor()
+    const original = JSON.parse(await readFile(join(dir,'original-tool'),'utf8'))
+    const lateCall = {id:1,method:'tools/call',params:{name:'suggest_changes',arguments:{
+      base_version_id:1,operation_id:'late-edit',edits:[{field:'markdown',value:'Outdated draft.'}],
+    }}}
+    const late = JSON.parse(execFileSync(original.command,original.args,{
+      input:JSON.stringify(lateCall)+'\n',encoding:'utf8',
+    })).result
+    assert.equal(late.isError,true)
+    assert.match(late.content[0].text,/turn has ended/)
+    await decline.click()
+    await page.getByText('Read was deny.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+
+    const receipts = (await readFile(join(dir,'staged'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
+    assert.deepEqual(receipts.map(item=>item.resumed),[false,true])
+    assert.ok(Number.isInteger(receipts[0].proposal))
+    assert.equal(receipts[0].proposal,receipts[1].proposal)
+    await page.locator('#document-changes').click()
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH = oldPath
+    if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA = oldData
+    await rm(dir,{recursive:true,force:true})
   }
 })

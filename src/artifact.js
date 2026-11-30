@@ -1,3 +1,4 @@
+import {labelForHarness} from './harness-catalog.js'
 import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel } from './markdown.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
@@ -69,7 +70,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function hasAgentChanges() {
     return doc?.pending.some(item=>item.id!==doc.initial_proposal_id &&
-      (item.author==='codex' || item.author==='claude')) || false
+      (item.author && item.author!=='You')) || false
   }
   function bodyChange(before,after) {
     const previous=before.split('\n'), next=after.split('\n')
@@ -183,7 +184,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     card.append(context,part('p','comment-text',reference.comment))
     const responses=addresses.filter(entry=>entry.reply)
-      .map(entry=>[(entry.author==='claude'?'Claude Code':'Codex')+' · Version '+entry.version,entry.reply])
+      .map(entry=>[(labelForHarness(entry.author))+' · Version '+entry.version,entry.reply])
     if ((resolution || reopened) && reply && !responses.length) responses.push(['Agent reply in chat',reply])
     for (const [label,text] of responses) {
       const response=part('div','comment-reply','')
@@ -1422,7 +1423,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         trace('artifact.preview',{proposal:p.id,selected:check.checked})
         if(check.checked) {
           selected.add(p.id)
-          if (p.author==='codex' || p.author==='claude') localStorage.setItem(previewKey(),String(p.id))
+          if (p.author && p.author!=='You') localStorage.setItem(previewKey(),String(p.id))
         }
         else {
           selected.delete(p.id)
@@ -1431,7 +1432,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         if (p.author==='You') rememberFeedbackPreviews()
         render()
       }
-      const author=p.author === 'codex' ? 'Codex' : p.author === 'claude' ? 'Claude Code' : p.author
+      const author=labelForHarness(p.author)
       row.append(part('span','annotation-number',String(index+1)),part('strong','author',author),part('small','base-version','v'+p.base),check)
       check.setAttribute('aria-label','Preview suggestion '+p.id)
       const discard = document.createElement('button')
@@ -1690,6 +1691,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   return {
     fitGraph,
     get updates(){return hasAgentChanges()},
+    get agentReviewReady(){return doc?.pending.some(proposal=>proposal.author && proposal.author!=='You') || false},
     get reviewingChanges(){return changeQueue.open},
     openChanges,
     updateReferences(numbers) {

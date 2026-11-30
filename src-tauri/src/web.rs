@@ -1,5 +1,5 @@
-// One local browser connection owns this process and its harness sessions.
-// EOF drops Shared and stops any children whose protocol client disconnected.
+// One development server owns this host. Tabs share its workspace sessions.
+// EOF shuts down the host when the development server exits.
 use crate::workspace::{self, Command, ProviderRequest, Shared};
 use anyhow::Result;
 use serde::Deserialize;
@@ -47,15 +47,18 @@ pub fn serve(root: &Path) -> Result<()> {
     });
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
-        let id = message["id"].clone();
+        let request_id = message["id"].clone();
         let req = match serde_json::from_value::<Request>(message) {
             Ok(req) => req,
             Err(err) => {
-                respond(id, Err(err.to_string()))?;
+                respond(request_id, Err(err.to_string()))?;
                 continue;
             }
         };
-        if let Some(job) = workspace::provider_request(&state, &req.session_id, &req.request) {
+        let id = json!(req.id);
+        if let Some(job) =
+            workspace::bound_provider_request(root, &state, &req.session_id, &req.request)
+        {
             match job {
                 Err(err) => respond(id, Err(err))?,
                 Ok(job) => match discovery.try_send((id, job)) {
@@ -72,11 +75,7 @@ pub fn serve(root: &Path) -> Result<()> {
             }
             continue;
         }
-        let request_id = req.id;
-        let result =
-            workspace::dispatch(root, &state, &req.session_id, req.request, move |event| {
-                send(json!({"channel":request_id,"event":event}))
-            });
+        let result = workspace::dispatch(root, &state, &req.session_id, req.request);
         respond(id, result)?;
     }
     Ok(())

@@ -1,3 +1,4 @@
+import {labelForHarness} from './harness-catalog.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
@@ -182,7 +183,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         const groupHeader=document.createElement('div')
         groupHeader.className='change-group-heading'
         const source=document.createElement('h3')
-        const author=item.author==='codex'?'Codex':item.author==='claude'?'Claude Code':item.author
+        const author=labelForHarness(item.author)
         source.textContent=author+' · Suggestion '+item.proposal+(item.draft_parent?' · Revised draft':'')
         const dismiss=action('Dismiss suggestion')
         dismiss.disabled=busy

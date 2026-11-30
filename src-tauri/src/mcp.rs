@@ -277,7 +277,12 @@ pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> 
             }
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools":tools(session_run.is_some())}),
-            Some("tools/call") => match tool_result(&mut db, author, &m["params"], session_run) {
+            Some("tools/call") => match session_run
+                .map_or(Ok(()), |(_, run)| {
+                    crate::session_store::ToolLease::check(path.parent().unwrap(), run)
+                })
+                .and_then(|()| tool_result(&mut db, author, &m["params"], session_run))
+            {
                 Ok(content) => content,
                 Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
             },

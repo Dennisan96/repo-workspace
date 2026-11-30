@@ -1,0 +1,507 @@
+mod claude;
+mod codex;
+#[cfg(test)]
+mod fixture_adapter;
+mod registry;
+
+pub use registry::{catalog, ProviderKind};
+
+#[cfg(test)]
+#[path = "tests/replay.rs"]
+mod tests;
+
+use registry::{Registration, SessionDiscovery};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const ARTIFACT_INSTRUCTIONS: &str = include_str!("../artifact-instructions.txt");
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Write(Value),
+    // Persist the delivery attempt before writing the first user prompt.
+    Delivery,
+    Identity(String),
+    Commands(Value),
+    Accepted,
+    Item { item: Value, append: bool },
+    Request(Value),
+    RequestClosed(String),
+    Settings(Value),
+    // The harness explicitly rejected the prompt before accepting it.
+    Rejected(String),
+    Interrupted(String),
+    Finished { error: Option<String> },
+}
+
+// Adapters own native messages. Context tracks the shared turn and request lifecycle.
+trait Adapter: Send {
+    fn launch(&self, cmd: &mut Command, context: &Context, app: &Path, artifact_args: Value);
+    fn start(&mut self, context: &mut Context, prompt: &str, out: &mut Vec<Action>);
+    fn receive(&mut self, context: &mut Context, message: Value, out: &mut Vec<Action>);
+    fn interrupt(&mut self, context: &Context, out: &mut Vec<Action>);
+}
+
+pub struct Provider {
+    adapter: Box<dyn Adapter>,
+    context: Context,
+}
+
+impl Provider {
+    pub fn new(
+        kind: ProviderKind,
+        cwd: PathBuf,
+        thread_id: Option<String>,
+        settings: Value,
+    ) -> Result<Self, String> {
+        if !settings.is_null() && !settings.is_object() {
+            return Err("Invalid harness settings.".into());
+        }
+        if let Some(id) = thread_id.as_deref() {
+            kind.validate_resume(id)?;
+        }
+        let registration = kind.registration();
+        let mode = match &settings["permissionMode"] {
+            Value::Null => None,
+            Value::String(mode)
+                if registration
+                    .permission_modes
+                    .iter()
+                    .any(|(id, _)| id == mode) =>
+            {
+                Some(mode.clone())
+            }
+            _ => return Err("This harness does not support the requested permission mode.".into()),
+        };
+        Ok(Self {
+            adapter: (registration.adapter)(),
+            context: Context {
+                kind,
+                cwd,
+                expected_id: thread_id,
+                requested_mode: mode,
+                phase: Phase::Idle,
+                stopping: false,
+                identity: None,
+                settings: Settings::default(),
+                requests: HashMap::new(),
+                seen_requests: HashSet::new(),
+                items: Items::default(),
+            },
+        })
+    }
+
+    pub fn launch(
+        &self,
+        exe: &Path,
+        app: &Path,
+        db: &Path,
+        session_id: &str,
+        run_id: &str,
+    ) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(&self.context.cwd);
+        let args = json!([
+            "--artifact-mcp",
+            db,
+            self.context.kind.as_str(),
+            session_id,
+            run_id
+        ]);
+        self.adapter.launch(&mut cmd, &self.context, app, args);
+        cmd
+    }
+
+    pub fn start(&mut self, prompt: &str) -> Result<Vec<Action>, String> {
+        if self.context.phase != Phase::Idle {
+            return Err("This harness has already started a turn.".into());
+        }
+        self.context.phase = Phase::Starting;
+        let mut out = Vec::new();
+        self.adapter.start(&mut self.context, prompt, &mut out);
+        Ok(out)
+    }
+
+    pub fn receive(&mut self, message: Value) -> Vec<Action> {
+        let mut out = Vec::new();
+        if matches!(self.context.phase, Phase::Idle | Phase::Finished) {
+            return out;
+        }
+        self.adapter.receive(&mut self.context, message, &mut out);
+        out
+    }
+
+    pub fn answer(&mut self, request_id: &str, answer: Value) -> Result<Vec<Action>, String> {
+        let pending = self
+            .context
+            .requests
+            .get(request_id)
+            .filter(|_| !self.context.stopping)
+            .ok_or("This harness request has already closed.")?;
+        let reply = pending(answer)?;
+        self.context.requests.remove(request_id);
+        Ok(vec![
+            Action::Write(reply),
+            Action::RequestClosed(request_id.into()),
+        ])
+    }
+
+    pub fn interrupt(&mut self) -> Result<Vec<Action>, String> {
+        let context = &mut self.context;
+        let mut out = Vec::new();
+        if context.stopping || matches!(context.phase, Phase::Idle | Phase::Finished) {
+            return Ok(out);
+        }
+        context.stopping = true;
+        context.close_requests(&mut out);
+        if context.phase == Phase::Starting {
+            context.finish(Some("Turn stopped.".into()), &mut out);
+        } else {
+            self.adapter.interrupt(context, &mut out);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Starting,
+    Delivered,
+    Accepted,
+    Finished,
+}
+
+struct Context {
+    kind: ProviderKind,
+    cwd: PathBuf,
+    expected_id: Option<String>,
+    requested_mode: Option<String>,
+    phase: Phase,
+    stopping: bool,
+    identity: Option<String>,
+    settings: Settings,
+    requests: HashMap<String, Reply>,
+    seen_requests: HashSet<String>,
+    items: Items,
+}
+
+impl Context {
+    fn deliver(&mut self, message: Value, out: &mut Vec<Action>) {
+        if self.phase == Phase::Starting && !self.stopping {
+            self.phase = Phase::Delivered;
+            out.extend([Action::Delivery, Action::Write(message)]);
+        }
+    }
+
+    fn verify_identity(&self, id: &str) -> Result<(), String> {
+        self.kind.validate_resume(id)?;
+        if let Some(expected) = self.expected_id.as_ref().or(self.identity.as_ref()) {
+            if id != expected {
+                return Err(self.kind.registration().different_session.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn identify(&mut self, id: &str, out: &mut Vec<Action>) {
+        if self.identity.is_none() {
+            self.identity = Some(id.into());
+            out.push(Action::Identity(id.into()));
+        }
+    }
+
+    fn accept(&mut self, out: &mut Vec<Action>) {
+        if self.phase == Phase::Delivered {
+            self.phase = Phase::Accepted;
+            out.push(Action::Accepted);
+        }
+    }
+
+    fn finish(&mut self, error: Option<String>, out: &mut Vec<Action>) {
+        self.end(Action::Finished { error }, out);
+    }
+
+    fn reject(&mut self, error: String, out: &mut Vec<Action>) {
+        self.end(Action::Rejected(error), out);
+    }
+
+    fn end(&mut self, action: Action, out: &mut Vec<Action>) {
+        self.phase = Phase::Finished;
+        self.close_requests(out);
+        out.push(action);
+    }
+
+    fn close_requests(&mut self, out: &mut Vec<Action>) {
+        out.extend(
+            self.requests
+                .drain()
+                .map(|(id, _)| Action::RequestClosed(id)),
+        );
+    }
+
+    fn close_request(&mut self, native_id: &Value, out: &mut Vec<Action>) {
+        if !native_id.is_string() && native_id.as_i64().is_none() {
+            return;
+        }
+        let id = request_id(native_id);
+        self.seen_requests.insert(id.clone());
+        if self.requests.remove(&id).is_some() {
+            out.push(Action::RequestClosed(id));
+        }
+    }
+
+    fn approve(
+        &mut self,
+        native_id: &Value,
+        approval: Approval<'_>,
+        encode: impl Fn(&Value, bool) -> Value + Send + 'static,
+        out: &mut Vec<Action>,
+    ) {
+        let Approval {
+            title,
+            detail,
+            allow,
+        } = approval;
+        let id = native_id.clone();
+        let reply = Box::new(move |answer: Value| {
+            let allowed = answer
+                .as_bool()
+                .ok_or("Choose whether to allow or decline the request.")?;
+            if allowed && !allow {
+                return Err("The harness only allows declining this request here.".into());
+            }
+            Ok(encode(&id, allowed))
+        });
+        self.request(
+            native_id,
+            json!({"kind":"approval","title":title,"detail":detail,"allow":allow}),
+            reply,
+            out,
+        );
+    }
+
+    fn ask(
+        &mut self,
+        native_id: &Value,
+        questions: Vec<Question>,
+        encode: impl Fn(&Value, &[Question], &Value) -> Result<Value, String> + Send + 'static,
+        out: &mut Vec<Action>,
+    ) {
+        let display = json!({"kind":"question","title":"Agent question","detail":"",
+            "allow":true,"questions":questions});
+        let id = native_id.clone();
+        let reply = Box::new(move |answer| encode(&id, &questions, &answer));
+        self.request(native_id, display, reply, out);
+    }
+
+    fn request(
+        &mut self,
+        native_id: &Value,
+        mut display: Value,
+        reply: Reply,
+        out: &mut Vec<Action>,
+    ) {
+        let id = request_id(native_id);
+        if !self.seen_requests.insert(id.clone()) {
+            return;
+        }
+        if self.stopping {
+            if display["kind"] == "approval" {
+                if let Ok(reply) = reply(Value::Bool(false)) {
+                    out.push(Action::Write(reply));
+                }
+            }
+            return;
+        }
+        display["id"] = json!(id);
+        self.requests.insert(id, reply);
+        out.push(Action::Request(display));
+    }
+
+    fn permission_modes(&self) -> &'static [(&'static str, &'static str)] {
+        self.kind.registration().permission_modes
+    }
+
+    fn settings(&self, out: &mut Vec<Action>) {
+        let s = &self.settings;
+        let options: Vec<_> = s
+            .options
+            .iter()
+            .map(|(value, label)| json!({"value":value,"label":label}))
+            .collect();
+        out.push(Action::Settings(json!({
+            "model": s.model, "permissionMode": s.mode, "permissionOptions": options,
+            "sandbox": s.sandbox, "approvalReviewer": s.reviewer
+        })));
+    }
+}
+
+#[derive(Default)]
+struct Settings {
+    model: Option<String>,
+    mode: Option<String>,
+    options: Vec<(&'static str, &'static str)>,
+    sandbox: Option<String>,
+    reviewer: Option<String>,
+}
+
+fn request_id(native_id: &Value) -> String {
+    format!("request-{native_id}")
+}
+
+type Reply = Box<dyn Fn(Value) -> Result<Value, String> + Send>;
+
+struct Approval<'a> {
+    title: &'a str,
+    detail: &'a str,
+    allow: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Question {
+    id: String,
+    question: String,
+    header: String,
+    options: Vec<Choice>,
+    is_other: bool,
+    is_secret: bool,
+    multi_select: bool,
+}
+
+#[derive(Serialize)]
+struct Choice {
+    label: String,
+    description: String,
+}
+
+impl Question {
+    fn answer(&self, answer: &Value) -> Result<String, String> {
+        let value = &answer[&self.id];
+        let parts = match value {
+            Value::Array(values) if self.multi_select => {
+                values.iter().map(string).collect::<Option<Vec<_>>>()
+            }
+            _ => string(value).map(|text| vec![text]),
+        }
+        .filter(|parts| !parts.is_empty())
+        .ok_or("Answer every question before sending.")?;
+        if !self.is_other
+            && !self.options.is_empty()
+            && parts
+                .iter()
+                .any(|part| !self.options.iter().any(|option| option.label == *part))
+        {
+            return Err("Choose one of the listed answers.".into());
+        }
+        Ok(parts.join(", "))
+    }
+}
+
+fn choices(raw: &Value) -> Vec<Choice> {
+    elements(raw)
+        .filter_map(|option| {
+            Some(Choice {
+                label: string(&option["label"])?.into(),
+                description: str_or_empty(&option["description"]).into(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Items {
+    complete_text: HashSet<String>,
+    showed_text: bool,
+    ended_activities: HashMap<String, String>,
+    completed_activity_details: HashSet<String>,
+}
+
+impl Items {
+    fn text(&mut self, id: &str, text: &str, append: bool, complete: bool, out: &mut Vec<Action>) {
+        if self.complete_text.contains(id) {
+            return;
+        }
+        if complete {
+            self.complete_text.insert(id.into());
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.showed_text = true;
+        out.push(Action::Item {
+            item: json!({"id":id,"kind":"assistant","text":text}),
+            append,
+        });
+    }
+
+    fn activity(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        detail: &str,
+        state: &str,
+        out: &mut Vec<Action>,
+    ) {
+        let preserve_details = !is_terminal(state) && self.completed_activity_details.contains(id);
+        let state = match self.ended_activities.get(id) {
+            Some(ended) if !is_terminal(state) => ended,
+            _ => state,
+        }
+        .to_owned();
+        if is_terminal(&state) {
+            self.ended_activities.insert(id.into(), state.clone());
+            if !detail.is_empty() {
+                self.completed_activity_details.insert(id.into());
+            }
+        }
+        let mut item = json!({"id":id,"kind":"activity","state":state});
+        if let Some(title) = title {
+            item["title"] = json!(title);
+        }
+        if !detail.is_empty() && !preserve_details {
+            item["detail"] = json!(detail);
+        }
+        out.push(Action::Item {
+            item,
+            append: false,
+        });
+    }
+}
+
+fn is_terminal(state: &str) -> bool {
+    matches!(
+        state,
+        "Done" | "Failed" | "Declined" | "Interrupted" | "Unsupported"
+    )
+}
+
+fn string(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
+}
+
+fn str_or_empty(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn elements(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default()
+}
+
+fn join_details<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

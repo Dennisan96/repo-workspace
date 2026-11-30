@@ -1,0 +1,156 @@
+use super::{claude, codex, Adapter};
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderKind(&'static str);
+
+type DiscoverCommands = fn(&Path, &Path) -> Result<Value>;
+type NativeList = fn(&Path, &Path, Option<&str>) -> Result<Value>;
+type NativeRead = fn(&Path, &Path, &str, Option<&str>) -> Result<Value>;
+type LocalList = fn(&Path, Option<&str>) -> Result<Value>;
+type LocalRead = fn(&Path, &str, Option<&str>) -> Result<Value>;
+
+pub(super) enum SessionDiscovery {
+    Native { list: NativeList, read: NativeRead },
+    Local { list: LocalList, read: LocalRead },
+}
+
+pub(super) struct Registration {
+    pub(super) id: &'static str,
+    pub(super) label: &'static str,
+    pub(super) different_session: &'static str,
+    pub(super) valid_resume_id: fn(&str) -> bool,
+    pub(super) permission_modes: &'static [(&'static str, &'static str)],
+    pub(super) adapter: fn() -> Box<dyn Adapter>,
+    pub(super) discover_commands: Option<DiscoverCommands>,
+    pub(super) sessions: Option<SessionDiscovery>,
+}
+
+const PROVIDERS: &[&Registration] = &[
+    &codex::REGISTRATION,
+    &claude::REGISTRATION,
+    #[cfg(test)]
+    &super::fixture_adapter::REGISTRATION,
+];
+
+pub fn catalog() -> Value {
+    json!(ProviderKind::all()
+        .map(|kind| {
+            let provider = kind.registration();
+            json!({
+                "id": provider.id,
+                "label": provider.label,
+                "canDiscoverCommands": provider.discover_commands.is_some(),
+                "canListSessions": provider.sessions.is_some(),
+            })
+        })
+        .collect::<Vec<_>>())
+}
+
+impl ProviderKind {
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const Codex: Self = Self(codex::REGISTRATION.id);
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const Claude: Self = Self(claude::REGISTRATION.id);
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        PROVIDERS.iter().map(|entry| Self(entry.id))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    pub(super) fn registration(self) -> &'static Registration {
+        PROVIDERS
+            .iter()
+            .copied()
+            .find(|entry| entry.id == self.0)
+            .expect("registered provider")
+    }
+
+    pub fn valid_resume_id(self, id: &str) -> bool {
+        (self.registration().valid_resume_id)(id)
+    }
+
+    pub fn validate_resume(self, id: &str) -> Result<(), String> {
+        if self.valid_resume_id(id) {
+            Ok(())
+        } else {
+            Err(format!("Invalid {} session ID.", self.registration().label))
+        }
+    }
+
+    pub fn discover_commands(
+        self,
+        folder: &Path,
+        binary: impl FnOnce(Self) -> Result<PathBuf>,
+    ) -> Result<Value> {
+        let Some(discover) = self.registration().discover_commands else {
+            bail!(
+                "{} command discovery is unavailable before a turn starts.",
+                self.registration().label
+            );
+        };
+        discover(&binary(self)?, folder)
+    }
+
+    pub fn discover_sessions(
+        self,
+        folder: &Path,
+        upstream_id: Option<&str>,
+        cursor: Option<&str>,
+        binary: impl FnOnce(Self) -> Result<PathBuf>,
+    ) -> Result<Value> {
+        match upstream_id {
+            Some(id) => self.read_session(folder, id, cursor, binary),
+            None => self.list_sessions(folder, cursor, binary),
+        }
+    }
+
+    pub fn list_sessions(
+        self,
+        folder: &Path,
+        cursor: Option<&str>,
+        binary: impl FnOnce(Self) -> Result<PathBuf>,
+    ) -> Result<Value> {
+        match &self.registration().sessions {
+            Some(SessionDiscovery::Native { list, .. }) => list(&binary(self)?, folder, cursor),
+            Some(SessionDiscovery::Local { list, .. }) => list(folder, cursor),
+            None => bail!(
+                "Saved session discovery is unavailable for {}.",
+                self.registration().label
+            ),
+        }
+    }
+
+    pub fn read_session(
+        self,
+        folder: &Path,
+        id: &str,
+        cursor: Option<&str>,
+        binary: impl FnOnce(Self) -> Result<PathBuf>,
+    ) -> Result<Value> {
+        self.validate_resume(id).map_err(anyhow::Error::msg)?;
+        match &self.registration().sessions {
+            Some(SessionDiscovery::Native { read, .. }) => read(&binary(self)?, folder, id, cursor),
+            Some(SessionDiscovery::Local { read, .. }) => read(folder, id, cursor),
+            None => bail!(
+                "Saved session discovery is unavailable for {}.",
+                self.registration().label
+            ),
+        }
+    }
+}
+
+impl TryFrom<&str> for ProviderKind {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::all()
+            .find(|kind| kind.as_str() == value)
+            .ok_or_else(|| "Unknown harness.".into())
+    }
+}

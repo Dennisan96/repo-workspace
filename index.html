@@ -8,7 +8,12 @@
   </aside>
   <main class="main">
     <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-title"></span><div id="header-actions"></div></header>
-    <div id="workspace"></div>
+    <div id="workspace">
+      <section id="workspace-startup" aria-label="Workspace connection">
+        <p id="startup-status" role="status">Connecting to the workspace…</p>
+        <button id="retry-startup" class="secondary" type="button" hidden>Retry connection</button>
+      </section>
+    </div>
   </main>
   <template id="session-template">
     <div class="workspace-view">
@@ -16,7 +21,11 @@
         <div class="chat-center">
           <div class="greeting"><h1>What are we working on?</h1></div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
-          <div id="working" role="status" hidden>Working…</div>
+          <div id="turn-state" role="status" hidden></div>
+          <div id="turn-message" role="status" hidden></div>
+          <div class="turn-recovery" hidden>
+            <button id="review-uncertain-delivery" type="button" class="secondary" aria-haspopup="dialog">Review delivery</button>
+          </div>
           <div id="requests" aria-live="polite"></div>
           <form class="composer">
             <div id="commands" class="command-menu" aria-label="Agent commands" hidden></div>
@@ -41,14 +50,19 @@
                   <button id="browse" type="button"><span data-icon="folder"></span>Choose folder…</button>
                 </div>
               </div>
-              <label class="harness-choice"><select id="harness" aria-label="Coding agent"><option value="codex">Codex</option><option value="claude">Claude Code</option></select><span data-icon="down"></span></label>
+              <label class="harness-choice"><select id="harness" aria-label="Coding agent"></select><span data-icon="down"></span></label>
               <button id="open-existing-session" type="button" class="quiet existing-session-trigger" aria-label="Open existing session" title="Open existing session" aria-haspopup="dialog" hidden><span data-icon="history"></span><span>Open existing session</span></button>
               <button id="attach-code" type="button" class="quiet icon-button" aria-label="Attach code evidence" title="Attach code evidence" aria-haspopup="dialog" hidden><span data-icon="code"></span></button>
               <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
               <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
             </div>
+            <div id="session-settings" class="session-settings" hidden>
+              <span id="active-model"></span><span id="active-permission"></span>
+              <select id="permission-mode" aria-label="Permission mode for next turn" hidden></select>
+            </div>
           </form>
           <div id="status" role="status"></div>
+          <div id="folder-recovery" hidden><button id="refresh-folder" class="secondary" type="button">Refresh folder</button></div>
         </div>
       </section>
       <dialog id="code-evidence-dialog" class="code-evidence-dialog" aria-labelledby="code-evidence-heading">
@@ -84,6 +98,7 @@
           <div class="existing-session-heading-group">
             <h2 id="existing-session-heading" tabindex="-1">Open existing session</h2>
             <p id="existing-session-scope"></p>
+            <p id="external-session-recovery-note" hidden>The agent may have received the message. Check the transcript if available. You can edit or clear your draft before sending again.</p>
           </div>
           <button id="close-existing-session" type="button" class="icon-button" aria-label="Close session picker"><span data-icon="close"></span></button>
         </header>
