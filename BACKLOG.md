@@ -81,6 +81,8 @@ The central agent maintains the assignment log in the primary checkout of `main`
 
 - 2026-11-29 · Reviewed and integrated `7c44162` for provisional native identity. `providers` is qualifying explicit recovery from uncertain delivery on `codex/harness-reconcile` in `/private/tmp/rw-harness-reconcile` from that commit. Native QA restored the pending review, draft, and reference after relaunch. `runtime` owns a quit-confirmation correction on `codex/harness-desktop-close` in `/private/tmp/rw-harness-desktop-close` from `b73faf3`. The coordinator verified that an abruptly terminated host loses its document-tool access before another host starts.
 
+- 2026-11-29 · Integrated folder and approval fixes from `3a41e9d` and native quit handling from `e81c2fd` in the foundation worktree. `client` owns the final adapter extension check on `codex/harness-contract` in `/private/tmp/rw-harness-contract` from `7c44162`. The coordinator and native reviewer exercised signed-in Codex in Chrome and the macOS app. A real native command approval survived browser refresh, accepted both denial and approval in separate turns, and a stopped conversation resumed with its original ID.
+
 ```text
 <task ID> · <status>
 Owner / reviewer:
