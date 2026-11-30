@@ -258,8 +258,18 @@ article [tabindex="-1"]:focus { outline: none }
 .doc-kind svg { width: 14px; height: 14px }
 h1 { letter-spacing: -.055em; line-height: 1.1; font-size: clamp(36px,3.6vw,52px); font-weight: 600 }
 article h1 { margin: 10px 0 12px }
-.metadata { color: #696875; font-family: var(--mono); font-size: 11px; gap: 6px }
+.metadata { color: #696875; font-family: var(--mono); font-size: 11px; gap: 6px; flex-wrap: wrap }
 .metadata svg { width: 13px; height: 13px }
+.document-path { color: #5b5968; padding: 1px 6px; border-radius: 5px; background: var(--wash); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.document-context { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px }
+.document-chats { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0 }
+.document-chat-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: #f8f8f6; color: #575653; font-size: 11px; line-height: 1.2; max-width: 180px }
+.document-chat-chip:hover:not(:disabled) { background: var(--wash); color: var(--ink) }
+.document-chat-chip[aria-current="true"] { background: #efedf5; border-color: #d6cfe6; color: #483c63; font-weight: 540 }
+.document-chat-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.document-chat-chip small { color: var(--muted); font-size: 10px; flex-shrink: 0 }
+.document-context-action { min-height: 24px; padding: 2px 8px; font-size: 11px; gap: 4px }
+.document-context-action svg { width: 12px; height: 12px }
 #doc-title { padding-bottom: 23px; border-bottom: 1px solid var(--line) }
 article section { margin-top: 23px }
 article h2 { font-size: 18px; font-weight: 620; line-height: 1.3; letter-spacing: -.035em }
@@ -569,10 +579,14 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
   .session-row > svg {display:none}
   .session-row span {white-space:normal;overflow-wrap:anywhere}
   .running-dot {flex:none}
-  .topbar {gap:4px;padding-inline:8px}
+  .topbar {gap:2px;padding-inline:4px}
   #sidebar-toggle,#compact-new,#header-actions {flex:none}
+  #sidebar-toggle,#compact-new {width:26px}
+  #header-actions {gap:2px}
   #session-title {min-width:0}
-  .topbar .document-button {min-height:32px;white-space:nowrap}
+  .topbar .document-button {min-height:30px;padding:4px 5px;gap:3px;font-size:11px;white-space:nowrap}
+  .topbar .document-button > svg {width:12px;height:12px}
+  .topbar .document-updates {font-size:10px;padding:1px 4px}
   .chat-center,.has-history .chat-center {padding-inline:10px}
   .composer {padding-inline:10px}
   .composer-tools {flex-wrap:wrap}

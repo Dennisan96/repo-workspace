@@ -168,7 +168,7 @@ export function diagramEditSummary(source,proposed,delta,currentBase) {
         diagramId:before.id,elementKind:kind,elementId:element.id,before:oldLabel,after:newLabel
       })
       if (kind==='node' && String(element.position)!==String(candidate.position)) {
-        edits.push({diagramId:before.id,elementKind:kind,elementId:element.id,position:true,
+        edits.push({diagramId:before.id,elementKind:kind,elementId:element.id,label:candidate.label,position:true,
           before:element.position,after:candidate.position})
         if (candidate.position) element.position=candidate.position
         else delete element.position

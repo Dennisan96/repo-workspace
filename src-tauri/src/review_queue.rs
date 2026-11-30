@@ -265,10 +265,12 @@ fn line_count(text: &str) -> usize {
     text.split_inclusive('\n').count()
 }
 
-fn snapshot(db: &Connection, id: i64) -> Result<Value> {
-    let encoded: String = db.query_row("SELECT doc FROM versions WHERE id=?", [id], |row| {
-        row.get(0)
-    })?;
+fn snapshot(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
+    let encoded: String = db.query_row(
+        "SELECT doc FROM doc_versions WHERE doc_id = ? AND version = ?",
+        params![doc_id, id],
+        |row| row.get(0),
+    )?;
     Ok(serde_json::from_str(&encoded)?)
 }
 
@@ -337,12 +339,12 @@ fn changes(original: &Value, edits: Vec<Edit>) -> Vec<Change> {
     changes
 }
 
-fn pending(db: &Connection) -> Result<Vec<Proposal>> {
+fn pending(db: &Connection, doc_id: &str) -> Result<Vec<Proposal>> {
     let mut stmt = db.prepare(
-        "SELECT id,author,base,edits FROM proposals WHERE committed IS NULL
-        AND id NOT IN (SELECT proposal_id FROM dismissed) ORDER BY id",
+        "SELECT id, author, base, edits FROM doc_proposals WHERE doc_id = ? AND committed IS NULL
+        AND id NOT IN (SELECT proposal_id FROM doc_dismissed) ORDER BY id",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([doc_id], |row| {
         Ok((
             row.get(0)?,
             row.get(1)?,
@@ -353,7 +355,7 @@ fn pending(db: &Connection) -> Result<Vec<Proposal>> {
     let mut proposals = Vec::new();
     for row in rows {
         let (id, author, base, edits) = row?;
-        let original = snapshot(db, base)?;
+        let original = snapshot(db, doc_id, base)?;
         let changes = changes(&original, serde_json::from_str(&edits)?);
         proposals.push(Proposal {
             id,
@@ -453,19 +455,30 @@ fn resolve(change: &Change, original: &Value, current: &Value) -> Review {
     Review::Replace(resolved)
 }
 
+#[allow(dead_code)]
 pub fn list(db: &Connection) -> Result<Value> {
+    list_doc(db, crate::store::DEFAULT_DOC)
+}
+
+pub fn list_doc(db: &Connection, doc_id: &str) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
-    let head: Option<i64> = tx.query_row("SELECT max(id) FROM versions", [], |row| row.get(0))?;
+    let head: Option<i64> = tx.query_row(
+        "SELECT max(version) FROM doc_versions WHERE doc_id = ?",
+        [doc_id],
+        |row| row.get(0),
+    )?;
     let Some(head) = head else {
         return Ok(json!({"head":null,"changes":[]}));
     };
-    let current = snapshot(&tx, head)?;
+    let current = snapshot(&tx, doc_id, head)?;
     let initial = current["title"] == "" && current["body"] == "";
     let mut rows = Vec::new();
-    for proposal in pending(&tx)? {
+    for proposal in pending(&tx, doc_id)? {
         let draft = if initial {
             crate::store::draft_parent(&tx, proposal.id)?
-                .map(|id| Ok::<_, anyhow::Error>((id, crate::store::draft_fields(&tx, id)?)))
+                .map(|id| {
+                    Ok::<_, anyhow::Error>((id, crate::store::draft_fields_in(&tx, doc_id, id)?))
+                })
                 .transpose()?
         } else {
             None
@@ -586,7 +599,18 @@ pub struct Pick {
     replace: bool,
 }
 
+#[allow(dead_code)]
 pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>) -> Result<i64> {
+    commit_doc(db, crate::store::DEFAULT_DOC, head, operation, picks)
+}
+
+pub fn commit_doc(
+    db: &mut Connection,
+    doc_id: &str,
+    head: i64,
+    operation: &str,
+    picks: Vec<Pick>,
+) -> Result<i64> {
     ensure!(!picks.is_empty(), "Accept at least one change.");
     ensure!(
         !operation.is_empty() && operation.len() <= 200,
@@ -596,8 +620,8 @@ pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>)
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((base, edits, version)) = tx
         .query_row(
-            "SELECT base,picks,version FROM review_commits WHERE operation=?",
-            [operation],
+            "SELECT base, picks, version FROM doc_review_commits WHERE doc_id = ? AND operation = ?",
+            params![doc_id, operation],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -614,12 +638,16 @@ pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>)
         );
         return Ok(version);
     }
-    let current: i64 = tx.query_row("SELECT max(id) FROM versions", [], |row| row.get(0))?;
+    let current: i64 = tx.query_row(
+        "SELECT max(version) FROM doc_versions WHERE doc_id = ?",
+        [doc_id],
+        |row| row.get(0),
+    )?;
     ensure!(
         current == head,
         "The document version changed. Review the current diff before committing."
     );
-    let mut document = snapshot(&tx, head)?;
+    let mut document = snapshot(&tx, doc_id, head)?;
     let mut selected = BTreeMap::new();
     for pick in picks {
         ensure!(
@@ -631,7 +659,7 @@ pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>)
     }
     let mut applying = Vec::new();
     let mut remainder = Vec::new();
-    for proposal in pending(&tx)? {
+    for proposal in pending(&tx, doc_id)? {
         let mut touched = false;
         let mut rest = Vec::new();
         for (index, change) in proposal.changes.into_iter().enumerate() {
@@ -663,18 +691,19 @@ pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>)
     );
     apply_changes(&mut document, applying)?;
     crate::store::validate_document(&document)?;
+    let version = head + 1;
     tx.execute(
-        "INSERT INTO versions(doc) VALUES(?)",
-        [document.to_string()],
+        "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 0)",
+        params![doc_id, version, document.to_string()],
     )?;
-    let version = tx.last_insert_rowid();
     for (id, author, base, original, rest) in remainder {
         tx.execute(
-            "UPDATE proposals SET committed=? WHERE id=?",
+            "UPDATE doc_proposals SET committed = ? WHERE id = ?",
             params![version, id],
         )?;
         retain_unreviewed(
             &tx,
+            doc_id,
             version,
             PendingRemainder {
                 id,
@@ -686,9 +715,10 @@ pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>)
         )?;
     }
     tx.execute(
-        "INSERT INTO review_commits(operation,base,picks,version) VALUES(?,?,?,?)",
-        params![operation, head, encoded, version],
+        "INSERT INTO doc_review_commits(doc_id, operation, base, picks, version) VALUES (?, ?, ?, ?, ?)",
+        params![doc_id, operation, head, encoded, version],
     )?;
+    crate::store::touch_document(&tx, doc_id, document["title"].as_str())?;
     tx.commit()?;
     Ok(version)
 }
@@ -701,7 +731,12 @@ struct PendingRemainder {
     changes: Vec<Change>,
 }
 
-fn retain_unreviewed(tx: &Transaction, version: i64, remainder: PendingRemainder) -> Result<()> {
+fn retain_unreviewed(
+    tx: &Transaction,
+    doc_id: &str,
+    version: i64,
+    remainder: PendingRemainder,
+) -> Result<()> {
     let PendingRemainder {
         id,
         author,
@@ -718,7 +753,7 @@ fn retain_unreviewed(tx: &Transaction, version: i64, remainder: PendingRemainder
         .iter()
         .map(|change| change.target.clone())
         .collect::<BTreeSet<_>>();
-    let latest = snapshot(tx, version)?;
+    let latest = snapshot(tx, doc_id, version)?;
     if changes
         .iter()
         .all(|change| matches!(resolve(change, &original, &latest), Review::Applied(_)))
@@ -748,8 +783,9 @@ fn retain_unreviewed(tx: &Transaction, version: i64, remainder: PendingRemainder
         })
         .collect::<Vec<_>>();
     tx.execute(
-        "INSERT INTO proposals(author,op,base,edits) VALUES(?,?,?,?)",
+        "INSERT INTO doc_proposals(doc_id, author, op, base, edits) VALUES (?, ?, ?, ?, ?)",
         params![
+            doc_id,
             author,
             format!("workspace-review-remainder:{id}:{version}"),
             base,
@@ -757,8 +793,8 @@ fn retain_unreviewed(tx: &Transaction, version: i64, remainder: PendingRemainder
         ],
     )?;
     tx.execute(
-        "INSERT INTO proposal_replies(proposal_id,comment_id,reply)
-         SELECT ?,comment_id,reply FROM proposal_replies WHERE proposal_id=?",
+        "INSERT INTO doc_proposal_replies(proposal_id, comment_id, reply)
+         SELECT ?, comment_id, reply FROM doc_proposal_replies WHERE proposal_id = ?",
         params![tx.last_insert_rowid(), id],
     )?;
     Ok(())
@@ -799,7 +835,10 @@ mod tests {
         }];
         assert_eq!(commit(&mut db, 2, "commit-first", picks.clone())?, 3);
         assert_eq!(commit(&mut db, 2, "commit-first", picks)?, 3);
-        assert_eq!(snapshot(&db, 3)?["body"], "first\nkeep\nthree\n");
+        assert_eq!(
+            snapshot(&db, store::DEFAULT_DOC, 3)?["body"],
+            "first\nkeep\nthree\n"
+        );
         let pending = list(&db)?;
         let remainder = pending["changes"].as_array().unwrap();
         assert_eq!(remainder.len(), 1);
@@ -824,7 +863,10 @@ mod tests {
             )?,
             4
         );
-        assert_eq!(snapshot(&db, 4)?["body"], "first\nkeep\nthird\n");
+        assert_eq!(
+            snapshot(&db, store::DEFAULT_DOC, 4)?["body"],
+            "first\nkeep\nthird\n"
+        );
         assert_eq!(store::committed_versions(&db)?, vec![4, 3, 2]);
         Ok(())
     }
@@ -874,7 +916,7 @@ mod tests {
 
         assert_eq!(commit(&mut db, 2, "first-only", vec![pick_first])?, 3);
         assert_eq!(
-            snapshot(&db, 3)?["body"],
+            snapshot(&db, store::DEFAULT_DOC, 3)?["body"],
             format!("Intro.\n\n{graph}\nMiddle.\n\nEnd.\n")
         );
         assert!(list(&db)?["changes"]
@@ -1064,7 +1106,7 @@ mod tests {
             )?,
             3
         );
-        let v3 = snapshot(&db, 3)?;
+        let v3 = snapshot(&db, crate::store::DEFAULT_DOC, 3)?;
         assert!(v3["body"]
             .as_str()
             .unwrap()
@@ -1093,7 +1135,10 @@ mod tests {
                 &["k\n", "a\n", "k\n", "k\n", "b\n", "k\n"],
                 &["k\n", "A\n", "k\n", "X\n", "k\n", "k\n"],
             ),
-            (&["same\n", "same\n", "same\n"], &["same\n", "diff\n", "same\n"]),
+            (
+                &["same\n", "same\n", "same\n"],
+                &["same\n", "diff\n", "same\n"],
+            ),
         ];
         for (old, new) in cases {
             let edits = myers_line_edits(0, old, new).expect("small diff should succeed");
