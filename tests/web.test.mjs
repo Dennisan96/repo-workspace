@@ -1569,7 +1569,7 @@ test('Changes commits an authored node move with adjacent agent prose in both pr
   const dir=await mkdtemp(join(tmpdir(),'workspace-diagram-prose-'))
   const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
   const shots=process.env.DIAGRAM_PROSE_SCREENSHOT_DIR
-  let server,browser
+  let server,browser,page
   try {
     const fixture=await readFile(new URL('./fixtures/diagram-adjacent-prose.cjs',import.meta.url))
     await writeFile(join(dir,'codex'),fixture,{mode:0o700})
@@ -1578,7 +1578,8 @@ test('Changes commits an authored node move with adjacent agent prose in both pr
     server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
     await server.listen()
     browser=await chromium.launch({channel:'chrome'})
-    const page=await browser.newPage({viewport:{width:1280,height:840}})
+    page=await browser.newPage({viewport:{width:1280,height:840}})
+    page.setDefaultTimeout(15_000)
     const errors=[]
     page.on('pageerror',error=>errors.push(error.message))
     await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
@@ -1605,7 +1606,7 @@ test('Changes commits an authored node move with adjacent agent prose in both pr
       await send('Draft the rollout document '+ending+'.','Staged the rollout document.')
       await button(page,'Changes').click()
       await button(queue,'Accept all').click()
-      await button(queue,'Commit version').locator(':scope:enabled').click()
+      await button(queue,'Commit version').click()
       await commit(2)
       const initial=await coordinate()
       await router.click()
@@ -1613,13 +1614,10 @@ test('Changes commits an authored node move with adjacent agent prose in both pr
       await button(actions,'Comment').click()
       await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Track this rollout node.')
       await button(page,'Save comment').click()
-      const marker=button(page,'Read comment on Router')
-      const prose=async()=>{
-        await send('Add the rollout validation section '+ending+'.','Staged the adjacent validation section.')
-        return marker.getAttribute('data-reference-id')
-      }
-      let commentId
-      if (proseFirst) commentId=await prose()
+      const marker=button(page,'Read addressed comment on Router')
+      const commentId=await page.locator('.document-feedback-badge').getAttribute('data-reference-id')
+      const prose=()=>send('Add the rollout validation section '+ending+'.','Staged the adjacent validation section.')
+      if (proseFirst) await prose()
 
       await router.scrollIntoViewIfNeeded()
       const box=await router.boundingBox()
@@ -1631,7 +1629,7 @@ test('Changes commits an authored node move with adjacent agent prose in both pr
       assert.notDeepEqual(moved,initial)
       await page.mouse.up()
       await page.getByText('Previewing move for Router.',{exact:true}).waitFor()
-      if (!proseFirst) commentId=await prose()
+      if (!proseFirst) await prose()
 
       await button(page,'Changes').click()
       await queue.getByText('Node position · router',{exact:true}).waitFor()
@@ -1642,7 +1640,7 @@ test('Changes commits an authored node move with adjacent agent prose in both pr
       await button(queue,'Accept all').click()
       await queue.getByText('2 accepted for this version',{exact:true}).waitFor()
       if (shots && index===0) await page.screenshot({path:join(shots,'01-adjacent-edits-accepted.png')})
-      await button(queue,'Commit version').locator(':scope:enabled').click()
+      await button(queue,'Commit version').click()
       await commit(3)
       await page.locator('#body').getByRole('heading',{name:'Rollout validation',exact:true}).waitFor()
       assert.deepEqual(await coordinate(),moved)
@@ -1651,12 +1649,19 @@ test('Changes commits an authored node move with adjacent agent prose in both pr
       assert.ok(commentId)
       assert.equal(await marker.getAttribute('data-reference-id'),commentId)
       await marker.click()
-      await page.getByRole('dialog',{name:'Comment thread',exact:true}).getByText('Track this rollout node.').waitFor()
+      const thread=page.getByRole('dialog',{name:'Comment thread',exact:true})
+      await thread.getByText('Track this rollout node.').waitFor()
+      await thread.getByText('The router stays the rollout reference.').waitFor()
       await page.keyboard.press('Escape')
       if (shots && index===0) await page.screenshot({path:join(shots,'02-adjacent-edits-committed.png')})
       await send('Verify the committed rollout source.','Verified the exact committed rollout source and diagram IDs.')
     }
     assert.deepEqual(errors,[])
+  } catch (error) {
+    if (page && shots) {
+      await page.screenshot({path:join(shots,'fixture-failure.png')}).catch(()=>{})
+    }
+    throw error
   } finally {
     await browser?.close()
     await server?.close()

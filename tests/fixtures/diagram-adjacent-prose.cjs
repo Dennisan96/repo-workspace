@@ -29,7 +29,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   if (method==='initialize') send({id,result:{}})
   if (method==='skills/list') send({id,result:{data:[]}})
   if (method==='thread/start' || method==='thread/resume') {
-    thread=params.threadId || randomUUID()
+    thread=params?.threadId || randomUUID()
     send({id,result:{thread:{id:thread}}})
   }
   if (method!=='turn/start') return
@@ -45,8 +45,11 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(snapshot.version,2)
       assert.equal(snapshot.fields.body,before(graph)+ending)
       assert.match(prompt,/diagram rollout, node router, version 2/)
+      const commentId=prompt.match(/Comment ID: (\S+)/)?.[1]
+      assert.ok(commentId)
       call('suggest_changes',{base_version_id:2,operation_id:'add-validation',
-        edits:[{target:'body',value:before(graph)+'\n\n'+prose}]})
+        edits:[{target:'body',value:before(graph)+'\n\n'+prose}],
+        comment_replies:[{comment_id:commentId,reply:'The router stays the rollout reference.'}]})
       reply='Staged the adjacent validation section.'
     } else {
       const snapshot=call('read_artifact')
@@ -56,6 +59,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.ok(position?.length===2)
       const expected={...graph,nodes:[{...graph.nodes[0],position},graph.nodes[1]]}
       assert.equal(snapshot.fields.body,before(expected)+'\n\n'+prose)
+      assert.equal(snapshot.addressed_comments[0].version,3)
       reply='Verified the exact committed rollout source and diagram IDs.'
     }
     send({id,result:{turn:{id:'turn'}}})
