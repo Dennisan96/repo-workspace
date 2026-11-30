@@ -2,7 +2,7 @@
 // Deterministic peer for the production stream-json launcher and session-scoped MCP server.
 const {createInterface} = require('node:readline')
 const {spawnSync} = require('node:child_process')
-const {appendFileSync} = require('node:fs')
+const {appendFileSync,writeFileSync} = require('node:fs')
 const {join} = require('node:path')
 const thread = '3a93a187-3e09-4bba-9b55-f1d87d77c1d7'
 const args = process.argv.slice(2)
@@ -10,6 +10,7 @@ const resumed = args.includes('--resume') && args[args.indexOf('--resume') + 1] 
 const send = value => console.log(JSON.stringify(value))
 function stage() {
   const config = JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.workspace_artifacts
+  if (!resumed) writeFileSync(join(__dirname,'original-tool'),JSON.stringify(config))
   const request = {id:1, method:'tools/call', params:{name:'create_document',
     arguments:{operation_id:'review-delivery', title:'Delivery decision', markdown:'Retry once.'}}}
   const child = spawnSync(config.command, config.args, {input:JSON.stringify(request)+'\n',encoding:'utf8'})

@@ -14,6 +14,12 @@ pub struct Process(Child);
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // The harness owns tool and MCP children. Stop the group before releasing the
+        // chat claim, including when the harness has exited with tools still running.
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL);
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -23,6 +29,8 @@ pub fn spawn(
     mut cmd: Command,
     emit: impl Fn(Output) -> Result<()> + Send + 'static,
 ) -> Result<(Process, ChildStdin)> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -71,4 +79,39 @@ pub fn spawn(
         let _ = emit(Output::Exited(error));
     });
     Ok((Process(child), writer))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn ending_a_turn_stops_its_tool_subprocesses() -> Result<()> {
+        let (send, receive) = mpsc::channel();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r#"sleep 60 & printf '{"tool":%s}\n' "$!"; wait"#]);
+        let (process, _stdin) = spawn(command, move |output| {
+            send.send(output)
+                .map_err(|_| anyhow::anyhow!("Test receiver closed"))?;
+            Ok(())
+        })?;
+        let Output::Message(started) = receive.recv_timeout(Duration::from_secs(5))? else {
+            anyhow::bail!("The harness exited before its tool started");
+        };
+        let tool = started["tool"]
+            .as_i64()
+            .expect("fixture returns its tool PID") as libc::pid_t;
+        assert_eq!(
+            unsafe { libc::getpgid(tool) },
+            process.0.id() as libc::pid_t
+        );
+        drop(process);
+        // The tool inherited stdout. EOF proves it released that pipe too.
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(3))?,
+            Output::Exited(_)
+        ));
+        Ok(())
+    }
 }

@@ -39,7 +39,7 @@ fn with<T>(
     let mut sessions = state.lock().map_err(|e| e.to_string())?;
     f(sessions.entry(id.to_owned()).or_default()).map_err(|e| e.to_string())
 }
-fn ensure_id(id: &str) -> Result<()> {
+pub(crate) fn ensure_id(id: &str) -> Result<()> {
     ensure!(
         id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
         "Invalid session ID"
@@ -633,7 +633,7 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
     }
     let claim =
         session_store::lock(root, session)?.context("Another turn is active in this chat.")?;
-    let current = session_store::recover_locked(&mut db, session)?;
+    let current = session_store::recover_locked(&mut db, root, session)?;
     ensure!(
         submission.expected_revision == current.revision,
         "The chat changed. Refresh it before sending."

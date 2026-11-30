@@ -93,6 +93,7 @@ fn main() -> Result<()> {
         );
         let db = Path::new(&args[2]);
         let trace = if args.len() == 6 {
+            workspace::ensure_id(&args[5].to_string_lossy())?;
             Some(trace::Trace::new(
                 db.parent().unwrap(),
                 &args[4].to_string_lossy(),

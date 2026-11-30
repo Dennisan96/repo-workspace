@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, mkdir, readFile, realpath, watch, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'vite'
@@ -66,6 +67,22 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
   if(method==='turn/start'){
     audit('prompt '+params.input[0].text)
+    if(params.input[0].text==='Preview after the last view closes.'){
+      send({id,result:{turn:{id:'turn'}}})
+      send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'waiting',delta:'Waiting for the preview.'}})
+      const fs=require('node:fs')
+      const gate=${JSON.stringify(join(dir,'start-preview'))}
+      fs.watchFile(gate,{interval:40},stat=>{
+        if(!stat.size)return
+        fs.unwatchFile(gate)
+        let outcome='Rendered without a view.'
+        try { artifact('preview_diagram',{diagram}) } catch(error){ outcome=error.message }
+        send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'preview',delta:outcome}})
+        send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
+        fs.writeFileSync(${JSON.stringify(join(dir,'preview-outcome'))},outcome)
+      })
+      return
+    }
     let message=resumed?'Resumed after reload.':'Streaming the first turn.'
     try {
       if(params.input[0].text==='Create a design document.'){
@@ -314,6 +331,29 @@ createInterface({input:process.stdin}).on('line',line=>{
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     await fresh.locator('#version').getByText('Version 3',{exact:true}).waitFor()
     await fresh.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
+    // A preview needs a connected document panel. After every view closes, only
+    // the preview should time out; the provider can still finish the same turn.
+    await fresh.close()
+    await page.locator('#prompt').fill('Preview after the last view closes.')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    await page.getByText('Waiting for the preview.',{exact:true}).waitFor()
+    await page.close()
+    const events = watch(dir, {signal:AbortSignal.timeout(30_000)})
+    try {
+      const finished = (async () => {
+        for await (const event of events) if (event.filename==='preview-outcome') break
+      })()
+      await writeFile(join(dir,'start-preview'),'ready')
+      await finished
+    } finally {
+      await events.return()
+    }
+    const outcome = await readFile(join(dir,'preview-outcome'),'utf8')
+    assert.match(outcome,/preview timed out/i)
+    const reopened = await browserContext.newPage()
+    await reopened.goto('http://127.0.0.1:' + server.httpServer.address().port)
+    await reopened.getByText(outcome,{exact:true}).waitFor()
+    await reopened.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   } finally {
     await browser?.close()
     await server?.close()
@@ -365,6 +405,16 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     assert.equal(await decline.count(),0)
     await page.locator('#prompt').fill('Resume the decision review.')
     await page.getByRole('button',{name:'Send message',exact:true}).click()
+    await decline.waitFor()
+    const original = JSON.parse(await readFile(join(dir,'original-tool'),'utf8'))
+    const lateCall = {id:1,method:'tools/call',params:{name:'suggest_changes',arguments:{
+      base_version_id:1,operation_id:'late-edit',edits:[{field:'markdown',value:'Outdated draft.'}],
+    }}}
+    const late = JSON.parse(execFileSync(original.command,original.args,{
+      input:JSON.stringify(lateCall)+'\n',encoding:'utf8',
+    })).result
+    assert.equal(late.isError,true)
+    assert.match(late.content[0].text,/turn has ended/)
     await decline.click()
     await page.getByText('Read was deny.',{exact:true}).waitFor()
     await page.locator('#stop').waitFor({state:'hidden'})

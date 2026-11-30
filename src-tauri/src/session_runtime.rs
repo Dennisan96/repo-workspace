@@ -164,6 +164,7 @@ fn run(
         snapshot,
         text_flush: None,
         process: None,
+        tools: None,
         writer: None,
         stopping: None,
         trace: None,
@@ -188,6 +189,7 @@ struct Worker {
     snapshot: Snapshot,
     text_flush: Option<Instant>,
     process: Option<harness::Process>,
+    tools: Option<session_store::ToolLease>,
     writer: Option<SyncSender<Value>>,
     stopping: Option<Instant>,
     trace: Option<trace::Trace>,
@@ -213,6 +215,7 @@ impl Worker {
         }
         let output = events.clone();
         let process = command.and_then(|command| {
+            self.tools = Some(session_store::ToolLease::acquire(root, &self.run_id)?);
             harness::spawn(command, move |event| {
                 let event = match event {
                     harness::Output::Message(message) => Event::Message(message),
@@ -403,6 +406,7 @@ impl Worker {
     fn commit(&mut self) -> Result<()> {
         self.text_flush = None;
         if !self.snapshot.active() {
+            self.tools.take();
             self.writer.take();
             self.process.take();
             if let Ok(db) = store::connect(&self.artifact_db) {

@@ -264,6 +264,45 @@ pub fn lock(root: &Path, session: &str) -> Result<Option<File>> {
     }
 }
 
+// A tool can outlive its harness or a crashed host. Only the worker for this exact
+// run holds this lock. A subsequent turn in the same chat gets a different file.
+pub struct ToolLease {
+    path: PathBuf,
+    _owner: File,
+}
+
+impl ToolLease {
+    fn path(root: &Path, run: &str) -> PathBuf {
+        root.join("turn-locks").join(format!("{run}.tools"))
+    }
+
+    pub fn acquire(root: &Path, run: &str) -> Result<Self> {
+        let path = Self::path(root, run);
+        let owner = File::create_new(&path)?;
+        owner.try_lock()?;
+        Ok(Self {
+            path,
+            _owner: owner,
+        })
+    }
+
+    pub fn check(root: &Path, run: &str) -> Result<()> {
+        let closed = "This workspace turn has ended. Its document tools are closed.";
+        let file = File::open(Self::path(root, run)).context(closed)?;
+        match file.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => Ok(()),
+            Ok(()) => anyhow::bail!(closed),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for ToolLease {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
     type Row = (i64, Option<String>, Option<String>, bool);
     let (revision, data, progress, delivery): Row = db.query_row(
@@ -321,7 +360,7 @@ pub fn snapshot(
             let Some(_claim) = lock(root, session)? else {
                 return Ok(None);
             };
-            let recovered = recover_locked(db, session)?;
+            let recovered = recover_locked(db, root, session)?;
             return Ok((recovered.revision != since).then_some(recovered));
         }
     }
@@ -337,12 +376,15 @@ pub fn recover(db: &mut Connection, root: &Path, session: &str) -> Result<Snapsh
     let Some(_claim) = lock(root, session)? else {
         return Ok(snapshot);
     };
-    recover_locked(db, session)
+    recover_locked(db, root, session)
 }
 
-pub fn recover_locked(db: &mut Connection, session: &str) -> Result<Snapshot> {
+pub fn recover_locked(db: &mut Connection, root: &Path, session: &str) -> Result<Snapshot> {
     let mut snapshot = read(db, session)?;
     if snapshot.active() {
+        if let Some(turn) = &snapshot.turn {
+            let _ = std::fs::remove_file(ToolLease::path(root, &turn.run_id));
+        }
         let previous = snapshot.clone();
         snapshot.lost("The workspace closed before the agent finished.".into());
         update(db, session, &previous, &mut snapshot)?;
