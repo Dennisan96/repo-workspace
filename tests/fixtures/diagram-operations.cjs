@@ -72,8 +72,17 @@ createInterface({input:process.stdin}).on('line',line=>{
       call('create_document',{title:'Click completion flow',operation_id:'draft',markdown})
       reply='Staged the Click completion diagram.'
     } else if (prompt==='Show where Click resolves completion candidates.') {
-      assert.equal(call('read_artifact').version,2)
-      const args=request(2,'candidate-resolution')
+      const doc=call('read_artifact')
+      assert.equal(doc.version,2)
+      const args={...request(2,'candidate-resolution'),doc_id:doc.doc_id}
+      const previewArgs={doc_id:doc.doc_id,base_version_id:2,operations}
+      const render=mcp('tools/call',{name:'preview_diagram',arguments:previewArgs})
+      if (render.isError) throw Error(render.content[0].text)
+      assert.equal(JSON.parse(render.content[0].text).diagramId,graph.id)
+      assert.equal(render.content[1].mimeType,'image/png')
+      assert.deepEqual(call('read_artifact',{doc_id:doc.doc_id}).pending,[])
+      call('preview_diagram',{...previewArgs,base_version_id:1},/version changed/)
+      call('preview_diagram',{...previewArgs,diagram:graph},/either diagram or operations/)
       call('suggest_diagram',{...args,operations:{...operations,edits:[
         ...operations.edits,{op:'reconnect_edge',id:'formatting',from:'absent',to:'format'},
       ]}},/unknown node/)

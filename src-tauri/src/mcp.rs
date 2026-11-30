@@ -156,11 +156,14 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
         list.as_array_mut().unwrap().push(json!({
             "name":"preview_diagram",
-            "description":"Inspect an unsaved diagram candidate. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. An open workspace window is optional. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
+            "description":"Preview a full diagram or the same operations and base you will pass to suggest_diagram. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. An open workspace window is optional. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
-            "inputSchema":{"type":"object","required":["diagram"],"additionalProperties":false,"properties":{
-                "doc_id":doc_id,"diagram":diagram,"scroll_x":offset,"scroll_y":offset
-            }}
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "oneOf":[{"required":["diagram"],"not":{"anyOf":[{"required":["base_version_id"]},{"required":["base_proposal_id"]},{"required":["operations"]}]}},
+                         {"required":["operations","base_version_id"],"not":{"required":["diagram"]}}],
+                "properties":{"doc_id":doc_id,"diagram":diagram,"operations":diagram_operations,
+                    "base_version_id":version,"base_proposal_id":proposal,"scroll_x":offset,"scroll_y":offset}
+            }
         }));
     }
     list
@@ -227,21 +230,25 @@ fn list_documents(db: &Connection, session_run: Option<(&str, &str)>) -> Result<
     Ok(json!({ "documents": documents, "pinned_doc_id": pinned }))
 }
 
+fn markdown_body(snapshot: &Value, proposal_id: Option<i64>) -> Option<&str> {
+    match proposal_id {
+        None => snapshot["fields"]["body"].as_str(),
+        Some(id) => snapshot["pending"]
+            .as_array()?
+            .iter()
+            .find(|p| p["id"].as_i64() == Some(id) && p["base"] == snapshot["version"])?["edits"]
+            .as_array()?
+            .iter()
+            .find(|edit| edit["target"] == "body")?["value"]
+            .as_str(),
+    }
+}
+
 fn read_artifact(db: &Connection, doc_id: &str) -> Result<Value> {
     let mut snapshot = store::snapshot_doc(db, doc_id, false)?;
     if snapshot["artifact_id"] == "document" {
         let proposal_id = &snapshot["initial_proposal_id"];
-        let body = if proposal_id.is_null() {
-            snapshot["fields"]["body"].as_str()
-        } else {
-            snapshot["pending"]
-                .as_array()
-                .and_then(|pending| pending.iter().find(|p| &p["id"] == proposal_id))
-                .and_then(|p| p["edits"].as_array())
-                .and_then(|edits| edits.iter().find(|edit| edit["target"] == "body"))
-                .and_then(|edit| edit["value"].as_str())
-        };
-        if let Some(body) = body {
+        if let Some(body) = markdown_body(&snapshot, proposal_id.as_i64()) {
             snapshot["source"] = document_patch::source(body, &snapshot["version"], proposal_id);
         }
     }
@@ -608,6 +615,46 @@ fn bound_evidence_repo<'a>(
     Ok((folder, identity.to_owned()))
 }
 
+fn preview_request(
+    db: &Connection,
+    doc_id: Option<&str>,
+    mut arguments: Value,
+) -> Result<diagram_preview::Request> {
+    let args = arguments
+        .as_object_mut()
+        .context("Supply diagram preview arguments.")?;
+    args.remove("doc_id");
+    if let Some(operations) = args.remove("operations") {
+        ensure!(
+            !args.contains_key("diagram"),
+            "Supply either diagram or operations."
+        );
+        let doc_id = doc_id.context("Choose an existing document for diagram operations.")?;
+        let snapshot = store::snapshot_doc(db, doc_id, false)?;
+        let base = args
+            .remove("base_version_id")
+            .and_then(|v| v.as_i64())
+            .filter(|id| *id > 0)
+            .context("Supply the current base_version_id to preview operations.")?;
+        ensure!(snapshot["artifact_id"] == "document" && snapshot["version"].as_i64() == Some(base),
+            "The document version changed or is unavailable. Read the current document before previewing.");
+        let draft = args
+            .remove("base_proposal_id")
+            .map(|v| {
+                v.as_i64()
+                    .filter(|id| *id > 0)
+                    .context("Supply a positive base_proposal_id.")
+            })
+            .transpose()?
+            .or(snapshot["initial_proposal_id"].as_i64());
+        let body = markdown_body(&snapshot, draft)
+            .context("The selected document or draft has no current Markdown body.")?;
+        let candidate = diagram::preview_operations(body, serde_json::from_value(operations)?)?;
+        args.insert("diagram".to_owned(), serde_json::to_value(candidate)?);
+    }
+    Ok(serde_json::from_value(arguments)?)
+}
+
 fn tool_result(
     db: &mut rusqlite::Connection,
     author: &str,
@@ -738,12 +785,8 @@ fn tool_result(
                 "Diagram preview needs an active Repo Workspace chat with a bound folder."
             )
         })?;
-        let mut arguments = params["arguments"].clone();
-        let doc_id = resolve_document(db, &arguments, session_run)?;
-        if let Some(properties) = arguments.as_object_mut() {
-            properties.remove("doc_id");
-        }
-        let request = serde_json::from_value(arguments)?;
+        let doc_id = resolve_document(db, &params["arguments"], session_run)?;
+        let request = preview_request(db, doc_id.as_deref(), params["arguments"].clone())?;
         let root = root.context("Diagram preview needs a workspace data directory.")?;
         let preview = diagram_preview::render(db, session, doc_id.as_deref(), request, root, run)?;
         return Ok(json!({"content":[

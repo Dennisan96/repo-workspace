@@ -605,7 +605,7 @@ fn replace_payload(fence: &str, json: &str) -> Result<String> {
     Ok(format!("{opening}{json}{ending}{closing}"))
 }
 
-pub(crate) fn apply_operations(body: &str, request: DiagramOperations) -> Result<String> {
+fn edited_block(body: &str, request: DiagramOperations) -> Result<Block> {
     let DiagramOperations { diagram_id, edits } = request;
     ensure!(
         (1..=MAX_OPERATIONS).contains(&edits.len()),
@@ -623,12 +623,23 @@ pub(crate) fn apply_operations(body: &str, request: DiagramOperations) -> Result
             .map_err(|error| anyhow::anyhow!("Diagram operation {} failed: {error}", index + 1))?;
     }
     block.diagram.validate()?;
-    let revised = serde_json::to_string(&block.diagram)?;
     ensure!(
-        original != revised,
+        original != serde_json::to_string(&block.diagram)?,
         "The diagram operations make no changes."
     );
-    let replacement = replace_payload(&body[block.bytes.clone()], &revised)?;
+    Ok(block)
+}
+
+pub(crate) fn preview_operations(body: &str, request: DiagramOperations) -> Result<Diagram> {
+    Ok(edited_block(body, request)?.diagram)
+}
+
+pub(crate) fn apply_operations(body: &str, request: DiagramOperations) -> Result<String> {
+    let block = edited_block(body, request)?;
+    let replacement = replace_payload(
+        &body[block.bytes.clone()],
+        &serde_json::to_string(&block.diagram)?,
+    )?;
     let mut updated = body.to_owned();
     updated.replace_range(block.bytes, &replacement);
     Ok(updated)
