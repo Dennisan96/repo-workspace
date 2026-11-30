@@ -222,27 +222,54 @@ fn agent_settings(db: &Connection, job: &Job) -> Result<(ProviderKind, Value)> {
 }
 
 fn historical(body: &str, citation: &Citation) -> bool {
-    let prose = format!(
-        "{} {}",
-        &body[citation.block.start..citation.link.start],
-        &body[citation.link.end..citation.block.end]
-    )
-    .to_ascii_lowercase();
-    let words = prose.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.');
-    prose.contains("used to ")
+    let before = body[citation.block.start..citation.link.start].trim_end();
+    let after = &body[citation.link.end..citation.block.end];
+    // A trailing citation can follow the sentence's punctuation. Periods
+    // inside a version or a decimal do not end the claim.
+    let stop = ['.', '!', '?'];
+    let sentence = before.trim_end_matches(stop);
+    let start = sentence
+        .rmatch_indices(stop)
+        .find(|(index, _)| sentence[index + 1..].starts_with(char::is_whitespace))
+        .map_or(0, |(index, _)| index + 1);
+    let end = if before.len() != sentence.len() {
+        0
+    } else {
+        after
+            .match_indices(stop)
+            .find(|(index, _)| after[index + 1..].starts_with(char::is_whitespace))
+            .map_or(after.len(), |(index, _)| index)
+    };
+    let prose = format!("{} {}", &sentence[start..], &after[..end]).to_ascii_lowercase();
+    let past_action = prose.match_indices("used to ").any(|(index, _)| {
+        let prefix = &prose[..index];
+        prefix.ends_with(char::is_whitespace)
+            && !matches!(
+                prefix.split_whitespace().next_back(),
+                Some(
+                    "is" | "are"
+                        | "was"
+                        | "were"
+                        | "be"
+                        | "been"
+                        | "being"
+                        | "get"
+                        | "gets"
+                        | "got"
+                )
+            )
+    });
+    past_action
         || prose.contains("previously ")
         || prose.contains("originally ")
-        || words.clone().any(|word| {
-            word.strip_prefix('v').is_some_and(|suffix| {
-                suffix.starts_with(|ch: char| ch.is_ascii_digit())
-                    && suffix.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-            }) || word.split_once('.').is_some_and(|(major, minor)| {
-                !major.is_empty()
-                    && minor.starts_with(|ch: char| ch.is_ascii_digit())
-                    && major.chars().all(|ch| ch.is_ascii_digit())
-                    && minor.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        || prose
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.')
+            .any(|word| {
+                word.strip_prefix('v').is_some_and(|suffix| {
+                    suffix.starts_with(|ch: char| ch.is_ascii_digit())
+                        && suffix.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+                })
             })
-        })
         || [
             "in version ",
             "in release ",

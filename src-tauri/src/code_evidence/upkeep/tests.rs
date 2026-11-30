@@ -66,6 +66,31 @@ impl Fixture {
 }
 
 #[test]
+fn historical_scope_follows_the_claim_next_to_the_citation() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for (prose, expected) in [
+        ("The default timeout is 1.5 seconds SOURCE.", false),
+        ("The counter is used to select a free slot SOURCE.", false),
+        (
+            "In v6 admission waited. Admission now runs immediately SOURCE.",
+            false,
+        ),
+        (
+            "Admission runs immediately SOURCE. In v6 admission waited.",
+            false,
+        ),
+        ("In p-limit v6.2.0, admission waited. SOURCE", true),
+        ("In version 6.2 the queue waited SOURCE.", true),
+        ("The old queue used to wait SOURCE.", true),
+    ] {
+        let body = prose.replace("SOURCE", &format!("[implementation]({})", fixture.original));
+        let citations = audit::collect(&fixture.db, repo(&fixture.job), &body, None, None)?;
+        assert_eq!(historical(&body, &citations[0]), expected, "{prose}");
+    }
+    Ok(())
+}
+
+#[test]
 fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_version() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fs::write(
