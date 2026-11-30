@@ -378,9 +378,19 @@ fn checkpoint_survives_manual_pause_but_is_discarded_for_stale_inputs() -> Resul
         Some("first batch")
     );
 
-    workspace_mode(&fixture.root, FIRST, Some(Mode::Manual))?;
+    workspace_mode(
+        &fixture.root,
+        FIRST,
+        Some(&first.binding),
+        Some(Mode::Manual),
+    )?;
     assert_eq!(fixture.pending()?, 0);
-    workspace_mode(&fixture.root, FIRST, Some(Mode::Automatic))?;
+    workspace_mode(
+        &fixture.root,
+        FIRST,
+        Some(&first.binding),
+        Some(Mode::Automatic),
+    )?;
     fixture.scan()?;
     let resumed = fixture.claim()?;
     assert_eq!(
