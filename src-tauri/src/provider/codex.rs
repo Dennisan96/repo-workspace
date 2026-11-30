@@ -37,6 +37,16 @@ pub(super) struct Codex {
     skills: Option<Vec<Value>>,
     turn_id: Option<String>,
     early_events: Vec<Value>,
+    children: HashMap<String, CodexChild>,
+    attachments: HashMap<String, String>,
+    next_attachment: usize,
+}
+
+struct CodexChild {
+    view: Child,
+    turn: Option<String>,
+    saw_task: bool,
+    saw_name: bool,
 }
 
 impl Adapter for Codex {
@@ -64,8 +74,16 @@ impl Adapter for Codex {
             self.response(cx, m, out);
             return;
         }
-        let thread_id = string(&m["params"]["threadId"]);
-        if cx.identity.is_none() || thread_id.is_some_and(|id| Some(id) != cx.identity.as_deref()) {
+        if cx.identity.is_none() {
+            return;
+        }
+        let p = &m["params"];
+        let thread = string(&p["threadId"]);
+        if cx.phase == Phase::Delivered
+            && (thread.is_some_and(|thread| Some(thread) != cx.identity.as_deref())
+                || (m["method"] == "thread/started"
+                    && child_parent(&p["thread"]) != cx.identity.as_deref()))
+        {
             return;
         }
         match cx.phase {
@@ -92,8 +110,12 @@ impl Adapter for Codex {
 
 impl Codex {
     fn response(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
-        let id = m["id"].as_i64();
         let result = &m["result"];
+        if let Some(thread) = string(&m["id"]).and_then(|id| self.attachments.remove(id)) {
+            self.child_attached(cx, &thread, result, out);
+            return;
+        }
+        let id = m["id"].as_i64();
         match id {
             Some(SKILLS) if self.initialized && self.skills.is_none() => {
                 let skills: Vec<_> = elements(&result["data"])
@@ -258,6 +280,25 @@ impl Codex {
     fn event(&mut self, cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
         let method = str_or_empty(&m["method"]);
         let p = &m["params"];
+        if method == "thread/started" {
+            let thread = &p["thread"];
+            if child_parent(thread) == cx.identity.as_deref() {
+                if let Some(id) =
+                    string(&thread["id"]).filter(|id| Some(*id) != cx.identity.as_deref())
+                {
+                    self.child(id, out).metadata(thread, out);
+                }
+            }
+            return;
+        }
+        if let Some(thread) =
+            string(&p["threadId"]).filter(|id| Some(*id) != cx.identity.as_deref())
+        {
+            if let Some(child) = self.children.get_mut(thread) {
+                child.event(cx, method, m, out);
+            }
+            return;
+        }
         let turn_id = string(&p["turnId"]).or_else(|| string(&p["turn"]["id"]));
         if turn_id.is_some_and(|id| Some(id) != self.turn_id.as_deref()) {
             return;
@@ -274,7 +315,7 @@ impl Codex {
                 }
             }
             "item/started" | "item/completed" => {
-                item(cx, &p["item"], method == "item/completed", out)
+                self.parent_item(cx, &p["item"], method == "item/completed", out)
             }
             "turn/completed" => self.complete(cx, &p["turn"], out),
             "error" if p["willRetry"] != true => {
@@ -290,14 +331,137 @@ impl Codex {
         }
     }
 
-    fn complete(&self, cx: &mut Context, turn: &Value, out: &mut Vec<Action>) {
+    fn child(&mut self, id: &str, out: &mut Vec<Action>) -> &mut CodexChild {
+        if !self.children.contains_key(id) {
+            let rpc_id = format!("workspace-subagent-{}", self.next_attachment);
+            self.next_attachment += 1;
+            self.attachments.insert(rpc_id.clone(), id.into());
+            // For already loaded threads, resume attaches this connection to live
+            // events. It does not start or steer the child's turn.
+            out.push(Action::Write(
+                json!({"id":rpc_id,"method":"thread/resume","params":{
+                    "threadId":id,"excludeTurns":true,
+                    "initialTurnsPage":{"limit":1,"itemsView":"full"}
+                }}),
+            ));
+            self.children.insert(
+                id.into(),
+                CodexChild {
+                    view: Child::new(id),
+                    turn: None,
+                    saw_task: false,
+                    saw_name: false,
+                },
+            );
+        }
+        self.children.get_mut(id).expect("registered child")
+    }
+
+    fn child_attached(&mut self, cx: &Context, id: &str, result: &Value, out: &mut Vec<Action>) {
+        let thread = &result["thread"];
+        if thread["id"] != id
+            || child_parent(thread).is_some_and(|parent| Some(parent) != cx.identity.as_deref())
+        {
+            return;
+        }
+        let Some(child) = self.children.get_mut(id) else {
+            return;
+        };
+        child.metadata(thread, out);
+        // A fork can carry inherited turns. Only hydrate a turn this connection
+        // saw on the child or an in-progress turn from the attached child.
+        for turn in elements(&result["initialTurnsPage"]["data"]) {
+            let Some(turn_id) = string(&turn["id"]) else {
+                continue;
+            };
+            if child.turn.as_deref() == Some(turn_id)
+                || (child.turn.is_none() && turn["status"] == "inProgress")
+            {
+                child.turn = Some(turn_id.into());
+                child.turn_items(turn, turn["status"] != "inProgress", out);
+            }
+        }
+    }
+
+    fn parent_item(&mut self, cx: &mut Context, i: &Value, completed: bool, out: &mut Vec<Action>) {
+        let parent = cx.identity.as_deref();
+        match i["type"].as_str() {
+            Some("subAgentActivity") => {
+                let Some(id) = string(&i["agentThreadId"]).filter(|id| Some(*id) != parent) else {
+                    return;
+                };
+                let state = match i["kind"].as_str() {
+                    Some("started") => Some("Running"),
+                    Some("completed") => Some("Done"),
+                    Some("interrupted") => Some("Interrupted"),
+                    _ => None,
+                };
+                let direct = string(&i["agentPath"])
+                    .is_some_and(|path| path.trim_matches('/').split('/').count() == 2);
+                let child = if i["kind"] == "started" && direct {
+                    self.child(id, out)
+                } else if let Some(child) = self.children.get_mut(id) {
+                    child
+                } else {
+                    return;
+                };
+                let path = string(&i["agentPath"])
+                    .and_then(|path| path.rsplit('/').find(|part| !part.is_empty()));
+                let name = if child.saw_name { None } else { path };
+                let state = state.filter(|state| *state != "Running" || !child.view.is_terminal());
+                child.view.header(name, None, state, out);
+            }
+            Some("collabAgentToolCall") if i["senderThreadId"].as_str() == parent => {
+                let spawn = i["tool"] == "spawnAgent" && i["status"] != "failed";
+                for id in elements(&i["receiverThreadIds"])
+                    .filter_map(string)
+                    .filter(|id| Some(*id) != parent)
+                {
+                    let agent = &i["agentsStates"][id];
+                    let state = match agent["status"].as_str() {
+                        Some("pendingInit" | "running") => Some("Running"),
+                        Some("completed") => Some("Done"),
+                        Some("errored") => Some("Failed"),
+                        Some("interrupted" | "shutdown") => Some("Interrupted"),
+                        _ => None,
+                    };
+                    let child = if spawn && agent["status"] != "notFound" {
+                        self.child(id, out)
+                    } else if let Some(child) = self.children.get_mut(id) {
+                        child
+                    } else {
+                        continue;
+                    };
+                    let task = if spawn && !child.saw_task {
+                        string(&i["prompt"])
+                    } else {
+                        None
+                    };
+                    child.saw_task |= task.is_some();
+                    let state =
+                        state.filter(|state| *state != "Running" || !child.view.is_terminal());
+                    child.view.header(None, task, state, out);
+                    if let Some(message) = string(&agent["message"]) {
+                        child.view.summary("collab-result", message, out);
+                    }
+                }
+                item(&mut cx.items, i, completed, out);
+            }
+            _ => item(&mut cx.items, i, completed, out),
+        }
+    }
+
+    fn complete(&mut self, cx: &mut Context, turn: &Value, out: &mut Vec<Action>) {
         for completed in elements(&turn["items"]) {
-            item(cx, completed, true, out);
+            self.parent_item(cx, completed, true, out);
         }
         let error = match turn["status"].as_str() {
             Some("completed") => None,
             Some("interrupted") => {
-                cx.end(Action::Interrupted(codex_error(&turn["error"], "Turn stopped.")), out);
+                cx.end(
+                    Action::Interrupted(codex_error(&turn["error"], "Turn stopped.")),
+                    out,
+                );
                 return;
             }
             Some("failed") => Some(codex_error(
@@ -307,6 +471,132 @@ impl Codex {
             _ => Some("Codex did not report a recognized terminal turn status.".into()),
         };
         cx.finish(error, out);
+    }
+}
+
+fn child_parent(thread: &Value) -> Option<&str> {
+    string(&thread["parentThreadId"])
+        .or_else(|| string(&thread["source"]["subagent"]["thread_spawn"]["parent_thread_id"]))
+}
+
+impl CodexChild {
+    fn metadata(&mut self, thread: &Value, out: &mut Vec<Action>) {
+        let source = &thread["source"]["subagent"]["thread_spawn"];
+        let name = string(&thread["agentNickname"])
+            .or_else(|| string(&source["agent_nickname"]))
+            .or_else(|| string(&thread["name"]));
+        self.saw_name |= name.is_some();
+        self.view.header(name, None, None, out);
+        self.thread_status(&thread["status"], out);
+    }
+
+    fn thread_status(&mut self, status: &Value, out: &mut Vec<Action>) {
+        let state = if self.view.is_terminal() {
+            None
+        } else if status["type"] == "active" {
+            let waiting = elements(&status["activeFlags"]).any(|flag| {
+                matches!(
+                    flag.as_str(),
+                    Some("waitingOnUserInput" | "waitingOnApproval")
+                )
+            });
+            Some(if waiting { "Needs input" } else { "Running" })
+        } else if status["type"] == "systemError" {
+            Some("Failed")
+        } else {
+            None
+        };
+        if state.is_some() {
+            self.view.header(None, None, state, out);
+        }
+    }
+
+    fn turn_items(&mut self, turn: &Value, complete: bool, out: &mut Vec<Action>) {
+        for entry in elements(&turn["items"]) {
+            self.transcript_item(entry, complete, out);
+        }
+    }
+
+    fn transcript_item(&mut self, entry: &Value, complete: bool, out: &mut Vec<Action>) {
+        let start = out.len();
+        if entry["type"] == "userMessage" {
+            let text = join_details(elements(&entry["content"]).filter_map(|part| {
+                (part["type"] == "text")
+                    .then(|| string(&part["text"]))
+                    .flatten()
+            }));
+            if !text.is_empty() {
+                if let Some(id) = string(&entry["id"]) {
+                    out.push(Action::Item {
+                        item: json!({"id":id,"kind":"user","text":text}),
+                        append: false,
+                    });
+                }
+            }
+        } else {
+            item(&mut self.view.items, entry, complete, out);
+        }
+        self.view.route(&mut out[start..]);
+        if !self.saw_task && entry["type"] == "userMessage" {
+            if let Some(task) = elements(&entry["content"]).find_map(|part| {
+                (part["type"] == "text")
+                    .then(|| string(&part["text"]))
+                    .flatten()
+            }) {
+                self.saw_task = true;
+                self.view.header(None, Some(task), None, out);
+            }
+        }
+    }
+
+    fn event(&mut self, cx: &mut Context, method: &str, m: &Value, out: &mut Vec<Action>) {
+        let p = &m["params"];
+        let turn = &p["turn"];
+        let turn_id = string(&p["turnId"]).or_else(|| string(&turn["id"]));
+        if method == "turn/started" {
+            if let Some(id) = turn_id {
+                self.turn = Some(id.into());
+                self.view.header(None, None, Some("Running"), out);
+                self.turn_items(turn, false, out);
+            }
+            return;
+        }
+        if turn_id.is_some_and(|id| self.turn.as_deref().is_some_and(|current| id != current)) {
+            return;
+        }
+        if self.turn.is_none() {
+            self.turn = turn_id.map(str::to_owned);
+        }
+        let start = out.len();
+        if m["id"].is_string() || m["id"].as_i64().is_some() {
+            request(cx, m, out);
+        } else {
+            match method {
+                "serverRequest/resolved" => cx.close_request(&p["requestId"], out),
+                "thread/status/changed" => return self.thread_status(&p["status"], out),
+                "item/started" | "item/completed" => {
+                    return self.transcript_item(&p["item"], method == "item/completed", out);
+                }
+                "item/agentMessage/delta" | "item/plan/delta" => {
+                    if let (Some(id), Some(delta)) = (string(&p["itemId"]), p["delta"].as_str()) {
+                        self.view.items.text(id, delta, true, false, out);
+                    }
+                }
+                "turn/completed" => {
+                    self.turn_items(turn, true, out);
+                    let state = match turn["status"].as_str() {
+                        Some("completed") => Some("Done"),
+                        Some("failed") => Some("Failed"),
+                        Some("interrupted") => Some("Interrupted"),
+                        _ => None,
+                    };
+                    self.view.header(None, None, state, out);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.view.route(&mut out[start..]);
     }
 }
 
@@ -476,7 +766,7 @@ fn unsupported(cx: &mut Context, id: &Value, method: &str, out: &mut Vec<Action>
     out.push(Action::Write(json!({"id":id,"error":{"code":-32601,"message":format!("This workspace does not support {method}")}})));
 }
 
-fn item(cx: &mut Context, i: &Value, completed: bool, out: &mut Vec<Action>) {
+fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
     let Some(id) = string(&i["id"]) else { return };
     let state = if !completed {
         "Working"
@@ -490,8 +780,7 @@ fn item(cx: &mut Context, i: &Value, completed: bool, out: &mut Vec<Action>) {
     };
     let (title, detail) = match i["type"].as_str() {
         Some("agentMessage" | "plan") => {
-            cx.items
-                .text(id, str_or_empty(&i["text"]), false, completed, out);
+            items.text(id, str_or_empty(&i["text"]), false, completed, out);
             return;
         }
         Some("commandExecution") => (
@@ -524,27 +813,8 @@ fn item(cx: &mut Context, i: &Value, completed: bool, out: &mut Vec<Action>) {
                 detail,
             )
         }
-        Some("subAgentActivity") => {
-            let kind = str_or_empty(&i["kind"]);
-            let state = match kind {
-                "started" | "interacted" => "Working",
-                "completed" => "Done",
-                "interrupted" => "Interrupted",
-                _ => state,
-            };
-            let agent_id = string(&i["agentThreadId"]).unwrap_or(id);
-            let title = format!("Subagent · {}", string(&i["agentPath"]).unwrap_or(agent_id));
-            cx.items.activity(
-                &format!("subagent-{agent_id}"),
-                Some(&title),
-                kind,
-                state,
-                out,
-            );
-            return;
-        }
         Some("webSearch") => ("Web search".into(), str_or_empty(&i["query"]).into()),
         _ => return,
     };
-    cx.items.activity(id, Some(&title), &detail, state, out);
+    items.activity(id, Some(&title), &detail, state, out);
 }

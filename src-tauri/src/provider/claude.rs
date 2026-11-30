@@ -27,6 +27,15 @@ pub(super) struct Claude {
     root_stream: Option<String>,
     early_events: Vec<Value>,
     task_tools: HashMap<String, String>,
+    root_tools: HashSet<String>,
+    children: HashMap<String, ClaudeChild>,
+    child_events: HashMap<String, Vec<Value>>,
+    child_event_count: usize,
+}
+
+struct ClaudeChild {
+    view: Child,
+    stream: Option<String>,
 }
 
 impl Adapter for Claude {
@@ -66,7 +75,17 @@ impl Adapter for Claude {
         let message_type = str_or_empty(&m["type"]);
         let subtype = str_or_empty(&m["subtype"]);
         let parent = string(&m["parent_tool_use_id"]);
-        let init = message_type == "system" && subtype == "init";
+        let init = parent.is_none() && message_type == "system" && subtype == "init";
+        if parent.is_some()
+            && string(&m["session_id"]).is_some_and(|id| {
+                cx.expected_id
+                    .as_deref()
+                    .or(cx.identity.as_deref())
+                    .is_some_and(|parent| id != parent)
+            })
+        {
+            return;
+        }
         if let Some(error) = failure(&m, parent.is_none()) {
             match error {
                 Failure::SignIn if cx.phase != Phase::Accepted => cx.reject(SIGN_IN.into(), out),
@@ -161,11 +180,28 @@ impl Claude {
     }
 
     fn event(&mut self, cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
-        let root = string(&m["parent_tool_use_id"]).is_none();
-        match m["type"].as_str() {
+        let kind = m["type"].as_str();
+        if let Some(parent) = string(&m["parent_tool_use_id"]) {
+            if matches!(kind, Some("assistant" | "stream_event" | "user")) {
+                if let Some(child) = self.children.get_mut(parent) {
+                    child.event(m, out);
+                } else {
+                    self.defer_child(parent, m);
+                }
+            }
+            return;
+        }
+        match kind {
             Some("control_request") if m["request"]["subtype"] == "can_use_tool" => {
                 if Self::accept(cx, out) {
+                    let start = out.len();
                     request(cx, m, out);
+                    if let Some(child) = string(&m["request"]["agent_id"])
+                        .and_then(|agent| self.task_tools.get(agent))
+                        .and_then(|tool| self.children.get(tool))
+                    {
+                        child.view.route(&mut out[start..]);
+                    }
                 }
             }
             Some("control_request") => {
@@ -175,25 +211,60 @@ impl Claude {
                 ));
             }
             Some("control_cancel_request") => cx.close_request(&m["request_id"], out),
-            Some("stream_event") if root => self.stream(cx, &m["event"], out),
-            Some("assistant") => {
-                if (root && Self::accept(cx, out)) || (!root && cx.phase == Phase::Accepted) {
-                    assistant(cx, &m["message"], root, out);
+            Some("stream_event") => {
+                let event = &m["event"];
+                if event["type"] == "message_start"
+                    && event["message"]["model"] != "<synthetic>"
+                    && string(&event["message"]["id"]).is_some()
+                    && Self::accept(cx, out)
+                {
+                    update_model(cx, &event["message"]["model"], out);
+                }
+                if cx.phase == Phase::Accepted {
+                    stream(&mut cx.items, &mut self.root_stream, event, out);
+                }
+            }
+            Some("assistant") if Self::accept(cx, out) => {
+                let message = &m["message"];
+                update_model(cx, &message["model"], out);
+                assistant(&mut cx.items, message, out);
+                for part in elements(&message["content"]).filter(|part| part["type"] == "tool_use")
+                {
+                    let Some(tool) = string(&part["id"]) else {
+                        continue;
+                    };
+                    self.root_tools.insert(tool.into());
+                    if matches!(part["name"].as_str(), Some("Agent" | "Task")) {
+                        self.register_child(tool, &part["input"], out);
+                    }
+                    if let Some(events) = self.child_events.remove(tool) {
+                        self.child_event_count -= events.len();
+                        for event in events {
+                            self.event(cx, &event, out);
+                        }
+                    }
                 }
             }
             Some("user") => {
                 for result in
                     elements(&m["message"]["content"]).filter(|part| part["type"] == "tool_result")
                 {
-                    if let Some(id) = string(&result["tool_use_id"]) {
-                        let state = if result["is_error"] == true {
-                            "Failed"
-                        } else {
-                            "Done"
-                        };
-                        if state == "Failed" || !self.task_tools.values().any(|tool| tool == id) {
-                            cx.items.activity(id, None, "", state, out);
+                    let Some(id) = string(&result["tool_use_id"]) else {
+                        continue;
+                    };
+                    if let Some(child) = self.children.get_mut(id) {
+                        if result["is_error"] == true {
+                            child.view.header(None, None, Some("Failed"), out);
+                        } else if m["tool_use_result"]["status"] == "completed"
+                            && !child.view.is_terminal()
+                        {
+                            child.view.header(None, None, Some("Done"), out);
                         }
+                    }
+                    if result["is_error"] == true
+                        || !self.task_tools.values().any(|tool| tool == id)
+                    {
+                        tool_result(&mut cx.items, result, out);
                     }
                 }
             }
@@ -230,60 +301,158 @@ impl Claude {
         }
     }
 
-    fn stream(&mut self, cx: &mut Context, event: &Value, out: &mut Vec<Action>) {
-        match event["type"].as_str() {
-            Some("message_start") if event["message"]["model"] != "<synthetic>" => {
-                if let Some(id) = string(&event["message"]["id"]) {
-                    if Self::accept(cx, out) {
-                        self.root_stream = Some(id.into());
-                        update_model(cx, &event["message"]["model"], out);
-                    }
-                }
-            }
-            Some("content_block_start" | "content_block_delta") => {
-                let delta = event["type"] == "content_block_delta";
-                let text = if delta && event["delta"]["type"] == "text_delta" {
-                    event["delta"]["text"].as_str()
-                } else if !delta && event["content_block"]["type"] == "text" {
-                    event["content_block"]["text"].as_str()
-                } else {
-                    None
-                };
-                if let (Some(message), Some(index), Some(text)) =
-                    (self.root_stream.as_deref(), event["index"].as_u64(), text)
-                {
-                    cx.items
-                        .text(&format!("{message}:{index}"), text, delta, false, out);
-                }
-            }
-            Some("message_stop") => self.root_stream = None,
-            _ => {}
+    fn defer_child(&mut self, tool: &str, m: &Value) {
+        if self.child_event_count < EARLY_LIMIT {
+            self.child_events
+                .entry(tool.into())
+                .or_default()
+                .push(m.clone());
+            self.child_event_count += 1;
         }
     }
 
+    fn register_child(&mut self, tool: &str, input: &Value, out: &mut Vec<Action>) {
+        let child = self
+            .children
+            .entry(tool.into())
+            .or_insert_with(|| ClaudeChild {
+                view: Child::new(tool),
+                stream: None,
+            });
+        let name = string(&input["name"])
+            .or_else(|| string(&input["description"]))
+            .or_else(|| string(&input["subagent_type"]));
+        let task = string(&input["prompt"]).or_else(|| string(&input["description"]));
+        child.view.header(name, task, None, out);
+    }
+
     fn task(&mut self, cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
-        let task_id = string(&m["task_id"]);
-        let tool_id = string(&m["tool_use_id"]);
-        if let (Some(task), Some(tool)) = (task_id, tool_id) {
-            self.task_tools.insert(task.into(), tool.into());
-        }
-        let Some(id) = tool_id.or_else(|| {
-            task_id.map(|id| self.task_tools.get(id).map(String::as_str).unwrap_or(id))
-        }) else {
+        let Some(task) = string(&m["task_id"]) else {
             return;
         };
-        let title = string(&m["description"]).map(|name| format!("Subagent · {name}"));
-        let state = match m["status"].as_str() {
-            Some("completed") => "Done",
-            Some("failed") => "Failed",
-            Some("stopped" | "killed" | "interrupted") => "Interrupted",
-            Some("paused") => "Waiting",
-            _ => "Working",
+        let started = m["subtype"] == "task_started";
+        let native_tool = string(&m["tool_use_id"]);
+        if started {
+            if let Some(tool) = native_tool {
+                if !self.root_tools.contains(tool) {
+                    self.defer_child(tool, m);
+                    return;
+                }
+                if self
+                    .task_tools
+                    .get(task)
+                    .is_some_and(|previous| previous != tool)
+                {
+                    return;
+                }
+                self.task_tools.insert(task.into(), tool.into());
+            }
+        }
+        let Some(tool) = self.task_tools.get(task) else {
+            return;
         };
-        let detail = string(&m["summary"])
-            .or_else(|| string(&m["last_tool_name"]))
-            .unwrap_or_default();
-        cx.items.activity(id, title.as_deref(), detail, state, out);
+        if native_tool.is_some_and(|native| native != tool) {
+            return;
+        }
+        let child = self.children.get_mut(tool);
+        let terminal = child.as_ref().is_some_and(|child| child.view.is_terminal());
+        let state = match m["patch"]["status"]
+            .as_str()
+            .or_else(|| m["status"].as_str())
+        {
+            Some("completed") => Some("Done"),
+            Some("failed") => Some("Failed"),
+            Some("stopped" | "killed" | "interrupted" | "cancelled") => Some("Interrupted"),
+            Some("paused") if !terminal => Some("Paused"),
+            Some("running" | "pending") => Some("Running"),
+            _ if started && !terminal => Some("Running"),
+            _ => None,
+        };
+        let detail = string(&m["summary"]).or_else(|| string(&m["patch"]["error"]));
+        let label = if let Some(child) = child {
+            if state.is_some() {
+                child.view.header(None, None, state, out);
+            }
+            if let Some(detail) = detail {
+                child.view.summary("task-summary", detail, out);
+            }
+            "Subagent"
+        } else {
+            "Task"
+        };
+        let name = string(&m["description"]).map(|name| format!("{label} · {name}"));
+        let activity_state = match state {
+            Some("Running") => "Working",
+            Some("Paused") => "Waiting",
+            Some(state) => state,
+            None => return,
+        };
+        cx.items.activity(
+            tool,
+            name.as_deref(),
+            detail.unwrap_or_default(),
+            activity_state,
+            out,
+        );
+    }
+}
+
+impl ClaudeChild {
+    fn event(&mut self, m: &Value, out: &mut Vec<Action>) {
+        let start = out.len();
+        match m["type"].as_str() {
+            Some("stream_event") => {
+                stream(&mut self.view.items, &mut self.stream, &m["event"], out)
+            }
+            Some("assistant") => assistant(&mut self.view.items, &m["message"], out),
+            Some("user") => {
+                for result in
+                    elements(&m["message"]["content"]).filter(|part| part["type"] == "tool_result")
+                {
+                    tool_result(&mut self.view.items, result, out);
+                }
+            }
+            _ => {}
+        }
+        if out.len() > start {
+            self.view.route(&mut out[start..]);
+        }
+    }
+}
+
+fn stream(items: &mut Items, current: &mut Option<String>, event: &Value, out: &mut Vec<Action>) {
+    match event["type"].as_str() {
+        Some("message_start") if event["message"]["model"] != "<synthetic>" => {
+            *current = string(&event["message"]["id"]).map(str::to_owned);
+        }
+        Some("content_block_start" | "content_block_delta") => {
+            let delta = event["type"] == "content_block_delta";
+            let text = if delta && event["delta"]["type"] == "text_delta" {
+                event["delta"]["text"].as_str()
+            } else if !delta && event["content_block"]["type"] == "text" {
+                event["content_block"]["text"].as_str()
+            } else {
+                None
+            };
+            if let (Some(message), Some(index), Some(text)) =
+                (current.as_deref(), event["index"].as_u64(), text)
+            {
+                items.text(&format!("{message}:{index}"), text, delta, false, out);
+            }
+        }
+        Some("message_stop") => *current = None,
+        _ => {}
+    }
+}
+
+fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
+    if let Some(id) = string(&result["tool_use_id"]) {
+        let state = if result["is_error"] == true {
+            "Failed"
+        } else {
+            "Done"
+        };
+        items.activity(id, None, "", state, out);
     }
 }
 
@@ -319,7 +488,7 @@ fn failure(m: &Value, root: bool) -> Option<Failure> {
                 .into(),
         ));
     }
-    if m["type"] == "result" {
+    if root && m["type"] == "result" {
         let subtype = str_or_empty(&m["subtype"]);
         let errors = join_details(elements(&m["errors"]).filter_map(string));
         let message = if errors.is_empty() {
@@ -357,15 +526,12 @@ fn update_model(cx: &mut Context, raw: &Value, out: &mut Vec<Action>) {
     }
 }
 
-fn assistant(cx: &mut Context, message: &Value, root: bool, out: &mut Vec<Action>) {
-    if root {
-        update_model(cx, &message["model"], out);
-    }
+fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
     for (index, part) in elements(&message["content"]).enumerate() {
         match part["type"].as_str() {
-            Some("text") if root => {
+            Some("text") => {
                 if let Some(id) = string(&message["id"]) {
-                    cx.items.text(
+                    items.text(
                         &format!("{id}:{index}"),
                         str_or_empty(&part["text"]),
                         false,
@@ -388,7 +554,7 @@ fn assistant(cx: &mut Context, message: &Value, root: bool, out: &mut Vec<Action
                     } else {
                         (name.to_owned(), pretty(input))
                     };
-                    cx.items.activity(id, Some(&title), &detail, "Working", out);
+                    items.activity(id, Some(&title), &detail, "Working", out);
                 }
             }
             _ => {}
