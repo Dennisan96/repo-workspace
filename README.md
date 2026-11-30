@@ -17,6 +17,8 @@ Vite picks up frontend changes. The first workspace connection starts a local Ru
 
 The web app saves chats and documents in `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. Opening the same web instance in another browser recovers saved chats from that directory. Unsent drafts and the active chat stay in browser storage for this URL. Run `npm run test:web` for the browser reload and recovery regression with headless Chrome.
 
+For a direct `cargo test --manifest-path src-tauri/Cargo.toml` on a fresh checkout, first run `npm ci` and `npm run build` to generate the frontend assets and bundled renderer. `npm test` builds the assets before running the suites.
+
 ## Run on macOS
 
 Install the Xcode command line tools, Rust, Node.js 22.12 or newer, and a coding CLI. From this directory run:
