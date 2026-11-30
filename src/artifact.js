@@ -1,4 +1,4 @@
-import { diagramElement, documentDiagram, documentMarkdown, hydrateDocumentDiagrams, markdown, replaceDiagramLabel } from './markdown.js'
+import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel } from './markdown.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
@@ -28,7 +28,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   })
   let referenceFrame
   let selectedDiagramParts=new Set()
-  let anchor, reviewDraft, renderedMarkdown, renderedInteractive, savingReview=false
+  let anchor, reviewDraft, renderedMarkdown, renderedInteractive, renderedEnvironment, savingReview=false
   const documentCopy=mountDocumentCopy(root,invoke,{
     getVersion:()=>historical?.version ?? doc?.version,
     drawLegacy(fields) {
@@ -40,7 +40,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   const report=e=>{ $('feedback').textContent=String(e);trace('artifact.error',{error:String(e)}) }
   function controls() {
     $('suggest').disabled=savingText || !!historical
-    $('apply').disabled=applying || !selected.size || !!historical
+    $('apply').disabled=applying || editingRequests>0 || !selected.size || !!historical
     historyButton.disabled=editingRequests>0 || changeQueue.busy
     documentCopy.button.hidden=!(historical || doc?.version>1)
     documentCopy.button.disabled=changeQueue.busy
@@ -54,7 +54,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const previewed=Number(localStorage.getItem(previewKey()))
     $('apply-preview').hidden=!!historical || changeQueue.open || selected.size!==1 || !selected.has(previewed)
     $('apply-preview').disabled=$('apply').disabled
-    $('apply-preview').title=doc ? 'Apply as version '+(doc.version+1) : ''
+    const inChanges=reviewPreviewsInChanges()
+    $('apply').lastChild.textContent=inChanges?'Review selected':'Apply selected'
+    $('apply-preview').textContent=inChanges?'Review update':'Apply update'
+    $('apply-preview').title=inChanges?'Review the selected update':doc?'Apply as version '+(doc.version+1):''
     changed()
   }
   function draftKey(key=target) { return JSON.stringify([sessionId,repo,key]) }
@@ -76,7 +79,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     while (oldEnd>start && newEnd>start && previous[oldEnd-1]===next[newEnd-1]) {oldEnd--;newEnd--}
     return {start,before:previous.slice(start,oldEnd).join('\n'),after:next.slice(start,newEnd).join('\n')}
   }
-  function openChanges() {
+  function openChanges({proposals}={}) {
     if (editingRequests || drag || !doc) return
     closeCommentPeek()
     closeComments(false)
@@ -85,7 +88,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     hideToolbar()
     review.hidden=true
     root.classList.add('reviewing-changes')
-    changeQueue.show()
+    changeQueue.show(proposals)
     controls()
     trace('artifact.changes_opened',{version:doc.version})
   }
@@ -430,10 +433,20 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   root.addEventListener('pointerdown',event=>{
     if (!historyMenu.hidden && !event.target.closest('.history-control')) closeHistoryMenu()
   })
+  function reviewPreviewsInChanges() {
+    return doc?.artifact_id==='document' && (selected.size>1 ||
+      doc.pending.some(proposal=>selected.has(proposal.id) && proposal.base!==doc.version))
+  }
+  function displayedPreviews() {
+    if (!reviewPreviewsInChanges()) return selected
+    const initial=draftProposalId()
+    return new Set(initial?[initial]:[])
+  }
   function previewValue(key) {
     let value = doc.fields[key]
+    const previews=displayedPreviews()
     for (const proposal of doc.pending) {
-      if (!selected.has(proposal.id)) continue
+      if (!previews.has(proposal.id)) continue
       for (const edit of proposal.edits) {
         if (edit.target === key) value = edit.value
       }
@@ -567,7 +580,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const kind=doc.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
     const draft=draftProposalId()
-    const preview=draft ? ', preview proposal '+draft : selected.size ? ', previewing suggestions '+[...selected].join(', ') : ''
+    const previews=displayedPreviews()
+    const preview=draft ? ', preview proposal '+draft : previews.size ? ', previewing suggestions '+[...previews].join(', ') : ''
     const excerpt=diagram?.label || (visual ? visual.alt : quote || (key==='body' ? '' : previewValue(key)))
     return {label:kind+' ('+location+', version '+doc.version+preview+')',excerpt,anchor,version:doc.version,
       ...(draft?{baseProposalId:draft}:{})}
@@ -686,7 +700,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const validAnchor=element.isConnected && (!range || !range.collapsed)
     const rect=validAnchor ? anchorRect(reviewDraft.anchor)
       : new DOMRect(panel.left+saved.x,panel.top+saved.y-scroll.scrollTop,saved.width,saved.height)
-    placeAnchoredCard(review,rect,panel)
+    if (reviewDraft.inline) {
+      const preferred=Math.max(reviewDraft.mode==='diagram'?208:238,rect.width+12)
+      review.style.setProperty('--inline-editor-width',Math.max(0,Math.min(panel.width-16,preferred))+'px')
+      const x=Math.max(panel.left+8,Math.min(rect.left-6,panel.right-review.offsetWidth-8))
+      const y=Math.max(panel.top+8,Math.min(rect.top-6,panel.bottom-review.offsetHeight-8))
+      review.style.left=x+'px'
+      review.style.top=y+'px'
+    } else placeAnchoredCard(review,rect,panel)
   }
   function positionCommentPeek() {
     if (!peekAnchor) return
@@ -749,7 +770,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     } else attachReference(context)
   }
   document.addEventListener('selectionchange',()=>{
-    if (historical || root.hidden || !root.isConnected || doc?.artifact_id!=='document') return
+    if (historical || root.hidden || !root.isConnected || reviewDraft?.inline || doc?.artifact_id!=='document') return
     const selection=proseSelection()
     if (selection) openToolbar(selection)
     else if (anchor?.range) hideToolbar()
@@ -820,7 +841,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function feedbackTarget(reference) {
     const anchor=referenceAnchor(reference)
     const edit=reference.suggestion?.editable
-    if (anchor && edit?.mode==='suggest' && selected.has(reference.suggestion.id)) {
+    if (anchor && edit?.mode==='suggest' && displayedPreviews().has(reference.suggestion.id)) {
       return edit.replacement ? referenceTarget({...anchor,text:edit.replacement}) : null
     }
     const original=referenceTarget(anchor)
@@ -1004,7 +1025,58 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (referencePicker.value) chat.useReference(referencePicker.value,reviewText)
     referencePicker.value=''
   }
-  function openReview(mode,deleting=false) {
+  function openInline(item,{keyPressed,text,inline=true,reportFailure=true}={}) {
+    if (historical || savingReview || changeQueue.open || !commentPanel.hidden) return false
+    if (reviewDraft && !review.hidden &&
+      (feedbackEditDirty() || (reviewDraft.inline && reviewText.value!==reviewDraft.originalValue))) {
+      reviewText.focus({preventScroll:true})
+      return true
+    }
+    const {key,quote,range,diagram}=item
+    const context=reference(item)
+    const initial=draftProposalId()
+    const displayed=previewValue(key)
+    const source=initial ? displayed : doc.fields[key]
+    let draft={key,quote,source,version:doc.version,initial,context,anchor:item,inline}
+    let value=quote
+    if (diagram) {
+      if (!diagramElement(documentDiagram(source,diagram.diagramId)?.diagram,diagram.elementKind,diagram.elementId)) {
+        $('document-update-status').textContent='This diagram element can be edited after its draft is committed.'
+        return false
+      }
+      draft.mode='diagram'
+      value=diagram.value
+    } else {
+      const prefix=range.cloneRange()
+      prefix.selectNodeContents(item.element)
+      prefix.setEnd(range.startContainer,range.startOffset)
+      const match=key==='title'
+        ? {start:prefix.toString().length,length:quote.length,section:displayed,sectionStart:0}
+        : markdownTextSelection(displayed,range,quote,renderedEnvironment?.references)
+      if (!match) {
+        if (reportFailure) $('document-update-status').textContent='Use Suggest edit to change this selection in Markdown.'
+        return false
+      }
+      let start=match.start
+      if (source!==displayed) {
+        const sameLocation=source.slice(0,match.sectionStart+match.section.length)===displayed.slice(0,match.sectionStart+match.section.length)
+        const moved=source.indexOf(match.section)
+        if (!sameLocation && (moved<0 || source.indexOf(match.section,moved+1)!==-1)) {
+          if (reportFailure) $('document-update-status').textContent='Review this preview in Changes before editing the same passage.'
+          return false
+        }
+        if (!sameLocation) start+=moved-match.sectionStart
+      }
+      draft={...draft,mode:'suggest',start,replaceLength:match.length,inlineText:key==='body'}
+    }
+    $('document-update-status').textContent=''
+    showReview(draft,value)
+    reviewText.select()
+    if (keyPressed==='Backspace' || keyPressed==='Delete') document.execCommand('delete')
+    else if (text || keyPressed) document.execCommand('insertText',false,text || keyPressed)
+    return true
+  }
+  function openReview(mode) {
     if (!anchor || savingReview) return
     if (feedbackEditDirty()) {focusFeedbackEdit();return}
     const reviewAnchor=anchor
@@ -1013,30 +1085,22 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const source=previewValue(key)
     const initial=draftProposalId()
     if (diagram && mode==='suggest') {
-      const before=initial ? source : doc.fields.body
-      const accepted=documentDiagram(before,diagram.diagramId)?.diagram
-      const displayed=documentDiagram(source,diagram.diagramId)?.diagram
-      if (JSON.stringify(accepted)!==JSON.stringify(displayed)) {
-        $('document-update-status').textContent='Review the pending diagram changes before suggesting another label.'
-        return
-      }
-      $('document-update-status').textContent=''
-      showReview({mode:'diagram',key,quote,source:before,version:doc.version,initial,context,anchor:reviewAnchor},diagram.value)
-      reviewText.select()
+      openInline(reviewAnchor,{inline:false})
       return
     }
     const start=quote ? source.indexOf(quote) : -1
     const markup=range?.commonAncestorContainer.parentElement?.closest('strong,em,s,code,a')
     const unique=start>=0 && source.indexOf(quote,start+1)===-1
     const replaceable=range && unique && !markup
-    if (mode==='suggest' && !replaceable) mode='field'
+    if (mode==='suggest' && replaceable && openInline(reviewAnchor,{reportFailure:false})) return
+    if (mode==='suggest') mode='field'
     const field=mode==='field'
     const markdown=key==='body' && doc.artifact_id==='document'
     if (field) selectField(key)
-    const value=field ? $('value').value : mode==='suggest' && !deleting ? quote : ''
+    const value=field ? (!initial && !localStorage.getItem(draftKey(key)) ? doc.fields[key] : $('value').value) : ''
     showReview({mode,key,quote,source,start,version:field?base:doc.version,initial,context,anchor:reviewAnchor},value)
     if (field && markdown && unique && reviewText.value===source) reviewText.setSelectionRange(start,start+quote.length)
-    else if (mode==='suggest' || (field && !markdown)) reviewText.select()
+    else if (field && !markdown) reviewText.select()
   }
   function showReview(draft,value) {
     const {mode,key,quote,feedbackId}=draft
@@ -1047,18 +1111,19 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     draft.anchorOffset={x:rect.left-panel.left,y:rect.top-panel.top+scroll.scrollTop,width:rect.width,height:rect.height}
     hideToolbar()
     reviewDraft={...draft,originalValue:value}
+    review.classList.toggle('inline-selection-review',!!draft.inline)
     $('selection-review-label').textContent=mode==='comment'?(feedbackId?'Edit unsent comment':'Comment for the agent')
       : mode==='diagram' ? 'Edit '+draft.context.anchor.elementKind+' label'
       : field ? (markdown?'Edit Markdown':key==='title'?'Edit title':key==='body'?'Edit overview':'Edit label') : 'Replacement text'
     $('selection-save').textContent=feedbackId?'Save changes':mode==='comment'?'Save comment':'Save suggestion'
     $('selection-cancel').textContent='Cancel'
     $('selection-quote').textContent=quote || ''
-    $('selection-quote').hidden=!quote
+    $('selection-quote').hidden=!quote || !!draft.inline
     $('selection-feedback').textContent=''
-    reviewText.rows=field && markdown?5:2
+    reviewText.rows=draft.inline?1:field && markdown?5:2
     reviewText.value=value
     $('selection-review-input').hidden=false
-    $('selection-save').disabled=mode==='diagram' || (mode==='comment' && !value.trim())
+    $('selection-save').disabled=draft.inline || mode==='diagram' || (mode==='comment' && !value.trim())
     review.hidden=false
     showReferencePicker()
     highlightReferences()
@@ -1098,17 +1163,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const source=previous.edits.find(entry=>entry.target===edit.key)?.value
     if (typeof source!=='string') return
-    const {mode,start,replacement}=edit
-    showReview({...common,mode,key:edit.key,start,source,previous,version:previous.base,
-      replaceLength:replacement?.length},mode==='suggest' || mode==='diagram'?replacement:source)
+    const {mode,start,replacement,inlineText,sourceLength}=edit
+    showReview({...common,mode,key:edit.key,start,source,previous,version:previous.base,inlineText,
+      replaceLength:sourceLength ?? replacement?.length},mode==='suggest' || mode==='diagram'?replacement:source)
   }
   $('selection-comment').onclick=()=>openReview('comment')
   $('selection-suggest').onclick=()=>openReview('suggest')
   reviewText.oninput=()=>{
     if (!reviewDraft) return
     const {mode,key,version,feedbackId}=reviewDraft
-    if (mode==='diagram') {
-      $('selection-save').disabled=reviewText.value.trim()===reviewDraft.originalValue
+    if (reviewDraft.inline || mode==='diagram') {
+      $('selection-save').disabled=(mode==='diagram'?reviewText.value.trim():reviewText.value)===reviewDraft.originalValue
       $('selection-feedback').textContent=''
     }
     if (mode==='comment') {
@@ -1127,6 +1192,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     closeReview()
     element.closest('[tabindex]')?.focus({preventScroll:true})
   }
+  review.addEventListener('keydown',event=>{
+    if (!reviewDraft?.inline || savingReview) return
+    if (event.key==='Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      $('selection-cancel').click()
+    } else if (event.key==='Enter' && (reviewDraft.mode==='diagram' || event.metaKey || event.ctrlKey) && !event.isComposing) {
+      event.preventDefault()
+      $('selection-save').click()
+    }
+  })
   $('selection-save').onclick=async()=>{
     if (!reviewDraft || savingReview) return
     const draft=reviewDraft
@@ -1152,13 +1228,15 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const scrollTop=scroll.scrollTop
     try {
       if (draft.request?.value!==value) draft.request={value,op:crypto.randomUUID()}
-      const editable=mode==='field' ? {key,mode} : {key,mode,start,replacement:value}
+      const text=draft.inlineText ? inlineMarkdownText(value,source.slice(0,start)) : value
+      const editable=mode==='field' ? {key,mode} : {key,mode,start,replacement:value,
+        ...(draft.inlineText?{inlineText:true,sourceLength:text.length}:{})}
       const options={initial,previous,feedbackId,operation:draft.request.op,
         makeReference:proposal=>suggestionReference(proposal,quote,mode==='suggest' || mode==='diagram'?value:undefined,context.anchor,editable)}
       if (mode==='field' && !previous) await saveField(key,value,version,options)
       else {
         const replacement=mode==='diagram' ? replaceDiagramLabel(source,context.anchor,value)
-          : mode==='suggest' ? source.slice(0,start)+value+source.slice(start+(draft.replaceLength ?? quote.length)) : value
+          : mode==='suggest' ? source.slice(0,start)+text+source.slice(start+(draft.replaceLength ?? quote.length)) : value
         await stage(key,replacement,version,options)
       }
       trace('artifact.selection_suggestion',{target:key,version,deleted:value===''})
@@ -1179,7 +1257,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
   }
   async function applySelected(fromHeader) {
-    if (historical || applying) return
+    if (historical || applying || editingRequests) return
+    if (reviewPreviewsInChanges()) {
+      openChanges({proposals:[...selected]})
+      return
+    }
     applying = true
     editingRequests++
     $('document-update-status').textContent=''
@@ -1212,7 +1294,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   $('body').onclick = e => {
     if (!historical && editFeedbackAt(e)) {e.preventDefault();return}
     const link=e.target.closest('a')
-    if(link){e.preventDefault();if(/^https?:\/\//i.test(link.getAttribute('href')))invoke('open_link',{url:link.href}).catch(report);return}
+    if (link) {
+      e.preventDefault()
+      if (!proseSelection() && /^https?:\/\//i.test(link.getAttribute('href'))) invoke('open_link',{url:link.href}).catch(report)
+      return
+    }
     if (historical) return
     selectField('body')
     if (doc?.artifact_id==='document') {
@@ -1222,6 +1308,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
   }
   $('body').onkeydown = e => {
+    if (!historical && e.key==='F2') {
+      const diagram=diagramSelection(e.target)
+      if (diagram && openInline(diagram)) e.preventDefault()
+      return
+    }
     if (historical || (e.key!=='Enter' && e.key!==' ') || e.target.closest('a')) return
     const diagram=diagramSelection(e.target)
     if (diagram) {
@@ -1237,6 +1328,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       $('selection-comment').focus()
     }
   }
+  $('body').ondblclick=e=>{
+    const diagram=diagramSelection(e.target)
+    if (diagram && openInline(diagram)) e.preventDefault()
+  }
   root.addEventListener('keydown',e=>{
     if (e.key==='Escape') {
       if (peekAnchor) {closeCommentPeek(true);return}
@@ -1244,20 +1339,32 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (!historyMenu.hidden) {closeHistoryMenu();historyButton.focus()}
       if (!commentPanel.hidden) closeComments()
     }
-    if (historical) return
-    if (e.key!=='Backspace' || e.defaultPrevented || (e.target!==$('body') && e.target!==$('artifact-title'))) return
-    if (doc?.artifact_id!=='document') return
-    e.preventDefault()
-    openProseToolbar(e.target===$('body')?'body':'title')
-    openReview('suggest',true)
   })
+  function canTypeOverSelection(event) {
+    return !historical && !root.hidden && root.getClientRects().length>0 && doc?.artifact_id==='document' &&
+      !event.defaultPrevented && event.target instanceof Element && !event.target.closest('button,input,textarea,select,a,[contenteditable]')
+  }
+  document.addEventListener('keydown',e=>{
+    if (!canTypeOverSelection(e) || e.isComposing || e.metaKey || e.ctrlKey ||
+      (e.altKey && !e.getModifierState('AltGraph'))) return
+    if (e.key!=='Backspace' && e.key!=='Delete' && [...e.key].length!==1) return
+    const selection=proseSelection()
+    if (!selection) return
+    if (openInline(selection,{keyPressed:e.key})) e.preventDefault()
+  })
+  document.addEventListener('paste',event=>{
+    if (!canTypeOverSelection(event)) return
+    const selection=proseSelection(), text=event.clipboardData?.getData('text/plain')
+    if (selection && text && openInline(selection,{text})) event.preventDefault()
+  })
+
   function part(tag, className, text) {
     const node=document.createElement(tag)
     node.className=className
     node.textContent=text
     return node
   }
-  function reviewChange(edit) {
+  function reviewChange(edit,baseVersion) {
     const field=edit.target.replace(/_pos$/, '')
     const edge=field.endsWith('_path')
     const destination=edge ? field.slice(0,-5) : field
@@ -1274,6 +1381,25 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     let before=format(doc.fields[edit.target]), after=format(edit.value)
     if (doc.artifact_id==='document' && edit.target==='body') {
       const delta=bodyChange(before,after)
+      const diagram=diagramEditSummary(before,after,delta,baseVersion===doc.version)
+      if (diagram?.elementId) {
+        const label=(diagram.elementKind==='node'?'Node':'Edge')+' label'
+        const target=part('button','review-anchor',label)
+        target.title='Go to '+diagramLocation(diagram)
+        target.onclick=()=>locateAnchor({artifact:doc.artifact_id,key:'body',...diagram})
+        const values=part('div','diagram-label-summary','')
+        const arrow=part('span','','→')
+        arrow.setAttribute('aria-hidden','true')
+        values.append(part('del','before',diagram.before || 'Unlabeled'),arrow,part('ins','after',diagram.after || 'Unlabeled'))
+        change.append(target,values)
+        return change
+      }
+      if (diagram) {
+        const review=part('button','review-anchor','Review diagram changes')
+        review.onclick=openChanges
+        change.append(review)
+        return change
+      }
       const summarize=text=>shortLabel(text.replace(/!\[([^\]]*)\]\(data:image\/[^)]*\)/g,
         (_,alt)=>alt ? '[Image] '+alt : '[Image]'),800)
       before=summarize(delta.before)
@@ -1286,6 +1412,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function render() {
     const fields = {...doc.fields}
+    const previews=displayedPreviews()
     $('pending').replaceChildren()
     $('suggestion-count').textContent=String(doc.pending.length)
     for (const [index,p] of doc.pending.entries()) {
@@ -1326,7 +1453,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       item.className = 'suggestion'
       item.append(row)
       if(doc.artifact_id==='document' && p.id===doc.initial_proposal_id)item.append(part('div','change','Create document'))
-      else item.append(...p.edits.map(reviewChange))
+      else item.append(...p.edits.map(edit=>reviewChange(edit,p.base)))
       const actions=part('div','suggestion-actions','')
       const queue=part('button','quiet','')
       queue.type='button'
@@ -1339,7 +1466,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       actions.append(discard,queue)
       item.append(actions)
       $('pending').append(item)
-      if (check.checked) for (const e of p.edits) fields[e.target] = e.value
+      if (previews.has(p.id)) for (const e of p.edits) fields[e.target] = e.value
     }
     if (!doc.pending.length) $('pending').textContent = 'No pending changes.'
     if (!localStorage.getItem(draftKey())) $('value').value = fields[target]
@@ -1388,11 +1515,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         if (anchor?.key==='body') hideToolbar()
         renderedMarkdown=fields.body
         renderedInteractive=interactive
-        const tokens=documentMarkdown.parse(fields.body,{})
-        for (const token of tokens) {
-          if (token.map && token.tag && token.nesting>=0) token.attrSet('data-source-line',String(token.map[0]))
-        }
-        $('body').innerHTML=documentMarkdown.renderer.render(tokens,documentMarkdown.options,{})
+        renderedEnvironment={}
+        $('body').innerHTML=renderDocumentMarkdown(fields.body,renderedEnvironment)
         hydrateDocumentDiagrams($('body'),{interactive:renderedInteractive})
         fitDocumentDiagrams($('body'))
       }
@@ -1402,7 +1526,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       renderedMarkdown=undefined
       $('body').textContent=fields.body
     }
-    $('version').textContent = 'Version '+snapshot.version+(!historical && selected.size ? ' · Preview' : '')
+    const annotation=historical || !selected.size ? '' : reviewPreviewsInChanges() ? ' · Review selected changes' : ' · Preview'
+    $('version').textContent='Version '+snapshot.version+annotation
     if(!general)draw(fields)
     scheduleReferenceHighlights()
   }

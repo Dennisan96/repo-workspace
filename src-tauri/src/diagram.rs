@@ -1,6 +1,9 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 const OPEN: &str = "```workspace-diagram";
 const CLOSE: &str = "```";
@@ -9,7 +12,7 @@ const MAX_LABEL: usize = 160;
 const MAX_NODES: usize = 24;
 const MAX_EDGES: usize = 48;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Diagram {
     id: String,
@@ -25,7 +28,7 @@ pub struct Diagram {
     layout: LayoutHints,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct LayoutHints {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -88,14 +91,14 @@ impl LayoutHints {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Node {
     id: String,
     label: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Edge {
     id: String,
@@ -105,7 +108,7 @@ struct Edge {
     label: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ElementKind {
     Node,
@@ -261,19 +264,158 @@ pub fn validate_body(body: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn review_units(body: &str) -> Vec<&str> {
+pub fn review_units(body: &str) -> Vec<(&str, Option<String>)> {
     let mut chunks = Vec::new();
     let mut cursor = 0;
     if body.contains(OPEN) {
-        // Keep an entire graph together when it is added, edited, or removed.
         for block in blocks(body).unwrap_or_default() {
-            chunks.extend(body[cursor..block.bytes.start].split_inclusive('\n'));
+            chunks.extend(
+                body[cursor..block.bytes.start]
+                    .split_inclusive('\n')
+                    .map(|line| (line, None)),
+            );
             cursor = block.bytes.end;
-            chunks.push(&body[block.bytes]);
+            chunks.push((&body[block.bytes], Some(block.diagram.id)));
         }
     }
-    chunks.extend(body[cursor..].split_inclusive('\n'));
+    chunks.extend(
+        body[cursor..]
+            .split_inclusive('\n')
+            .map(|line| (line, None)),
+    );
     chunks
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct LabelTarget {
+    pub diagram_id: String,
+    pub kind: ElementKind,
+    pub element_id: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct LabelChange {
+    pub target: LabelTarget,
+    pub before: String,
+    pub after: String,
+}
+
+fn diagram_in_fence(fence: &str) -> Option<Diagram> {
+    let block = blocks(fence).ok()?.into_iter().next()?;
+    (block.bytes == (0..fence.len())).then_some(block.diagram)
+}
+
+impl LabelTarget {
+    pub fn read<'a>(&self, body: &'a str) -> Option<(Range<usize>, &'a str, String)> {
+        if !body.contains(OPEN) {
+            return None;
+        }
+        let block = blocks(body)
+            .ok()?
+            .into_iter()
+            .find(|block| block.diagram.id == self.diagram_id)?;
+        let label = match self.kind {
+            ElementKind::Node => {
+                block
+                    .diagram
+                    .nodes
+                    .into_iter()
+                    .find(|node| node.id == self.element_id)?
+                    .label
+            }
+            ElementKind::Edge => block
+                .diagram
+                .edges
+                .into_iter()
+                .find(|edge| edge.id == self.element_id)?
+                .label
+                .unwrap_or_default(),
+        };
+        let start = body[..block.bytes.start].split_inclusive('\n').count();
+        let fence = &body[block.bytes];
+        Some((
+            start..start + fence.split_inclusive('\n').count(),
+            fence,
+            label,
+        ))
+    }
+}
+
+pub(crate) fn label_changes(before: &str, after: &str) -> Option<Vec<LabelChange>> {
+    let mut before = diagram_in_fence(before)?;
+    let after = diagram_in_fence(after)?;
+    let mut edits = Vec::new();
+    for (node, other) in before.nodes.iter_mut().zip(&after.nodes) {
+        if node.label != other.label {
+            edits.push(LabelChange {
+                target: LabelTarget {
+                    diagram_id: before.id.clone(),
+                    kind: ElementKind::Node,
+                    element_id: node.id.clone(),
+                },
+                before: std::mem::replace(&mut node.label, other.label.clone()),
+                after: other.label.clone(),
+            });
+        }
+    }
+    for (edge, other) in before.edges.iter_mut().zip(&after.edges) {
+        if edge.label.as_deref().unwrap_or_default() != other.label.as_deref().unwrap_or_default() {
+            edits.push(LabelChange {
+                target: LabelTarget {
+                    diagram_id: before.id.clone(),
+                    kind: ElementKind::Edge,
+                    element_id: edge.id.clone(),
+                },
+                before: edge.label.clone().unwrap_or_default(),
+                after: other.label.clone().unwrap_or_default(),
+            });
+        }
+        edge.label.clone_from(&other.label);
+    }
+    (before == after && !edits.is_empty()).then_some(edits)
+}
+
+impl LabelChange {
+    pub fn apply(&self, fence: &str) -> Result<String> {
+        let mut diagram = diagram_in_fence(fence).context("The diagram is no longer editable.")?;
+        ensure!(diagram.id == self.target.diagram_id, "The diagram changed.");
+        diagram.set_label(self.target.kind, &self.target.element_id, &self.after)?;
+        let mut lines = fence.split_inclusive('\n');
+        let opening = lines.next().unwrap();
+        let payload = lines.next().unwrap();
+        let closing = lines.next().unwrap();
+        let ending = if payload.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        Ok(format!(
+            "{opening}{}{ending}{closing}",
+            serde_json::to_string(&diagram)?
+        ))
+    }
+}
+
+pub(crate) fn review_anchors(
+    before: &[(&str, Option<String>)],
+    after: &[(&str, Option<String>)],
+) -> Vec<(usize, usize)> {
+    let indices = after
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, id))| Some((id.as_ref()?, index)))
+        .collect::<HashMap<_, _>>();
+    let mut anchors = Vec::new();
+    for (old, (_, id)) in before.iter().enumerate() {
+        if let Some(&new) = id.as_ref().and_then(|id| indices.get(id)) {
+            if anchors.last().is_some_and(|&(_, prev)| prev >= new) {
+                // Keep graph moves atomic with their surroundings.
+                return Vec::new();
+            }
+            anchors.push((old, new));
+        }
+    }
+    anchors
 }
 
 fn replace(body: &str, bytes: Range<usize>, diagram: &Diagram) -> Result<String> {
@@ -323,29 +465,34 @@ pub fn relabel(
         .into_iter()
         .find(|block| block.diagram.id == diagram_id)
         .with_context(|| format!("Unknown diagram ID: {diagram_id}"))?;
-    match kind {
-        ElementKind::Node => {
-            validate_label(label, false)?;
-            let node = block
-                .diagram
-                .nodes
-                .iter_mut()
-                .find(|node| node.id == element_id)
-                .with_context(|| format!("Unknown node {element_id} in diagram {diagram_id}"))?;
-            node.label = label.to_owned();
-        }
-        ElementKind::Edge => {
-            validate_label(label, true)?;
-            let edge = block
-                .diagram
-                .edges
-                .iter_mut()
-                .find(|edge| edge.id == element_id)
-                .with_context(|| format!("Unknown edge {element_id} in diagram {diagram_id}"))?;
-            edge.label = (!label.is_empty()).then(|| label.to_owned());
-        }
-    }
+    block.diagram.set_label(kind, element_id, label)?;
     replace(body, block.bytes, &block.diagram)
+}
+
+impl Diagram {
+    fn set_label(&mut self, kind: ElementKind, element_id: &str, label: &str) -> Result<()> {
+        match kind {
+            ElementKind::Node => {
+                validate_label(label, false)?;
+                let node = self
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.id == element_id)
+                    .with_context(|| format!("Unknown node {element_id} in diagram {}", self.id))?;
+                node.label = label.to_owned();
+            }
+            ElementKind::Edge => {
+                validate_label(label, true)?;
+                let edge = self
+                    .edges
+                    .iter_mut()
+                    .find(|edge| edge.id == element_id)
+                    .with_context(|| format!("Unknown edge {element_id} in diagram {}", self.id))?;
+                edge.label = (!label.is_empty()).then(|| label.to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -361,7 +508,10 @@ mod tests {
         let valid = format!("{OPEN}\n{EXAMPLE}\n{CLOSE}\n");
         let body = format!("{example}\n{valid}After.\n");
         assert_eq!(blocks(&body)?.len(), 1);
-        let units = review_units(&body);
+        let units = review_units(&body)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>();
         assert!(units.contains(&valid.as_str()));
         assert_eq!(units.concat(), body);
         Ok(())

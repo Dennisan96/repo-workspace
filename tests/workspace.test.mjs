@@ -2171,3 +2171,189 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   await marker.waitFor({state:'detached'})
   await edge.getByText('Queue delivery job',{exact:true}).waitFor()
 })
+
+test('inline prose and diagram edits stay reviewable alongside overlapping agent drafts',{timeout:30000},async t=>{
+  const {page,store}=await workspace(t,false,{viewport:{width:1260,height:920}})
+  const graph={id:'receipts',title:'Receipt delivery',nodes:[
+    {id:'inbox',label:'Inbox'},{id:'worker',label:'Worker'}
+  ],edges:[{id:'send',from:'inbox',to:'worker',label:'Send receipt'}]}
+  const first='Keep receipts for **seven** days as [required](https://example.com/retention). Keep the format.'
+  const second='Read the guide and the [guide](https://example.com/receipts) again.'
+  const before=[first,second,diagramFence(graph),'Evidence expires monthly.'].join('\n\n')
+  // A separate committed version exercises regular editing rather than the first-draft flow.
+  const creation=store('create_document',{title:'Receipt policy',markdown:before,op:'inline-fixture'})
+  store('apply',{head:1,ids:[creation.proposal_id]})
+  const body=page.locator('#body')
+  await body.getByText('seven',{exact:true}).waitFor()
+  const selection=async(selector,start,end)=>{
+    await body.focus()
+    await body.locator(selector).evaluate((element,{start,end})=>{
+      const range=document.createRange()
+      const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT)
+      let offset=0, started=false
+      for (let node=walker.nextNode();node;node=walker.nextNode()) {
+        const next=offset+node.length
+        if (!started && start<next) {
+          range.setStart(node,start-offset)
+          started=true
+        }
+        if (started && end<=next) {
+          range.setEnd(node,end-offset)
+          getSelection().removeAllRanges()
+          getSelection().addRange(range)
+          break
+        }
+        offset=next
+      }
+    },{start,end})
+  }
+  const editor=page.locator('#selection-review')
+  const prose=editor.getByRole('textbox',{name:'Replacement text',exact:true})
+  const save=()=>editor.getByRole('button',{name:'Save suggestion',exact:true}).click()
+
+  const originalSentence='Keep receipts for seven days as required.'
+  await selection('p:first-of-type',0,originalSentence.length)
+  await page.keyboard.press('X')
+  assert.equal(await prose.inputValue(),'X')
+  await prose.press(process.platform==='darwin'?'Meta+z':'Control+z')
+  assert.equal(await prose.inputValue(),originalSentence)
+  await prose.fill('Retain evidence for two weeks.')
+  await save()
+  await body.getByText('Retain evidence for two weeks. Keep the format.').waitFor()
+  assert.equal(store('snapshot').fields.body,before)
+
+  await selection('a[href="https://example.com/receipts"]',0,5)
+  await page.keyboard.type('handbook')
+  await save()
+  await body.getByRole('link',{name:'handbook'}).waitFor()
+  assert.equal(await body.getByRole('link',{name:'handbook'}).getAttribute('href'),'https://example.com/receipts')
+  const changes=page.getByRole('button',{name:'Changes',exact:true})
+  const queue=page.getByRole('region',{name:'Review changes'})
+  const commit=()=>queue.getByRole('button',{name:'Commit version',exact:true}).click()
+  const competingSentence=store('suggest',{author:'claude',base:2,op:'agent-prose',edits:[
+    {target:'body',value:before.replace(first,'Keep receipts indefinitely. Keep the format.')}
+  ]})
+  await changes.click()
+  const humanProse=queue.locator('.change-group').filter({hasText:/You · Suggestion/})
+    .getByRole('article').filter({hasText:'Retain evidence for two weeks.'})
+  const alternate=queue.locator('.change-group').filter({hasText:'Claude Code · Suggestion '+competingSentence.proposal_id})
+  await alternate.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
+  await queue.getByRole('button',{name:'Accept all',exact:true}).click()
+  await humanProse.getByRole('button',{name:'Accept',exact:true}).click()
+  await commit()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  assert.equal(store('snapshot').pending[0].id,competingSentence.proposal_id)
+  await changes.click()
+  await alternate.getByRole('button',{name:'Dismiss suggestion',exact:true}).click()
+  await queue.getByText('No incoming changes.').waitFor()
+  await queue.getByRole('button',{name:'View document',exact:true}).click()
+  const combined=before.replace(first,'Retain evidence for two weeks. Keep the format.')
+    .replace('[guide]','[handbook]')
+  assert.equal(store('snapshot').fields.body,combined)
+
+  const part=id=>body.locator('[data-diagram-element="'+id+'"]')
+  await part('inbox').press('F2')
+  const nodeLabel=editor.getByRole('textbox',{name:'Edit node label',exact:true})
+  await nodeLabel.fill('Abandon this rename')
+  await nodeLabel.press('Escape')
+  await editor.waitFor({state:'hidden'})
+  assert.deepEqual(store('snapshot').pending,[])
+  assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Inbox')
+  await part('inbox').press('F2')
+  await nodeLabel.fill('Receipt intake')
+  await nodeLabel.press('Enter')
+  await body.getByRole('button',{name:'Receipt intake',exact:true}).waitFor()
+  const nodeSummary=page.locator('#pending .suggestion').filter({has:page.getByRole('button',{name:'Node label',exact:true})})
+  assert.equal(await nodeSummary.locator('del').innerText(),'Inbox')
+  assert.equal(await nodeSummary.locator('ins').innerText(),'Receipt intake')
+  assert.doesNotMatch(await nodeSummary.innerText(),/"nodes":/)
+
+  await part('send').locator('[data-diagram-anchor]').dblclick()
+  const edgeLabel=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
+  await edgeLabel.fill('Queue receipt')
+  await save()
+  await body.getByRole('button',{name:'Queue receipt',exact:true}).waitFor()
+
+  const agent=store('suggest',{author:'codex',base:3,op:'agent-edge-and-prose',edits:[
+    {target:'body',value:combined.replace('Send receipt','Send immediately').replace('Evidence expires monthly.','Evidence expires quarterly.')}
+  ]})
+  const unrelated=store('suggest',{author:'claude',base:3,op:'unrelated-title',edits:[{target:'title',value:'Archival policy'}]})
+  const unrelatedGroup=queue.locator('.change-group').filter({hasText:'Claude Code · Suggestion '+unrelated.proposal_id})
+  const viewDocument=()=>queue.getByRole('button',{name:'View document',exact:true}).click()
+  await changes.click()
+  await unrelatedGroup.getByRole('button',{name:'Accept',exact:true}).click()
+  await viewDocument()
+
+  const preview=id=>page.getByRole('checkbox',{name:'Preview suggestion '+id,exact:true})
+  for (const proposal of store('snapshot').pending.filter(item=>item.id!==unrelated.proposal_id)) {
+    await preview(proposal.id).check()
+  }
+  const reviewSelected=page.getByRole('button',{name:'Review selected',exact:true})
+  await page.locator('#version').getByText('Version 3 · Review selected changes',{exact:true}).waitFor()
+  assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Inbox')
+  assert.equal(await part('send').getAttribute('data-diagram-label'),'Send receipt')
+  await reviewSelected.click()
+  const humanEdge=queue.locator('.change-group').filter({hasText:/You · Suggestion/})
+    .getByRole('article').filter({hasText:'Edge label · send'})
+  const agentGroup=queue.locator('.change-group').filter({hasText:'Codex · Suggestion '+agent.proposal_id})
+  const agentEdge=agentGroup.getByRole('article').filter({hasText:'Edge label · send'})
+  await agentEdge.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
+  assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),2)
+  await unrelatedGroup.getByRole('button',{name:'Accept',exact:true}).waitFor()
+  await viewDocument()
+  await changes.click()
+  await unrelatedGroup.getByRole('button',{name:'Accepted',exact:true}).waitFor()
+  await viewDocument()
+  await reviewSelected.click()
+  await agentEdge.getByRole('button',{name:'Accept',exact:true}).click()
+  await page.evaluate(({proposal})=>{
+    const key=Object.keys(localStorage).find(key=>key.startsWith('workspace.change-review.'))
+    localStorage.setItem(key,JSON.stringify({head:3,accepted:[proposal+':0']}))
+  },{proposal:agent.proposal_id})
+  await page.reload()
+  await changes.click()
+  await agentEdge.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
+  assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),0)
+  assert.equal(await queue.getByRole('button',{name:'Commit version',exact:true}).isDisabled(),true)
+  await queue.getByRole('button',{name:'View document',exact:true}).click()
+  await reviewSelected.click()
+  await agentEdge.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
+  assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),2)
+  await agentEdge.getByRole('button',{name:'Accept',exact:true}).click()
+  await humanEdge.getByRole('button',{name:'Accept',exact:true}).click()
+  assert.equal(await agentEdge.getByRole('button',{name:'Accepted',exact:true}).count(),0)
+  await commit()
+  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
+  assert.equal(store('snapshot').fields.body,combined.replace('Inbox','Receipt intake').replace('Send receipt','Queue receipt')
+    .replace('Evidence expires monthly.','Evidence expires quarterly.'))
+  const snapshot=store('snapshot')
+  assert.equal(snapshot.fields.title,'Receipt policy')
+  assert.equal(snapshot.pending.length,2)
+  const staleEdge=snapshot.pending.find(item=>item.author==='codex')
+  assert.ok(snapshot.pending.some(item=>item.id===unrelated.proposal_id))
+  await preview(staleEdge.id).check()
+  assert.equal(await part('send').getAttribute('data-diagram-label'),'Queue receipt')
+  await page.getByRole('button',{name:'Review update',exact:true}).click()
+  const replacement=queue.getByRole('button',{name:'Use proposed change',exact:true})
+  await replacement.waitFor()
+  assert.equal(await queue.getByRole('button',{name:'Commit version',exact:true}).isDisabled(),true)
+  await replacement.click()
+  await commit()
+  await page.getByText('Version 5 saved.',{exact:true}).waitFor()
+  assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Receipt intake')
+  assert.equal(await part('send').getAttribute('data-diagram-label'),'Send immediately')
+  assert.match(store('snapshot').fields.body,/Evidence expires quarterly\.$/)
+  store('suggest',{author:'codex',base:5,op:'agent-structure',edits:[
+    {target:'body',value:store('snapshot').fields.body.replace('Receipt delivery','Receipt workflow')}
+  ]})
+  const diagramReview=page.locator('#pending').getByRole('button',{name:'Review diagram changes',exact:true})
+  await diagramReview.click()
+  await queue.locator('.added').getByRole('img',{name:'Receipt workflow',exact:true}).waitFor()
+  await queue.getByRole('button',{name:'View document',exact:true}).click()
+
+  await page.getByRole('button',{name:'Version history',exact:true}).click()
+  await page.getByRole('button',{name:'Version 3',exact:true}).click()
+  await part('send').locator('tspan').getByText('Send receipt',{exact:true}).waitFor()
+  await part('send').locator('[data-diagram-anchor]').dblclick()
+  assert.equal(await editor.isVisible(),false)
+})
