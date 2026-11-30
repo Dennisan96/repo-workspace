@@ -2559,7 +2559,7 @@ test('uncertain delivery shows the pinned transcript and explicitly enables a la
   const dialog=page.getByRole('dialog',{name:'Review uncertain delivery'})
   await dialog.getByText('The timeout is documented as two seconds.',{exact:true}).waitFor()
   assert.equal(await dialog.getByRole('button',{name:'Continue session',exact:true}).count(),0)
-  assert.deepEqual(requested,[{harness:'codex',upstreamId:pinned,cursor:null}])
+  assert.deepEqual(requested,[{harness:'codex',upstreamId:pinned,cursor:null,binding:state.submissions[0].binding}])
   if (process.env.HARNESS_SCREENSHOT_DIR) await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'delivery-transcript-review.png')})
   await page.keyboard.press('Escape')
   await dialog.waitFor({state:'hidden'})
