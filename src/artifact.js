@@ -1,3 +1,6 @@
+import {mountDocumentHistory} from './document-history.js'
+import {mountDocumentNavigation} from './document-navigation.js'
+import {mountDocumentSource} from './document-source.js'
 import {labelForHarness} from './harness-catalog.js'
 import { diagramEditSummary, diagramElement, documentDiagram, hydrateDocumentDiagrams, inlineMarkdownText, markdown, markdownTextSelection, renderDocumentMarkdown, replaceDiagramLabel, replaceDiagramPosition, replaceDiagramStructure } from './markdown.js'
 import { fitDocumentDiagrams, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
@@ -18,7 +21,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let loaded=false
   let reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
   let reviewStateDocId=null
-  let historical=null, historyRequest=0, liveScrollTop=0
+  let historical=null, liveScrollTop=0
   const historyButton=$('document-history'), historyMenu=$('history-menu')
   let editingRequests=0, feedbackRequests=0, savingText=false
   const toolbar=$('selection-actions'), review=$('selection-review'), reviewText=$('selection-review-text')
@@ -454,63 +457,62 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       }
     }
   }
-  function closeHistoryMenu() {
-    historyRequest++
-    historyMenu.hidden=true
-    historyButton.setAttribute('aria-expanded','false')
-  }
-  async function openHistoryMenu() {
-    if (!doc || historyButton.disabled) return
+  const documentHistory=mountDocumentHistory(root,{
+    invoke:callDocument,getCurrent:()=>doc,getViewed:()=>historical,
+    busy:()=>Boolean(editingRequests || drag || nodeMove.active || changeQueue.busy),
+    beforeOpen:closeCommentPeek,view:showVersion,restore:restoreDocument,trace,
+  })
+  const closeHistoryMenu=documentHistory.closeMenu
+  const navigation=mountDocumentNavigation(root)
+  const documentSource=mountDocumentSource(root,{
+    getDraft:()=>getFieldDraft('source'),
+    writeDraft(docId,value) { if (doc?.doc_id===docId) setFieldDraft('source',value) },
+    clearDraft(docId) { if (doc?.doc_id===docId) clearFieldDraft('source') },
+    stage(context,fields,operation) {
+      return stageDocumentRevision(fields,context,operation)
+    },
+    reviewProposal(id) { if (id) openChanges() },
+  })
+  $('document-edit-source').onclick=()=>{
+    if (!doc || historical || editingRequests || changeQueue.open || nodeMove.active || !commentPanel.hidden) return
+    hideToolbar()
     closeCommentPeek()
-    const request=++historyRequest
-    historyMenu.hidden=false
-    historyButton.setAttribute('aria-expanded','true')
-    $('history-versions').replaceChildren()
-    $('history-feedback').textContent='Loading versions…'
+    const initial=draftProposalId()
+    const title=initial ? previewValue('title') : doc.fields.title
+    const body=initial ? previewValue('body') : doc.fields.body
+    documentSource.open({docId:doc.doc_id,currentVersion:doc.version,initial,title,body})
+  }
+
+  async function stageDocumentRevision(fields,{docId,base,initial},operation=crypto.randomUUID()) {
+    if (!doc || doc.doc_id!==docId || !repo) throw new Error('Return to the document before saving changes.')
+    if (!fields.length) throw new Error('The document already matches this version.')
+    editingRequests++
+    controls()
     try {
-      const versions=await callDocument('list_versions')
-      if (request!==historyRequest) return
-      $('history-feedback').textContent=versions.length ? '' : 'Applied versions appear here.'
-      for (const [index,version] of versions.entries()) {
-        const item=document.createElement('li')
-        const button=part('button','history-version','')
-        button.type='button'
-        const current=version===(historical?.version ?? doc.version)
-        if (current) button.setAttribute('aria-current','true')
-        button.append(part('span','', 'Version '+version))
-        const status=index===0 ? 'Latest' : current ? 'Viewing' : ''
-        if (status) button.append(part('span','history-version-status',status))
-        button.onclick=index===0 ? returnToLatest : ()=>readPastVersion(version)
-        item.append(button)
-        $('history-versions').append(item)
-      }
-      if (document.activeElement===historyButton || document.activeElement===document.body) {
-        $('history-versions').querySelector('[aria-current]')?.focus()
-      }
-      trace('artifact.history_opened',{versions:versions.length})
-    } catch(e) {
-      if (request===historyRequest) $('history-feedback').textContent='Could not load version history. '+(e.message || String(e))
+      const edits=fields.map(([target,value])=>({target,value}))
+      const receipt=await callDocument('suggest',{base,op:operation,edits,...(initial?{draft:initial}:{})})
+      if (doc.doc_id!==docId) return null
+      selected.clear()
+      selected.add(receipt.proposal_id)
+      saveReviewState({previewedProposal:receipt.proposal_id,feedbackPreviews:[]})
+      await refresh()
+      return receipt.proposal_id
+    } finally {
+      editingRequests--
+      controls()
     }
   }
-  async function readPastVersion(version) {
-    if (editingRequests || drag) return
-    const request=++historyRequest
-    $('history-feedback').textContent='Loading version '+version+'…'
-    try {
-      const snapshot=await callDocument('read_version',{version})
-      if (request!==historyRequest) return
-      if (editingRequests || drag) {
-        $('history-feedback').textContent='Finish editing before opening a version.'
-        return
-      }
-      closeHistoryMenu()
-      showVersion(snapshot)
-      $('artifact-title').focus({preventScroll:true})
-      trace('artifact.history_version',{version})
-    } catch(e) {
-      if (request===historyRequest) $('history-feedback').textContent='Could not open version '+version+'. '+(e.message || String(e))
+
+  async function restoreDocument(snapshot) {
+    const fields=Object.entries(snapshot.fields).filter(([key,value])=>
+      key!=='repo_markdown' && JSON.stringify(doc.fields[key])!==JSON.stringify(value))
+    const id=await stageDocumentRevision(fields,{docId:doc.doc_id,base:doc.version})
+    if (id) {
+      showVersion(null)
+      openChanges()
     }
   }
+
   function showVersion(snapshot) {
     if (changeQueue.open) closeChanges()
     closeCommentPeek()
@@ -518,26 +520,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!historical && snapshot) liveScrollTop=scroll.scrollTop
     historical=snapshot
     root.classList.toggle('viewing-history',!!historical)
-    $('history-banner').hidden=!historical
-    $('history-status').textContent=historical ? 'Viewing version '+historical.version+' · Read-only' : ''
+    documentHistory.render(historical)
     status.hidden=!!historical
     review.hidden=!!historical || !reviewDraft
     hideToolbar()
     if (doc) render()
     scroll.scrollTop=historical ? 0 : liveScrollTop
   }
-  historyButton.onclick=()=>historyMenu.hidden ? openHistoryMenu() : closeHistoryMenu()
-  function returnToLatest() {
-    closeHistoryMenu()
-    if (changeQueue.open) closeChanges()
-    if (historical) showVersion(null)
-    historyButton.focus({preventScroll:true})
-    trace('artifact.history_latest',{version:doc?.version})
-  }
-  $('history-latest').onclick=returnToLatest
-  root.addEventListener('pointerdown',event=>{
-    if (!historyMenu.hidden && !event.target.closest('.history-control')) closeHistoryMenu()
-  })
   function reviewPreviewsInChanges() {
     return doc?.artifact_id==='document' && (selected.size>1 ||
       doc.pending.some(proposal=>selected.has(proposal.id) && proposal.base!==doc.version))
@@ -623,6 +612,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     loaded=true
     if (switchedDoc) {
       nodeMove.cancel()
+      documentSource.close()
       documentCopy.close()
       reviewImport.close()
       selected.clear()
@@ -1741,7 +1731,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const general=snapshot.artifact_id==='document'
     root.classList.toggle('markdown-document',general)
     const title=general ? fields.title || 'Untitled document' : 'Event delivery'
-    if ($('artifact-title').textContent!==title) {
+    let contentChanged=$('artifact-title').textContent!==title
+    if (contentChanged) {
       if (anchor?.key==='title') hideToolbar()
       $('artifact-title').textContent=title
     }
@@ -1762,6 +1753,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if(general){
       const interactive=!historical
       if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
+        contentChanged=true
         reviewPassageIndex=null
         cancelMarquee()
         nodeMove.cancel()
@@ -1782,6 +1774,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       renderedMarkdown=undefined
       $('body').textContent=fields.body
     }
+    navigation.render({visible:general,editable:general && !historical,contentChanged})
     const annotation=historical || !selected.size ? '' : reviewPreviewsInChanges() ? ' · Review selected changes' : ' · Preview'
     $('version').textContent='Version '+snapshot.version+annotation
     const docPath=$('document-path')
@@ -2028,6 +2021,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     focusFeedbackEdit,
     editFeedback,
     async bind(path) {
+      documentSource.close()
       nodeMove.cancel()
       documentCopy.close()
       reviewImport.close()

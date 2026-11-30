@@ -591,6 +591,28 @@ fn apply_changes(current: &mut Value, changes: Vec<Change>) -> Result<()> {
     Ok(())
 }
 
+pub fn compare_versions(db: &Connection, doc_id: &str, from: i64, to: i64) -> Result<Value> {
+    let before = crate::store::committed_version_in(db, doc_id, from)?;
+    let after = crate::store::committed_version_in(db, doc_id, to)?;
+    let edits = after["fields"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(target, _)| target.as_str() != "repo_markdown")
+        .map(|(target, value)| Edit {
+            target: target.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    let differences = changes(&before["fields"], edits)
+        .into_iter()
+        .map(|change| json!({
+            "target":change.target,"line":change.range.start+1,"before":change.before,"after":change.after,
+        }))
+        .collect::<Vec<_>>();
+    Ok(json!({"from":from,"to":to,"changes":differences}))
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct Pick {
     proposal: i64,
@@ -601,7 +623,7 @@ pub struct Pick {
 
 #[allow(dead_code)]
 pub fn commit(db: &mut Connection, head: i64, operation: &str, picks: Vec<Pick>) -> Result<i64> {
-    commit_doc(db, crate::store::DEFAULT_DOC, head, operation, picks)
+    commit_doc(db, crate::store::DEFAULT_DOC, head, operation, picks, None)
 }
 
 pub fn commit_doc(
@@ -610,13 +632,23 @@ pub fn commit_doc(
     head: i64,
     operation: &str,
     picks: Vec<Pick>,
+    revision_note: Option<&str>,
 ) -> Result<i64> {
     ensure!(!picks.is_empty(), "Accept at least one change.");
     ensure!(
         !operation.is_empty() && operation.len() <= 200,
         "Supply a commit operation ID."
     );
-    let encoded = serde_json::to_string(&picks)?;
+    let note = revision_note.map(str::trim).filter(|note| !note.is_empty());
+    ensure!(
+        note.is_none_or(|note| note.chars().count() <= 500 && !note.contains('\0')),
+        "Use a revision note of up to 500 characters."
+    );
+    let encoded = if let Some(note) = note {
+        json!({"picks":picks,"note":note}).to_string()
+    } else {
+        serde_json::to_string(&picks)?
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((base, edits, version)) = tx
         .query_row(
@@ -696,6 +728,12 @@ pub fn commit_doc(
         "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 0)",
         params![doc_id, version, document.to_string()],
     )?;
+    if let Some(note) = note {
+        tx.execute(
+            "INSERT INTO doc_revision_notes(doc_id, version, note) VALUES (?, ?, ?)",
+            params![doc_id, version, note],
+        )?;
+    }
     for (id, author, base, original, rest) in remainder {
         tx.execute(
             "UPDATE doc_proposals SET committed = ? WHERE id = ?",
@@ -810,6 +848,59 @@ mod tests {
             target: target.to_owned(),
             value: json!(value),
         }
+    }
+
+    #[test]
+    fn revision_notes_are_optional_scoped_and_idempotent_and_versions_compare() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let creation = store::create_document(&mut db, "You", "new", "Delivery", "Keep.\nOld.\n")?;
+        let original = creation["proposal_id"].as_i64().unwrap();
+        store::apply(&mut db, 1, &[original])?;
+        let receipt = store::propose(
+            &mut db,
+            "You",
+            "revise",
+            2,
+            vec![edit("body", "Keep.\nNew.\n")],
+        )?;
+        let pick = Pick {
+            proposal: receipt["proposal_id"].as_i64().unwrap(),
+            index: 0,
+            replace: false,
+        };
+        let note = Some("  Set the rollout window.  ");
+        assert_eq!(
+            commit_doc(&mut db, store::DEFAULT_DOC, 2, "note", vec![pick], note)?,
+            3
+        );
+        assert_eq!(
+            commit_doc(&mut db, store::DEFAULT_DOC, 2, "note", vec![pick], note)?,
+            3
+        );
+        assert!(commit_doc(
+            &mut db,
+            store::DEFAULT_DOC,
+            2,
+            "note",
+            vec![pick],
+            Some("Different")
+        )
+        .is_err());
+        assert_eq!(
+            store::version_history_in(&db, store::DEFAULT_DOC)?,
+            json!([{"version":3,"note":"Set the rollout window."},{"version":2,"note":null}])
+        );
+        assert_eq!(store::version_history_in(&db, "unrelated")?, json!([]));
+        assert!(compare_versions(&db, "unrelated", 2, 3).is_err());
+        assert_eq!(
+            compare_versions(&db, store::DEFAULT_DOC, 2, 3)?["changes"],
+            json!([{"target":"body","line":2,"before":"Old.\n","after":"New.\n"}])
+        );
+        assert_eq!(
+            compare_versions(&db, store::DEFAULT_DOC, 3, 2)?["changes"],
+            json!([{"target":"body","line":2,"before":"New.\n","after":"Old.\n"}])
+        );
+        Ok(())
     }
 
     #[test]
