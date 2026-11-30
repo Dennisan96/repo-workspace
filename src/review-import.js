@@ -71,7 +71,11 @@ export function mountReviewImport(dialog,{getTarget,enqueue,finished}) {
     location.onchange=()=>{
       const match=location.value && matches[Number(location.value)]
       context.hidden=matches.length<2 || !match
-      context.textContent=match ? (match.before+'“'+note.quote+'”'+match.after).trim().replace(/\s+/g,' ') : ''
+      if (match) {
+        const before=match.beforeTruncated ? '… '+match.before.replace(/^\S*(?:\s+|$)/,'') : match.before
+        const after=match.afterTruncated ? match.after.replace(/(?:\s+|^)\S*$/,'')+' …' : match.after
+        context.textContent=(before+'“'+note.quote+'”'+after).trim().replace(/\s+/g,' ')
+      } else context.textContent=''
       validateLocations()
     }
     card.append(label,location,context)
