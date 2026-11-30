@@ -85,7 +85,7 @@ function activate(record) {
   let view=views.get(record.id)
   if (!view) {view=makeView(record);views.set(record.id,view)}
   $('workspace').replaceChildren(view.root)
-  $('header-actions').replaceChildren(view.repositoryButton,view.artifactButton)
+  $('header-actions').replaceChildren(view.subagentButton,view.repositoryButton,view.artifactButton)
   view.show()
   drawSidebar()
 }
@@ -219,8 +219,8 @@ function makeView(record) {
     if (!docPane.hidden && matchMedia('(max-width: 800px)').matches) panel(false,'agent_input')
   }
   const chat=mountChat({record,root,call,trace,saveRecord:fields=>save(record,fields),changed(){
-    if (chat.attention && !hadAttention && root.isConnected) exposeRequest()
-    hadAttention=chat.attention
+    if (chat.parentAttention && !hadAttention && root.isConnected) exposeRequest()
+    hadAttention=chat.parentAttention
     controls()
     drawSidebar()
   },
@@ -503,13 +503,32 @@ function makeView(record) {
     openPendingFeedback()
   })
   controls()
-  return {root,artifactButton,repositoryButton:repository.button,trace,pollDiagramPreview,pollChat(){if(!initializing)void chat.poll()},get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing && !folderStale){artifact.poll();repository.pollGit()}},show(){
-    trace('ui.session_selected')
-    if (chat.attention) exposeRequest()
-    folderPicker.close();controls()
-    prompt.focus()
-    openPendingFeedback()
-  }}
+  return {
+    root,
+    artifactButton,
+    subagentButton:chat.subagentButton,
+    repositoryButton:repository.button,
+    trace,
+    pollDiagramPreview,
+    pollChat() {
+      if (!initializing) void chat.poll()
+    },
+    get running() {return chat.busy},
+    get attention() {return chat.attention},
+    poll() {
+      if (initializing || folderStale) return
+      artifact.poll()
+      repository.pollGit()
+    },
+    show() {
+      trace('ui.session_selected')
+      if (chat.parentAttention) exposeRequest()
+      folderPicker.close()
+      controls()
+      prompt.focus()
+      openPendingFeedback()
+    },
+  }
 }
 const activeId=sessionStorage.getItem(activeSessionKey) || localStorage.getItem(activeSessionKey)
 const active=records.find(record=>record.id===activeId) || records[0]

@@ -2,6 +2,7 @@ import { markdown } from './markdown.js'
 import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { graphIcon } from './icons.js'
+import { mountSubagents } from './subagents.js'
 import { mountToolHistory, toolIsRunning } from './tool-history.js'
 import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 
@@ -32,6 +33,14 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const turnStatus=$('turn-state'), turnMessage=$('turn-message'), permissionChoice=$('permission-mode')
   let toolHistory=mountToolHistory(list)
   const entries=new Map(), cards=new Map(), requests=new Map()
+  const openLink=event=>{
+    const link=event.target.closest('a')
+    if (link) {
+      event.preventDefault()
+      if (/^https?:\/\//i.test(link.href)) call('open_link',{url:link.href}).catch(error=>{status.textContent=String(error)})
+    }
+  }
+  const subagents=mountSubagents(root,openLink)
   let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true
   let submission,stopping,polling,connectionProblem='',operationError=''
   let requestedMode='',renderedOptions
@@ -305,10 +314,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   // Let a reader scroll back while the answer is streaming.
   list.onscroll=()=>{follow=list.scrollHeight-list.scrollTop-list.clientHeight<48}
-  list.onclick=e=>{
-    const link=e.target.closest('a')
-    if(link){e.preventDefault();if(/^https?:\/\//i.test(link.href))call('open_link',{url:link.href}).catch(err=>{status.textContent=String(err)})}
-  }
+  list.onclick=openLink
   function put(item) {
     if (sameValue(entries.get(item.id),item)) return false
     entries.set(item.id,item);dirty.add(item.id)
@@ -453,6 +459,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         view.answering=true
         for (const control of actions.children) control.disabled=true
         operationError=''
+        subagents.setError(request.childId,'')
         changed()
         trace('chat.input_answered',{request:id,decision:questions?'answered':decision?'allow':'decline'},runId)
         try {
@@ -461,8 +468,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
           const latest=await poll(true).catch(()=>null)
           const closed=latest && (latest.turn?.runId!==runId ||
             !latest.turn.requests.some(pending=>pending.id===id))
-          operationError=closed ? 'This request was already answered or closed.' :
+          const message=closed ? 'This request was already answered or closed.' :
             'Could not confirm the answer. '+messageFor(error)
+          if (request.childId) subagents.setError(request.childId,message)
+          else operationError=message
         } finally {
           for (const input of inputs.values()) input.clear?.()
           view.answering=false
@@ -473,7 +482,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       actions.append(button)
     }
     card.append(actions)
-    $('requests').append(card)
+    if (!request.childId) $('requests').append(card)
     requests.set(id,view)
   }
 
@@ -514,6 +523,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   function applySnapshot(snapshot) {
     if (!snapshot || (revision!==undefined && snapshot.revision<=revision)) return
     const {chat,turn:nextTurn}=snapshot
+    const parentItems=chat.items.filter(item=>item.kind!=='subagent' && !item.childId)
     revision=snapshot.revision
     const previous=turn
     turn=nextTurn
@@ -531,7 +541,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (chat.title && record.title!==chat.title) metadata.title=chat.title
     if (remote && record.upstreamId!==remote) metadata.upstreamId=remote
     if (chat.external && !record.external) metadata.external=true
-    if (turn?.accepted || chat.items.some(item=>item.kind==='user') || chat.external) {
+    if (turn?.accepted || parentItems.some(item=>item.kind==='user') || chat.external) {
       if (!record.started) metadata.started=true
       if (!record.nativeChat) metadata.nativeChat=true
     }
@@ -540,7 +550,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       saveRecord(metadata)
     }
 
-    const receivedIds=chat.items.map(item=>item.id)
+    const receivedIds=parentItems.map(item=>item.id)
     if ([...entries.keys()].some((id,index)=>id!==receivedIds[index])) {
       list.replaceChildren()
       toolHistory=mountToolHistory(list)
@@ -548,12 +558,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       entries.clear()
     }
     let transcriptChanged=false
-    for (const item of chat.items) {
+    for (const item of parentItems) {
       if (item.kind==='user' && !entries.has(item.id)) consumeSubmission(item.id)
       transcriptChanged=restoreItem(item,!turn) || transcriptChanged
     }
     if (turn && !activeTurn(turn) && !turn.accepted) localStorage.removeItem(pendingKey(turn.runId))
     syncRequests(turn)
+    subagents.render(chat.items,requests)
     if (transcriptChanged) {
       paint()
       renderHighlights()
@@ -745,7 +756,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     get hasConversationIdentity(){return Boolean(remote)},
     get canStop(){return activeTurn(turn) && !stopping},
     get canSubmit(){return revision!==undefined && !connectionProblem && !requiresDeliveryReview(turn)},
-    get attention(){return requests.size>0},
+    get attention(){return requests.size>0 || subagents.attention},
+    get parentAttention(){return [...requests.values()].some(view=>!view.request.childId)},
+    subagentButton:subagents.button,
     get runId(){return activeTurn(turn) ? turn.runId : undefined},
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
     pendingFeedback,saveFeedback,reconcileSuggestions,commentReferences,

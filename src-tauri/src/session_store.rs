@@ -276,6 +276,15 @@ impl Snapshot {
 }
 
 fn close_activity(item: &mut Value, state: &str) -> bool {
+    if item["kind"] == "subagent"
+        && matches!(
+            item["state"].as_str(),
+            Some("Running" | "Needs input" | "Paused")
+        )
+    {
+        item["state"] = json!("Tracking ended");
+        return true;
+    }
     if item["kind"] != "activity"
         || !matches!(
             item["state"]

@@ -337,10 +337,12 @@ impl Worker {
                 Action::Item { mut item, append } => {
                     if let Some(id) = item["id"].as_str() {
                         item["id"] = json!(format!("{}:{id}", self.run_id));
+                        qualify_child(&mut item, &self.run_id);
                         self.snapshot.publish(item, append);
                     }
                 }
-                Action::Request(request) if self.stopping.is_none() => {
+                Action::Request(mut request) if self.stopping.is_none() => {
+                    qualify_child(&mut request, &self.run_id);
                     let turn = self.snapshot.turn_mut();
                     turn.state = Status::AwaitingInput;
                     turn.requests.push(request);
@@ -462,4 +464,10 @@ fn start_writer(
         }
     });
     send
+}
+
+fn qualify_child(item: &mut Value, run_id: &str) {
+    if let Some(child) = item["childId"].as_str() {
+        item["childId"] = json!(format!("{run_id}:{child}"));
+    }
 }

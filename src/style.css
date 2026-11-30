@@ -30,7 +30,7 @@ h1,h2,h3,p,figure {margin:0}
 .list-heading {display:flex;align-items:center;justify-content:space-between;margin:20px 3px 6px 10px}
 .list-heading h2 {font-size:12px;font-weight:540;color:#6b6a66}
 .icon-button {width:29px;height:29px;color:#62615d}
-.icon-button:hover,.document-button:hover,.folder-trigger:hover:not(:disabled),.harness-choice:hover:has(select:enabled) {background:#ededeb}
+.icon-button:hover,.document-button:hover,.subagent-trigger:hover,.folder-trigger:hover:not(:disabled),.harness-choice:hover:has(select:enabled) {background:#ededeb}
 #sessions {overflow:auto;display:grid;align-content:start;gap:3px}
 .session-row {min-width:0;width:100%;gap:10px;padding:9px 10px;text-align:left;justify-content:flex-start;color:#646460;font-size:13px}
 .session-row > svg {width:14px;height:14px;flex:none}
@@ -41,8 +41,8 @@ h1,h2,h3,p,figure {margin:0}
 .main {display:flex;flex-direction:column;min-width:0;min-height:0}
 .topbar {height:56px;flex:none;display:flex;align-items:center;gap:7px;padding:0 18px}
 #session-title {color:#716f6c;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#header-actions {margin-left:auto}
-.document-button {font-size:12px;color:#575653;padding:5px 9px}
+#header-actions {margin-left:auto;display:flex;align-items:center;gap:3px}
+.document-button,.subagent-trigger {font-size:12px;color:#575653;padding:5px 9px}
 .document-button[aria-expanded="true"] {background:var(--wash)}
 .document-updates {padding:1px 5px;border-radius:5px;background:#ece4f4;color:#5d447c;font-size:11px;font-weight:550;white-space:nowrap}
 #workspace,.workspace-view,.conversation,.document,.chat-center {min-width:0;min-height:0}
@@ -570,4 +570,33 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
   .composer-tools .harness-choice select {padding-inline:4px 16px}
   .existing-session-trigger > span:last-child {display:none}
   .composer-tools > button,.composer-tools .harness-choice {flex-shrink:0}
+}
+
+.subagent-announcement {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.subagent-trigger {white-space:nowrap;min-height:30px}
+.subagent-count,.subagent-state {flex:none;border-radius:5px;background:var(--wash);color:#5a5955;padding:1px 6px;font-size:11px;font-weight:550;white-space:nowrap}
+.subagent-count[data-state="running"],.subagent-state[data-state="running"] {background:#e9f1eb;color:#39654e}
+.subagent-count[data-state="attention"],.subagent-state[data-state="attention"] {background:#eee4f6;color:#623d85}
+.subagent-dialog .existing-session-header {align-items:center;justify-content:flex-start;gap:10px}
+.subagent-dialog .existing-session-header h2 {min-width:0;overflow-wrap:anywhere}
+.subagent-close {margin-left:auto;flex:none}
+.subagent-back {flex:none;font-size:12px}
+.subagent-back svg {transform:rotate(180deg)}
+.subagent-list {min-height:0;overflow:auto;list-style:none;margin:0;padding:8px 14px 14px}
+.subagent-list li + li {border-top:1px solid var(--line)}
+.subagent-row {display:grid;grid-template-columns:minmax(0,1fr) auto;text-align:left;width:100%;gap:3px 12px;padding:11px 9px}
+.subagent-row:hover {background:#f7f7f5}
+.subagent-name {font-size:14px;font-weight:580;overflow-wrap:anywhere}
+.subagent-description {grid-column:1/-1;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;color:var(--muted);font-size:12px}
+.subagent-transcript {display:flex;flex-direction:column;min-height:0}
+.subagent-task {overflow:auto;max-height:24dvh;flex:none;padding:10px 20px 13px;border-bottom:1px solid var(--line);color:#5a5956;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}
+.subagent-transcript-content {min-height:88px;overflow:auto;padding:14px 20px}
+.subagent-empty,.subagent-error {color:var(--muted);font-size:13px}
+.subagent-entries > :last-child {margin-bottom:0}
+.subagent-requests {max-height:36dvh;overflow:auto;padding:6px 20px;border-top:1px solid var(--line)}
+.subagent-error {padding:4px 20px 10px}
+@media (max-width: 550px) {
+  .subagent-trigger {gap:4px;padding-inline:6px}
+  .subagent-trigger-label {display:none}
+  .subagent-dialog .existing-session-header {gap:5px;padding-inline:13px}
 }

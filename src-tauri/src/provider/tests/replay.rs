@@ -231,18 +231,18 @@ fn codex_replays_skill_selection_confirmed_settings_approvals_questions_and_comp
     );
     assert!(!item(&full_text, "answer").1);
     assert!(provider.receive(replay[14].clone()).is_empty());
+    let spawned = provider.receive(replay[15].clone());
     assert_eq!(
-        item(
-            &provider.receive(replay[15].clone()),
-            "subagent-child-thread"
-        )
-        .0["state"],
-        "Working"
+        item(&spawned, r#"subagent:"child-thread""#).0["state"],
+        "Running"
     );
+    assert!(spawned.iter().any(
+        |action| matches!(action, Action::Item {item, ..} if item["taskLabel"] == "/root/review")
+    ));
     assert_eq!(
         item(
             &provider.receive(replay[16].clone()),
-            "subagent-child-thread"
+            r#"subagent:"child-thread""#
         )
         .0["state"],
         "Done"
@@ -514,4 +514,102 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
     assert!(ProviderKind::Codex
         .discover_sessions(Path::new("/repo"), Some(""), None, avoid_binary)
         .is_err());
+}
+
+#[test]
+fn codex_does_not_hydrate_foreign_or_inherited_child_turns() {
+    let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), None);
+    codex_initialized(&mut provider);
+    provider.receive(json!({"id":2,"result":{"thread":{"id":CODEX_THREAD}}}));
+    provider.receive(json!({"id":3,"result":{"turn":{"id":"parent-turn"}}}));
+
+    let wrong_lineage = json!({"method":"thread/started","params":{"thread":{
+        "id":"other","parentThreadId":"other-parent","agentNickname":"Other"
+    }}});
+    assert!(provider.receive(wrong_lineage).is_empty());
+    let nested = json!({"method":"item/started","params":{"threadId":CODEX_THREAD,"turnId":"parent-turn","item":{
+        "id":"nested-event","type":"subAgentActivity","kind":"started","agentThreadId":"nested",
+        "agentPath":"/root/reviewer/nested"
+    }}});
+    assert!(provider.receive(nested).is_empty());
+
+    let registered = provider.receive(json!({"method":"thread/started","params":{"thread":{
+        "id":"child","parentThreadId":CODEX_THREAD,"agentNickname":"Reviewer"
+    }}}));
+    let attachment = write(&registered)["id"].clone();
+    assert_eq!(write(&registered)["params"]["threadId"], "child");
+    let recovered = provider.receive(json!({"id":attachment,"result":{
+        "thread":{"id":"child","parentThreadId":CODEX_THREAD},
+        "initialTurnsPage":{"data":[
+            {"id":"parent-turn","status":"completed","items":[{"type":"agentMessage","id":"private","text":"Inherited parent text"}]},
+            {"id":"live-child","status":"inProgress","items":[{"type":"userMessage","id":"prompt","content":[{"type":"text","text":"Review the rollout."}]}]}
+        ]}
+    }}));
+    assert!(!recovered.iter().any(|action| matches!(action, Action::Item {item, ..} if item["text"] == "Inherited parent text")));
+    assert!(recovered.iter().any(
+        |action| matches!(action, Action::Item {item, ..} if item["task"] == "Review the rollout.")
+    ));
+    let stale_child = json!({"method":"item/agentMessage/delta","params":{"threadId":"child","turnId":"stale","itemId":"private","delta":"Unrelated"}});
+    assert!(provider.receive(stale_child).is_empty());
+}
+
+#[test]
+fn claude_attributes_early_child_messages_and_only_the_verified_child_request() {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    provider.start("Delegate a review").unwrap();
+    provider.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION}));
+    let start = provider.receive(json!({"type":"system","subtype":"task_started",
+        "session_id":CLAUDE_SESSION,"task_id":"agent-1","tool_use_id":"delegation","subagent_type":"reviewer"
+    }));
+    assert!(start.is_empty());
+    let early = provider.receive(
+        json!({"type":"assistant","session_id":CLAUDE_SESSION,"parent_tool_use_id":"delegation",
+            "message":{"id":"child-message","content":[{"type":"text","text":"Child response"}]}
+        }),
+    );
+    assert!(early.is_empty());
+    let registered = provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,"parent_tool_use_id":null,
+        "message":{"id":"parent-message","content":[{"type":"tool_use","id":"delegation","name":"Agent",
+            "input":{"name":"Reviewer","description":"Review retries","prompt":"Check the retry design"}
+        }]}}));
+    let child_id = r#"subagent:"delegation""#;
+    assert!(registered.iter().any(|action| matches!(action, Action::Item {item, ..} if item["id"] == child_id && item["state"] == "Running")));
+    assert!(registered.iter().any(|action| matches!(action, Action::Item {item, ..} if item["childId"] == child_id && item["text"] == "Child response")));
+
+    let approval = provider.receive(json!({"type":"control_request","request_id":"accept-read","request":{
+        "subtype":"can_use_tool","agent_id":"agent-1","tool_name":"Read","tool_use_id":"read","input":{"file_path":"/repo/README.md"}
+    }}));
+    assert_eq!(request(&approval)["childId"], child_id);
+    let request_id = request(&approval)["id"].as_str().unwrap();
+    let answer = provider.answer(request_id, json!(true)).unwrap();
+    assert_eq!(write(&answer)["response"]["request_id"], "accept-read");
+    assert!(provider.answer(request_id, json!(true)).is_err());
+
+    let event = |status| {
+        json!({"type":"system","session_id":CLAUDE_SESSION,"subtype":"task_updated",
+            "task_id":"agent-1","patch":{"status":status}
+        })
+    };
+    let done = provider.receive(event("completed"));
+    assert_eq!(item(&done, child_id).0["state"], "Done");
+    assert!(provider.receive(event("running")).is_empty());
+    provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "message":{"id":"followup","content":[{"type":"tool_use","id":"send","name":"SendMessage","input":{"to":"agent-1","message":"Continue the review"}}]}
+    }));
+    let resumed = provider.receive(json!({"type":"user","session_id":CLAUDE_SESSION,
+        "message":{"content":[{"type":"tool_result","tool_use_id":"send","content":"Resumed"}]},
+        "tool_use_result":{"success":true,"resumedAgentId":"agent-1"}
+    }));
+    assert_eq!(item(&resumed, child_id).0["state"], "Running");
+
+    provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "message":{"id":"new","content":[{"type":"tool_use","id":"new-tool","name":"Agent","input":{"name":"Second reviewer"}}]}
+    }));
+    let active_without_status = provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "parent_tool_use_id":"new-tool","message":{"id":"answer","content":[{"type":"text","text":"Starting the second review."}]}
+    }));
+    assert_eq!(
+        item(&active_without_status, r#"subagent:"new-tool""#).0["state"],
+        "Running"
+    );
 }

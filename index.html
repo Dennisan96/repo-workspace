@@ -17,6 +17,7 @@
   </main>
   <template id="session-template">
     <div class="workspace-view">
+      <p class="subagent-announcement" role="status"></p>
       <section class="conversation" aria-label="Agent chat">
         <div class="chat-center">
           <div class="greeting"><h1>What are we working on?</h1></div>
@@ -67,6 +68,24 @@
           <div id="folder-recovery" hidden><button id="refresh-folder" class="secondary" type="button">Refresh folder</button></div>
         </div>
       </section>
+      <dialog class="existing-session-dialog subagent-dialog" aria-labelledby="subagent-heading">
+        <header class="existing-session-header">
+          <button class="quiet subagent-back" type="button" hidden><span data-icon="arrow"></span>Subagents</button>
+          <h2 id="subagent-heading" tabindex="-1">Subagents</h2>
+          <span class="subagent-state" hidden></span>
+          <button type="button" class="icon-button subagent-close" aria-label="Close subagents"><span data-icon="close"></span></button>
+        </header>
+        <ul class="subagent-list" aria-label="Child subagents"></ul>
+        <section class="subagent-transcript" aria-label="Child transcript" hidden>
+          <p class="subagent-task"></p>
+          <div class="subagent-transcript-content" tabindex="0" aria-label="Child messages">
+            <p class="subagent-empty"></p>
+            <div class="subagent-entries"></div>
+          </div>
+          <div class="subagent-requests" aria-live="polite" hidden></div>
+          <p class="subagent-error" role="status" hidden></p>
+        </section>
+      </dialog>
       <dialog id="folder-chooser" class="existing-session-dialog folder-chooser" aria-labelledby="folder-chooser-heading">
         <header class="existing-session-header">
           <h2 id="folder-chooser-heading">Open folder</h2>

@@ -3,6 +3,7 @@ mod codex;
 #[cfg(test)]
 mod fixture_adapter;
 mod registry;
+mod subagent;
 
 pub use registry::{catalog, ProviderKind};
 
@@ -18,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use subagent::Child;
 
 const ARTIFACT_INSTRUCTIONS: &str = include_str!("../artifact-instructions.txt");
 
