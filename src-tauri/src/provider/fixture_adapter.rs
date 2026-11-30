@@ -8,6 +8,7 @@ pub(super) static REGISTRATION: Registration = Registration {
     permission_modes: &[("review", "Review each action")],
     adapter: || Box::new(Fixture),
     discover_commands: None,
+    discover_settings: None,
     sessions: None,
 };
 

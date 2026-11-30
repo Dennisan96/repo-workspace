@@ -1,4 +1,5 @@
 import { markdown } from './markdown.js'
+import { mountAgentSettings } from './agent-settings.js'
 import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { graphIcon } from './icons.js'
@@ -30,7 +31,8 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
 export function mountChat({record,root,call,changed,saveRecord,trace,referencesChanged,locateReference,editFeedback}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
-  const turnStatus=$('turn-state'), turnMessage=$('turn-message'), permissionChoice=$('permission-mode')
+  const turnStatus=$('turn-state'), turnMessage=$('turn-message')
+  const agentSettings=mountAgentSettings(root,record,call)
   let toolHistory=mountToolHistory(list)
   const entries=new Map(), cards=new Map(), requests=new Map()
   const openLink=event=>{
@@ -43,7 +45,6 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const subagents=mountSubagents(root,openLink)
   let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true
   let submission,stopping,polling,connectionProblem='',operationError=''
-  let requestedMode='',renderedOptions
   const draftKey=chatDraftKey(record.id)
   const pendingKey=id=>'workspace.submission.'+record.id+'.'+id
   const storedDraft=()=>JSON.parse(localStorage.getItem(draftKey) || 'null')
@@ -530,7 +531,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (stopping && (stopping!==turn?.runId || !activeTurn(turn))) stopping=null
     remote=chat.remote
     remoteHarness=remote ? chat.harness : undefined
-    settings=turn?.settings || chat.settings || {}
+    settings=turn?.settings?.harness ? turn.settings : chat.settings || {}
     if (!sameValue(commands,chat.commands || [])) {
       commands=chat.commands || []
       refreshCommands()
@@ -609,7 +610,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     }
   }
 
-  function renderState(reviewReady,enabled) {
+  function renderState(reviewReady,{binding,enabled,canChooseAgent}) {
     const state=turn?.state
     const reviewDelivery=requiresDeliveryReview(turn)
     const interrupted=turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
@@ -636,25 +637,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     recovery.parentElement.hidden=!reviewDelivery
     recovery.disabled=Boolean(connectionProblem || submission)
 
-    const pane=$('session-settings'), model=$('active-model'), permission=$('active-permission')
-    pane.hidden=!enabled && !record.started && !settings.model && !settings.permissionMode
-    model.textContent=settings.model ? 'Model · '+settings.model : 'Model awaits confirmation'
-    const options=settings.permissionOptions || []
-    const confirmed=options.find(option=>option.value===settings.permissionMode)
-    permission.textContent=settings.permissionMode ?
-      'Permission · '+(confirmed?.label || settings.permissionMode) : 'Permission awaits confirmation'
-    if (!sameValue(renderedOptions,options)) {
-      permissionChoice.replaceChildren(new Option('Use provider setting',''),
-        ...options.map(option=>new Option(option.label,option.value)))
-      renderedOptions=options
-    }
-    if (requestedMode && !options.some(option=>option.value===requestedMode)) requestedMode=''
-    permissionChoice.value=requestedMode
-    permissionChoice.hidden=!options.length
-    permissionChoice.disabled=!enabled || Boolean(submission || activeTurn(turn) || connectionProblem)
+    const effective=(!settings.harness || settings.harness===record.harness) ? settings : {}
+    agentSettings.render({effective,binding,canChooseAgent,enabled:enabled && !connectionProblem})
   }
 
-  permissionChoice.onchange=()=>{requestedMode=permissionChoice.value}
   prompt.oninput=()=>{
     if (record.draft!==prompt.value) draft.textId=crypto.randomUUID()
     record.draft=prompt.value
@@ -673,6 +659,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const draftText=raw.trim()
     const references=[...draftReferences()]
     if (!binding || submission || activeTurn(turn) || requiresDeliveryReview(turn) || (!draftText && !references.length) || revision===undefined) return
+    const {settings,error}=agentSettings.read()
+    if (error) {agentSettings.open();return}
+    agentSettings.close()
     mentions.dismiss()
     const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : '')
     const ids=new Map(references.map(item=>[item.number,item.id]))
@@ -700,7 +689,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     try {
       const snapshot=await call('turn_submit',{runId:id,harness:record.harness,resume:remote,
         external:record.external===true,prompt:value,userItem,binding,commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
-        ...(requestedMode ? {settings:{permissionMode:requestedMode}} : {})})
+        ...(Object.keys(settings).length ? {settings} : {})})
       applySnapshot(snapshot)
     } catch (error) {
       trace('chat.start_failed',{},id)
@@ -786,11 +775,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       insertReference(editor,reference.number)
       return reference
     },
-    submit,refreshCommands,stop,poll,renderState,deliveryReview,
+    submit,refreshCommands,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
     async setDocumentHarness(harness,binding) {
       applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
     },
-    commandScopeChanged(){commands=[];settings={};requestedMode='';commandDiscovery=null;refreshCommands()},
+    commandScopeChanged(){commands=[];settings={};commandDiscovery=null;refreshCommands()},
     async restore() {
       const snapshot=await poll(true).catch(()=>null)
       if (snapshot?.revision!==0 || !record.started || record.nativeChat) return

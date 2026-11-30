@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { chromium, webkit } from 'playwright-core'
 import { invoiceDiagram, scoreInvoiceDiagram } from './fixtures/invoice-diagram.mjs'
+import { setHarness } from './fixtures/agent-settings.mjs'
 
 let browser
 before(async () => {
@@ -163,6 +164,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }
     if(cmd==='list_harnesses') return state.getHarnesses ? state.getHarnesses() : state.harnesses
     if(cmd==='list_harness_commands') return state.discoverCommands?.(state.bindings.get(sessionId),data.harness) || []
+    if(cmd==='list_harness_settings') return state.discoverSettings?.(data.harness) || {}
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
     if(cmd==='read_external_session') return state.readExternal?.(data)
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
@@ -359,7 +361,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     })
     assert.equal(layout.scrollX,0)
     assert.ok(layout.nav.every(([,fits])=>fits),JSON.stringify(layout.nav))
-    assert.deepEqual(layout.tools.map(([id])=>id),['open','harness','open-existing-session','attach-code','start'])
+    assert.deepEqual(layout.tools.map(([id])=>id),['open','agent-settings-trigger','open-existing-session','attach-code','start'])
     assert.ok(layout.tools.every(([,fits])=>fits),JSON.stringify(layout.tools))
     assert.ok(layout.prompt>=160 && layout.reading>=180 && layout.toolRows<=2,JSON.stringify(layout))
     assert.match(await documentToggle.innerText(),/Document\s*Changes/)
@@ -610,7 +612,7 @@ test('two running chats route input to separate agents in different folders',asy
   state.folder='/test/mobile-client'
   await page.locator('#open').click()
   await page.locator('#browse').click()
-  await page.locator('#harness').selectOption('claude')
+  await setHarness(page,'claude')
   await page.locator('#prompt').fill('Explore mobile sync')
   await page.locator('#start').click()
   await state.accept(1,{items:[{id:'a1',kind:'assistant',text:'Mobile response'}]})
@@ -742,7 +744,7 @@ test('tool calls share a collapsed history that updates in place and follows tra
 
 test('Claude tool results update the same collapsed activity group',async t=>{
   const {page,state}=await workspace(t,false)
-  await page.locator('#harness').selectOption('claude')
+  await setHarness(page,'claude')
   await page.locator('#prompt').fill('Read the files')
   await page.locator('#start').click()
   await state.accept(0,{items:[
@@ -818,7 +820,7 @@ test('the document takes most of the shared workspace while chat stays usable',a
 
 test('a Claude permission request requires a click and keeps the multiline draft intact',async t=>{
   const {page,state}=await workspace(t,false)
-  await page.locator('#harness').selectOption('claude')
+  await setHarness(page,'claude')
   await page.locator('#prompt').fill('Review the route')
   await page.locator('#start').click()
   const turn=await state.waitForTurn(0)
@@ -854,16 +856,28 @@ test('the composer shows confirmed settings and reloads pending approval with th
     'on-request':'Ask when requested',
   }
   const options=Object.entries(labels).map(([value,label])=>({value,label}))
+  const trigger=page.getByRole('button',{name:/Agent settings/})
+  const panel=page.getByRole('dialog',{name:'Agent settings'})
   const permission=page.getByRole('combobox',{name:'Permission mode for next turn'})
+  const model=page.getByRole('combobox',{name:'Model for next turn'})
+  state.discoverSettings=()=>({permissionOptions:options,modelOptions:[{value:'fixture-next',label:'Next model'}]})
   assert.equal(await permission.isVisible(),false)
+  assert.equal(await trigger.innerText(),'Codex')
+  assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
   await prompt.fill('Review the route')
   await send.click()
+  assert.equal((await state.waitForTurn(0)).settings,undefined)
   await state.accept(0,{settings:{model:'fixture-codex',permissionMode:'untrusted',permissionOptions:options}})
   state.complete(0)
   await page.getByText('Response complete',{exact:true}).waitFor()
-  await page.getByText('Model · fixture-codex',{exact:true}).waitFor()
+  assert.equal(await trigger.innerText(),'fixture-codex')
+  await trigger.press('Enter')
+  await panel.getByText('Effective · fixture-codex',{exact:true}).waitFor()
   await permission.selectOption('on-request')
-  await page.getByText('Permission · Ask for untrusted actions',{exact:true}).waitFor()
+  await model.selectOption('fixture-next')
+  await panel.getByText('Effective · Ask for untrusted actions',{exact:true}).waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(await trigger.evaluate(button=>button===document.activeElement),true)
 
   await page.getByRole('button',{name:'Email events',exact:true}).click()
   await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat'}).click()
@@ -873,7 +887,7 @@ test('the composer shows confirmed settings and reloads pending approval with th
   await page.locator('.composer').evaluate(form=>{form.requestSubmit();form.requestSubmit()})
   const second=await state.waitForTurn(1)
   assert.equal(state.submitAttempts,2)
-  assert.deepEqual(second.settings,{permissionMode:'on-request'})
+  assert.deepEqual(second.settings,{model:'fixture-next',permissionMode:'on-request'})
   assert.match(second.prompt,/Email events/)
   assert.equal(await prompt.inputValue(),draft)
   await page.getByText('Starting…',{exact:true}).waitFor()
@@ -883,11 +897,16 @@ test('the composer shows confirmed settings and reloads pending approval with th
   assert.equal(await page.locator('#chat-references li').count(),1)
 
   await state.accept(1,{
-    state:'awaiting_input',settings:{model:'fixture-codex',permissionMode:'on-request',permissionOptions:options},
+    state:'awaiting_input',settings:{model:'fixture-rerouted',permissionMode:'on-request',permissionOptions:options},
     requests:[{id:'confirm',kind:'approval',title:'Allow file changes',detail:'docs/delivery.md',allow:true}],
   })
   await page.getByText('Waiting for your input',{exact:true}).waitFor()
-  await page.getByText('Permission · Ask when requested',{exact:true}).waitFor()
+  await trigger.click()
+  await panel.getByText('Effective · Ask when requested',{exact:true}).waitFor()
+  await panel.getByText('Effective · fixture-rerouted',{exact:true}).waitFor()
+  await model.locator('option[value="fixture-next"]').waitFor({state:'attached'})
+  assert.equal(await model.inputValue(),'fixture-next')
+  await page.keyboard.press('Escape')
   assert.equal(await prompt.inputValue(),'')
   assert.equal(await page.locator('#chat-references').isVisible(),false)
   await page.reload()
@@ -1010,7 +1029,7 @@ test('Claude project commands appear before launching a chat',async t=>{
     return [{name:'review-route'},{name:'review-retries'}]
   }
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
-  await page.locator('#harness').selectOption('claude')
+  await setHarness(page,'claude')
   await prompt.fill('/review-')
   const command=page.getByRole('button',{name:'/review-route',exact:true})
   await command.waitFor()
@@ -1030,6 +1049,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   const {page,state}=await workspace(t,false)
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   const picker=page.getByRole('combobox',{name:'Coding agent'})
+  const settings=page.getByRole('button',{name:/Agent settings/})
   state.harnesses.unshift({id:'fixture-agent',label:'Fixture Agent',canDiscoverCommands:true,canListSessions:false})
   let unavailable=true
   state.getHarnesses=()=>{
@@ -1041,7 +1061,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   await retry.waitFor()
   unavailable=false
   await retry.click()
-  await picker.selectOption('fixture-agent')
+  await setHarness(page,'fixture-agent')
   assert.equal(await page.getByRole('button',{name:'Open existing session'}).isVisible(),false)
   state.discoverCommands=(folder,harness)=>{
     assert.equal(harness,'fixture-agent')
@@ -1061,6 +1081,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   state.harnesses=state.harnesses.filter(agent=>agent.id!=='fixture-agent')
   await page.reload()
   await page.getByText('Lookup complete.',{exact:true}).waitFor()
+  await settings.click()
   assert.equal(await picker.inputValue(),'fixture-agent')
   assert.equal(await page.getByRole('button',{name:'Send message'}).isDisabled(),true)
   await page.getByText('fixture-agent is unavailable in this workspace.',{exact:true}).waitFor()
@@ -1068,6 +1089,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   state.harnesses.unshift({id:'fixture-agent',label:'Fixture Agent',canDiscoverCommands:true,canListSessions:false})
   await page.reload()
   await page.getByRole('button',{name:'New agent session'}).click()
+  await settings.click()
   assert.equal(await picker.inputValue(),'fixture-agent')
 })
 
@@ -1076,7 +1098,7 @@ test('a signed-out Claude Code turn gives one sign-in message and retries the or
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   const send=page.getByRole('button',{name:'Send message',exact:true})
   const draft='Review the route.\nCheck delivery retries too.'
-  await page.locator('#harness').selectOption('claude')
+  await setHarness(page,'claude')
   await prompt.fill(draft)
   await send.click()
   await state.waitForTurn(0)
@@ -1114,7 +1136,7 @@ test('old screen snapshots reopen as archived text with a native composer',async
 
 test('a background chat retains a streamed response and exposes a harness command in its composer',async t=>{
   const {page,state}=await workspace(t,false)
-  await page.locator('#harness').selectOption('claude')
+  await setHarness(page,'claude')
   await page.locator('#prompt').fill('Check each event')
   await page.locator('#start').click()
   await state.waitForTurn(0)
@@ -1942,7 +1964,7 @@ for (const compact of [false,true]) {
     const width=compact ? 420 : 1420
     const {page,store,state}=await workspace(t,false,{viewport:{width,height:900}})
     const harness=compact ? 'claude' : 'codex'
-    await page.locator('#harness').selectOption(harness)
+    await setHarness(page,harness)
     const graph={id:'delivery',title:'Delivery routing',nodes:[
       {id:'router',label:'Worker'},{id:'processor',label:'Worker'},
       {id:'audit',label:'Audit log'},{id:'quarantine',label:'Quarantine'},{id:'ledger',label:'Ledger'},

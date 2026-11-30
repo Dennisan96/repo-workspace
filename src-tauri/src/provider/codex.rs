@@ -12,6 +12,7 @@ pub(super) static REGISTRATION: Registration = Registration {
     ],
     adapter: || Box::new(Codex::default()),
     discover_commands: None,
+    discover_settings: Some(discover_settings),
     sessions: Some(SessionDiscovery::Native {
         list: crate::codex_sessions::list,
         read: crate::codex_sessions::read,
@@ -28,6 +29,68 @@ const EARLY_LIMIT: usize = 256;
 
 pub(super) fn valid_resume_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+fn permission_options(requirements: &Value) -> Option<Vec<(&'static str, &'static str)>> {
+    let requirements = requirements.get("requirements")?;
+    if !requirements.is_null() && !requirements.is_object() {
+        return None;
+    }
+    let allowed = &requirements["allowedApprovalPolicies"];
+    Some(
+        REGISTRATION
+            .permission_modes
+            .iter()
+            .copied()
+            .filter(|(value, _)| {
+                allowed.is_null() || elements(allowed).any(|policy| policy == *value)
+            })
+            .collect(),
+    )
+}
+
+fn discover_settings(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
+    let mut server = crate::codex_sessions::AppServer::launch(exe, folder)?;
+    let modes = server
+        .request(2, "configRequirements/read", Value::Null)
+        .ok()
+        .and_then(|value| permission_options(&value))
+        .map(|options| mode_options(&options));
+    let models = list_models(&mut server);
+    Ok(json!({"modelOptions":models,"permissionOptions":modes}))
+}
+
+fn list_models(server: &mut crate::codex_sessions::AppServer) -> Option<Vec<Value>> {
+    let mut models = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    for id in 3..=22 {
+        let result = server
+            .request(
+                id,
+                "model/list",
+                json!({"includeHidden":false,"cursor":cursor}),
+            )
+            .ok()?;
+        for entry in result["data"]
+            .as_array()?
+            .iter()
+            .filter(|entry| entry["hidden"] != true)
+        {
+            if let Some(option) = model_option(&entry["model"], &entry["displayName"], &Value::Null)
+            {
+                models.push(option);
+            }
+        }
+        let Some(next) = string(&result["nextCursor"]) else {
+            return Some(models);
+        };
+        if !cursors.insert(next.to_owned()) {
+            break;
+        }
+        cursor = Some(next.to_owned());
+    }
+    None
 }
 
 #[derive(Default)]
@@ -132,18 +195,8 @@ impl Codex {
                 self.deliver(cx, out);
             }
             Some(REQUIREMENTS) if self.initialized => {
-                if let Some(requirements) = result.get("requirements") {
-                    let allowed = &requirements["allowedApprovalPolicies"];
-                    cx.settings.options = cx
-                        .permission_modes()
-                        .iter()
-                        .copied()
-                        .filter(|(value, _)| {
-                            (requirements.is_null() || requirements.is_object())
-                                && (allowed.is_null()
-                                    || elements(allowed).any(|policy| policy == *value))
-                        })
-                        .collect();
+                if let Some(options) = permission_options(result) {
+                    cx.settings.options = options;
                     cx.settings(out);
                 }
             }
@@ -161,6 +214,9 @@ impl Codex {
                 out.push(rpc(REQUIREMENTS, "configRequirements/read", json!(null)));
                 let mut params =
                     json!({"cwd":cx.cwd,"developerInstructions":ARTIFACT_INSTRUCTIONS});
+                if let Some(model) = &cx.requested_model {
+                    params["model"] = json!(model);
+                }
                 if let Some(mode) = &cx.requested_mode {
                     params["approvalPolicy"] = json!(mode);
                 }
@@ -178,10 +234,10 @@ impl Codex {
             {
                 let Some(id) = string(&result["thread"]["id"]) else {
                     cx.finish(
-                        Some(codex_error(
+                        Some(cx.setting_recovery(codex_error(
                             &m["error"],
                             "Codex did not confirm a thread identity.",
-                        )),
+                        ))),
                         out,
                     );
                     return;
@@ -208,7 +264,7 @@ impl Codex {
                 cx.settings(out);
                 if cx.requested_mode.is_some() && cx.requested_mode != cx.settings.mode {
                     cx.finish(
-                        Some("Codex did not confirm the requested approval policy.".into()),
+                        Some("Codex did not confirm the requested approval policy. Choose Use native setting under Permissions and send again.".into()),
                         out,
                     );
                     return;
@@ -217,8 +273,10 @@ impl Codex {
             }
             Some(TURN) if cx.phase == Phase::Delivered => {
                 let Some(turn_id) = string(&result["turn"]["id"]) else {
-                    let error =
-                        codex_error(&m["error"], "Codex did not confirm acceptance of the turn.");
+                    let error = cx.setting_recovery(codex_error(
+                        &m["error"],
+                        "Codex did not confirm acceptance of the turn.",
+                    ));
                     if m["error"].is_object() {
                         cx.reject(error, out);
                     } else {
@@ -319,7 +377,8 @@ impl Codex {
             }
             "turn/completed" => self.complete(cx, &p["turn"], out),
             "error" if p["willRetry"] != true => {
-                cx.finish(Some(codex_error(&p["error"], "Codex failed.")), out);
+                let error = cx.setting_recovery(codex_error(&p["error"], "Codex failed."));
+                cx.finish(Some(error), out);
             }
             "model/rerouted" => {
                 if let Some(model) = string(&p["toModel"]) {
@@ -471,10 +530,10 @@ impl Codex {
                 );
                 return;
             }
-            Some("failed") => Some(codex_error(
+            Some("failed") => Some(cx.setting_recovery(codex_error(
                 &turn["error"],
                 "Codex could not finish the turn.",
-            )),
+            ))),
             _ => Some("Codex did not report a recognized terminal turn status.".into()),
         };
         cx.finish(error, out);
