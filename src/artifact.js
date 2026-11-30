@@ -253,7 +253,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
   })
   const closeHistoryMenu=documentHistory.closeMenu
-  const navigation=mountDocumentNavigation(root)
+  const listeners=new AbortController()
+  const {signal}=listeners
+  const navigation=mountDocumentNavigation(root,signal)
   const documentSource=mountDocumentSource(root,{
     getDraft:()=>getFieldDraft('source'),
     writeDraft(docId,value) { if (doc?.doc_id===docId) setFieldDraft('source',value) },
@@ -364,7 +366,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return !repo || !root.isConnected || legacy.dragging || nodeMove.active || editingRequests || changeQueue.busy
   }
   function flushRefresh() {
-    if (!refreshPending || pushingRefresh || backgroundRefreshBlocked()) return
+    if (signal.aborted || !refreshPending || pushingRefresh || backgroundRefreshBlocked()) return
     refreshPending=false
     pushingRefresh=true
     refresh(false,true).catch(report).finally(()=>{
@@ -374,7 +376,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   async function applySnapshot(forceSwitch,generation,background) {
     const canApply=()=>{
-      if (generation!==scopeGeneration) return false
+      if (generation!==scopeGeneration || signal.aborted) return false
       if (background && backgroundRefreshBlocked()) {
         refreshPending=true
         return false
@@ -579,6 +581,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       !changeQueue.open && comments.panel.hidden
   }
   const nodeMove=mountDiagramNodeMove($('body'),{
+    signal,
     prepare(node) {
       if (!canMoveNode()) return null
       const {diagram}=diagramSelection(node)
@@ -764,14 +767,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const selection=proseSelection()
     if (selection) openToolbar(selection)
     else if (anchor?.range) hideToolbar()
-  })
+  },{signal})
   root.addEventListener('pointerdown',event=>{
     if (keyboardMove) nodeMove.cancel()
     if (!toolbar.contains(event.target) && !event.target.closest('#body,#artifact-title')) hideToolbar()
   })
   document.addEventListener('pointerdown',event=>{
     if (comments.anchor && event.target instanceof Element && !comments.peek.contains(event.target) && !event.target.closest('.document-comment-marker')) comments.closePeek()
-  })
+  },{signal})
   function positionReviewControls() {
     positionToolbar()
     positionEditor()
@@ -833,10 +836,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       ...(doc.addressed_comments || []).map(item=>item.comment_id),
       ...Object.keys(doc.reopened_comments || {}),
     ])
+    const openThreads=historical ? [] : comments.openThreads()
     const pending=new Set(chat.pendingFeedback().map(reference=>reference.id))
     for (const reference of historical ? [] : chat.visibleReferences()) {
       if (reference.docId && doc.doc_id && reference.docId!==doc.doc_id) continue
-      if (reference.comment && markedComments.has(reference.id)) continue
+      if (reference.comment && !pending.has(reference.id) && markedComments.has(reference.id)) continue
       const anchor=referenceAnchor(reference)
       if (!anchor) continue
       const draft=pending.has(reference.id) && (reference.comment || reference.suggestion?.editable)
@@ -845,6 +849,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       const group=anchors.get(key)
       if (!group.target && draft) group.target=feedbackTarget(reference)
       group.references.push({reference,draft})
+    }
+    for (const {reference} of openThreads) {
+      const anchor=referenceAnchor(reference)
+      if (!anchor) continue
+      const key=highlightKey(anchor)
+      if (!anchors.has(key)) anchors.set(key,{target:referenceTarget(anchor),references:[]})
     }
     if (peekKey && (!comments.anchor.diagramId || historical) && !anchors.has(peekKey)) {
       anchors.set(peekKey,{target:referenceTarget(comments.anchor),references:[]})
@@ -917,7 +927,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     comments.positionPeek()
   }
   function scheduleReferenceHighlights() {
-    if (referenceFrame==null) referenceFrame=requestAnimationFrame(highlightReferencesOnDocument)
+    if (!signal.aborted && referenceFrame==null) referenceFrame=requestAnimationFrame(highlightReferencesOnDocument)
   }
   const resizeReview=new ResizeObserver(()=>{
     positionReviewControls()
@@ -1240,12 +1250,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const selection=proseSelection()
     if (!selection) return
     if (openInline(selection,{keyPressed:e.key})) e.preventDefault()
-  })
+  },{signal})
   document.addEventListener('paste',event=>{
     if (!canTypeOverSelection(event)) return
     const selection=proseSelection(), text=event.clipboardData?.getData('text/plain')
     if (selection && text && openInline(selection,{text})) event.preventDefault()
-  })
+  },{signal})
 
   function proposalActions(proposal,busy) {
     const preview=part('label','change-preview','')
@@ -1320,6 +1330,18 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   return {
     fitGraph:legacy.fit,
+    dispose() {
+      listeners.abort()
+      cancelMarquee()
+      nodeMove.cancel()
+      resizeReview.disconnect()
+      legacy.dispose()
+      navigation.dispose()
+      documentHistory.dispose()
+      changeQueue.dispose()
+      selectionEditor.dispose()
+      if (referenceFrame!=null) cancelAnimationFrame(referenceFrame)
+    },
     get updates(){return hasAgentChanges()},
     get agentReviewReady(){return doc?.pending.some(proposal=>proposal.author && proposal.author!=='You') || false},
     get reviewingChanges(){return changeQueue.open},

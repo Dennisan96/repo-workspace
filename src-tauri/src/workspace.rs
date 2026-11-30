@@ -664,6 +664,16 @@ pub enum Command {
     UpsertSession {
         session: Value,
     },
+    ReadAgentSettings {
+        binding: FolderBinding,
+        harness: String,
+    },
+    SetAgentSetting {
+        binding: FolderBinding,
+        harness: String,
+        field: String,
+        value: Option<String>,
+    },
     SetWorkspacePref {
         key: String,
         value: String,
@@ -1360,6 +1370,8 @@ pub fn dispatch(
                 | Command::ListSessions {}
                 | Command::ManageSession { .. }
                 | Command::UpsertSession { .. }
+                | Command::ReadAgentSettings { .. }
+                | Command::SetAgentSetting { .. }
                 | Command::SetWorkspacePref { .. }
                 | Command::MigrateClientState { .. }
                 | Command::AddSessionImage { .. }
@@ -1617,6 +1629,25 @@ fn dispatch_workspace(
         }
         Command::UpsertSession { session } => {
             session_store::upsert_session(&folders(root)?, session_id, &session)
+        }
+        Command::ReadAgentSettings { binding, harness } => {
+            session_store::read_agent_settings(&folders(root)?, session_id, &binding, &harness)
+        }
+        Command::SetAgentSetting {
+            binding,
+            harness,
+            field,
+            value,
+        } => {
+            session_store::set_agent_setting(
+                &mut folders(root)?,
+                session_id,
+                &binding,
+                &harness,
+                &field,
+                value.as_deref(),
+            )?;
+            Ok(Value::Null)
         }
         Command::SetWorkspacePref { key, value } => {
             session_store::set_workspace_pref(&folders(root)?, &key, &value)?;

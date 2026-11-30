@@ -166,6 +166,7 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await queue.getByRole('img',{name:'whiteboard.png'}).waitFor()
     assert.equal(await sessionId(),claudeId)
     assert.equal((await receipts()).filter(entry=>entry.provider==='claude').length,1)
+    await queue.locator('#send-followup:enabled').waitFor()
     await button('Send queued message',queue).press('Enter')
     await page.getByRole('list',{name:'Sent images'}).getByRole('img',{name:'whiteboard.png'}).waitFor()
     await page.getByText('Response complete',{exact:true}).waitFor()

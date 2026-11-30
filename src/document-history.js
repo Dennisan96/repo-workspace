@@ -181,7 +181,8 @@ export function mountDocumentHistory(root,{invoke,getCurrent,getViewed,busy,view
     source.setAttribute('aria-pressed',String(showSource))
     renderComparison()
   }
-  new ResizeObserver(()=>fitDocumentDiagrams(comparisonChanges)).observe(comparisonChanges)
+  const observer=new ResizeObserver(()=>fitDocumentDiagrams(comparisonChanges))
+  observer.observe(comparisonChanges)
   root.addEventListener('pointerdown',event=>{
     if (!menu.hidden && !event.target.closest('.history-control')) closeMenu()
   })
@@ -198,7 +199,7 @@ export function mountDocumentHistory(root,{invoke,getCurrent,getViewed,busy,view
     }
   }
   return {
-    closeMenu,
+    closeMenu,dispose:()=>observer.disconnect(),
     get menuOpen() {return !menu.hidden},
     render(snapshot) {
       $('history-banner').hidden=!snapshot

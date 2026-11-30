@@ -732,7 +732,7 @@ export function mountDiagramMarquee(container,{allowed,preview,commit}) {
 
 const MOVE_KEYS={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}
 
-export function mountDiagramNodeMove(container,{prepare,started,preview,ended,commit}) {
+export function mountDiagramNodeMove(container,{prepare,started,preview,ended,commit,signal}) {
   let move, cancelledPointer, swallowClick=false
   const svgPoint=(event,svg)=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
   const nodeToMove=element=>element.closest('.workspace-diagram-node[role="button"]')
@@ -816,7 +816,7 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
   container.addEventListener('touchmove',event=>{
     if (move?.pointer?.touch && move.active && event.cancelable) event.preventDefault()
   },{passive:false})
-  document.addEventListener('pointermove',track)
+  document.addEventListener('pointermove',track,{signal})
   document.addEventListener('pointerup',event=>{
     const active=event.pointerId===move?.pointer?.id
     if (event.pointerId===cancelledPointer || (active && move.active && track(event))) {
@@ -825,10 +825,10 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
       setTimeout(()=>{ swallowClick=false },0)
     }
     if (active) finish(true)
-  })
+  },{signal})
   document.addEventListener('pointercancel',event=>{
     if (event.pointerId===move?.pointer?.id) finish()
-  })
+  },{signal})
   container.addEventListener('lostpointercapture',event=>{
     if (event.pointerId===move?.pointer?.id && event.target===move.stage) finish()
   })
@@ -838,13 +838,13 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
       event.stopImmediatePropagation()
     }
   },true)
-  window.addEventListener('blur',()=>finish())
+  window.addEventListener('blur',()=>finish(),{signal})
   document.addEventListener('keydown',event=>{
     if (!move || event.key!=='Escape') return
     event.preventDefault()
     event.stopImmediatePropagation()
     finish()
-  },true)
+  },{capture:true,signal})
   container.addEventListener('keydown',event=>{
     if (!move || move.pointer || event.target.ownerSVGElement!==move.svg ||
       nodeToMove(event.target)?.dataset.diagramElement!==move.id) return

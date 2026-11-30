@@ -343,5 +343,5 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
     event.preventDefault()
     void resolve({kind:'merge',markdown:$('repository-merge').value})
   }
-  return {button,setAvailability,pollGit:git.poll}
+  return {button,setAvailability,pollGit:git.poll,dispose:git.dispose}
 }
