@@ -1,5 +1,5 @@
 use crate::{
-    code_evidence, diagram, diagram_preview, document_patch,
+    code_evidence, diagram, diagram_preview, document_patch, session_store,
     store::{self, ARTIFACT},
 };
 use anyhow::{ensure, Context, Result};
@@ -73,7 +73,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         if capture_available {
             list.as_array_mut().unwrap().push(json!({
                 "name":"capture_code_evidence",
-                "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in this chat and returns its lines, provenance, and Markdown citations ready to embed in the document.",
+                "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in the bound repository and returns its lines, provenance, and Markdown citations ready to embed in the document.",
                 "annotations":{"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false},
                 "inputSchema":{"type":"object","required":["path"],"additionalProperties":false,"properties":{
                     "path":{"type":"string","minLength":1,"maxLength":1024,"description":"File path relative to the bound session folder (no leading slash, '..', or symlinks)."},
@@ -85,7 +85,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         }
         list.as_array_mut().unwrap().push(json!({
             "name":"inspect_code_evidence",
-            "description":"Inspect immutable source attached in this chat and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
+            "description":"Inspect an immutable snapshot captured in the bound repository and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","required":["id"],"additionalProperties":false,"properties":{
                 "id":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"The exact Code evidence ID from the user's reference."},
@@ -104,37 +104,87 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     }
     list
 }
-fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value> {
+fn call(
+    db: &mut rusqlite::Connection,
+    author: &str,
+    p: &Value,
+    session_run: Option<(&str, &str)>,
+) -> Result<Value> {
     let a = &p["arguments"];
+    let session = session_run.map(|(sid, _)| sid);
+    let resolve_active = |db: &rusqlite::Connection| -> Result<Option<String>> {
+        match session_run {
+            Some((sid, run)) => session_store::turn_doc_id(db, sid, run),
+            None => Ok(Some(store::DEFAULT_DOC.to_owned())),
+        }
+    };
     match p["name"].as_str() {
-        Some("create_document") => store::create_document(
-            db,
-            author,
-            a["operation_id"].as_str().unwrap_or(""),
-            a["title"].as_str().unwrap_or(""),
-            a["markdown"].as_str().unwrap_or(""),
-        ),
+        Some("create_document") => {
+            let op = a["operation_id"].as_str().unwrap_or("");
+            let title = a["title"].as_str().unwrap_or("");
+            let markdown = a["markdown"].as_str().unwrap_or("");
+            if let Some((sid, run)) = session_run {
+                let active = resolve_active(db)?;
+                let doc_ids = session_store::session_doc_ids(db, sid)?;
+                if let Some(existing) = store::find_proposal_doc(db, author, op, &doc_ids)? {
+                    return store::create_document_in(
+                        db, &existing, "", author, op, title, markdown,
+                    );
+                }
+                let repo_path = session_store::session_folder(db, sid)?.unwrap_or_default();
+                let target = match active.as_deref() {
+                    Some(active) if store::can_create_artifact_in(db, active)? => active.to_owned(),
+                    _ => session_store::new_id(db)?,
+                };
+                let receipt = store::create_document_in(
+                    db, &target, &repo_path, author, op, title, markdown,
+                )?;
+                session_store::set_turn_doc(db, sid, run, active.as_deref(), &target)?;
+                Ok(receipt)
+            } else {
+                store::create_document(db, author, op, title, markdown)
+            }
+        }
         // Older harness turns may still call these tools by name.
         Some("list_artifacts") => {
-            let s = store::snapshot(db)?;
-            if s.is_null() {
-                return Ok(json!([]));
+            let doc_ids = match session {
+                Some(sid) => session_store::session_doc_ids(db, sid)?,
+                None => vec![store::DEFAULT_DOC.to_owned()],
+            };
+            let mut items = Vec::new();
+            for doc_id in doc_ids {
+                let s = store::snapshot_doc(db, &doc_id, false)?;
+                if s.is_null() {
+                    continue;
+                }
+                let title = s["fields"]["title"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        s["pending"].as_array()?.first()?["edits"]
+                            .as_array()?
+                            .iter()
+                            .find(|e| e["target"] == "title")?["value"]
+                            .as_str()
+                    })
+                    .unwrap_or("Event delivery");
+                items.push(json!({
+                    "artifact_id": s["artifact_id"],
+                    "doc_id": doc_id,
+                    "file_path": s["file_path"],
+                    "title": title,
+                    "version": s["version"]
+                }));
             }
-            let title = s["fields"]["title"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .or_else(|| {
-                    s["pending"].as_array()?.first()?["edits"]
-                        .as_array()?
-                        .iter()
-                        .find(|e| e["target"] == "title")?["value"]
-                        .as_str()
-                })
-                .unwrap_or("Event delivery");
-            Ok(json!([{"artifact_id":s["artifact_id"],"title":title,"version":s["version"]}]))
+            Ok(json!(items))
         }
-        Some("read_artifact") => store::snapshot(db),
+        Some("read_artifact") => match resolve_active(db)? {
+            Some(doc_id) => store::snapshot_doc(db, &doc_id, false),
+            None => Ok(Value::Null),
+        },
         Some("patch_document") => {
+            let doc_id =
+                resolve_active(db)?.context("Create a document with create_document first.")?;
             let base = a["base_version_id"]
                 .as_i64()
                 .filter(|version| *version > 0)
@@ -158,15 +208,15 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("Supply a non-empty patches array."))?,
             )?;
-            let draft = store::edit_draft(db, author, op, base, requested_proposal)?;
+            let draft = store::edit_draft_in(db, &doc_id, author, op, base, requested_proposal)?;
             let accepted;
             let fields = if let Some((_, fields)) = &draft {
                 fields
             } else {
-                if store::snapshot(db)?.is_null() {
+                if store::snapshot_doc(db, &doc_id, false)?.is_null() {
                     anyhow::bail!("Create a document with create_document first.");
                 }
-                accepted = store::committed_version(db, base)?;
+                accepted = store::committed_version_in(db, &doc_id, base)?;
                 ensure!(
                     accepted["artifact_id"] == "document",
                     "Targeted document patches require a Markdown document."
@@ -183,10 +233,12 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             }];
             let replies = comment_replies(a)?;
             match draft {
-                Some((id, fields)) => {
-                    store::propose_draft(db, author, op, base, id, fields, edits, replies)
-                }
-                None => store::propose_with_replies(db, author, op, base, edits, replies),
+                Some((id, fields)) => store::propose_draft_in(
+                    db, &doc_id, author, op, base, id, fields, edits, replies,
+                ),
+                None => store::propose_with_replies_in(
+                    db, &doc_id, "", author, op, base, edits, replies,
+                ),
             }
         }
         Some(name @ ("suggest_diagram" | "suggest_diagram_label")) => {
@@ -200,17 +252,26 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
                 graph.is_some() ^ label.is_some(),
                 "Pass exactly one of diagram or label_edit."
             );
+            let doc_id = resolve_active(db)?
+                .ok_or_else(|| anyhow::anyhow!("Create a document with create_document first."))?;
             let base = a["base_version_id"]
                 .as_i64()
                 .filter(|version| *version > 0)
                 .ok_or_else(|| anyhow::anyhow!("Expected a document version"))?;
             let op = a["operation_id"].as_str().unwrap_or("");
-            let draft = store::edit_draft(db, author, op, base, a["base_proposal_id"].as_i64())?;
+            let draft = store::edit_draft_in(
+                db,
+                &doc_id,
+                author,
+                op,
+                base,
+                a["base_proposal_id"].as_i64(),
+            )?;
             let accepted;
             let fields = if let Some((_, fields)) = &draft {
                 fields
             } else {
-                accepted = store::committed_version(db, base)?;
+                accepted = store::committed_version_in(db, &doc_id, base)?;
                 ensure!(
                     accepted["artifact_id"] == "document",
                     "Editable inline diagrams belong to a Markdown document."
@@ -240,14 +301,20 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             }];
             let replies = comment_replies(a)?;
             match draft {
-                Some((id, fields)) => {
-                    store::propose_draft(db, author, op, base, id, fields, edits, replies)
-                }
-                None => store::propose_with_replies(db, author, op, base, edits, replies),
+                Some((id, fields)) => store::propose_draft_in(
+                    db, &doc_id, author, op, base, id, fields, edits, replies,
+                ),
+                None => store::propose_with_replies_in(
+                    db, &doc_id, "", author, op, base, edits, replies,
+                ),
             }
         }
         Some("suggest_changes") => {
-            let snapshot = store::snapshot(db)?;
+            let active = resolve_active(db)?;
+            let snapshot = match &active {
+                Some(doc_id) => store::snapshot_doc(db, doc_id, false)?,
+                None => Value::Null,
+            };
             let expected = if a["base_proposal_id"].is_i64() {
                 json!("document")
             } else if snapshot.is_null() {
@@ -277,12 +344,32 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             let op = a["operation_id"].as_str().unwrap_or("");
             let edits = serde_json::from_value(a["edits"].clone())?;
             let replies = comment_replies(a)?;
+            let doc_id = match active {
+                Some(id) => id,
+                None => {
+                    let id = session_store::new_id(db)?;
+                    id
+                }
+            };
+            let repo_path = match session {
+                Some(sid) => session_store::session_folder(db, sid)?.unwrap_or_default(),
+                None => String::new(),
+            };
             if let Some(requested) = a["base_proposal_id"].as_i64() {
-                let (id, fields) = store::edit_draft(db, author, op, base, Some(requested))?
-                    .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
-                store::propose_draft(db, author, op, base, id, fields, edits, replies)
+                let (id, fields) =
+                    store::edit_draft_in(db, &doc_id, author, op, base, Some(requested))?
+                        .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
+                store::propose_draft_in(db, &doc_id, author, op, base, id, fields, edits, replies)
             } else {
-                store::propose_with_replies(db, author, op, base, edits, replies)
+                let receipt = store::propose_with_replies_in(
+                    db, &doc_id, &repo_path, author, op, base, edits, replies,
+                )?;
+                if let Some((sid, run)) = session_run {
+                    if resolve_active(db)?.is_none() {
+                        session_store::set_turn_doc(db, sid, run, None, &doc_id)?;
+                    }
+                }
+                Ok(receipt)
             }
         }
         _ => anyhow::bail!("Unknown tool"),
@@ -299,9 +386,15 @@ fn comment_replies(arguments: &Value) -> Result<Vec<store::CommentReply>> {
 }
 
 enum FolderGuard<'a> {
-    Session { root: &'a Path, folder: &'a Path },
+    Session {
+        root: &'a Path,
+        folder: &'a Path,
+    },
     #[cfg(test)]
-    Verified { folder: &'a Path, identity: &'a str },
+    Verified {
+        folder: &'a Path,
+        identity: &'a str,
+    },
 }
 
 impl<'a> FolderGuard<'a> {
@@ -404,7 +497,8 @@ fn tool_result(
             .cloned()
             .map(serde_json::from_value)
             .transpose()?;
-        let evidence = code_evidence::for_agent(db, id, from_line)?;
+        let guard = folder.context("Code evidence needs a bound Repo Workspace chat.")?;
+        let evidence = code_evidence::for_agent(db, guard.require(session_run)?, id, from_line)?;
         return Ok(json!({"content":[{"type":"text","text":evidence.to_string()}]}));
     }
     if params["name"] == "preview_diagram" {
@@ -420,7 +514,7 @@ fn tool_result(
             {"type":"image","mimeType":"image/png","data":preview.png}
         ]}));
     }
-    let mut receipt = call(db, author, params)?;
+    let mut receipt = call(db, author, params, session_run)?;
     if receipt["status"] == "pending" && receipt["proposal_id"].is_i64() {
         let location = if params["name"] == "create_document" {
             "Document"
@@ -439,6 +533,7 @@ pub fn serve(
     folder: Option<&Path>,
 ) -> Result<()> {
     let mut db = store::open(path)?;
+    session_store::ensure_schema(&db)?;
     let session_run = trace.and_then(crate::trace::Trace::session_run);
     let folder_guard = folder.and_then(|folder| {
         path.parent()
@@ -509,6 +604,64 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value> {
+        super::call(db, author, p, None)
+    }
+
+    #[test]
+    fn a_turn_patches_its_pinned_document_after_the_chat_switches() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        session_store::ensure_schema(&db)?;
+        for (id, title) in [("spec", "Shared Spec"), ("rollout", "Rollout Plan")] {
+            let created = store::create_document_in(
+                &mut db,
+                id,
+                "/repo",
+                "codex",
+                "create",
+                title,
+                "Original prose.",
+            )?;
+            store::apply_in(&mut db, id, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        }
+        session_store::set_active_doc(&db, "chat", "spec")?;
+        db.execute(
+            "INSERT INTO turn_runs VALUES (?, ?, ?, '{}', 0)",
+            ("turn", "chat", json!({"documentId":"spec"}).to_string()),
+        )?;
+        session_store::set_active_doc(&db, "chat", "rollout")?;
+
+        let turn = Some(("chat", "turn"));
+        let read = super::call(&mut db, "codex", &json!({"name":"read_artifact"}), turn)?;
+        assert_eq!(read["fields"]["title"], "Shared Spec");
+        let patch = json!({"name":"patch_document","arguments":{
+            "base_version_id":2,"operation_id":"turn-patch",
+            "patches":[{"kind":"anchor","find":"Original prose.","replace":"Revised prose."}]
+        }});
+        let staged = super::call(&mut db, "codex", &patch, turn)?;
+        assert_eq!(staged["status"], "pending");
+        assert_eq!(super::call(&mut db, "codex", &patch, turn)?, staged);
+        assert_eq!(
+            store::snapshot_doc(&db, "rollout", false)?["pending"],
+            json!([])
+        );
+        let version = store::apply_in(
+            &mut db,
+            "spec",
+            2,
+            &[staged["proposal_id"].as_i64().unwrap()],
+        )?;
+        assert_eq!(
+            store::committed_version_in(&db, "spec", version)?["fields"]["body"],
+            "Revised prose."
+        );
+        assert_eq!(
+            session_store::active_doc_id(&db, "chat")?.as_deref(),
+            Some("rollout")
+        );
+        Ok(())
+    }
 
     #[test]
     fn preview_discovery_is_scoped_to_a_workspace_and_shares_the_diagram_schema() -> Result<()> {
@@ -599,7 +752,12 @@ mod tests {
                 &["commit", "--quiet", "-m", "Add worker"],
             ] {
                 let status = Command::new("git")
-                    .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                    .args([
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                    ])
                     .args(args)
                     .current_dir(&repo)
                     .status()?;
@@ -648,7 +806,8 @@ mod tests {
             assert_eq!(inspected["citation"], captured["citation"]);
 
             // Traversal and symlinks are rejected.
-            let escape_req = json!({"name":"capture_code_evidence","arguments":{"path":"../outside.txt"}});
+            let escape_req =
+                json!({"name":"capture_code_evidence","arguments":{"path":"../outside.txt"}});
             assert!(tool_result(
                 &mut db,
                 "codex",
@@ -659,7 +818,8 @@ mod tests {
             .is_err());
             #[cfg(unix)]
             {
-                let link_req = json!({"name":"capture_code_evidence","arguments":{"path":"link.js"}});
+                let link_req =
+                    json!({"name":"capture_code_evidence","arguments":{"path":"link.js"}});
                 assert!(tool_result(
                     &mut db,
                     "codex",
@@ -849,7 +1009,8 @@ mod tests {
     }
 
     #[test]
-    fn patch_document_supports_multi_hunk_edits_review_queue_rebase_replies_and_retries() -> Result<()> {
+    fn patch_document_supports_multi_hunk_edits_review_queue_rebase_replies_and_retries(
+    ) -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         let before_create = call(
             &mut db,
