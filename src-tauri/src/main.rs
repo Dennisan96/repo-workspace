@@ -166,6 +166,16 @@ fn desktop_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "--diagram-preview-worker") {
+        ensure!(
+            args.len() == 5,
+            "Expected preview parent, data directory and run ID."
+        );
+        let parent = args[2].to_string_lossy().parse()?;
+        let run = args[4].to_string_lossy();
+        workspace::ensure_id(&run)?;
+        return diagram_preview::worker(parent, Path::new(&args[3]), &run);
+    }
     if args.get(1).is_some_and(|a| a == "--resume-native") {
         ensure!(
             args.len() == 5,

@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -17,9 +18,32 @@ function workspaceBridge() {
     async configureServer(server) {
       await buildDiagramPreview(server.config.root)
       const http = server.httpServer
-      const sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 })
+      const credential = randomBytes(32).toString('hex')
+      const protocol = 'repo-workspace'
+      const sockets = new WebSocketServer({
+        noServer: true, maxPayload: 16 * 1024 * 1024,
+        handleProtocols: () => protocol,
+      })
       const pending = new Map()
       let backend, exited, sequence = 0
+
+      function localHost(req) {
+        const host = loopback + ':' + http.address().port
+        return req.socket.remoteAddress === loopback && req.headers.host === host ? host : null
+      }
+
+      server.middlewares.use((req, res, next) => {
+        if (req.url !== '/api/workspace-credentials') return next()
+        const host = localHost(req)
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET' || !host || req.headers['x-workspace-client'] !== '1' ||
+            (req.headers.origin !== undefined && req.headers.origin !== 'http://' + host)) {
+          res.writeHead(403).end()
+          return
+        }
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({credential}))
+      })
 
       function startHost() {
         const child = spawn('cargo', ['run', '--quiet', '--manifest-path', 'src-tauri/Cargo.toml',
@@ -60,10 +84,11 @@ function workspaceBridge() {
 
       http.on('upgrade', (req, socket, head) => {
         if (req.url !== '/api/workspace') return
-        const host = loopback + ':' + http.address().port
-        if (req.socket.remoteAddress !== loopback || req.headers.host !== host ||
-            req.headers.origin !== 'http://' + host) {
-          socket.destroy()
+        const host = localHost(req)
+        const protocols = req.headers['sec-websocket-protocol']?.split(',').map(value=>value.trim())
+        if (!host || req.headers.origin !== 'http://' + host ||
+            protocols?.length !== 2 || protocols[0] !== protocol || protocols[1] !== 'auth.' + credential) {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
           return
         }
         sockets.handleUpgrade(req, socket, head, ws => {

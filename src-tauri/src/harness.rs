@@ -12,6 +12,18 @@ pub enum Output {
 
 pub struct Process(Child);
 
+impl Process {
+    pub fn spawn(mut command: Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.spawn().map(Self)
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.0.try_wait()
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         // The harness owns tool and MCP children. Stop the group before releasing the
@@ -29,13 +41,11 @@ pub fn spawn(
     mut cmd: Command,
     emit: impl Fn(Output) -> Result<()> + Send + 'static,
 ) -> Result<(Process, ChildStdin)> {
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut process = Process::spawn(cmd)?;
+    let child = &mut process.0;
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let writer = child.stdin.take().expect("piped stdin");
@@ -78,7 +88,7 @@ pub fn spawn(
             .to_owned();
         let _ = emit(Output::Exited(error));
     });
-    Ok((Process(child), writer))
+    Ok((process, writer))
 }
 
 #[cfg(all(test, unix))]

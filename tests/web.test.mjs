@@ -7,8 +7,93 @@ import { join, basename } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { createServer } from 'vite'
 import { chromium } from 'playwright-core'
+import { WebSocket } from 'ws'
 import { chooseWorkspacePath, openWorkspaceChooser } from './fixtures/workspace-picker.mjs'
 import { setHarness } from './fixtures/agent-settings.mjs'
+
+test('browser tabs authenticate on startup and reconnect after a new server launch', {timeout:90_000}, async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-bridge-auth-'))
+  const oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser, server
+  const start=async (port,strictPort)=>{
+    server=await createServer({configFile:'vite.web.config.js',server:{port,strictPort,hmr:false},logLevel:'error'})
+    await server.listen()
+    return server.httpServer.address().port
+  }
+  try {
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    const repo=join(dir,'delivery-service')
+    await mkdir(repo)
+    const port=await start(5299,false), origin='http://127.0.0.1:'+port
+    const socketUrl='ws://127.0.0.1:'+port+'/api/workspace'
+    const rejection=(protocols, requestOrigin=origin)=>new Promise((resolve,reject)=>{
+      const socket=new WebSocket(socketUrl,protocols,{origin:requestOrigin,handshakeTimeout:3000})
+      socket.once('error',reject)
+      socket.once('open',()=>{
+        socket.terminate()
+        reject(new Error('The browser bridge unexpectedly accepted the request.'))
+      })
+      socket.once('unexpected-response',(_request,response)=>{
+        response.resume()
+        resolve(response.statusCode)
+      })
+    })
+    const credentials=()=>fetch(origin+'/api/workspace-credentials',{headers:{'X-Workspace-Client':'1'}})
+    assert.equal(await rejection([]),403)
+    assert.equal((await fetch(origin+'/api/workspace-credentials')).status,403)
+    const response=await credentials()
+    assert.equal(response.headers.get('Cache-Control'),'no-store')
+    const {credential}=await response.json()
+    assert.equal(await rejection(['repo-workspace','auth.'+credential],'http://localhost:'+port),403)
+
+    browser=await chromium.launch({channel:'chrome'})
+    const context=await browser.newContext()
+    const first=await context.newPage()
+    await first.addInitScript(()=>{
+      window.WebSocket=class extends window.WebSocket {
+        constructor(url,protocols) {
+          super(url,protocols)
+          if (new URL(url).pathname==='/api/workspace') window.workspaceFixtureSocket=this
+        }
+      }
+    })
+    const opened=first.waitForEvent('websocket',socket=>socket.url()===socketUrl)
+    await first.goto(origin)
+    const socket=await opened
+    await chooseWorkspacePath(first,repo)
+    const peer=await context.newPage()
+    await peer.goto(origin)
+    await peer.locator('#repo').filter({hasText:'delivery-service'}).waitFor()
+
+    const closed=socket.waitForEvent('close')
+    const replacement=first.waitForEvent('websocket',next=>next.url()===socketUrl)
+    await first.evaluate(()=>window.workspaceFixtureSocket.close())
+    await closed
+    const sessions=await first.evaluate(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      return invoke('list_sessions',{sessionId:'a0000000-0000-4000-8000-000000000000'})
+    })
+    await replacement
+    assert.ok(sessions.activeSession)
+
+    await server.close()
+    assert.equal(await start(port,true),port)
+    const renewed=await credentials()
+    assert.equal((await renewed.json()).credential===credential,false)
+    assert.equal(await rejection(['repo-workspace','auth.'+credential]),403)
+    await first.reload()
+    await first.locator('#repo').filter({hasText:'delivery-service'}).waitFor()
+    if (process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR) {
+      await first.screenshot({path:join(process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR,'browser-bridge-authenticated.png')})
+    }
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
 
 test('native composer settings send defaults and apply isolated next-turn selections over the browser bridge', {timeout:90_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-agent-settings-'))
