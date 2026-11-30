@@ -14,7 +14,8 @@ export function mountArtifactRenderer(root,{
     const general=snapshot.artifact_id==='document'
     root.classList.toggle('markdown-document',general)
     const title=general ? fields.title || 'Untitled document' : legacyArtifactTitle
-    if ($('artifact-title').textContent!==title) {
+    let contentChanged=$('artifact-title').textContent!==title
+    if (contentChanged) {
       if (anchorKey==='title') hideToolbar()
       $('artifact-title').textContent=title
     }
@@ -35,6 +36,7 @@ export function mountArtifactRenderer(root,{
     if (general) {
       const interactive=!historical
       if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
+        contentChanged=true
         beforeBodyRender()
         if (anchorKey==='body') hideToolbar()
         renderedMarkdown=fields.body
@@ -81,6 +83,7 @@ export function mountArtifactRenderer(root,{
     }
     if (!general) drawLegacy(fields)
     scheduleReferenceHighlights()
+    return {general,contentChanged}
   }
 
   return {

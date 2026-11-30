@@ -66,7 +66,7 @@ function markdownExcerpt(text,source,start,cache) {
   return documentMarkdown.renderer.render(marked,documentMarkdown.options,env)
 }
 
-function appendDiff(panel,value,kind,label,html) {
+export function appendDiff(panel,value,kind,label,html) {
   const row=document.createElement('div')
   row.className='change-diff '+kind
   row.setAttribute('role','group')
@@ -114,6 +114,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
   const commit=panel.querySelector('.change-commit')
   const back=panel.querySelector('.change-back')
   const sourceButton=panel.querySelector('.change-source')
+  const note=panel.querySelector('#revision-note')
   const olderBodies=new Map()
   const parsed=new Map()
   let state=null,stateDocId=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals,scopedReview=false
@@ -139,6 +140,8 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
     const complete=!initial || ['title','body'].every(target=>
       state.changes.some(item=>item.target===target && accepted.has(keyFor(item))))
     commit.disabled=busy || !accepted.size || !complete
+    note.parentElement.hidden=!accepted.size
+    note.disabled=busy
     if (!complete && accepted.size) count.textContent='Select a title and body to save the first version'
     commit.textContent=busy?'Committing…':'Commit version'
   }
@@ -385,11 +388,13 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
     remember()
     render()
   }
+  note.oninput=()=>{attempt=null}
   commit.onclick=async()=>{
     if(commit.disabled)return
     const picks=state.changes.filter(item=>accepted.has(keyFor(item))).map(({proposal,index,status})=>
       status==='replace'?{proposal,index,replace:true}:{proposal,index})
-    attempt ||= {head:state.head,operation:crypto.randomUUID(),picks}
+    const revisionNote=note.value.trim()
+    attempt ||= {head:state.head,operation:crypto.randomUUID(),picks,...(revisionNote?{revisionNote}:{})}
     busy=true
     feedback.textContent=''
     render()
@@ -398,6 +403,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
     try {
       const docId=currentDocId()
       version=await invoke('commit_changes',attempt)
+      note.value=''
       accepted.clear()
       attempt=null
       await invoke('save_doc_review_state',{
@@ -454,6 +460,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
       scopedReview=false
       state=null
       stateDocId=null
+      note.value=''
       showSource=false
       olderBodies.clear()
       parsed.clear()

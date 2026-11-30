@@ -334,6 +334,7 @@
               <section id="history-menu" aria-labelledby="history-heading" hidden>
                 <h2 id="history-heading">Version history</h2>
                 <ul id="history-versions"></ul>
+                <button type="button" class="quiet" id="history-compare" disabled>Compare versions</button>
                 <p id="history-feedback" role="status"></p>
               </section>
             </div>
@@ -341,9 +342,64 @@
           </div>
         </header>
         <div id="history-banner" hidden>
-          <p id="history-status" role="status"></p>
-          <button type="button" class="quiet" id="history-latest">Back to latest</button>
+          <div>
+            <p id="history-status" role="status"></p>
+            <p id="history-revision-note" hidden></p>
+          </div>
+          <div class="history-banner-actions">
+            <button type="button" class="quiet" id="history-compare-latest" aria-label="Compare with latest">Compare latest</button>
+            <button type="button" class="quiet" id="history-restore">Restore as suggestion</button>
+            <button type="button" class="quiet" id="history-latest">Back to latest</button>
+          </div>
         </div>
+        <div id="document-tools" hidden>
+          <div class="document-tool-actions" role="group" aria-label="Document tools">
+            <button type="button" class="quiet" id="document-outline" aria-expanded="false" aria-controls="document-outline-panel">Outline</button>
+            <button type="button" class="quiet" id="document-find" aria-expanded="false" aria-controls="document-find-panel" aria-keyshortcuts="Meta+F Control+F">Find</button>
+            <button type="button" class="quiet" id="document-edit-source" aria-haspopup="dialog">Edit Markdown</button>
+          </div>
+          <nav id="document-outline-panel" aria-label="Document outline" hidden>
+            <ol id="document-outline-items"></ol>
+          </nav>
+          <form id="document-find-panel" role="search" aria-label="Find in document" hidden>
+            <input id="document-find-query" type="search" aria-label="Find in document" placeholder="Find in document" autocomplete="off">
+            <span id="document-find-count" role="status"></span>
+            <button type="button" class="quiet" id="document-find-previous" aria-label="Previous match">‹</button>
+            <button type="submit" class="quiet" id="document-find-next" aria-label="Next match">›</button>
+            <button type="button" class="icon-button" id="document-find-close" aria-label="Close find"><span data-icon="close"></span></button>
+          </form>
+        </div>
+        <dialog id="version-compare" class="existing-session-dialog document-version-compare" aria-labelledby="version-compare-heading">
+          <header class="existing-session-header">
+            <h2 id="version-compare-heading">Compare versions</h2>
+            <button type="button" class="icon-button" id="version-compare-close" aria-label="Close comparison"><span data-icon="close"></span></button>
+          </header>
+          <div class="version-compare-controls">
+            <label for="version-compare-from">From version</label><select id="version-compare-from"></select>
+            <label for="version-compare-to">To version</label><select id="version-compare-to"></select>
+            <button type="button" class="quiet" id="version-compare-source" aria-pressed="false">Source</button>
+          </div>
+          <p id="version-compare-status" role="status"></p>
+          <div id="version-compare-changes" class="existing-session-content"></div>
+        </dialog>
+        <dialog id="document-source-editor" class="existing-session-dialog document-source-editor" aria-labelledby="document-source-heading">
+          <form>
+            <header class="existing-session-header">
+              <h2 id="document-source-heading">Edit Markdown</h2>
+              <button type="button" class="icon-button" id="document-source-close" aria-label="Close Markdown editor"><span data-icon="close"></span></button>
+            </header>
+            <div class="existing-session-content document-source-fields">
+              <label for="document-source-title">Document title</label>
+              <input id="document-source-title" maxlength="512" required>
+              <label for="document-source-body">Markdown source</label>
+              <textarea id="document-source-body" rows="13" spellcheck="false"></textarea>
+            </div>
+            <footer class="existing-session-footer">
+              <p id="document-source-status" role="status"></p>
+              <button type="submit" class="secondary" id="document-source-review">Review changes</button>
+            </footer>
+          </form>
+        </dialog>
         <p id="document-update-status" role="status"></p>
         <div id="diagram-move-preview" hidden>
           <p id="diagram-move-status" role="status"></p>
@@ -385,6 +441,10 @@
           </div>
           <div class="change-queue-items"></div>
           <p class="change-queue-status" role="status"></p>
+          <div class="revision-note-field" hidden>
+            <label for="revision-note">Revision note <span>(optional)</span></label>
+            <input id="revision-note" maxlength="500">
+          </div>
           <div class="change-queue-footer">
             <span class="change-queue-count"></span>
             <button type="button" class="quiet change-accept-all">Accept all</button>
@@ -452,6 +512,7 @@
           <div class="editor-actions"><button id="point" class="quiet"><span data-icon="at"></span>Reference in chat</button><button id="suggest" class="secondary">Save suggestion</button></div>
         </section>
         </article>
+        <div class="document-find-highlights" aria-hidden="true"></div>
         <div class="document-reference-layer"></div>
         </div>
         <section id="comment-peek" role="dialog" aria-labelledby="comment-peek-title" hidden>

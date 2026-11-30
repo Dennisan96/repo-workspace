@@ -55,6 +55,13 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             is_repo_revision INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(doc_id, version)
          );
+         CREATE TABLE IF NOT EXISTS doc_revision_notes(
+            doc_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            note TEXT NOT NULL,
+            PRIMARY KEY(doc_id, version),
+            FOREIGN KEY(doc_id, version) REFERENCES doc_versions(doc_id, version) ON DELETE CASCADE
+         );
          CREATE TABLE IF NOT EXISTS doc_proposals(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             doc_id TEXT NOT NULL,
@@ -370,6 +377,23 @@ pub fn committed_versions_in(db: &Connection, doc_id: &str) -> Result<Vec<i64>> 
 #[allow(dead_code)]
 pub fn committed_versions(db: &Connection) -> Result<Vec<i64>> {
     committed_versions_in(db, DEFAULT_DOC)
+}
+
+pub fn version_history_in(db: &Connection, doc_id: &str) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT v.version, n.note FROM doc_versions v
+         LEFT JOIN doc_revision_notes n ON n.doc_id = v.doc_id AND n.version = v.version
+         WHERE v.doc_id = ? AND (
+            v.is_repo_revision = 1
+            OR v.version IN (SELECT committed FROM doc_proposals WHERE doc_id = ? AND committed IS NOT NULL)
+         ) ORDER BY v.version DESC",
+    )?;
+    let rows = stmt.query_map(params![doc_id, doc_id], |row| {
+        let version = row.get::<_, i64>(0)?;
+        let note = row.get::<_, Option<String>>(1)?;
+        Ok(json!({"version":version,"note":note}))
+    })?;
+    Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
 }
 
 pub fn committed_version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
