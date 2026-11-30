@@ -20,10 +20,16 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let diagram = json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
         "id":id,"title":label,
         "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label,
+            "kind":{"enum":["service","database","queue","external"],"description":"Optional semantic node kind."},
             "position":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-diagram::MAX_NODE_COORDINATE,"maximum":diagram::MAX_NODE_COORDINATE},
                 "description":"Optional [x, y] for the node center in diagram coordinates. Omit to place the node automatically. Preserve existing positions when replacing a graph unless changing its layout."}
         }}},
         "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}},
+        "groups":{"type":"array","maxItems":24,"description":"Labeled boundaries around nodes, such as services or trust zones. Each node may appear in one group.","items":{
+            "type":"object","required":["id","label","nodes"],"additionalProperties":false,"properties":{
+                "id":id,"label":label,"nodes":{"type":"array","minItems":1,"maxItems":24,"uniqueItems":true,"items":id}
+            }
+        }},
         "layout":{"type":"object","additionalProperties":false,"properties":{
             "main_path":{"type":"array","maxItems":23,"uniqueItems":true,"items":id,"description":"Ordered edge IDs forming a contiguous path without revisiting nodes. Aligns its steps in one column."},
             "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
@@ -98,7 +104,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
         list.as_array_mut().unwrap().push(json!({
             "name":"preview_diagram",
-            "description":"Inspect an unsaved diagram candidate in the current document panel. Returns a rendered PNG and layout observations at the panel's width without changing the document or staging a proposal. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
+            "description":"Inspect an unsaved diagram candidate. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. An open workspace window is optional. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","required":["diagram"],"additionalProperties":false,"properties":{
                 "diagram":diagram,"scroll_x":offset,"scroll_y":offset
@@ -516,7 +522,8 @@ fn tool_result(
             )
         })?;
         let request = serde_json::from_value(params["arguments"].clone())?;
-        let preview = diagram_preview::render(db, session, run, request)?;
+        let doc_id = session_store::turn_doc_id(db, session, run)?;
+        let preview = diagram_preview::render(db, session, doc_id.as_deref(), request)?;
         return Ok(json!({"content":[
             {"type":"text","text":preview.report.to_string()},
             {"type":"image","mimeType":"image/png","data":preview.png}
@@ -547,9 +554,6 @@ pub fn serve(
         path.parent()
             .map(|root| FolderGuard::Session { root, folder })
     });
-    if session_run.is_some() {
-        diagram_preview::initialize(&db)?;
-    }
     for line in io::stdin().lock().lines() {
         let Ok(m) = serde_json::from_str::<Value>(&line?) else {
             continue;

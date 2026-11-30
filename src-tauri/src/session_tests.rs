@@ -287,7 +287,6 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
         workspace.turn = Some(session_runtime::start(session_runtime::Start {
             db,
             root: fixture.data.clone(),
-            artifact_db: workspace.db.clone().unwrap(),
             folder: fixture.repo.clone(),
             identity: workspace.folder_identity.clone().unwrap(),
             session: CHAT.into(),
@@ -415,7 +414,6 @@ fn start_identity_fixture(
     workspace.turn = Some(session_runtime::start(session_runtime::Start {
         db,
         root: fixture.data.clone(),
-        artifact_db: workspace.db.clone().unwrap(),
         folder: fixture.repo.clone(),
         identity: workspace.folder_identity.clone().unwrap(),
         session: CHAT.into(),

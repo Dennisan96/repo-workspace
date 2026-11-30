@@ -178,3 +178,67 @@
   stroke: var(--diagram-focus);
   stroke-width: 2;
 }
+
+.workspace-diagram-group {
+  pointer-events: none;
+}
+
+.workspace-diagram-group-box {
+  fill: #f4f0f7;
+  fill-opacity: .8;
+  stroke: #c4b5d1;
+  stroke-width: 1.2;
+  stroke-dasharray: 4 3;
+}
+
+.workspace-diagram-group-label {
+  fill: #62536e;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workspace-diagram-kind {
+  fill: none;
+  stroke: var(--diagram-focus);
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.workspace-diagram figcaption:has(.workspace-diagram-edit) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding-block: 4px;
+}
+
+.workspace-diagram-edit {
+  margin-inline-start: auto;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.diagram-structure-editor {
+  width: min(400px,calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px;
+  box-shadow: 0 8px 32px #25251d30;
+}
+
+.diagram-structure-editor::backdrop { background: #25232950; }
+.diagram-structure-editor form { display: grid; gap: 12px; }
+.diagram-structure-editor header,
+.diagram-structure-editor footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.diagram-structure-editor h2 { margin: 0; font-size: 16px; }
+.diagram-edit-field { display: grid; gap: 4px; }
+.diagram-structure-editor label { font-size: 12px; font-weight: 550; }
+.diagram-structure-editor select,
+.diagram-structure-editor input { width: 100%; padding: 7px; color: inherit; font: inherit; border: 1px solid var(--line); border-radius: 6px; }
+.diagram-edit-fields { display: grid; gap: 10px; }
+.diagram-edit-feedback { margin: 0; color: var(--muted); font-size: 12px; }
+.diagram-structure-editor footer button { flex: none; }

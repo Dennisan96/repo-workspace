@@ -325,7 +325,7 @@
             <button id="document-comments" class="quiet" type="button" aria-label="Comments" title="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="chat"></span><span>Comments</span></button>
           </div>
           <div class="doc-view-actions">
-            <button id="apply-preview" class="secondary" type="button" hidden>Apply update</button>
+            <button id="apply-preview" class="secondary" type="button" hidden>Review update</button>
             <button id="expand-doc" class="quiet" type="button" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button>
             <button type="button" class="quiet" id="save-repository-document" aria-haspopup="dialog" aria-label="Save to repository" title="Save to repository" hidden>Save</button>
             <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button>
@@ -394,11 +394,37 @@
         <section id="comment-panel" aria-labelledby="comment-heading" hidden>
           <header class="change-queue-heading">
             <h2 id="comment-heading" tabindex="-1">Comments</h2>
-            <button type="button" class="quiet change-back" id="close-comments"><span data-icon="arrow"></span>View document</button>
+            <div class="change-heading-actions">
+              <button type="button" class="quiet" id="import-review-notes" aria-haspopup="dialog" hidden>Import notes</button>
+              <button type="button" class="quiet change-back" id="close-comments"><span data-icon="arrow"></span>View document</button>
+            </div>
           </header>
           <div id="comment-threads"></div>
           <p id="comment-status" role="status"></p>
         </section>
+        <dialog id="review-import" class="existing-session-dialog" aria-labelledby="review-import-heading">
+          <header class="existing-session-header">
+            <h2 id="review-import-heading" tabindex="-1">Import review notes</h2>
+            <button type="button" class="icon-button" id="review-import-close" aria-label="Close review import"><span data-icon="close"></span></button>
+          </header>
+          <div class="existing-session-content review-import-content">
+            <section id="review-import-paste">
+              <label for="review-import-input">Review notes</label>
+              <p id="review-import-format">Paste the excerpt after <code>Quote:</code> and the feedback after <code>Comment:</code> on a new line. Put <code>---</code> on its own line between notes. Omit <code>Quote:</code> for a whole-document comment.</p>
+              <textarea id="review-import-input" rows="8" aria-describedby="review-import-format" placeholder="Quote: Keep the dispatch record.&#10;Comment: Who owns the record?&#10;---&#10;Comment: Please include the rollout date."></textarea>
+            </section>
+            <section id="review-import-triage" hidden>
+              <p id="review-import-version"></p>
+              <div id="review-import-items"></div>
+            </section>
+          </div>
+          <footer class="existing-session-footer">
+            <p id="review-import-status" role="status"></p>
+            <button type="button" class="quiet" id="review-import-edit" hidden>Edit notes</button>
+            <button type="button" class="secondary" id="review-import-preview">Preview matches</button>
+            <button type="button" class="secondary" id="review-import-add" hidden>Queue comments</button>
+          </footer>
+        </dialog>
         <div class="scroll">      <article>
         <header id="doc-title" tabindex="-1">
           
@@ -426,12 +452,6 @@
           <div class="editor-actions"><button id="point" class="quiet"><span data-icon="at"></span>Reference in chat</button><button id="suggest" class="secondary">Save suggestion</button></div>
         </section>
         </article>
-        <section id="review" tabindex="-1" aria-label="Suggestions">
-          <div class="review-head"><h2>Suggestions</h2><span id="suggestion-count"></span></div>
-          <div id="pending"></div>
-          <button id="apply" class="secondary"><span data-icon="check"></span>Apply selected</button>
-          <p id="feedback" role="status"></p>
-        </section>
         <div class="document-reference-layer"></div>
         </div>
         <section id="comment-peek" role="dialog" aria-labelledby="comment-peek-title" hidden>

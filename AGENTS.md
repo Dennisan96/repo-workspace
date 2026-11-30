@@ -26,6 +26,8 @@ Before reporting work complete, test every added or changed feature through the 
 
 Run commands from the app checkout root. Install frontend dependencies in that checkout with `npm ci` when needed. The browser suites use installed Google Chrome and deterministic fixtures. They can run without a model account.
 
+On a fresh checkout, run `npm run build` after `npm ci` before invoking Cargo directly. The build produces the Tauri frontend assets and the embedded headless diagram renderer.
+
 | Command | What it exercises |
 | --- | --- |
 | `npm run test:ui` | The built UI in Chrome with the Rust store and a simulated harness transport |

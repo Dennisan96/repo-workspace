@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { WebSocketServer, WebSocket } from 'ws'
+import { buildDiagramPreview } from './scripts/build-diagram-preview.mjs'
 
 const loopback = '127.0.0.1'
 const dataDir = process.env.REPO_WORKSPACE_WEB_DATA || join(homedir(),
@@ -13,7 +14,8 @@ function workspaceBridge() {
   let shutdown
   return {
     name: 'local-rust-workspace',
-    configureServer(server) {
+    async configureServer(server) {
+      await buildDiagramPreview(server.config.root)
       const http = server.httpServer
       const sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 })
       const pending = new Map()
@@ -40,6 +42,12 @@ function workspaceBridge() {
           let message
           try { message = JSON.parse(line) } catch { failed(); return }
           if (child !== backend) return
+          if (message.event==='workspace-artifact-update') {
+            for (const ws of sockets.clients) {
+              if (ws.readyState===WebSocket.OPEN) ws.send(line)
+            }
+            return
+          }
           const route = pending.get(message.id)
           if (!route) return
           pending.delete(message.id)

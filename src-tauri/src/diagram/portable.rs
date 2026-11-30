@@ -1,0 +1,198 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use std::collections::HashMap;
+
+use super::{
+    blocks, diagram_in_fence, fence_at, line_text, validate_body, Diagram, Fence, Node, NodeKind,
+};
+
+const MARKER: &str = "<!-- repo-workspace-diagram:v1 ";
+const MARKER_END: &str = " -->";
+
+fn label(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() + 2);
+    escaped.push('"');
+    for character in text.chars() {
+        match character {
+            '"' | '#' | '|' | '<' | '>' | '&' | '`' | '%' | '\\' => {
+                escaped.push_str(&format!("#{};", u32::from(character)));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn mermaid(diagram: &Diagram, ending: &str) -> String {
+    let mut lines = vec!["```mermaid".to_owned()];
+    if let Some(title) = diagram
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+    {
+        lines.extend([
+            "---".to_owned(),
+            format!(
+                "title: {}",
+                serde_json::to_string(title).expect("a string can be serialized")
+            ),
+            "---".to_owned(),
+        ]);
+    }
+    lines.push("flowchart TD".to_owned());
+    let nodes: HashMap<_, _> = diagram
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id.as_str(), (index, node)))
+        .collect();
+    let node_line = |index: usize, node: &Node| {
+        let label = label(&node.label);
+        match node.kind {
+            Some(NodeKind::Database) => format!("n{index}[({label})]"),
+            Some(NodeKind::Queue) => format!("n{index}[[{label}]]"),
+            Some(NodeKind::External) => format!("n{index}([{label}])"),
+            Some(NodeKind::Service) | None => format!("n{index}[{label}]"),
+        }
+    };
+    for (index, group) in diagram.groups.iter().enumerate() {
+        lines.push(format!("  subgraph g{index}[{}]", label(&group.label)));
+        for id in &group.nodes {
+            let (index, node) = nodes[id.as_str()];
+            lines.push(format!("    {}", node_line(index, node)));
+        }
+        lines.push("  end".to_owned());
+    }
+    for (index, node) in diagram.nodes.iter().enumerate() {
+        if !diagram
+            .groups
+            .iter()
+            .any(|group| group.nodes.contains(&node.id))
+        {
+            lines.push(format!("  {}", node_line(index, node)));
+        }
+    }
+    for edge in &diagram.edges {
+        let (from, _) = nodes[edge.from.as_str()];
+        let (to, _) = nodes[edge.to.as_str()];
+        let text = edge.label.as_deref().filter(|text| !text.trim().is_empty());
+        let label = text.map_or_else(String::new, |text| format!("|{}|", label(text)));
+        lines.push(format!("  n{from} -->{label} n{to}"));
+    }
+    lines.push("```".to_owned());
+    lines.join(ending)
+}
+
+pub(crate) fn portable_markdown(source: &str) -> String {
+    let Ok(diagrams) = blocks(source) else {
+        // Existing repository Markdown can contain hand-written diagrams that
+        // the workspace cannot parse. Keep their source bytes intact.
+        return source.to_owned();
+    };
+    let mut markdown = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for block in diagrams {
+        markdown.push_str(&source[cursor..block.bytes.start]);
+        let raw = &source[block.bytes.clone()];
+        let ending = if raw.split_inclusive('\n').next().unwrap().ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        markdown.push_str(&mermaid(&block.diagram, ending));
+        markdown.push_str(ending);
+        markdown.push_str(MARKER);
+        markdown.push_str(&URL_SAFE_NO_PAD.encode(raw));
+        markdown.push_str(MARKER_END);
+        if raw.ends_with('\n') {
+            markdown.push_str(ending);
+        }
+        cursor = block.bytes.end;
+    }
+    markdown.push_str(&source[cursor..]);
+    markdown
+}
+
+fn decode(marker: &str, portable: &str) -> Option<String> {
+    let encoded = line_text(marker)
+        .strip_prefix(MARKER)?
+        .strip_suffix(MARKER_END)?;
+    let authored = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+    let diagram = diagram_in_fence(&authored)?;
+    // Only reverse a generated pair. An edited Mermaid diagram is repository
+    // source in its own right and must survive the next save as written.
+    let portable = portable.replace("\r\n", "\n");
+    (portable == mermaid(&diagram, "\n") + "\n").then_some(authored)
+}
+
+pub(crate) fn restore_markdown(source: &str) -> String {
+    let mut markdown = String::with_capacity(source.len());
+    let mut lines = source.split_inclusive('\n').peekable();
+    let mut active: Option<(Fence, Option<usize>)> = None;
+    let mut offset = 0;
+    let mut cursor = 0;
+    while let Some(line) = lines.next() {
+        let start = offset;
+        offset += line.len();
+        let text = line_text(line);
+        let Some((fence, info)) = fence_at(text) else {
+            continue;
+        };
+        if let Some((open, portable)) = active {
+            if fence.marker == open.marker && fence.length >= open.length && info.is_empty() {
+                active = None;
+                if let Some(start) = portable {
+                    if let Some(authored) = lines
+                        .peek()
+                        .and_then(|marker| decode(marker, &source[start..offset]))
+                    {
+                        markdown.push_str(&source[cursor..start]);
+                        markdown.push_str(&authored);
+                        offset += lines.next().unwrap().len();
+                        cursor = offset;
+                    }
+                }
+            }
+        } else {
+            active = Some((fence, (text == "```mermaid").then_some(start)));
+        }
+    }
+    if cursor == 0 {
+        return source.to_owned();
+    }
+    markdown.push_str(&source[cursor..]);
+    if validate_body(&markdown).is_ok() {
+        markdown
+    } else {
+        source.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_preserves_original_bytes_and_leaves_edited_mermaid_untouched() {
+        let graph = r#"{"id":"flow","title":"Use \"quotes\"","nodes":[{"id":"api","label":"API #1","kind":"service","position":[-11,250]},{"id":"db","label":"Data <pending>","kind":"database"}],"edges":[{"id":"store","from":"api","to":"db","label":"write | read"}],"groups":[{"id":"zone","label":"Trusted zone","nodes":["api","db"]}]}"#;
+        let original = format!(
+            "Intro\r\n\r\n````md\r\n```workspace-diagram\r\nexample\r\n```\r\n````\r\n\r\n```workspace-diagram \r\n{graph}\r\n```\r\n\r\nKeep the footer."
+        );
+        let exported = portable_markdown(&original);
+        assert!(exported.contains("```mermaid\r\n"));
+        assert!(exported.contains("subgraph g0[\"Trusted zone\"]"));
+        assert!(exported.contains("n0[\"API #35;1\"]"));
+        assert!(exported.contains("n1[(\"Data #60;pending#62;\")]"));
+        assert!(exported.contains("n0 -->|\"write #124; read\"| n1"));
+        assert_eq!(restore_markdown(&exported), original);
+        assert_eq!(portable_markdown(&restore_markdown(&exported)), exported);
+        let edited = exported.replace("Trusted zone", "Private zone");
+        assert_eq!(restore_markdown(&edited), edited);
+        assert_eq!(portable_markdown(&edited), edited);
+        let final_without_newline = format!("```workspace-diagram\n{graph}\n```");
+        assert_eq!(
+            restore_markdown(&portable_markdown(&final_without_newline)),
+            final_without_newline
+        );
+    }
+}

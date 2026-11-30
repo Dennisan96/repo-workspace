@@ -17,6 +17,8 @@ Vite picks up frontend changes. The first workspace connection starts a local Ru
 
 The web app saves chats and documents in `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. Opening the same web instance in another browser recovers saved chats from that directory. Unsent drafts and the active chat stay in browser storage for this URL. Run `npm run test:web` for the browser reload and recovery regression with headless Chrome.
 
+For a direct `cargo test --manifest-path src-tauri/Cargo.toml` on a fresh checkout, first run `npm ci` and `npm run build` to generate the frontend assets and bundled renderer. `npm test` builds the assets before running the suites.
+
 ## Run on macOS
 
 Install the Xcode command line tools, Rust, Node.js 22.12 or newer, and a coding CLI. From this directory run:
@@ -40,6 +42,8 @@ The [Rust session service](src-tauri/src/session_runtime.rs) owns the running pr
 
 To add a coding harness, implement its [adapter](src-tauri/src/provider/mod.rs) and add its entry to the [provider registry](src-tauri/src/provider/registry.rs). The adapter translates launch, resume, messages, input requests, and interruptions. Its registration declares available discovery and settings. The desktop and web pickers read that registry. Exercise acceptance, rejection, uncertain delivery, and resume in the [adapter replay tests](src-tauri/src/provider/tests/replay.rs), then verify a cited proposal through the running app.
 
+Repository saves write authored diagrams as Mermaid with the editable source embedded in the Markdown file. A Mermaid-capable viewer can render the figure. Reopening a generated figure restores its stable IDs, node positions, groups, and labels.
+
 ## Review diagrams in a document
 
 1. Ask your agent to create an inline diagram, for example “Create a delivery design doc with a diagram showing the email and webhook paths.” Open **Document**, then click a box or arrow. You can also focus it and press Enter or Space.
@@ -50,11 +54,17 @@ Drag a node to preview its new position. Choose **Undo move** to discard the pre
 
 To comment on several components together, start a mouse drag on the diagram background. The selection box highlights the nodes and arrows it touches. Release and choose **Comment** to queue one note for the group. The agent receives the selected IDs and labels, arrow endpoints, and the document revision. Click a highlighted component, the numbered marker, or the composer entry to reopen an unsent group comment.
 
+Choose **Edit diagram** to add or remove nodes and edges, or reconnect an existing edge. **Review change** opens the diagram in Changes. Removing a node also removes its connected edges. Reconnecting an edge keeps the ID used by existing references.
+
+Authored diagrams can place nodes in labeled `groups`, such as service boundaries or trust zones. A node can have a `kind` of `service`, `database`, `queue`, or `external`. An ungrouped node and an unspecified kind remain valid.
+
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 
 Both harnesses discover document tools on the session's `workspace_artifacts` server. `create_document` opens a draft, `read_artifact` reads the current document, and `suggest_changes` stages prose edits. `preview_diagram` checks a candidate, and `suggest_diagram` stages either a full graph or a single node or arrow label edit.
 
-During a live workspace turn, Codex and Claude Code can call `preview_diagram` with an unsaved candidate. The tool returns a PNG and observations about label truncation, clipping, horizontal overflow, and possible arrow crossings through boxes. It uses the open document's width or measures the space the panel will have when it opens. Agents can pass `scroll_x` or `scroll_y` to inspect another part of a large diagram and use the regular artifact tools to stage the result for review.
+During a workspace turn, Codex and Claude Code can call `preview_diagram` with an unsaved candidate, even after the last workspace tab closes. The tool returns a PNG and observations about label truncation, clipping, horizontal overflow, and possible arrow crossings through boxes. It uses the last measured width for the document and chat, the anticipated width for a chat without an open document, or 420 CSS pixels when there is no measurement. Agents can pass `scroll_x` or `scroll_y` to inspect another part of a large diagram and use the regular artifact tools to stage the result for review.
+
+Diagram previews use the renderer bundled with Repo Workspace and an installed Chrome, Chromium, or Edge executable. The host checks macOS Applications directories and PATH. Set `REPO_WORKSPACE_PREVIEW_BROWSER` to an absolute executable path to select a different installation. The preview runs in an isolated headless browser profile.
 
 Use `layout.main_path` with an ordered list of connected arrow IDs to align a diagram's primary flow. Use `layout.return_edges` with arrow IDs to route loops away from that flow. Both hints are optional. An authored node can also have a `position` pair `[x, y]` for its center in diagram coordinates. Nodes without a position stay in the automatic layout. Keep complex stages in separate diagrams when readers need an overview and a detailed view.
 
@@ -81,6 +91,8 @@ If the working-tree file changed outside the workspace, Save shows both Markdown
 Commit the changes you want a teammate to review. In **Document**, use **Version history** to choose an older committed version, or stay on the latest. Select **Export** in the document toolbar, then choose **Copy version** in **Copy for Google Docs**. Open a new Google Doc and paste with `⌘V`. The pasted document includes its source version and revision ID.
 
 Use **Share** in Google Docs and give your teammate **Commenter** access to request feedback. For each later revision, paste into another new Google Doc so the earlier review and comments stay in place. If Google Docs omits an inline image, return to Repo Workspace and use **Copy a diagram image separately** to paste the PNG below its caption. The workspace uses your local clipboard and requires no Google credentials.
+
+To bring feedback back, open the reviewed version and choose **Comments**, then **Import notes**. Put the quoted passage after `Quote:` and the feedback after `Comment:` on a new line. Separate successive notes with `---` on its own line. If an excerpt matches more than one passage, choose its location or keep it as a whole-document comment. **Queue comments** adds the notes to the current chat's unsent feedback. They enter the document's comment history when the agent accepts your message.
 
 ## Design principle
 
