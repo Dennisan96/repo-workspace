@@ -1240,7 +1240,7 @@ fn turn_state(root: &Path, session: &str, since: Option<i64>) -> Result<Value> {
     let mut db = folders(root)?;
     let mut value = serde_json::to_value(session_store::snapshot(&mut db, root, session, since)?)?;
     let followup = session_followup::view(&db, session)?;
-    if !value.is_null() || !followup.is_null() {
+    if !followup.is_null() {
         value["followup"] = followup;
     }
     Ok(value)
