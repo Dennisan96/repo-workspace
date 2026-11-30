@@ -44,6 +44,10 @@ impl WorkspaceFixture {
         dispatch(&self.data, state, CHAT, request).map_err(|error| anyhow!(error))
     }
 
+    fn binding(&self) -> Value {
+        self.call("use_folder", json!({"sourceId":CHAT})).unwrap()
+    }
+
     fn snapshot(&self) -> Result<Value> {
         self.call("turn_snapshot", json!({}))
     }
@@ -94,9 +98,10 @@ impl Drop for WorkspaceFixture {
     }
 }
 
-fn submission(run: &str, revision: i64) -> Submission {
+fn submission(fixture: &WorkspaceFixture, run: &str, revision: i64) -> Submission {
     serde_json::from_value(json!({
-        "runId":run, "expectedRevision":revision, "harness":"codex", "prompt":"Review the attached section.",
+        "runId":run, "expectedRevision":revision, "binding":fixture.binding(),
+        "harness":"codex", "prompt":"Review the attached section.",
         "userItem":{"id":run,"kind":"user","text":"Review the attached section.","displayText":"Review §1",
                     "references":[{"id":"reference","number":1,"label":" §1 ","excerpt":"Delivery"}]}
     })).unwrap()
@@ -116,17 +121,17 @@ fn chat_import_and_turn_claims_are_revision_checked_and_idempotent() -> Result<(
         .call("save_chat", json!({"data":"{\"items\":[]}"}))
         .is_err());
     assert!(fixture
-        .call("turn_submit", serde_json::to_value(submission(RUN, 0))?)
+        .call("turn_submit", serde_json::to_value(submission(&fixture, RUN, 0))?)
         .unwrap_err()
         .to_string()
         .contains("The chat changed"));
 
-    let submission = submission(RUN, 1);
+    let submission = submission(&fixture, RUN, 1);
     let (_, claim, starting) = fixture.claim(&submission)?;
     let attached = Shared::default();
     assert_eq!(
         fixture.call_from(&attached, "use_folder", json!({"sourceId":CHAT}))?,
-        json!(fixture.repo),
+        fixture.binding(),
     );
     assert_eq!(
         fixture.call_from(&attached, "turn_submit", serde_json::to_value(&submission)?)?,
@@ -179,7 +184,7 @@ fn chat_import_and_turn_claims_are_revision_checked_and_idempotent() -> Result<(
 fn recovery_keeps_ambiguous_delivery_distinct_from_an_accepted_partial_turn() -> Result<()> {
     for accepted in [false, true] {
         let fixture = WorkspaceFixture::new()?;
-        let submission = submission(RUN, 0);
+        let submission = submission(&fixture, RUN, 0);
         let (mut db, claim, starting) = fixture.claim(&submission)?;
         let mut around_delivery = starting.clone();
         around_delivery.delivery = true;
@@ -237,7 +242,7 @@ fn recovery_keeps_ambiguous_delivery_distinct_from_an_accepted_partial_turn() ->
 #[test]
 fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
-    let submission = submission(RUN, 0);
+    let submission = submission(&fixture, RUN, 0);
     let (db, claim, snapshot) = fixture.claim(&submission)?;
     let gate = fixture.home.join("client-saw-partial");
     let counter = fixture.home.join("native-answers");
@@ -289,7 +294,7 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
     assert_eq!(streaming["turn"]["state"], "running");
     assert_eq!(streaming["chat"]["items"][0], submission.user_item);
     assert_eq!(
-        fixture.call("use_folder", json!({"sourceId":CHAT}))?,
+        fixture.call("use_folder", json!({"sourceId":CHAT}))?["folder"],
         json!(fixture.repo),
     );
     assert!(fixture
@@ -330,5 +335,34 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
     ] {
         assert!(!String::from_utf8_lossy(&fs::read(file)?).contains("workspace-secret-answer"));
     }
+    Ok(())
+}
+
+
+#[test]
+fn a_stale_folder_cannot_claim_a_turn_or_choose_a_document_provider() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let stale = submission(&fixture, RUN, 0);
+    let other = fixture.home.join("other-project");
+    fs::create_dir(&other)?;
+    let other_host = Shared::default();
+    let binding = fixture.call_from(&other_host, "bind_folder", json!({"path":other}))?;
+    assert_eq!(binding["folder"], json!(other));
+    assert_ne!(binding["identity"], json!(stale.binding.identity));
+
+    // The same state as the picker and an independently cached host both reject X.
+    for state in [&other_host, &fixture.host] {
+        let rejected = fixture
+            .call_from(state, "turn_submit", serde_json::to_value(&stale)?)
+            .unwrap_err();
+        assert_eq!(rejected.to_string(), session_store::CHANGED_FOLDER);
+        let rejected = fixture.call_from(state, "set_document_harness", json!({
+            "harness":"claude","expectedRevision":0,"binding":stale.binding
+        })).unwrap_err();
+        assert_eq!(rejected.to_string(), session_store::CHANGED_FOLDER);
+    }
+    assert!(fixture.snapshot()?["turn"].is_null());
+    assert_eq!(fixture.snapshot()?["revision"], 0);
+    assert_eq!(fixture.binding(), binding);
     Ok(())
 }

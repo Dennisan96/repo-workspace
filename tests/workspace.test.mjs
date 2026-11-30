@@ -28,6 +28,7 @@ async function workspace(t, withArtifact=true, pageOptions) {
     {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
   ], folder:dir, bindings:new Map(), screens:new Map(),
     chats:new Map(), submissions:[], answers:[], events:[]}
+  const binding=folder=>({folder,identity:'fixture:'+folder})
   const snapshot=sessionId=>state.chats.get(sessionId) || {revision:0,chat:{remote:null,commands:[],items:[]},turn:null}
   const storeSnapshot=(sessionId,chat,turn)=> {
     const next={revision:snapshot(sessionId).revision+1,chat,turn}
@@ -89,13 +90,14 @@ async function workspace(t, withArtifact=true, pageOptions) {
   await page.context().exposeFunction('host', async (cmd,args) => {
     const {sessionId, ...data}=args
     if(cmd==='trace_ui'){state.events.push({sessionId,...data});return}
-    if(cmd==='choose_repo') {state.bindings.set(sessionId,state.folder);return state.folder}
+    if(cmd==='choose_repo') {state.bindings.set(sessionId,state.folder);return binding(state.folder)}
     if(cmd==='copy_review') return state.copyReview?.(data.content)
     if(cmd==='use_folder') {
       await state.beforeUseFolder?.()
       const path=state.bindings.get(args.sourceId)
       assert.ok(path)
-      state.bindings.set(sessionId,path);return path
+      if (data.expectedFolder && data.expectedFolder!==path) throw new Error('The selected folder changed. Choose the folder again.')
+      state.bindings.set(sessionId,path);return binding(path)
     }
     if(cmd==='save_chat') {
       assert.equal(data.expectedRevision,0)
@@ -115,6 +117,7 @@ async function workspace(t, withArtifact=true, pageOptions) {
       if (current.revision!==data.expectedRevision) throw new Error('The chat changed. Refresh it before sending.')
       if (['starting','running','awaiting_input'].includes(current.turn?.state)) throw new Error('A turn is already active.')
       assert.ok(state.bindings.get(sessionId))
+      assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
       assert.equal(data.userItem.id,data.runId)
       const chat={...current.chat,harness:data.harness,external:data.external}
       const next=storeSnapshot(sessionId,chat,{runId:data.runId,state:'starting',accepted:false,requests:[],userItem:data.userItem})

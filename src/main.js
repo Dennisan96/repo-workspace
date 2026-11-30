@@ -110,8 +110,10 @@ async function attachExistingSession(scope,session,messages) {
   }
   if (known) return ()=>{ known.external=true;save(known,{external:true});activate(known) }
   const id=crypto.randomUUID()
-  const folder=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId})
-  if (folder!==session.folder) throw new Error('The selected folder changed. Reopen the session picker to continue.')
+  const {folder,identity}=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId,expectedFolder:scope.folder})
+  if (folder!==session.folder || identity!==scope.binding.identity) {
+    throw new Error('The selected folder changed. Reopen the session picker to continue.')
+  }
   const items=messages.map(({id,kind,text})=>({id:'external:'+id,kind,text}))
   const record={id,title:session.title || 'Untitled session',folder,harness:scope.harness,draft:'',
     started:true,nativeChat:true,external:true,upstreamId:session.id}
@@ -139,13 +141,31 @@ function makeView(record) {
   const root=$('session-template').content.firstElementChild.cloneNode(true)
   paintIcons(root)
   const el=id=>root.querySelector('#'+id)
+  let binding, folderStale=false
+  const providerReads=['list_harness_commands','list_external_sessions','read_external_session']
   const call=async(name,args={})=>{
     const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
+    const scoped=providerReads.includes(name) || name==='open_repo_document'
+    const requestedBinding=args.binding || (scoped ? binding : undefined)
     try {
-      const result=await invoke(name,{...args,sessionId:record.id})
+      const result=await invoke(name,{...args,...(requestedBinding ? {binding:requestedBinding} : {}),sessionId:record.id})
       if(saving)trace('artifact.'+name,{op:args.op,base:args.base,head:args.head,ids:args.ids || [args.id],targets:args.edits?.map(e=>e.target),result})
       return result
-    } catch(e){if(saving)trace('artifact.'+name,{error:String(e)});throw e}
+    } catch(error) {
+      if (saving) trace('artifact.'+name,{error:String(error)})
+      if (String(error).includes('The session folder changed in another window.')) {
+        const message=error.message || String(error)
+        if (requestedBinding===binding) {
+          folderStale=true
+          setMenu(false)
+          if (!docPane.hidden) panel(false,'folder_changed')
+          status.textContent=message
+          controls()
+        }
+        throw Object.assign(new Error(message),{staleFolder:true})
+      }
+      throw error
+    }
   }
   const docPane=root.querySelector('.document')
   const prompt=el('prompt'), menu=el('folder-menu'), status=el('status')
@@ -167,6 +187,7 @@ function makeView(record) {
     trace('ui.artifact_panel',{open,reason})
   }
   function editFeedback(reference) {
+    if (folderStale) return
     if (initializing) {
       pendingFeedbackId=reference.id
       status.textContent=openingFeedback
@@ -199,6 +220,7 @@ function makeView(record) {
   },
     referencesChanged(numbers){artifact.updateReferences(numbers)},
     locateReference(reference){
+      if (folderStale) return
       if (reference.codeEvidenceId) {
         void codeEvidence.open(reference.codeEvidenceId,reference.label)
         return
@@ -212,7 +234,7 @@ function makeView(record) {
   let renderingPreview=false
   async function pollDiagramPreview() {
     const runId=chat.runId
-    if (!bound || !runId || renderingPreview) return
+    if (!bound || folderStale || !runId || renderingPreview) return
     renderingPreview=true
     try {
       const request=await call('take_diagram_preview',{runId})
@@ -261,18 +283,20 @@ function makeView(record) {
     const agent=findHarness(record.harness)
     const locked=record.started || chat.busy || choosing || initializing
     el('open').disabled=locked || record.repoDocument || artifact.busy
-    el('harness').disabled=locked
-    el('open-existing-session').hidden=!bound || archived || !agent?.canListSessions
+    el('folder-recovery').hidden=!folderStale
+    el('refresh-folder').disabled=choosing || initializing
+    el('harness').disabled=locked || folderStale
+    el('open-existing-session').hidden=!bound || archived || folderStale || !agent?.canListSessions
     el('open-existing-session').disabled=chat.busy || choosing || initializing
-    codeEvidence.setAvailability(bound && !archived,chat.busy || choosing || initializing)
+    codeEvidence.setAvailability(bound && !archived && !folderStale,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
-    el('start').disabled=archived || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    el('start').disabled=archived || folderStale || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
     el('start').hidden=chat.busy
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
-    chat.renderState(artifact.agentReviewReady,bound && !archived && !choosing && !initializing && Boolean(agent))
+    chat.renderState(artifact.agentReviewReady,bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent))
     el('repo').textContent=basename(record.folder) || 'Select folder'
     const unsent=chat.pendingFeedback().length
     el('document-unsent').hidden=!unsent
@@ -280,12 +304,12 @@ function makeView(record) {
     el('document-unsent').setAttribute('aria-label','Show '+unsent+' unsent feedback '+(unsent===1?'item':'items')+' in chat')
     el('open').title=record.folder || 'Select folder'
     repository.setAvailability({
-      open:bound && !archived && artifact.loaded && !artifact.exists,
-      save:bound && !archived && !!artifact.markdownTitle,
+      open:bound && !archived && !folderStale && artifact.loaded && !artifact.exists,
+      save:bound && !archived && !folderStale && !!artifact.markdownTitle,
       disabled:initializing || choosing || artifact.busy,
       openingDisabled:chat.busy,
     })
-    artifactButton.hidden=!bound || !artifact.exists
+    artifactButton.hidden=!bound || folderStale || !artifact.exists
     artifactUpdates.hidden=!artifact.updates
     artifactUpdates.textContent='Changes'
     const description=artifact.updates ? 'Review incoming document changes' : ''
@@ -294,7 +318,7 @@ function makeView(record) {
     if (!artifact.exists) {
       if(!docPane.hidden)panel(false,'artifact_unavailable')
       if(artifact.loaded)localStorage.removeItem(panelKey())
-    } else if(!hadArtifact && localStorage.getItem(panelKey())!=='closed') {
+    } else if(!folderStale && !hadArtifact && localStorage.getItem(panelKey())!=='closed') {
       panel(true,'artifact_available')
     }
     hadArtifact=artifact.exists
@@ -325,24 +349,57 @@ function makeView(record) {
       button.type='button';button.title=other.folder
       button.append(graphIcon('folder'),document.createTextNode(basename(other.folder)))
       if (record.folder===other.folder) button.append(graphIcon('check'))
-      button.onclick=()=>choose(other.id)
+      button.onclick=()=>choose(other.id,undefined,other.folder)
       el('recent-folders').append(button)
     }
     const firstChoice=(el('recent-folders').firstChild || (browserMode ? el('folder-path') : el('browse')))
     firstChoice.focus()
   }
-  async function choose(sourceId, typedPath) {
+  async function showBinding(current) {
+    archived=current.available===false
+    binding=archived ? undefined : {folder:current.folder,identity:current.identity}
+    folderStale=false
+    bound=true
+    if (record.folder!==current.folder) {
+      record.folder=current.folder
+      save(record,{folder:current.folder})
+    }
+    await artifact.bind(current.folder)
+    drawSidebar()
+  }
+
+  el('refresh-folder').onclick=async()=>{
+    if (!folderStale || choosing) return
+    choosing=true
+    controls()
+    try {
+      await showBinding(await call('use_folder',{sourceId:record.id}))
+      if (!record.started) chat.commandScopeChanged()
+      status.textContent=archived
+        ? 'The session folder is unavailable or has changed. The saved conversation and document are available.'
+        : 'Folder refreshed. Review your draft before sending.'
+    } catch (error) {
+      status.textContent=error.message || String(error)
+    } finally {
+      choosing=false
+      controls()
+      if (record===current) prompt.focus()
+    }
+  }
+
+  async function choose(sourceId, typedPath, expectedFolder) {
     if (record.started || record.repoDocument || choosing || chat.busy || artifact.busy) return
     if(!typedPath)setMenu(false)
     choosing=true;controls()
     el('folder-feedback').textContent=''
     try {
-      const path=sourceId ? await call('use_folder',{sourceId}) : browserMode
+      const next=sourceId ? await call('use_folder',{sourceId,expectedFolder}) : browserMode
         ? await call('bind_folder',{path:typedPath}) : await call('choose_repo')
-      if (path) {
+      if (next) {
         setMenu(false)
         trace('ui.folder_selected',{source:sourceId?'recent':'picker'})
-        record.folder=path;save(record,{folder:path});bound=true;archived=false;await artifact.bind(path);drawSidebar();chat.commandScopeChanged()
+        await showBinding(next)
+        chat.commandScopeChanged()
         status.textContent=''
       }
     } catch(error) {
@@ -446,7 +503,7 @@ function makeView(record) {
     if (record.repoDocument) {
       choosing=true
       controls()
-      try { await chat.setDocumentHarness(next) }
+      try { await chat.setDocumentHarness(next,binding) }
       catch (error) { status.textContent=String(error); return }
       finally { choosing=false; controls() }
     }
@@ -459,8 +516,8 @@ function makeView(record) {
   }
   mountExistingSessions(root,{
     call,attach:attachExistingSession,
-    scope:()=>bound && !initializing && !choosing && !chat.busy && findHarness(record.harness)?.canListSessions ? {
-      sessionId:record.id,folder:record.folder,harness:record.harness,agent:labelForHarness(record.harness),
+    scope:()=>bound && !archived && !folderStale && !initializing && !choosing && !chat.busy && findHarness(record.harness)?.canListSessions ? {
+      sessionId:record.id,folder:record.folder,binding,harness:record.harness,agent:labelForHarness(record.harness),
     } : null,
   })
   chat.renderHighlights()
@@ -479,23 +536,21 @@ function makeView(record) {
   el('stop').onclick=()=>chat.stop()
   root.querySelector('form').onsubmit=e=>{
     e.preventDefault()
-    if(initializing || choosing || archived || !findHarness(record.harness) || chat.busy || !chat.canSubmit || artifact.savingFeedback)return
+    if(initializing || choosing || archived || folderStale || !findHarness(record.harness) || chat.busy || !chat.canSubmit || artifact.savingFeedback)return
     if(artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
       return
     }
     if(!bound){setMenu(true);return}
-    void chat.submit()
+    void chat.submit(binding)
   }
   async function restore() {
     let chatError
     try {await chat.restore()} catch (error) {chatError=error}
     if (record.folder) {
-      const binding=await call('use_folder',{sourceId:record.id})
-      archived=binding.available===false
-      bound=true
-      await artifact.bind(archived ? binding.folder : binding)
+      const current=await call('use_folder',{sourceId:record.id})
+      await showBinding(current)
       if (!record.started && !record.repoDocument && artifact.importedTitle) {
         record.repoDocument=true
         record.title=artifact.importedTitle
@@ -513,7 +568,7 @@ function makeView(record) {
     openPendingFeedback()
   })
   controls()
-  return {root,artifactButton,repositoryButton:repository.button,trace,pollDiagramPreview,pollChat(){if(!initializing)void chat.poll()},get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
+  return {root,artifactButton,repositoryButton:repository.button,trace,pollDiagramPreview,pollChat(){if(!initializing)void chat.poll()},get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing && !folderStale)artifact.poll()},show(){
     trace('ui.session_selected')
     if (chat.attention) exposeRequest()
     setMenu(false);controls()

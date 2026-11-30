@@ -6,7 +6,7 @@ use crate::{
     code_evidence, diagram_preview,
     provider::{Provider, ProviderKind},
     session_runtime::{self, Control},
-    session_store::{self, Intent, Submission},
+    session_store::{self, FolderBinding, Intent, Submission},
     repo_markdown, store, trace,
 };
 use rusqlite::OptionalExtension;
@@ -162,28 +162,37 @@ fn bind_folder(
     id: &str,
     folder: &Path,
     expected: Option<&str>,
-) -> Result<String> {
+) -> Result<FolderBinding> {
     let repo = resolve_folder(folder)?;
     let identity = folder_identity(&repo)?;
     ensure!(
         expected.is_none_or(|value| repo == folder && identity == value),
         "The session folder is unavailable or has changed."
     );
-    if w.repo.as_deref() == Some(repo.as_path())
-        && w.folder_identity.as_ref() == Some(&identity)
-        && w.db.is_some()
-    {
-        return repo
-            .into_os_string()
-            .into_string()
-            .map_err(|_| anyhow!("Folder name is not valid UTF-8"));
-    }
-    let _claim = session_store::lock(root, id)?.context("This session is running.")?;
     let mut registry = folders(root)?;
     let path = repo
         .to_str()
         .ok_or_else(|| anyhow!("Folder name is not valid UTF-8"))?
         .to_owned();
+    let current: Option<String> = registry
+        .query_row(
+            "SELECT a.db FROM bindings b JOIN folder_identities f USING (session)
+             JOIN artifact_paths a ON a.session=b.session AND a.folder=b.folder
+             WHERE b.session=? AND b.folder=? AND f.identity=?",
+            [id, path.as_str(), identity.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(db) = current
+        .map(|file| root.join(file))
+        .filter(|path| path.is_file())
+    {
+        w.db = Some(db);
+        w.repo = Some(repo);
+        w.folder_identity = Some(identity.clone());
+        return Ok(FolderBinding { folder: path, identity });
+    }
+    let _claim = session_store::lock(root, id)?.context("This session is running.")?;
     let hash = format!("{:x}", Sha256::digest(repo.as_os_str().as_encoded_bytes()));
     let tx = registry.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if session_store::read(&tx, id)?.chat["remote"].is_string() {
@@ -224,8 +233,8 @@ fn bind_folder(
     tx.commit()?;
     w.db = Some(db);
     w.repo = Some(repo);
-    w.folder_identity = Some(identity);
-    Ok(path)
+    w.folder_identity = Some(identity.clone());
+    Ok(FolderBinding { folder: path, identity })
 }
 // Old releases kept one database per repository. An existing binding retains
 // that database; new sessions in the same folder get their own empty store.
@@ -268,24 +277,19 @@ fn open_repository_document(
     session_id: &str,
     path: &str,
     harness: &str,
+    binding: &FolderBinding,
 ) -> Result<Value> {
     ensure!(
         !w.running(),
         "Wait for the agent turn to finish before opening a document."
     );
     ProviderKind::try_from(harness).map_err(|e| anyhow!(e))?;
+    w.visible_folder(binding)?;
     let repo = w.markdown_repo()?;
     let mut registry = folders(root)?;
     let tx = registry.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let folder: String = tx.query_row(
-        "SELECT folder FROM bindings WHERE session=?",
-        [session_id],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        w.folder()?.to_str() == Some(folder.as_str()),
-        "The selected folder changed. Reopen Repository documents."
-    );
+    session_store::require_binding(&tx, session_id, binding)?;
+    let folder = &binding.folder;
 
     let mut db = w.db()?;
     let legacy_name = format!("{:x}.sqlite", Sha256::digest(folder.as_bytes()));
@@ -314,7 +318,7 @@ fn open_repository_document(
             db = store::open(copy)?;
             tx.execute(
                 "UPDATE artifact_paths SET db=? WHERE session=? AND folder=?",
-                [file, session_id, &folder],
+                [file, session_id, folder],
             )?;
         }
         let result = repo_markdown::open(&mut db, &repo, path)?;
@@ -364,10 +368,35 @@ impl Workspace {
         self.turn.as_ref().is_some_and(|turn| turn.running())
     }
 
-    fn restore_binding(&mut self, root: &Path, id: &str) -> Result<()> {
-        if self.repo.is_some() {
-            return Ok(());
+    fn visible_folder(&self, binding: &FolderBinding) -> Result<&Path> {
+        ensure!(
+            self.repo.as_deref() == Some(Path::new(&binding.folder))
+                && self.folder_identity.as_deref() == Some(binding.identity.as_str()),
+            "{}", session_store::CHANGED_FOLDER
+        );
+        self.folder()
+    }
+
+    fn binding_state(&self) -> Result<Value> {
+        let folder = self.repo.as_ref().context("Choose a folder first")?;
+        if self.folder().is_err() {
+            ensure!(
+                self.db.as_ref().is_some_and(|db| db.is_file()),
+                "The session folder and its saved document are unavailable."
+            );
+            return Ok(json!({"folder":folder,"available":false}));
         }
+        Ok(json!({"folder":folder,"identity":self.folder_identity}))
+    }
+
+    fn restore_binding(&mut self, root: &Path, id: &str) -> Result<()> {
+        if self.repo.is_none() {
+            self.refresh_binding(root, id)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_binding(&mut self, root: &Path, id: &str) -> Result<()> {
         type Binding = (String, Option<String>, Option<String>);
         let binding: Option<Binding> = folders(root)?
             .query_row(
@@ -380,6 +409,9 @@ impl Workspace {
             )
             .optional()?;
         let Some((folder, identity, db)) = binding else {
+            self.repo = None;
+            self.folder_identity = None;
+            self.db = None;
             return Ok(());
         };
         let folder = PathBuf::from(folder);
@@ -428,15 +460,18 @@ pub enum Command {
     },
     UseFolder {
         source_id: String,
+        expected_folder: Option<String>,
     },
     ListRepoDocuments {},
     SetDocumentHarness {
         harness: String,
         expected_revision: i64,
+        binding: FolderBinding,
     },
     OpenRepoDocument {
         path: String,
         harness: String,
+        binding: FolderBinding,
     },
     RepoDocumentStatus {},
     SaveRepoDocument {
@@ -484,15 +519,18 @@ pub enum Command {
     ListHarnesses {},
     ListHarnessCommands {
         harness: String,
+        binding: FolderBinding,
     },
     ListExternalSessions {
         harness: String,
         cursor: Option<String>,
+        binding: FolderBinding,
     },
     ReadExternalSession {
         harness: String,
         upstream_id: String,
         cursor: Option<String>,
+        binding: FolderBinding,
     },
     Snapshot {
         has_local_draft: Option<bool>,
@@ -593,27 +631,36 @@ pub fn bound_provider_request(
     session_id: &str,
     command: &Command,
 ) -> Option<Result<ProviderRequest, String>> {
-    let kind = match command {
-        Command::ListHarnessCommands { harness } => ProviderQuery::Commands(harness.clone()),
-        Command::ListExternalSessions { harness, cursor } => ProviderQuery::ExternalSessions {
-            harness: harness.clone(),
-            upstream_id: None,
-            cursor: cursor.clone(),
-        },
+    let (kind, binding) = match command {
+        Command::ListHarnessCommands { harness, binding } => {
+            (ProviderQuery::Commands(harness.clone()), binding)
+        }
+        Command::ListExternalSessions { harness, cursor, binding } => (
+            ProviderQuery::ExternalSessions {
+                harness: harness.clone(),
+                upstream_id: None,
+                cursor: cursor.clone(),
+            },
+            binding,
+        ),
         Command::ReadExternalSession {
             harness,
             upstream_id,
             cursor,
-        } => ProviderQuery::ExternalSessions {
-            harness: harness.clone(),
-            upstream_id: Some(upstream_id.clone()),
-            cursor: cursor.clone(),
-        },
+            binding,
+        } => (
+            ProviderQuery::ExternalSessions {
+                harness: harness.clone(),
+                upstream_id: Some(upstream_id.clone()),
+                cursor: cursor.clone(),
+            },
+            binding,
+        ),
         _ => return None,
     };
     Some(with(state, session_id, |w| {
-        w.restore_binding(root, session_id)?;
-        let folder = w.folder()?.to_owned();
+        w.refresh_binding(root, session_id)?;
+        let folder = w.visible_folder(binding)?.to_owned();
         let identity = w.folder_identity.clone().unwrap();
         Ok(ProviderRequest {
             folder,
@@ -631,8 +678,10 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
             &mut db, root, session,
         )?)?);
     }
+    w.refresh_binding(root, session)?;
     let claim =
         session_store::lock(root, session)?.context("Another turn is active in this chat.")?;
+    let folder = w.visible_folder(&submission.binding)?.to_owned();
     let current = session_store::recover_locked(&mut db, session)?;
     ensure!(
         submission.expected_revision == current.revision,
@@ -657,11 +706,13 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
                 .is_none_or(|requested| requested == remote),
             "This chat is bound to a different provider conversation."
         );
+    }
+    if remote.is_some() || current.chat["documentOnly"] == true {
         ensure!(
             current.chat["harness"]
                 .as_str()
                 .is_none_or(|harness| harness == kind.as_str()),
-            "Continue this conversation in its original harness."
+            "This chat is configured for a different agent. Reopen the chat before sending."
         );
     }
     let resume = remote.or_else(|| submission.resume.as_deref());
@@ -673,7 +724,6 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
     if let Some(id) = resume {
         kind.validate_resume(id).map_err(|error| anyhow!(error))?;
     }
-    let folder = w.folder()?.to_owned();
     let artifact_db = w.db.clone().context("Choose a folder first")?;
     let identity = w
         .folder_identity
@@ -841,58 +891,48 @@ fn dispatch_workspace(
         Command::ListHarnesses {} => Ok(crate::provider::catalog()),
         Command::ListFolders { path } => list_folders(&path),
         Command::BindFolder { path } => Ok(json!(bind_folder(w, root, session_id, &path, None)?)),
-        Command::UseFolder { source_id } => {
+        Command::UseFolder {
+            source_id,
+            expected_folder,
+        } => {
+            if source_id == session_id {
+                w.refresh_binding(root, session_id)?;
+                return w.binding_state();
+            }
             let registry = folders(root)?;
             let (path, identity): (String, Option<String>) = registry.query_row(
                 "SELECT folder, identity FROM bindings LEFT JOIN folder_identities USING(session) WHERE session=?",
                 [&source_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let folder = Path::new(&path);
-            let current = folder_identity(folder)
-                .ok()
-                .filter(|actual| identity.as_ref().is_none_or(|expected| expected == actual));
-            if let Some(current) = current {
-                return Ok(json!(bind_folder(
-                    w,
-                    root,
-                    session_id,
-                    folder,
-                    Some(&current)
-                )?));
-            }
             ensure!(
-                source_id == session_id,
-                "The selected folder is unavailable or has changed."
+                expected_folder.is_none_or(|expected| expected == path),
+                "The selected folder changed. Choose the folder again."
             );
-            ensure!(!w.running(), "This session is running");
-            let filename: String = registry
-                .query_row(
-                    "SELECT db FROM artifact_paths WHERE session=? AND folder=?",
-                    [session_id, &path],
-                    |row| row.get(0),
-                )
-                .context("The session folder is unavailable.")?;
-            let db = root.join(filename);
-            ensure!(
-                db.is_file(),
-                "The session folder and its saved document are unavailable."
-            );
-            diagram_preview::initialize(&store::open(&db)?)?;
-            w.db = Some(db);
-            w.repo = Some(folder.to_owned());
-            w.folder_identity = None;
-            Ok(json!({"folder":path,"available":false}))
+            Ok(json!(bind_folder(
+                w, root, session_id, Path::new(&path), identity.as_deref()
+            )?))
         }
         Command::ListRepoDocuments {} => Ok(json!(repo_markdown::list(&w.markdown_repo()?)?)),
-        Command::SetDocumentHarness { harness, expected_revision } => {
+        Command::SetDocumentHarness {
+            harness,
+            expected_revision,
+            binding,
+        } => {
             ProviderKind::try_from(harness.as_str()).map_err(|e| anyhow!(e))?;
+            w.refresh_binding(root, session_id)?;
+            w.visible_folder(&binding)?;
             Ok(serde_json::to_value(session_store::set_document_harness(
-                &mut folders(root)?, session_id, &harness, expected_revision,
+                &mut folders(root)?,
+                session_id,
+                &harness,
+                expected_revision,
+                &binding,
             )?)?)
         }
-        Command::OpenRepoDocument { path, harness } => {
-            open_repository_document(root, w, session_id, &path, &harness)
+        Command::OpenRepoDocument { path, harness, binding } => {
+            w.refresh_binding(root, session_id)?;
+            open_repository_document(root, w, session_id, &path, &harness, &binding)
         }
         Command::RepoDocumentStatus {} => repo_markdown::status(&w.db()?, &w.markdown_repo()?),
         Command::SaveRepoDocument { path, version } => {
@@ -1074,12 +1114,14 @@ mod repo_markdown_tests {
             )?;
             let mut first = Workspace::default();
             let mut second = Workspace::default();
-            bind_folder(&mut first, &root, first_id, &repo, None)?;
+            let binding = bind_folder(&mut first, &root, first_id, &repo, None)?;
             bind_folder(&mut second, &root, second_id, &repo, None)?;
             assert_eq!(first.db.as_deref(), Some(legacy.as_path()));
             assert_eq!(second.db.as_deref(), Some(legacy.as_path()));
 
-            open_repository_document(&root, &mut first, first_id, "docs/design.md", "codex")?;
+            open_repository_document(
+                &root, &mut first, first_id, "docs/design.md", "codex", &binding
+            )?;
             assert_ne!(first.db.as_deref(), Some(legacy.as_path()));
             assert_eq!(store::snapshot(&first.db()?)?["fields"]["title"], "Design");
             assert!(store::snapshot(&second.db()?)?.is_null());

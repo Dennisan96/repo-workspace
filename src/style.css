@@ -134,6 +134,7 @@ h1,h2,h3,p,figure {margin:0}
 .folder-menu button svg {flex:none}
 .folder-menu button svg:last-child:not(:first-child) {margin-left:auto}
 #recent-folders:not(:empty) {border-bottom:1px solid var(--line);margin-bottom:4px;padding-bottom:4px}
+#folder-recovery {width:min(100%,730px);padding-inline:2px}
 #status:not(:empty) {padding:9px 2px;color:var(--muted);font-size:12px;width:min(100%,660px)}
 #messages {display:none}
 .has-history .greeting {display:none}
