@@ -16,7 +16,8 @@
         <div class="chat-center">
           <div class="greeting"><h1>What are we working on?</h1></div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
-          <div id="working" role="status" hidden>Working…</div>
+          <div id="turn-state" role="status" hidden></div>
+          <div id="turn-message" role="status" hidden></div>
           <div id="requests" aria-live="polite"></div>
           <form class="composer">
             <div id="commands" class="command-menu" aria-label="Agent commands" hidden></div>
@@ -46,6 +47,10 @@
               <button id="attach-code" type="button" class="quiet icon-button" aria-label="Attach code evidence" title="Attach code evidence" aria-haspopup="dialog" hidden><span data-icon="code"></span></button>
               <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
               <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
+            </div>
+            <div id="session-settings" class="session-settings" hidden>
+              <span id="active-model"></span><span id="active-permission"></span>
+              <select id="permission-mode" aria-label="Permission mode for next turn" hidden></select>
             </div>
           </form>
           <div id="status" role="status"></div>

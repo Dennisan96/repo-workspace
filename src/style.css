@@ -178,13 +178,24 @@ h1,h2,h3,p,figure {margin:0}
 .tool-history-row-status {flex:none;font-size:11px}
 .tool-history-output {max-height:180px;overflow:auto;margin:2px 0 5px;padding:8px 10px;border-radius:6px;background:#f7f7f5;font:11px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 .approval pre {white-space:pre-wrap}
-#working,#requests {width:min(100%,730px);flex:none}
-#working {padding:4px 8px 9px;color:var(--muted);font-size:12px}
+#turn-state,#turn-message,#requests {width:min(100%,730px);flex:none}
+#turn-state,#turn-message {padding:3px 8px 7px;color:var(--muted);font-size:12px}
+#turn-state {font-weight:570}
+#turn-state::before {content:'';display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:currentColor}
+#turn-state[data-state=awaiting_input],#turn-state[data-state=uncertain] {color:#895222}
+#turn-state[data-state=completed] {color:#456451}
+#turn-state[data-state=failed] {color:#983f38}
+#turn-message {overflow-wrap:anywhere}
+.session-settings {display:flex;flex-wrap:wrap;align-items:center;gap:3px 12px;margin:7px 4px 0;padding-top:6px;border-top:1px solid var(--line);color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+#permission-mode {max-width:100%;min-height:24px;border:1px solid var(--line);border-radius:5px;background:white;color:var(--ink);font:inherit}
 #requests {max-height:38%;overflow:auto}
 .approval {padding:12px 14px;border:1px solid #d2c4e3;border-radius:12px;margin:5px 0 9px;font-size:13px}
 .approval pre {max-height:120px}
 .approval-actions {display:flex;gap:8px;margin-top:8px}
-.approval label,.approval input,.approval select {display:block;max-width:100%;margin:6px 0}
+.approval label,.approval input {display:block;max-width:100%;margin:6px 0}
+.approval-options {min-width:0;padding:4px 8px;border:1px solid var(--line);border-radius:6px;margin:6px 0}
+.approval .approval-option {display:flex;align-items:baseline;gap:7px}
+.approval-option small {display:block;color:var(--muted)}
 .running-dot.needs-input {background:#ad7038}
 .document {width:clamp(51%,calc(100% - 312px),62%);border-left:1px solid var(--line);display:flex;flex-direction:column}
 .has-document .chat-center {padding-inline:clamp(14px,2.2vw,36px)}

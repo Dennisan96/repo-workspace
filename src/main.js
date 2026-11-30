@@ -1,5 +1,5 @@
 import { invoke, browserMode } from './transport.js'
-import { mountChat } from './chat.js'
+import { chatDraftKey, mountChat } from './chat.js'
 import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
@@ -8,12 +8,23 @@ import { mountCodeEvidence } from './code-evidence.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
-const records = JSON.parse(localStorage.getItem(catalogKey) || '[]')
+const activeSessionKey='workspace.activeSession'
+const storedRecords=()=>JSON.parse(localStorage.getItem(catalogKey) || '[]')
+const records=storedRecords().map(record=>{
+  const draft=JSON.parse(localStorage.getItem(chatDraftKey(record.id)) || 'null')
+  return {...record,draft:draft?.text ?? record.draft}
+})
 const views = new Map()
 let current
 paintIcons(document)
 
-function save() { localStorage.setItem(catalogKey,JSON.stringify(records)) }
+function save(record,fields=record) {
+  const catalog=storedRecords()
+  const previous=catalog.find(entry=>entry.id===record.id)
+  if (previous) Object.assign(previous,fields)
+  else catalog.unshift(record)
+  localStorage.setItem(catalogKey,JSON.stringify(catalog))
+}
 function basename(path) { return path?.split(/[\\/]/).filter(Boolean).pop() || path }
 function documentPreviewSize(root) {
   const width=root.querySelector('#body').clientWidth
@@ -67,7 +78,8 @@ function drawSidebar() {
 }
 function activate(record) {
   current=record
-  localStorage.setItem('workspace.activeSession',record.id)
+  sessionStorage.setItem(activeSessionKey,record.id)
+  localStorage.setItem(activeSessionKey,record.id)
   let view=views.get(record.id)
   if (!view) {view=makeView(record);views.set(record.id,view)}
   $('workspace').replaceChildren(view.root)
@@ -77,7 +89,7 @@ function activate(record) {
 }
 function create() {
   const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:'codex',draft:'',started:false}
-  records.unshift(record);save();activate(record)
+  records.unshift(record);save(record);activate(record)
 }
 async function attachExistingSession(scope,session,messages) {
   if (session.folder!==scope.folder) throw new Error('The session belongs to a different folder. Select its original folder to continue.')
@@ -87,21 +99,21 @@ async function attachExistingSession(scope,session,messages) {
   if (!known) {
     const unindexed=candidates.filter(record=>!record.upstreamId)
     await Promise.all(unindexed.map(async record=>{
-      const saved=await invoke('read_chat',{sessionId:record.id})
-      if (saved) record.upstreamId=JSON.parse(saved).remote || undefined
+      const snapshot=await invoke('turn_snapshot',{sessionId:record.id})
+      record.upstreamId=snapshot.chat.remote || undefined
     }))
     known=candidates.find(record=>record.upstreamId===session.id)
   }
-  if (known) return ()=>{ known.external=true;save();activate(known) }
+  if (known) return ()=>{ known.external=true;save(known,{external:true});activate(known) }
   const id=crypto.randomUUID()
   const folder=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId})
   if (folder!==session.folder) throw new Error('The selected folder changed. Reopen the session picker to continue.')
   const items=messages.map(({id,kind,text})=>({id:'external:'+id,kind,text}))
   const record={id,title:session.title || 'Untitled session',folder,harness:scope.harness,draft:'',
     started:true,nativeChat:true,external:true,upstreamId:session.id}
-  await invoke('save_chat',{sessionId:id,data:JSON.stringify({remote:session.id,commands:[],items,
+  await invoke('save_chat',{sessionId:id,expectedRevision:0,data:JSON.stringify({remote:session.id,commands:[],items,
     title:record.title,harness:record.harness,external:true})})
-  return ()=>{ records.unshift(record);save();activate(record) }
+  return ()=>{ records.unshift(record);save(record);activate(record) }
 }
 function collapse(value) {
   if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
@@ -170,7 +182,17 @@ function makeView(record) {
     if (status.textContent===openingFeedback) status.textContent=''
     if (reference && (artifact.exists || !status.textContent)) editFeedback(reference)
   }
-  const chat=mountChat({record,root,call,trace,saveRecord:save,changed(){controls();drawSidebar()},
+  let hadAttention=false
+  function exposeRequest() {
+    root.classList.remove('review-focus')
+    if (!docPane.hidden && matchMedia('(max-width: 800px)').matches) panel(false,'agent_input')
+  }
+  const chat=mountChat({record,root,call,trace,saveRecord:fields=>save(record,fields),changed(){
+    if (chat.attention && !hadAttention && root.isConnected) exposeRequest()
+    hadAttention=chat.attention
+    controls()
+    drawSidebar()
+  },
     referencesChanged(numbers){artifact.updateReferences(numbers)},
     locateReference(reference){
       if (reference.codeEvidenceId) {
@@ -222,11 +244,13 @@ function makeView(record) {
     el('open-existing-session').disabled=chat.busy || choosing || initializing
     codeEvidence.setAvailability(bound && !archived,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
-    el('start').disabled=archived || chat.busy || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    el('start').disabled=archived || chat.busy || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
     el('start').hidden=chat.busy
     el('stop').hidden=!chat.busy
-    el('working').hidden=!chat.busy || chat.attention
+    el('stop').disabled=!chat.canStop
+    el('harness').value=record.harness
+    chat.renderState(artifact.updates,bound && !archived && !choosing && !initializing)
     el('repo').textContent=basename(record.folder) || 'Select folder'
     const unsent=chat.pendingFeedback().length
     el('document-unsent').hidden=!unsent
@@ -254,7 +278,7 @@ function makeView(record) {
     expand.title=expandLabel
     expand.lastElementChild.textContent=expandLabel
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
-    root.classList.toggle('has-history',record.started)
+    root.classList.toggle('has-history',record.started || chat.busy)
     root.classList.toggle('has-document',!docPane.hidden)
   }
   let browseRequest=0
@@ -290,7 +314,7 @@ function makeView(record) {
       if (path) {
         setMenu(false)
         trace('ui.folder_selected',{source:sourceId?'recent':'picker'})
-        record.folder=path;save();bound=true;archived=false;await artifact.bind(path);drawSidebar();chat.commandScopeChanged()
+        record.folder=path;save(record,{folder:path});bound=true;archived=false;await artifact.bind(path);drawSidebar();chat.commandScopeChanged()
         status.textContent=''
       }
     } catch(error) {
@@ -375,16 +399,14 @@ function makeView(record) {
     prompt.focus()
   }
   el('harness').value=record.harness
-  el('harness').onchange=e=>{record.harness=e.target.value;save();status.textContent='';chat.commandScopeChanged()}
+  el('harness').onchange=e=>{record.harness=e.target.value;save(record,{harness:record.harness});status.textContent='';chat.commandScopeChanged();controls()}
   mountExistingSessions(root,{
     call,attach:attachExistingSession,
     scope:()=>bound && !initializing && !choosing && !chat.busy ? {
       sessionId:record.id,folder:record.folder,harness:record.harness,agent:record.harness==='codex'?'Codex':'Claude Code',
     } : null,
   })
-  prompt.value=record.draft
   chat.renderHighlights()
-  prompt.oninput=()=>{record.draft=prompt.value;save();drawSidebar()}
   prompt.onkeydown=e=>{
     if(e.key==='Enter' && !e.shiftKey && !e.isComposing && !e.defaultPrevented) {
       e.preventDefault(); root.querySelector('form').requestSubmit()
@@ -400,7 +422,7 @@ function makeView(record) {
   el('stop').onclick=()=>chat.stop()
   root.querySelector('form').onsubmit=e=>{
     e.preventDefault()
-    if(initializing || choosing || archived || chat.busy || artifact.savingFeedback)return
+    if(initializing || choosing || archived || chat.busy || !chat.canSubmit || artifact.savingFeedback)return
     if(artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
@@ -410,7 +432,8 @@ function makeView(record) {
     void chat.submit()
   }
   async function restore() {
-    if(record.started)await chat.restore()
+    let chatError
+    try {await chat.restore()} catch (error) {chatError=error}
     if (record.folder) {
       const binding=await call('use_folder',{sourceId:record.id})
       archived=binding.available===false
@@ -419,6 +442,7 @@ function makeView(record) {
       if (archived) status.textContent='The session folder is unavailable or has changed. The saved conversation and document are available.'
       else chat.refreshCommands()
     }
+    if (chatError) throw chatError
   }
   restore().catch(error=>{status.textContent=String(error)}).finally(()=>{
     initializing=false
@@ -426,15 +450,16 @@ function makeView(record) {
     openPendingFeedback()
   })
   controls()
-  return {root,artifactButton,trace,pollDiagramPreview,get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
+  return {root,artifactButton,trace,pollDiagramPreview,pollChat(){if(!initializing)void chat.poll()},get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing)artifact.poll()},show(){
     trace('ui.session_selected')
-    if(chat.attention)root.classList.remove('review-focus')
+    if (chat.attention) exposeRequest()
     setMenu(false);controls()
     prompt.focus()
     openPendingFeedback()
   }}
 }
-const active=records.find(r=>r.id===localStorage.getItem('workspace.activeSession')) || records[0]
+const activeId=sessionStorage.getItem(activeSessionKey) || localStorage.getItem(activeSessionKey)
+const active=records.find(record=>record.id===activeId) || records[0]
 if(active) activate(active)
 if(browserMode) {
   void invoke('list_saved_chats',{sessionId:active?.id || crypto.randomUUID()}).then(saved=>{
@@ -442,7 +467,7 @@ if(browserMode) {
     const recovered=saved.filter(record=>!known.has(record.id))
     if (recovered.length) {
       records.push(...recovered)
-      save()
+      for (const record of recovered) save(record)
     }
   }).catch(error=>console.warn('Could not recover saved chats',error)).finally(()=>{
     if (current) drawSidebar()
@@ -451,4 +476,9 @@ if(browserMode) {
   })
 } else if (!active) create()
 setInterval(()=>views.get(current?.id)?.poll(),900)
-setInterval(()=>{for (const view of views.values()) void view.pollDiagramPreview()},300)
+setInterval(()=>{
+  for (const view of views.values()) {
+    view.pollChat()
+    void view.pollDiagramPreview()
+  }
+},300)
