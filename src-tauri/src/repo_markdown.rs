@@ -153,7 +153,7 @@ fn parse(path: &str, source: &str) -> (Value, Format) {
         heading,
     };
     (
-        json!({"title":format.title,"body":crate::diagram::restore_markdown(body),"repo_markdown":true}),
+        json!({"title":format.title,"body":crate::diagram::portable::restore_markdown(body),"repo_markdown":true}),
         format,
     )
 }
@@ -554,7 +554,7 @@ fn render_for_repo(
     fields: &Value,
     format: Option<&Format>,
 ) -> Result<String> {
-    let markdown = crate::diagram::portable_markdown(&render(fields, format)?);
+    let markdown = crate::diagram::portable::portable_markdown(&render(fields, format)?);
     Ok(crate::code_evidence::rewrite_markdown_for_repo(
         db,
         repo.path()?,

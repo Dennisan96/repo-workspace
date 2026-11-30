@@ -5,8 +5,8 @@ use std::{
     ops::Range,
 };
 
-mod portable;
-pub(crate) use portable::{portable_markdown, restore_markdown};
+#[path = "diagram/portable.rs"]
+pub(crate) mod portable;
 
 const OPEN: &str = "```workspace-diagram";
 const CLOSE: &str = "```";
