@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     time::Duration,
 };
@@ -29,7 +29,7 @@ pub fn initialize(exe: &Path, folder: &Path) -> Result<Value> {
     const MAX_LINE: u64 = 8 * 1024 * 1024;
     // Claude's SDK initialize response carries the local command catalog. Send
     // only this request and avoid running hooks or starting external MCP servers.
-    let mut child = Command::new(exe)
+    let mut child = crate::workspace::provider_command(exe)
         .current_dir(folder)
         .args([
             "-p",

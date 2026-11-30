@@ -69,7 +69,8 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
     if (Date.now()>=nextPoll && !document.hidden) void refresh()
   }
   indicator.onclick=()=>void refresh()
-  window.addEventListener('focus',()=>{if(root.isConnected) void refresh()})
+  const focus=()=>{if(root.isConnected) void refresh()}
+  window.addEventListener('focus',focus)
 
   function resetDiff() {
     compareRequest++
@@ -148,5 +149,5 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
   }
   $('repository-copy-commit').onclick=()=>void copy('repository-commit-command')
   $('repository-copy-pr').onclick=()=>void copy('repository-pr-command')
-  return {setContext,poll,refresh,resetDiff,draw}
+  return {setContext,poll,refresh,resetDiff,draw,dispose:()=>window.removeEventListener('focus',focus)}
 }

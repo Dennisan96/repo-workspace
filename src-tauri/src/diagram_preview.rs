@@ -1,11 +1,12 @@
-use crate::{diagram::Diagram, store};
+use crate::{diagram::Diagram, harness::Process, session_store::ToolLease, store};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
+    io::{self, Write},
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -47,7 +48,7 @@ pub struct Preview {
     pub report: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Outcome {
     Rendered { preview: Preview },
@@ -168,6 +169,8 @@ pub fn render(
     session: &str,
     doc_id: Option<&str>,
     request: Request,
+    root: &Path,
+    run: &str,
 ) -> Result<Preview> {
     request.diagram.validate()?;
     ensure!(
@@ -179,10 +182,63 @@ pub fn render(
         "diagram":request.diagram, "scrollX":request.scroll_x, "scrollY":request.scroll_y,
         "panelWidth":width, "widthSource":source,
     });
-    render_headless(&browser()?, &payload)
+    // The harness may kill its whole process group, including this MCP server.
+    // The worker must survive that long enough to stop Chrome and remove its profile.
+    let mut worker = Command::new(env::current_exe()?)
+        .arg("--diagram-preview-worker")
+        .arg(std::process::id().to_string())
+        .arg(root)
+        .arg(run)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("Could not start the diagram preview worker.")?;
+    let mut input = worker.stdin.take().expect("piped preview input");
+    let sent = serde_json::to_writer(&mut input, &payload)
+        .and_then(|()| input.flush().map_err(serde_json::Error::io));
+    drop(input);
+    let output = worker.wait_with_output()?;
+    sent?;
+    ensure!(
+        output.status.success(),
+        "The diagram preview worker stopped."
+    );
+    match serde_json::from_slice(&output.stdout).context("Could not read the diagram preview.")? {
+        Outcome::Rendered { preview } => Ok(preview),
+        Outcome::Failed { error } => bail!("{error}"),
+    }
 }
 
-fn render_headless(browser: &Path, payload: &Value) -> Result<Preview> {
+pub fn worker(parent: libc::pid_t, root: &Path, run: &str) -> Result<()> {
+    let payload = serde_json::from_reader(io::stdin().lock())?;
+    let active = || {
+        ensure!(
+            unsafe { libc::getppid() } == parent,
+            "The workspace closed before the preview completed."
+        );
+        ToolLease::check(root, run)
+    };
+    let result = (|| {
+        active()?;
+        render_headless(&browser()?, &payload, TIMEOUT, active)
+    })();
+    let outcome = match result {
+        Ok(preview) => Outcome::Rendered { preview },
+        Err(error) => Outcome::Failed {
+            error: error.to_string(),
+        },
+    };
+    serde_json::to_writer(io::stdout().lock(), &outcome)?;
+    Ok(())
+}
+
+fn render_headless(
+    browser: &Path,
+    payload: &Value,
+    timeout: Duration,
+    active: impl Fn() -> Result<()>,
+) -> Result<Preview> {
     let scratch = tempfile::Builder::new()
         .prefix("workspace-preview-")
         .tempdir()?;
@@ -200,7 +256,8 @@ fn render_headless(browser: &Path, payload: &Value) -> Result<Preview> {
     fs::write(&input, html)?;
     let url = tauri::Url::from_file_path(&input)
         .map_err(|()| anyhow::anyhow!("Could not open the local diagram renderer."))?;
-    let mut child = Command::new(browser)
+    let mut command = Command::new(browser);
+    command
         .args([
             "--headless",
             "--disable-gpu",
@@ -208,6 +265,8 @@ fn render_headless(browser: &Path, payload: &Value) -> Result<Preview> {
             "--disable-component-update",
             "--disable-default-apps",
             "--disable-sync",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
             "--no-first-run",
             "--no-default-browser-check",
             "--virtual-time-budget=8000",
@@ -217,28 +276,29 @@ fn render_headless(browser: &Path, payload: &Value) -> Result<Preview> {
         .arg(url.as_str())
         .stdin(Stdio::null())
         .stdout(fs::File::create(&output)?)
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Could not start the headless diagram renderer.")?;
+        .stderr(Stdio::null());
+    let mut child =
+        Process::spawn(command).context("Could not start the headless diagram renderer.")?;
     let start = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                ensure!(
-                    status.success(),
-                    "The headless diagram renderer exited before completing."
-                );
-                break;
-            }
-            Ok(None) if start.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(30)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                result.context("Could not wait for the headless diagram renderer.")?;
-                bail!("The headless diagram preview timed out. Try again with a smaller diagram.");
-            }
+        active()?;
+        if let Some(status) = child
+            .try_wait()
+            .context("Could not wait for the headless diagram renderer.")?
+        {
+            ensure!(
+                status.success(),
+                "The headless diagram renderer exited before completing."
+            );
+            break;
         }
+        ensure!(
+            start.elapsed() < timeout,
+            "The headless diagram preview timed out. Try again with a smaller diagram."
+        );
+        thread::sleep(Duration::from_millis(30));
     }
+    drop(child);
     ensure!(
         fs::metadata(&output)?.len() as usize
             <= SHELL.len() + MAX_PNG_BYTES + MAX_REPORT_BYTES + 24 * 1024,
@@ -272,6 +332,54 @@ fn render_headless(browser: &Path, payload: &Value) -> Result<Preview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_timeout_cancel_and_failure_remove_profiles_and_stop_children() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let browser = fixture.path().join("browser");
+        let marker = browser.with_extension("started");
+        for (action, expected) in [
+            ("wait", "timed out"),
+            ("wait", "Canceled"),
+            ("exit 2", "exited before completing"),
+        ] {
+            fs::write(&browser, format!(
+                "#!/bin/sh\nfor arg do\n  case \"$arg\" in --user-data-dir=*) profile=${{arg#*=}};; esac\ndone\nmkdir -p \"$profile\"\nsleep 60 &\nprintf '%s\\n%s\\n' \"$!\" \"$profile\" > \"$0.started.tmp\"\nmv \"$0.started.tmp\" \"$0.started\"\n{action}\n"
+            ))?;
+            fs::set_permissions(&browser, fs::Permissions::from_mode(0o700))?;
+            let result = render_headless(&browser, &json!({}), Duration::from_secs(1), || {
+                ensure!(expected != "Canceled" || !marker.exists(), "Canceled");
+                Ok(())
+            });
+            let Err(error) = result else {
+                bail!("Fixture should fail with {expected}");
+            };
+            ensure!(
+                error.to_string().contains(expected),
+                "Unexpected preview error: {error}"
+            );
+            let started = fs::read_to_string(&marker)?;
+            let (pid, profile) = started.trim_end().split_once('\n').unwrap();
+            assert!(!Path::new(profile).parent().unwrap().exists());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let status = Command::new("ps")
+                    .args(["-o", "stat=", "-p", pid])
+                    .output()?;
+                let state = String::from_utf8(status.stdout)?;
+                if state.trim().is_empty() || state.trim().starts_with('Z') {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "Preview descendant {pid} stayed active."
+                );
+                thread::sleep(Duration::from_millis(30));
+            }
+            fs::remove_file(&marker)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn preview_width_prefers_the_pinned_document_then_the_chat_layout() -> Result<()> {

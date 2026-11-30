@@ -14,7 +14,6 @@ use std::{
     io,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 const TERMINAL_ACTIVE: &str = "Close the terminal running this conversation, then try again.";
@@ -387,7 +386,7 @@ pub fn launch(root: &Path, session: &str, token: &str) -> Result<()> {
     check_idle(kind, &page)?;
     check_resume(kind, &folder, id)?;
     require_folder(&folder, &identity)?;
-    let mut command = Command::new(binary(kind)?);
+    let mut command = crate::workspace::provider_command(&binary(kind)?);
     command
         .args(kind.terminal_resume()?)
         .arg(id)

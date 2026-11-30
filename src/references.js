@@ -79,6 +79,7 @@ export function mountReferenceHighlights(input,available) {
   }
   input.addEventListener('input',render)
   input.addEventListener('scroll',syncScroll)
-  new ResizeObserver(syncScroll).observe(input)
-  return render
+  const observer=new ResizeObserver(syncScroll)
+  observer.observe(input)
+  return {render,dispose:()=>observer.disconnect()}
 }

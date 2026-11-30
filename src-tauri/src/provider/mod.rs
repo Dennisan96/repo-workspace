@@ -122,7 +122,7 @@ impl Provider {
         session_id: &str,
         run_id: &str,
     ) -> Command {
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::workspace::provider_command(exe);
         cmd.current_dir(&self.context.cwd);
         let args = json!([
             "--artifact-mcp",

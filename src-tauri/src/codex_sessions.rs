@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
@@ -22,7 +22,7 @@ pub(crate) struct AppServer {
 
 impl AppServer {
     pub(crate) fn launch(exe: &Path, folder: &Path) -> Result<Self> {
-        let mut child = Command::new(exe)
+        let mut child = crate::workspace::provider_command(exe)
             .arg("app-server")
             .current_dir(folder)
             .stdin(Stdio::piped())

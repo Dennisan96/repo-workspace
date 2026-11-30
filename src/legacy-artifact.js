@@ -143,7 +143,8 @@ export function mountLegacyDiagram(svg,{
     const fields=getHistorical()?.fields || getLiveFields()
     draw(fields)
   }
-  new ResizeObserver(fitGraph).observe(svg)
+  const observer=new ResizeObserver(fitGraph)
+  observer.observe(svg)
   svg.onpointermove = e => {
     if(!drag) return
     const p=point(e)
@@ -166,7 +167,7 @@ export function mountLegacyDiagram(svg,{
     return svg.querySelector('[data-target="'+key+'"]')
   }
   return {
-    draw,findTarget,
+    draw,findTarget,dispose:()=>observer.disconnect(),
     selectField(key) {
       for (const button of svg.querySelectorAll('[data-target]')) {
         button.setAttribute('aria-pressed',String(button.dataset.target===key))

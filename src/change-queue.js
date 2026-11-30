@@ -107,7 +107,8 @@ export function appendDiff(panel,value,kind,label,html) {
 export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCommit,changed,proposalActions}) {
   const heading=panel.querySelector('h2')
   const list=panel.querySelector('.change-queue-items')
-  new ResizeObserver(()=>fitDocumentDiagrams(list)).observe(list)
+  const observer=new ResizeObserver(()=>fitDocumentDiagrams(list))
+  observer.observe(list)
   const feedback=panel.querySelector('.change-queue-status')
   const count=panel.querySelector('.change-queue-count')
   const acceptAll=panel.querySelector('.change-accept-all')
@@ -424,6 +425,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
   back.onclick=onClose
   back.prepend(graphIcon('arrow'))
   return {
+    dispose:()=>observer.disconnect(),
     get open(){return !panel.hidden},
     get busy(){return busy},
     show(proposals){
