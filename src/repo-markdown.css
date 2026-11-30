@@ -45,8 +45,12 @@
 .repository-git-status [data-icon] svg {width:13px;height:13px;color:#62816d}
 .repository-git-status[data-dirty] [data-icon] svg {color:#896332}
 #repository-git-label {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#repository-preferences {margin:9px 0 0}
-#repository-preferences summary,#repository-handoff summary {width:max-content;max-width:100%;cursor:pointer;color:#625e66;font-size:12px}
+#repository-preferences,#repository-citation-upkeep {margin:9px 0 0}
+#repository-preferences summary,#repository-citation-upkeep summary,#repository-handoff summary {width:max-content;max-width:100%;cursor:pointer;color:#625e66;font-size:12px}
+#repository-citation-upkeep .repository-field {margin:8px 0 0 13px}
+#citation-upkeep-mode {width:max-content;min-height:31px;padding:3px 7px;border:1px solid var(--line);border-radius:6px;background:#fafaf9;color:var(--ink);font:inherit}
+#repository-citation-upkeep p {margin:0;color:var(--muted)}
+#retry-citation-upkeep {justify-self:start}
 #repository-roots-form {padding:10px 0 2px}
 #repository-roots-form textarea {margin:0;max-width:100%;font-family:var(--mono)}
 #repository-roots-form button {justify-self:start;min-height:30px}

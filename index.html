@@ -188,6 +188,10 @@
           </div>
         </form>
         <div id="code-evidence-preview" class="code-evidence-preview" role="region" aria-label="Source preview" tabindex="0" hidden></div>
+        <details class="code-evidence-activity" hidden>
+          <summary>Source activity</summary>
+          <div aria-live="polite"></div>
+        </details>
         <form id="capture-code-form" class="code-evidence-form" hidden>
           <div class="code-evidence-fields code-evidence-range">
             <label for="code-start">First line<input id="code-start" type="number" min="1" step="1"></label>
@@ -283,6 +287,20 @@
               <button type="submit" class="secondary">Save folders</button>
               <p id="repository-roots-status" role="status"></p>
             </form>
+          </details>
+          <details id="repository-citation-upkeep">
+            <summary>Citation upkeep</summary>
+            <div class="repository-field">
+              <label for="citation-upkeep-mode">Source updates in this workspace</label>
+              <select id="citation-upkeep-mode" disabled>
+                <option value="" hidden>Select a mode</option>
+                <option value="automatic">Automatic</option>
+                <option value="manual">Manual</option>
+              </select>
+              <p>Automatic keeps source links current and stages changes to the wording in Changes. Manual pauses automatic updates. You can check sources in either mode.</p>
+              <p id="citation-upkeep-status" role="status"></p>
+              <button id="retry-citation-upkeep" type="button" class="quiet" hidden>Reload setting</button>
+            </div>
           </details>
           <ul id="repository-document-results" aria-label="Markdown documents"></ul>
           <button id="repository-load-more" type="button" class="quiet" hidden>More documents</button>
@@ -430,8 +448,16 @@
             <button type="button" class="icon-button" id="citation-preview-close" aria-label="Close source preview"><span data-icon="close"></span></button>
           </header>
           <p id="citation-preview-status" role="status" hidden></p>
+          <p id="citation-preview-version" hidden></p>
           <pre id="citation-preview-code" tabindex="0" aria-label="Captured code and surrounding lines" hidden></pre>
-          <button type="button" class="quiet citation-action" id="citation-preview-open" hidden>Open code evidence</button>
+          <div class="citation-preview-actions">
+            <button type="button" class="quiet citation-action" id="citation-preview-open" hidden>Open code evidence</button>
+            <button type="button" class="quiet citation-action" id="citation-preview-check" hidden>Check source</button>
+          </div>
+          <details id="citation-source-activity" hidden>
+            <summary>Source activity</summary>
+            <div id="citation-source-activity-content" aria-live="polite"></div>
+          </details>
         </section>
         <dialog id="version-compare" class="existing-session-dialog document-version-compare" aria-labelledby="version-compare-heading">
           <header class="existing-session-header">

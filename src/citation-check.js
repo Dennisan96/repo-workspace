@@ -1,5 +1,6 @@
 import { part } from './dom.js'
 import { citationId, citationKey, generatedSourceLocation } from './document-citations.js'
+import { mountCitationSourceActivity } from './citation-source-activity.js'
 import './citation-check.css'
 
 const statusLabels={
@@ -83,6 +84,9 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   const retry=$('citation-check-retry')
   const previewHeading=$('citation-preview-heading'), previewCode=$('citation-preview-code')
   const previewStatus=$('citation-preview-status'), openEvidence=$('citation-preview-open')
+  const previewVersion=$('citation-preview-version')
+  const checkSource=$('citation-preview-check')
+  const sourceActivity=mountCitationSourceActivity($('citation-source-activity'),invoke)
   let target, active
 
   function position() {
@@ -108,7 +112,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   }
 
   function restore({trigger,passage,viewed}) {
-    if (viewed?.docId!==target?.docId || viewed?.version!==target?.version ||
+    if (viewed?.docId!==target?.docId ||
       !trigger.isConnected || !trigger.getClientRects().length) return
     trigger.focus({preventScroll:true})
     if (passage && root.contains(passage.commonAncestorContainer)) {
@@ -127,6 +131,8 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     if (previous.panel===preview) {
       previewCode.textContent=''
       openEvidence.onclick=null
+      checkSource.onclick=null
+      sourceActivity(null)
     } else {
       results.replaceChildren()
     }
@@ -156,7 +162,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   async function check() {
     const opened=active
     if (opened?.panel!==checkPanel || opened.pending) return
-    const {docId,version,citations:sourceMap}=target
+    const {docId,version,citations:sourceMap}=opened.viewed
     opened.pending=true
     retry.setAttribute('aria-disabled','true')
     disclosure.hidden=true
@@ -198,6 +204,9 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   }
 
   async function comparePreview(opened,href,label) {
+    if (checkSource.getAttribute('aria-disabled')==='true') return
+    checkSource.setAttribute('aria-disabled','true')
+    previewStatus.textContent='Checking source…'
     const {docId,version}=opened.viewed
     let message='Could not verify these lines against the working tree.'
     try {
@@ -220,6 +229,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     }
     if (active===opened) {
       previewStatus.textContent=message
+      checkSource.removeAttribute('aria-disabled')
       position()
     }
   }
@@ -227,9 +237,10 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   async function showPreview(opened) {
     if (active!==opened || opened.pending) return
     opened.pending=true
-    const {trigger}=opened
-    const href=trigger.getAttribute('href'), label=trigger.textContent, id=citationId(href)
-    const docId=target?.docId
+    const {viewed,href,label}=opened
+    const id=citationId(href)
+    const docId=viewed?.docId
+    sourceActivity(viewed,href,label)
     const permalink=/^https?:\/\//i.test(href)
     function recover(message) {
       previewStatus.textContent=message
@@ -248,6 +259,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     previewStatus.hidden=false
     previewStatus.textContent='Opening source…'
     openEvidence.setAttribute('aria-disabled','true')
+    checkSource.setAttribute('aria-disabled','true')
     position()
     try {
       const result=id ? await invoke('open_code_evidence',{id})
@@ -261,13 +273,12 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
       previewHeading.textContent=source.path+':'+(startLine===endLine ? startLine : startLine+'–'+endLine)
       previewCode.textContent=previewExcerpt(source.text,startLine,endLine)
       previewCode.hidden=false
-      previewStatus.textContent='Showing captured code.'
+      previewStatus.textContent=result.notice || 'Showing captured code.'
       previewStatus.hidden=false
-      if (opened.viewed?.allowCheck) void comparePreview(opened,href,label)
       openEvidence.textContent='Open code evidence'
       openEvidence.onclick=()=>{
         close(true)
-        showEvidence(result,label,()=>restore(opened))
+        showEvidence(result,label,()=>restore(opened),viewed,href)
       }
       openEvidence.hidden=false
     } catch (error) {
@@ -277,6 +288,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
       if (active===opened) {
         opened.pending=false
         openEvidence.removeAttribute('aria-disabled')
+        checkSource.removeAttribute('aria-disabled')
         position()
       }
     }
@@ -302,8 +314,15 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     if (active?.trigger===trigger) {close(true);return}
     previewHeading.textContent=trigger.dataset.sourceLocation
     previewCode.hidden=previewStatus.hidden=openEvidence.hidden=true
+    previewVersion.hidden=true
     const opened=open(trigger,preview,previewHeading)
-    if (opened) void showPreview(opened)
+    if (opened) {
+      const href=trigger.getAttribute('href'), label=trigger.textContent
+      Object.assign(opened,{href,label})
+      checkSource.hidden=!opened.viewed?.allowCheck
+      checkSource.onclick=()=>void comparePreview(opened,href,label)
+      void showPreview(opened)
+    }
   },{capture:true,signal})
 
   const isControl=event=>event.target instanceof Element &&
@@ -339,14 +358,20 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   return {
     close,
     sync(viewed) {
-      if (active && (viewed?.docId!==target?.docId || viewed?.version!==target?.version ||
-        (active.panel===checkPanel && !viewed?.allowCheck))) close()
+      if (active && (viewed?.docId!==target?.docId || !active.trigger.isConnected ||
+        (!viewed?.allowCheck && active.viewed?.allowCheck))) close()
       target=viewed
+      if (active?.panel===preview) {
+        previewVersion.hidden=active.viewed.version===viewed.version
+        previewVersion.textContent='Source from version '+active.viewed.version
+        position()
+      }
       button.hidden=!viewed?.allowCheck
       if (viewed?.allowCheck) {
         const count=viewed.citations.count
         button.textContent=count ? count+' '+(count===1?'source':'sources') : 'Check sources'
       }
     },
+    get target() {return target},
   }
 }

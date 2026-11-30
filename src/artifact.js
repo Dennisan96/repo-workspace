@@ -98,7 +98,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     sessionId,onNewChatForDocument,onSwitchChat,hideToolbar,
     beforeBodyRender() {
       citationCheck.close()
-      anchorTargets.reset()
       cancelMarquee()
       nodeMove.cancel()
     },
@@ -312,6 +311,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
 
   function showVersion(snapshot) {
     if (changeQueue.open) closeChanges()
+    citationCheck.close()
     comments.closePeek()
     comments.close(false)
     if (!historical && snapshot) liveScrollTop=scroll.scrollTop
@@ -1315,6 +1315,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const {general,contentChanged}=documentRenderer.draw(historical || doc,historical?.fields || fields,{
       doc,historical,annotation,anchorKey:anchor?.key,
     })
+    if (contentChanged) anchorTargets.reset()
     const snapshot=historical || doc
     const citations=documentRenderer.citations
     citationCheck.sync({docId:doc.doc_id,version:snapshot.version,citations,
@@ -1356,7 +1357,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (referenceFrame!=null) cancelAnimationFrame(referenceFrame)
     },
     get updates(){return hasAgentChanges()},
-    get agentReviewReady(){return doc?.pending.some(proposal=>proposal.author && proposal.author!=='You') || false},
+    get agentReviewReady(){return doc?.pending.some(proposal=>proposal.author &&
+      proposal.author!=='You' && proposal.author!=='citation-upkeep') || false},
     get reviewingChanges(){return changeQueue.open},
     openChanges,
     updateReferences(numbers) {
@@ -1386,6 +1388,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     get loaded(){return loaded},
     get exists() {return Boolean(doc)},
     get docId() {return doc?.doc_id || null},
+    get viewedCitation() {return citationCheck.target},
     get panelState() {return reviewState.panelState},
     setPanelState(panelState) {saveReviewState({panelState})},
     get documentComments() {return doc?.comments || []},
