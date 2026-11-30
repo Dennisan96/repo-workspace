@@ -104,7 +104,7 @@ function appendDiff(panel,value,kind,label,html) {
   panel.append(row)
 }
 
-export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCommit,changed}) {
+export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCommit,changed,proposalActions}) {
   const heading=panel.querySelector('h2')
   const list=panel.querySelector('.change-queue-items')
   new ResizeObserver(()=>fitDocumentDiagrams(list)).observe(list)
@@ -192,7 +192,12 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
         const dismiss=action('Dismiss suggestion')
         dismiss.disabled=busy
         dismiss.onclick=()=>dismissProposal(item.proposal)
-        groupHeader.append(source,dismiss)
+        const actions=document.createElement('div')
+        actions.className='change-group-actions'
+        const proposal=proposals.get(item.proposal)
+        if (proposal) actions.append(...proposalActions(proposal,busy))
+        actions.append(dismiss)
+        groupHeader.append(source,actions)
         group.append(groupHeader)
         list.append(group)
       }
