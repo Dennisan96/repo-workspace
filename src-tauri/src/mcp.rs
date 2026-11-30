@@ -9,6 +9,7 @@ use std::{
     io::{self, BufRead, Write},
     path::Path,
 };
+mod comments;
 
 fn document_id_schema() -> Value {
     json!({
@@ -118,6 +119,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     ]);
     if workspace_available {
         if capture_available {
+            list.as_array_mut().unwrap().extend(comments::tools());
             list.as_array_mut().unwrap().push(json!({
                 "name":"list_documents",
                 "description":"List documents in the bound workspace, including ones opened in other chats. Returns stable doc_id values, titles, file paths, versions, pending counts, and the document pinned to this turn. Does not open or select a document.",
@@ -614,6 +616,24 @@ fn tool_result(
     folder: Option<&FolderGuard<'_>>,
     root: Option<&Path>,
 ) -> Result<Value> {
+    if matches!(
+        params["name"].as_str(),
+        Some("list_comments" | "reply_to_comment")
+    ) {
+        let session_run =
+            session_run.context("Comment tools need an active Repo Workspace turn.")?;
+        let guard = folder.context("Comment tools need a bound Repo Workspace folder.")?;
+        let (folder, identity) = guard.require(Some(session_run))?;
+        let binding = session_store::FolderBinding {
+            folder: folder
+                .to_str()
+                .context("Invalid workspace folder.")?
+                .to_owned(),
+            identity,
+        };
+        let receipt = comments::call(db, author, params, session_run, &binding)?;
+        return Ok(json!({"content":[{"type":"text","text":receipt.to_string()}]}));
+    }
     if params["name"] == "check_citations" {
         let mut version = None;
         if let Some(args) = params.get("arguments") {
@@ -1096,6 +1116,8 @@ mod tests {
                 "patch_document",
                 "suggest_changes",
                 "suggest_diagram",
+                "list_comments",
+                "reply_to_comment",
                 "list_documents",
                 "check_citations",
                 "capture_code_evidence",

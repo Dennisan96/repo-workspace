@@ -16,6 +16,6 @@ Put each workspace-diagram fence at the Markdown top level with one line of JSON
 
 Copy the edit base from read_artifact's source. For an uncommitted draft pass both base_version_id and base_proposal_id, or use the base in the user's draft reference. Reuse operation_id only when retrying the same proposal. For the legacy event-delivery artifact, use the top-level version and only edit the artifact if explicitly requested.
 
-When a proposal addresses a comment, include its exact Comment ID and a short reply in comment_replies. Keep unrelated changes in separate proposals. Replies appear after the user commits the changes.
+To review a document's comments, call list_comments. Answer each question on its own thread with reply_to_comment, using the exact comment_id and a distinct operation_id per reply. Reuse that operation_id to retry the same reply. When the answer depends on a proposed document edit, use comment_replies on that proposal so the reply appears after the user commits the changes.
 
 Describe changes with the document title and the section title or diagram label. Point to Document for a new draft or to Changes in the targeted document for proposed edits. Report tool failures and say what you were able to verify.
