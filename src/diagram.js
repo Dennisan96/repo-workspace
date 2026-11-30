@@ -752,7 +752,7 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
     move.stage.classList.add('moving-diagram-node')
     if (move.pointer && !move.pointer.touch) move.stage.setPointerCapture(move.pointer.id)
     if (!move.pointer) move.node.focus({preventScroll:true})
-    started(move.context,!move.pointer)
+    started(move.context,!move.pointer,move.node)
   }
 
   function update(position) {
@@ -763,7 +763,7 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
     const nodes=diagram.nodes.map(node=>node.id===move.id?{...node,position}:node)
     // Keep the viewport stable while the pointer or keyboard changes the geometry.
     drawDiagram(move.svg,{...diagram,nodes},true,{keepFrame:true})
-    preview()
+    preview(move.node,!move.pointer)
   }
 
   function finish(save=false) {
