@@ -1,5 +1,6 @@
 import { invoke, browserMode } from './transport.js'
 import { chatDraftKey, mountChat } from './chat.js'
+import { findHarness, harnesses, labelForHarness, loadHarnessCatalog } from './harness-catalog.js'
 import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
@@ -88,7 +89,9 @@ function activate(record) {
   drawSidebar()
 }
 function create() {
-  const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:'codex',draft:'',started:false}
+  const defaultAgent=harnesses()[0]
+  if (!defaultAgent) return
+  const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:defaultAgent.id,draft:'',started:false}
   records.unshift(record);save(record);activate(record)
 }
 async function attachExistingSession(scope,session,messages) {
@@ -237,20 +240,21 @@ function makeView(record) {
     chat.locateTurn(turnId)
   })
   function controls() {
+    const agent=findHarness(record.harness)
     const locked=record.started || chat.busy || choosing || initializing
     el('open').disabled=locked || artifact.busy
     el('harness').disabled=locked
-    el('open-existing-session').hidden=!bound || archived
+    el('open-existing-session').hidden=!bound || archived || !agent?.canListSessions
     el('open-existing-session').disabled=chat.busy || choosing || initializing
     codeEvidence.setAvailability(bound && !archived,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
-    el('start').disabled=archived || chat.busy || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    el('start').disabled=archived || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
     el('start').hidden=chat.busy
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
-    el('harness').value=record.harness
-    chat.renderState(artifact.updates,bound && !archived && !choosing && !initializing)
+    syncHarnessPicker()
+    chat.renderState(artifact.updates,bound && !archived && !choosing && !initializing && Boolean(agent))
     el('repo').textContent=basename(record.folder) || 'Select folder'
     const unsent=chat.pendingFeedback().length
     el('document-unsent').hidden=!unsent
@@ -398,12 +402,33 @@ function makeView(record) {
     controls()
     prompt.focus()
   }
-  el('harness').value=record.harness
-  el('harness').onchange=e=>{record.harness=e.target.value;save(record,{harness:record.harness});status.textContent='';chat.commandScopeChanged();controls()}
+  const harnessPicker=el('harness')
+  harnessPicker.append(...harnesses().map(agent=>new Option(agent.label,agent.id)))
+  function syncHarnessPicker() {
+    const value=record.harness || ''
+    const unavailable=harnessPicker.querySelector('[data-unavailable]')
+    if (!findHarness(value) && unavailable?.value!==value) {
+      unavailable?.remove()
+      const option=new Option(labelForHarness(value)+' (unavailable)',value)
+      option.dataset.unavailable=''
+      option.disabled=true
+      harnessPicker.prepend(option)
+    }
+    harnessPicker.value=value
+  }
+  harnessPicker.onchange=e=>{
+    if (!findHarness(e.target.value)) return
+    record.harness=e.target.value
+    harnessPicker.querySelector('[data-unavailable]')?.remove()
+    save(record,{harness:record.harness})
+    status.textContent=''
+    chat.commandScopeChanged()
+    controls()
+  }
   mountExistingSessions(root,{
     call,attach:attachExistingSession,
-    scope:()=>bound && !initializing && !choosing && !chat.busy ? {
-      sessionId:record.id,folder:record.folder,harness:record.harness,agent:record.harness==='codex'?'Codex':'Claude Code',
+    scope:()=>bound && !initializing && !choosing && !chat.busy && findHarness(record.harness)?.canListSessions ? {
+      sessionId:record.id,folder:record.folder,harness:record.harness,agent:labelForHarness(record.harness),
     } : null,
   })
   chat.renderHighlights()
@@ -422,7 +447,7 @@ function makeView(record) {
   el('stop').onclick=()=>chat.stop()
   root.querySelector('form').onsubmit=e=>{
     e.preventDefault()
-    if(initializing || choosing || archived || chat.busy || !chat.canSubmit || artifact.savingFeedback)return
+    if(initializing || choosing || archived || !findHarness(record.harness) || chat.busy || !chat.canSubmit || artifact.savingFeedback)return
     if(artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
@@ -460,21 +485,38 @@ function makeView(record) {
 }
 const activeId=sessionStorage.getItem(activeSessionKey) || localStorage.getItem(activeSessionKey)
 const active=records.find(record=>record.id===activeId) || records[0]
-if(active) activate(active)
-if(browserMode) {
-  void invoke('list_saved_chats',{sessionId:active?.id || crypto.randomUUID()}).then(saved=>{
-    const known=new Set(records.map(record=>record.id))
-    const recovered=saved.filter(record=>!known.has(record.id))
-    if (recovered.length) {
+
+const startupStatus=$('startup-status'), retryStartup=$('retry-startup')
+const newSession=$('new-session'), compactNew=$('compact-new')
+newSession.disabled=compactNew.disabled=true
+async function openWorkspace() {
+  retryStartup.hidden=true
+  startupStatus.textContent='Connecting to the workspace…'
+  try {
+    const catalog=await loadHarnessCatalog(active?.id || crypto.randomUUID())
+    if (!catalog.length) throw new Error('No coding agents are registered with the workspace.')
+  } catch (error) {
+    startupStatus.textContent=error.message || String(error)
+    retryStartup.hidden=false
+    return
+  }
+  newSession.disabled=compactNew.disabled=false
+  if (active) activate(active)
+  if (browserMode) {
+    try {
+      const saved=await invoke('list_saved_chats',{sessionId:active?.id || crypto.randomUUID()})
+      const known=new Set(records.map(record=>record.id))
+      const recovered=saved.filter(record=>!known.has(record.id))
       records.push(...recovered)
       for (const record of recovered) save(record)
-    }
-  }).catch(error=>console.warn('Could not recover saved chats',error)).finally(()=>{
-    if (current) drawSidebar()
-    else if (records.length) activate(records[0])
-    else create()
-  })
-} else if (!active) create()
+    } catch (error) {console.warn('Could not recover saved chats',error)}
+  }
+  if (current) drawSidebar()
+  else if (records.length) activate(records[0])
+  else create()
+}
+retryStartup.onclick=openWorkspace
+void openWorkspace()
 setInterval(()=>views.get(current?.id)?.poll(),900)
 setInterval(()=>{
   for (const view of views.values()) {

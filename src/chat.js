@@ -1,4 +1,5 @@
 import { markdown } from './markdown.js'
+import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { graphIcon } from './icons.js'
 import { mountToolHistory, toolIsRunning } from './tool-history.js'
@@ -251,7 +252,6 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     referencesChanged()
     insertReference(editor,reference.number,range)
   }
-  const agent=()=>record.harness==='codex'?'Codex':'Claude Code'
   const items=()=>Array.from(entries.values())
   function paint() {
     for(const id of dirty) {
@@ -263,7 +263,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       let card=cards.get(id)
       if(!card) {
         card=node('div','chat-item '+item.kind)
-        card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?agent():item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
+        card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?labelForHarness(record.harness):item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
         list.append(card);cards.set(id,card)
       }
       if(item.kind==='assistant')card.lastChild.innerHTML=markdown.render(item.text || '')
@@ -334,22 +334,22 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
 
   const menu=$('commands')
-  let claudeDiscovery,commandsDismissed=false
+  let commandDiscovery,commandsDismissed=false
   function refreshCommands(){
     const query=prompt.value
     menu.replaceChildren()
     if(!commandsDismissed && /^\/[^\s]*$/.test(query)) {
       let available=commands
-      if(record.harness==='claude' && !commands.length && record.folder) {
-        if(claudeDiscovery?.folder!==record.folder) {
-          const request={folder:record.folder,commands:[]}
-          claudeDiscovery=request
-          call('list_claude_commands').then(list=>{
+      if(findHarness(record.harness)?.canDiscoverCommands && !commands.length && record.folder) {
+        if(commandDiscovery?.folder!==record.folder || commandDiscovery?.harness!==record.harness) {
+          const request={folder:record.folder,harness:record.harness,commands:[]}
+          commandDiscovery=request
+          call('list_harness_commands',{harness:request.harness}).then(list=>{
             request.commands=list
-            if(claudeDiscovery===request)refreshCommands()
+            if(commandDiscovery===request)refreshCommands()
           }).catch(()=>{request.failed=true})
         }
-        available=claudeDiscovery.commands
+        available=commandDiscovery.commands
       }
       for(const command of available.filter(c=>('/'+c.name).startsWith(query)).slice(0,12)){
         const pick=node('button','','/'+command.name)
@@ -362,7 +362,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   prompt.addEventListener('input',()=>{
     commandsDismissed=false
-    if(claudeDiscovery?.failed && !prompt.value.startsWith('/'))claudeDiscovery=null
+    if(commandDiscovery?.failed && !prompt.value.startsWith('/'))commandDiscovery=null
     refreshCommands()
   })
   prompt.addEventListener('keydown',e=>{
@@ -604,7 +604,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const turnError=!sending && !archivedError && turn?.error!==label ? turn?.error : ''
     const uncertain=!sending && state==='uncertain'
       ? ' The provider may have received this message. Check the conversation before sending again.' : ''
-    const error=operationError || connectionProblem || ((turnError || '')+uncertain).trim()
+    const unavailable=!findHarness(record.harness) ?
+      labelForHarness(record.harness)+' is unavailable in this workspace.' : ''
+    const error=operationError || connectionProblem || unavailable || ((turnError || '')+uncertain).trim()
     if (turnMessage.textContent!==error) turnMessage.textContent=error
     turnMessage.hidden=!error
 
@@ -670,7 +672,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     changed()
     try {
       const snapshot=await call('turn_submit',{runId:id,harness:record.harness,resume:remote,
-        external:record.external===true,prompt:value,userItem,commands,expectedRevision,
+        external:record.external===true,prompt:value,userItem,commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
         ...(requestedMode ? {settings:{permissionMode:requestedMode}} : {})})
       applySnapshot(snapshot)
     } catch (error) {
@@ -742,7 +744,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       return reference
     },
     submit,refreshCommands,stop,poll,renderState,
-    commandScopeChanged(){commands=[];settings={};requestedMode='';refreshCommands()},
+    commandScopeChanged(){commands=[];settings={};requestedMode='';commandDiscovery=null;refreshCommands()},
     async restore() {
       const snapshot=await poll(true).catch(()=>null)
       if (snapshot?.revision!==0 || !record.started || record.nativeChat) return
