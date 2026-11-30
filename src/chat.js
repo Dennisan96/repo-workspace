@@ -229,6 +229,18 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     mentions.refresh()
   }
   renderReferences()
+  function updateFeedback(references) {
+    record.references=references
+    renderReferences()
+    saveDraft()
+    referencesChanged()
+  }
+  function addFeedbackBatch(references) {
+    const previous=draftReferences()
+    const appended=references.map((item,index)=>({...item,id:crypto.randomUUID(),number:previous.length+index+1}))
+    updateFeedback([...previous,...appended])
+    return appended
+  }
   function saveFeedback(reference,previousId) {
     const pending=pendingFeedback()
     const previous=previousId
@@ -236,16 +248,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       : reference.suggestion && pending.find(item=>item.suggestion?.id===reference.suggestion.id)
     if (previousId && (!previous || sending(previousId))) throw new Error('This feedback is no longer available to edit.')
     if (previous && !previousId) return previous
-    if (previous) {
-      reference={...reference,id:previous.id,number:previous.number}
-      record.references=draftReferences().map(item=>item.id===previous.id ? reference : item)
-    } else {
-      reference={...reference,id:crypto.randomUUID(),number:draftReferences().length+1}
-      record.references=[...draftReferences(),reference]
-    }
-    renderReferences()
-    saveDraft()
-    referencesChanged()
+    if (!previous) return addFeedbackBatch([reference])[0]
+    reference={...reference,id:previous.id,number:previous.number}
+    updateFeedback(draftReferences().map(item=>item.id===previous.id ? reference : item))
     return reference
   }
   function reconcileSuggestions(pending, openComment, docId=null) {
@@ -825,7 +830,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     subagentButton:subagents.button,
     get runId(){return activeTurn(turn) ? turn.runId : undefined},
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
-    pendingFeedback,saveFeedback,reconcileSuggestions,commentReferences,
+    pendingFeedback,saveFeedback,addFeedbackBatch,reconcileSuggestions,commentReferences,
     canEditFeedback(id){return !sending(id) && pendingFeedback().some(item=>item.id===id)},
     renderHighlights,
     addReference(reference,editor=prompt) {
