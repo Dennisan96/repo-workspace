@@ -1,0 +1,480 @@
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Submission {
+    pub run_id: String,
+    pub harness: String,
+    pub resume: Option<String>,
+    #[serde(default)]
+    pub external: bool,
+    pub prompt: String,
+    pub user_item: Value,
+    #[serde(default = "empty_list")]
+    pub commands: Value,
+    #[serde(default = "empty_object")]
+    pub settings: Value,
+    pub expected_revision: i64,
+}
+
+fn empty_list() -> Value {
+    json!([])
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Intent<'a> {
+    pub submission: &'a Submission,
+    pub folder: &'a Path,
+    pub folder_identity: &'a str,
+    pub artifact_db: &'a Path,
+    pub resume: Option<&'a str>,
+    pub external: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Starting,
+    Running,
+    AwaitingInput,
+    Completed,
+    Failed,
+    Interrupted,
+    Uncertain,
+}
+
+impl Status {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::AwaitingInput)
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Turn {
+    pub run_id: String,
+    pub state: Status,
+    pub accepted: bool,
+    pub requests: Vec<Value>,
+    pub user_item: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
+}
+
+#[derive(Clone, Serialize, PartialEq)]
+pub struct Snapshot {
+    pub revision: i64,
+    pub chat: Value,
+    pub turn: Option<Turn>,
+    #[serde(skip)]
+    pub delivery: bool,
+}
+
+impl Snapshot {
+    pub fn active(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.state.active())
+    }
+
+    pub fn turn_mut(&mut self) -> &mut Turn {
+        self.turn.as_mut().expect("claimed turn")
+    }
+
+    pub fn publish(&mut self, item: Value, append: bool) {
+        let Some(id) = item["id"].as_str() else {
+            return;
+        };
+        let items = self.chat["items"].as_array_mut().expect("chat items");
+        if let Some(previous) = items.iter_mut().find(|entry| entry["id"] == id) {
+            if let (Some(previous), Some(item)) = (previous.as_object_mut(), item.as_object()) {
+                let text = append.then(|| {
+                    let mut full = previous
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    full.push_str(item.get("text").and_then(Value::as_str).unwrap_or_default());
+                    Value::String(full)
+                });
+                previous.extend(item.clone());
+                if let Some(text) = text {
+                    previous.insert("text".into(), text);
+                }
+            }
+        } else {
+            items.push(item);
+        }
+    }
+
+    pub fn accept(&mut self, harness: &str, external: bool) {
+        if self.turn_mut().accepted {
+            return;
+        }
+        let turn = self.turn_mut();
+        turn.accepted = true;
+        turn.state = if turn.requests.is_empty() {
+            Status::Running
+        } else {
+            Status::AwaitingInput
+        };
+        let item = turn.user_item.clone();
+        if self.chat["title"].as_str().is_none_or(str::is_empty) {
+            let title = item["displayText"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| item["references"][0]["label"].as_str())
+                .or_else(|| item["text"].as_str())
+                .unwrap_or_default();
+            self.chat["title"] = json!(title
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(70)
+                .collect::<String>());
+        }
+        self.chat["harness"] = json!(harness);
+        self.chat["external"] = json!(external);
+        // Some protocols report activity just before the turn acceptance message.
+        // Keep the user's item first among the entries for the current turn.
+        let prefix = format!("{}:", self.turn_mut().run_id);
+        let items = self.chat["items"].as_array_mut().expect("chat items");
+        let index = items
+            .iter()
+            .position(|entry| {
+                entry["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(&prefix))
+            })
+            .unwrap_or(items.len());
+        items.insert(index, item);
+    }
+
+    pub fn lost(&mut self, error: String) {
+        let state = if self.delivery && !self.turn_mut().accepted {
+            Status::Uncertain
+        } else {
+            Status::Interrupted
+        };
+        self.finish(state, Some(error));
+    }
+
+    pub fn finish(&mut self, status: Status, error: Option<String>) {
+        let turn = self.turn_mut();
+        turn.state = status;
+        turn.error = error.clone();
+        turn.requests.clear();
+        let prefix = format!("{}:", turn.run_id);
+        let notice = error
+            .filter(|_| turn.accepted)
+            .map(|text| json!({"id":format!("{prefix}error"),"kind":"notice","text":text}));
+        for item in self.chat["items"].as_array_mut().expect("chat items") {
+            if item["kind"] == "activity"
+                && item["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(&prefix))
+                && matches!(
+                    item["state"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "working" | "running" | "in_progress" | "pending" | "started" | "queued"
+                )
+            {
+                item["state"] = json!(if status == Status::Completed {
+                    "Ended"
+                } else {
+                    "Interrupted"
+                });
+            }
+        }
+        if let Some(item) = notice {
+            self.publish(item, false);
+        }
+    }
+}
+
+pub fn open(root: &Path) -> Result<Connection> {
+    std::fs::create_dir_all(root)?;
+    let db = Connection::open(root.join("session-folders.sqlite"))?;
+    db.busy_timeout(Duration::from_secs(3))?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS chats(session TEXT PRIMARY KEY, data TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS bindings(session TEXT PRIMARY KEY, folder TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS transcripts(session TEXT PRIMARY KEY, screen TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS artifact_paths(session TEXT,folder TEXT,db TEXT NOT NULL,PRIMARY KEY(session,folder));
+         CREATE TABLE IF NOT EXISTS folder_identities(session TEXT PRIMARY KEY, identity TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS chat_heads(session TEXT PRIMARY KEY, revision INTEGER NOT NULL, run TEXT);
+         CREATE TABLE IF NOT EXISTS turn_runs(
+            run TEXT PRIMARY KEY, session TEXT NOT NULL, intent TEXT NOT NULL,
+            progress TEXT NOT NULL, delivery INTEGER NOT NULL
+         );"
+    )?;
+    Ok(db)
+}
+
+pub fn lock(root: &Path, session: &str) -> Result<Option<File>> {
+    let folder = root.join("turn-locks");
+    std::fs::create_dir_all(&folder)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(session))?;
+    // Each run holds the lock through process teardown and its final commit.
+    // Reopening a chat must observe a live owner's state even in another host.
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
+    type Row = (i64, Option<String>, Option<String>, bool);
+    let (revision, data, progress, delivery): Row = db.query_row(
+        "SELECT coalesce(h.revision, CASE WHEN c.data IS NULL THEN 0 ELSE 1 END),
+                c.data, r.progress, coalesce(r.delivery, 0)
+         FROM (SELECT ? AS session) s
+         LEFT JOIN chats c USING (session)
+         LEFT JOIN chat_heads h USING (session)
+         LEFT JOIN turn_runs r ON r.run = h.run",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let mut chat: Value = data
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_else(|| json!({"remote":null,"commands":[],"items":[]}));
+    ensure!(chat.is_object(), "The saved chat is invalid.");
+    if !chat["items"].is_array() {
+        chat["items"] = empty_list();
+    }
+    Ok(Snapshot {
+        revision,
+        chat,
+        turn: progress.as_deref().map(serde_json::from_str).transpose()?,
+        delivery,
+    })
+}
+
+pub fn snapshot(
+    db: &mut Connection,
+    root: &Path,
+    session: &str,
+    since: Option<i64>,
+) -> Result<Option<Snapshot>> {
+    if let Some(since) = since {
+        // Check the head without loading the transcript while a client waits for updates.
+        let (revision, state): (i64, Option<String>) = db.query_row(
+            "SELECT coalesce(h.revision, CASE WHEN c.session IS NULL THEN 0 ELSE 1 END),
+                    json_extract(r.progress, '$.state')
+             FROM (SELECT ? AS session) s
+             LEFT JOIN chats c USING (session)
+             LEFT JOIN chat_heads h USING (session)
+             LEFT JOIN turn_runs r ON r.run = h.run",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if revision == since {
+            if !matches!(
+                state.as_deref(),
+                Some("starting" | "running" | "awaiting_input")
+            ) {
+                return Ok(None);
+            }
+            let Some(_claim) = lock(root, session)? else {
+                return Ok(None);
+            };
+            let recovered = recover_locked(db, session)?;
+            return Ok((recovered.revision != since).then_some(recovered));
+        }
+    }
+    let snapshot = recover(db, root, session)?;
+    Ok((since != Some(snapshot.revision)).then_some(snapshot))
+}
+
+pub fn recover(db: &mut Connection, root: &Path, session: &str) -> Result<Snapshot> {
+    let snapshot = read(db, session)?;
+    if !snapshot.active() {
+        return Ok(snapshot);
+    }
+    let Some(_claim) = lock(root, session)? else {
+        return Ok(snapshot);
+    };
+    recover_locked(db, session)
+}
+
+pub fn recover_locked(db: &mut Connection, session: &str) -> Result<Snapshot> {
+    let mut snapshot = read(db, session)?;
+    if snapshot.active() {
+        let previous = snapshot.clone();
+        snapshot.lost("The workspace closed before the agent finished.".into());
+        update(db, session, &previous, &mut snapshot)?;
+    }
+    Ok(snapshot)
+}
+
+pub fn import(
+    db: &mut Connection,
+    session: &str,
+    data: &str,
+    expected_revision: Option<i64>,
+) -> Result<Snapshot> {
+    let chat: Value = serde_json::from_str(data)?;
+    ensure!(
+        chat.is_object() && chat["items"].is_array(),
+        "Invalid chat import."
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = read(&tx, session)?;
+    if current.revision != 0 {
+        ensure!(
+            current.chat == chat,
+            "This chat already has saved conversation state."
+        );
+        return Ok(current);
+    }
+    ensure!(
+        expected_revision.is_none_or(|revision| revision == current.revision),
+        "The chat changed. Refresh it before importing."
+    );
+    tx.execute("INSERT INTO chats VALUES (?,?)", (session, data))?;
+    tx.commit()?;
+    read(db, session)
+}
+
+pub fn duplicate(db: &Connection, session: &str, submission: &Submission) -> Result<bool> {
+    let existing: Option<(String, String)> = db
+        .query_row(
+            "SELECT session, intent FROM turn_runs WHERE run=?",
+            [&submission.run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((owner, raw)) = existing else {
+        return Ok(false);
+    };
+    let original: Value = serde_json::from_str(&raw)?;
+    ensure!(
+        owner == session && original["submission"] == serde_json::to_value(submission)?,
+        "This turn ID has already been used."
+    );
+    Ok(true)
+}
+
+pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<Snapshot> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut current = read(&tx, session)?;
+    ensure!(!current.active(), "Another turn is active in this chat.");
+    ensure!(
+        current.revision == intent.submission.expected_revision,
+        "The chat changed. Refresh it before sending."
+    );
+    let registered: Option<(String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT b.folder, f.identity, a.db FROM bindings b
+         LEFT JOIN folder_identities f USING (session)
+         LEFT JOIN artifact_paths a ON a.session = b.session AND a.folder = b.folder
+         WHERE b.session = ?",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    ensure!(
+        registered.is_some_and(|(path, identity, db)| {
+            Path::new(&path) == intent.folder
+                && identity.as_deref() == Some(intent.folder_identity)
+                && db.map(PathBuf::from).as_deref() == intent.artifact_db.file_name().map(Path::new)
+        }),
+        "The session folder changed. Open the original folder before sending."
+    );
+    let run = &intent.submission.run_id;
+    let turn = Turn {
+        run_id: run.clone(),
+        state: Status::Starting,
+        accepted: false,
+        requests: Vec::new(),
+        user_item: intent.submission.user_item.clone(),
+        error: None,
+        settings: None,
+    };
+    tx.execute(
+        "INSERT INTO turn_runs VALUES (?,?,?,?,0)",
+        params![
+            run,
+            session,
+            serde_json::to_string(intent)?,
+            serde_json::to_string(&turn)?
+        ],
+    )
+    .context("Could not claim this turn ID.")?;
+    let revision = current.revision + 1;
+    tx.execute(
+        "INSERT INTO chat_heads VALUES (?,?,?) ON CONFLICT(session)
+         DO UPDATE SET revision=excluded.revision, run=excluded.run",
+        params![session, revision, run],
+    )?;
+    tx.commit()?;
+    current.revision = revision;
+    current.turn = Some(turn);
+    current.delivery = false;
+    Ok(current)
+}
+
+pub fn update(
+    db: &mut Connection,
+    session: &str,
+    previous: &Snapshot,
+    snapshot: &mut Snapshot,
+) -> Result<()> {
+    if previous == snapshot {
+        return Ok(());
+    }
+    let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        tx.execute(
+            "UPDATE chat_heads SET revision=revision+1 WHERE session=? AND revision=? AND run=?",
+            params![session, previous.revision, turn.run_id],
+        )? == 1,
+        "The agent turn no longer owns this chat."
+    );
+    ensure!(
+        tx.execute(
+            "UPDATE turn_runs SET progress=?, delivery=? WHERE run=? AND session=?",
+            params![
+                serde_json::to_string(turn)?,
+                snapshot.delivery,
+                turn.run_id,
+                session
+            ],
+        )? == 1,
+        "The agent turn is unavailable."
+    );
+    if previous.chat != snapshot.chat {
+        tx.execute(
+            "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
+            params![session, serde_json::to_string(&snapshot.chat)?],
+        )?;
+    }
+    tx.commit()?;
+    snapshot.revision = previous.revision + 1;
+    Ok(())
+}

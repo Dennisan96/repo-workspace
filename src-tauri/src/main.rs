@@ -7,7 +7,10 @@ mod diagram;
 mod diagram_preview;
 mod harness;
 mod mcp;
+mod provider;
 mod review_queue;
+mod session_runtime;
+mod session_store;
 mod store;
 mod trace;
 mod web;
@@ -15,7 +18,7 @@ mod workspace;
 use anyhow::{ensure, Result};
 use serde_json::Value;
 use std::path::Path;
-use tauri::{ipc::Channel, Manager, State};
+use tauri::{Manager, State};
 use workspace::{Command, Shared};
 
 #[tauri::command]
@@ -26,41 +29,15 @@ async fn workspace_request(
     request: Command,
 ) -> Result<Value, String> {
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    if matches!(request, Command::Start { .. }) {
-        return Err("Start requires an event channel".into());
-    }
-    if let Some(job) = workspace::provider_request(&state, &session_id, &request) {
+    if let Some(job) = workspace::bound_provider_request(&root, &state, &session_id, &request) {
         let job = job?;
         return tauri::async_runtime::spawn_blocking(move || job.run())
             .await
             .map_err(|e| e.to_string())?;
     }
-    workspace::dispatch(&root, &state, &session_id, request, |_| Ok(()))
+    workspace::dispatch(&root, &state, &session_id, request)
 }
 
-#[tauri::command]
-fn start(
-    app: tauri::AppHandle,
-    state: State<Shared>,
-    session_id: String,
-    run_id: String,
-    harness: String,
-    resume: Option<String>,
-    events: Channel<Value>,
-) -> Result<Value, String> {
-    let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    workspace::dispatch(
-        &root,
-        &state,
-        &session_id,
-        Command::Start {
-            run_id,
-            harness,
-            resume,
-        },
-        move |event| Ok(events.send(event)?),
-    )
-}
 #[tauri::command]
 async fn choose_repo(
     app: tauri::AppHandle,
@@ -135,7 +112,6 @@ fn main() -> Result<()> {
         .manage(Shared::default())
         .invoke_handler(tauri::generate_handler![
             workspace_request,
-            start,
             choose_repo,
             open_link,
             clipboard::copy_review
@@ -143,12 +119,8 @@ fn main() -> Result<()> {
         .build(tauri::generate_context!())?;
     app.run(|app, event| {
         let active = || {
-            app.state::<Shared>().lock().ok().map_or(1, |mut sessions| {
-                sessions
-                    .values_mut()
-                    .map(|w| w.running().unwrap_or(true))
-                    .filter(|active| *active)
-                    .count()
+            app.state::<Shared>().lock().ok().map_or(1, |sessions| {
+                sessions.values().filter(|w| w.running()).count()
             })
         };
         match event {
