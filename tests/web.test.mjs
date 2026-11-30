@@ -10,6 +10,28 @@ import { chromium } from 'playwright-core'
 import { chooseWorkspacePath, openWorkspaceChooser } from './fixtures/workspace-picker.mjs'
 import { setHarness } from './fixtures/agent-settings.mjs'
 
+test('the web host finishes accepted writes before exiting on EOF', async () => {
+  const dir=await mkdtemp(join(tmpdir(),'workspace-stdio-drain-'))
+  const sessionId='20000000-0000-4000-8000-000000000001'
+  function send(requests) {
+    const input=requests.map((request,id)=>JSON.stringify({id,sessionId,request})).join('\n')+'\n'
+    const output=execFileSync('cargo',['run','--quiet','--manifest-path','src-tauri/Cargo.toml',
+      '--bin','repo-workspace','--','--web-stdio',dir],{input,encoding:'utf8'})
+    return output.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line))
+      .filter(message=>Object.hasOwn(message,'id'))
+  }
+  try {
+    const writes=['false','true'].map(value=>({command:'set_workspace_pref',args:{key:'sidebarCollapsed',value}}))
+    const replies=send(writes)
+    assert.deepEqual(replies.map(reply=>reply.id),[0,1])
+    assert.ok(replies.every(reply=>Object.hasOwn(reply,'result')))
+    const [reopened]=send([{command:'list_sessions',args:{}}])
+    assert.equal(reopened.result.sidebarCollapsed,true)
+  } finally {
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('native composer settings send defaults and apply isolated next-turn selections over the browser bridge', {timeout:90_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-agent-settings-'))
   const repo=join(dir,'delivery-service')

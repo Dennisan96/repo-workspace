@@ -73,28 +73,21 @@ impl SessionWorkers {
 
         sessions.insert(session.clone(), VecDeque::new());
         let workers = self.clone();
-        let key = session.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("web-session".into())
-            .spawn(move || {
-                job();
-                loop {
-                    let next = {
-                        let mut sessions = workers.0.lock().unwrap();
-                        let next = sessions.get_mut(&key).unwrap().pop_front();
-                        if next.is_none() {
-                            sessions.remove(&key);
-                        }
-                        next
-                    };
-                    let Some(next) = next else { break };
-                    next();
-                }
-            })
-        {
-            sessions.remove(&session);
-            return Err(format!("Could not start a workspace worker: {error}"));
-        }
+        tauri::async_runtime::spawn_blocking(move || {
+            job();
+            loop {
+                let next = {
+                    let mut sessions = workers.0.lock().unwrap();
+                    let next = sessions.get_mut(&session).unwrap().pop_front();
+                    if next.is_none() {
+                        sessions.remove(&session);
+                    }
+                    next
+                };
+                let Some(next) = next else { break };
+                next();
+            }
+        });
         Ok(())
     }
 }
@@ -181,6 +174,9 @@ pub fn serve(root: &Path) -> Result<()> {
         repository: SessionWorkers::default(),
     };
     let workers = SessionWorkers::default();
+    // EOF can arrive immediately after a save. Each accepted foreground job
+    // holds a sender until its command and response have finished.
+    let (in_flight, drained) = std::sync::mpsc::channel::<()>();
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
         let request_id = message["id"].clone();
@@ -193,15 +189,19 @@ pub fn serve(root: &Path) -> Result<()> {
         };
         let session = req.session_id.clone();
         let dispatch = dispatch.clone();
+        let pending = in_flight.clone();
         if let Err(error) = workers.enqueue(
             session,
             Box::new(move || {
                 let _ = dispatch.dispatch(req);
+                drop(pending);
             }),
         ) {
             respond(request_id, Err(error))?;
         }
     }
+    drop(in_flight);
+    let _ = drained.recv();
     state.shutdown();
     Ok(())
 }
