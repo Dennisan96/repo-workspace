@@ -293,7 +293,7 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
             provider,
             command: Ok(command),
             snapshot,
-            claim,
+            claims: (claim, None),
         })?);
     }
     let streaming =
@@ -415,7 +415,7 @@ fn start_identity_fixture(
         provider,
         command: Ok(command),
         snapshot,
-        claim,
+        claims: (claim, None),
     })?);
     Ok(())
 }

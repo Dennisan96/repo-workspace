@@ -8,6 +8,7 @@ pub(super) static REGISTRATION: Registration = Registration {
     valid_resume_id,
     permission_modes: &[("default", "Default mode"), ("plan", "Plan mode")],
     adapter: || Box::new(Claude::default()),
+    terminal_resume: Some(&["--resume"]),
     discover_commands: Some(crate::claude_commands::list),
     discover_settings: Some(discover_settings),
     sessions: Some(SessionDiscovery::Local {

@@ -24,6 +24,7 @@ pub(super) struct Registration {
     pub(super) valid_resume_id: fn(&str) -> bool,
     pub(super) permission_modes: &'static [(&'static str, &'static str)],
     pub(super) adapter: fn() -> Box<dyn Adapter>,
+    pub(super) terminal_resume: Option<&'static [&'static str]>,
     pub(super) discover_commands: Option<Discover>,
     pub(super) discover_settings: Option<Discover>,
     pub(super) sessions: Option<SessionDiscovery>,
@@ -45,6 +46,7 @@ pub fn catalog() -> Value {
                 "label": provider.label,
                 "canDiscoverCommands": provider.discover_commands.is_some(),
                 "canListSessions": provider.sessions.is_some(),
+                "canResumeInTerminal": provider.terminal_resume.is_some(),
             })
         })
         .collect::<Vec<_>>())
@@ -62,6 +64,16 @@ impl ProviderKind {
 
     pub fn as_str(self) -> &'static str {
         self.0
+    }
+
+    pub fn label(self) -> &'static str {
+        self.registration().label
+    }
+
+    pub fn terminal_resume(self) -> Result<&'static [&'static str]> {
+        self.registration()
+            .terminal_resume
+            .ok_or_else(|| anyhow::anyhow!("Terminal handoff is unavailable for {}.", self.label()))
     }
 
     pub(super) fn registration(self) -> &'static Registration {

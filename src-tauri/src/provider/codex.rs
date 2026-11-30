@@ -11,6 +11,7 @@ pub(super) static REGISTRATION: Registration = Registration {
         ("on-request", "Ask when requested"),
     ],
     adapter: || Box::new(Codex::default()),
+    terminal_resume: Some(&["resume", "--"]),
     discover_commands: None,
     discover_settings: Some(discover_settings),
     sessions: Some(SessionDiscovery::Native {

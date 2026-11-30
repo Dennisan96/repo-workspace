@@ -113,6 +113,8 @@ pub struct Snapshot {
     pub revision: i64,
     pub chat: Value,
     pub turn: Option<Turn>,
+    #[serde(rename = "nativeHandoff", skip_serializing_if = "std::ops::Not::not")]
+    pub native_handoff: bool,
     #[serde(skip)]
     pub delivery: bool,
 }
@@ -316,6 +318,10 @@ pub fn open(root: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS turn_runs(
             run TEXT PRIMARY KEY, session TEXT NOT NULL, intent TEXT NOT NULL,
             progress TEXT NOT NULL, delivery INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS native_handoffs(
+            harness TEXT NOT NULL, remote TEXT NOT NULL, session TEXT NOT NULL UNIQUE,
+            token TEXT NOT NULL, anchor TEXT, PRIMARY KEY(harness, remote)
          );"
     )?;
     Ok(db)
@@ -378,16 +384,25 @@ impl Drop for ToolLease {
 }
 
 pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
-    type Row = (i64, Option<String>, Option<String>, bool);
-    let (revision, data, progress, delivery): Row = db.query_row(
+    type Row = (i64, Option<String>, Option<String>, bool, bool);
+    let (revision, data, progress, delivery, native_handoff): Row = db.query_row(
         "SELECT coalesce(h.revision, CASE WHEN c.data IS NULL THEN 0 ELSE 1 END),
-                c.data, r.progress, coalesce(r.delivery, 0)
+                c.data, r.progress, coalesce(r.delivery, 0), n.session IS NOT NULL
          FROM (SELECT ? AS session) s
          LEFT JOIN chats c USING (session)
          LEFT JOIN chat_heads h USING (session)
+         LEFT JOIN native_handoffs n USING (session)
          LEFT JOIN turn_runs r ON r.run = h.run",
         [session],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
     let mut chat: Value = data
         .as_deref()
@@ -402,6 +417,7 @@ pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
         revision,
         chat,
         turn: progress.as_deref().map(serde_json::from_str).transpose()?,
+        native_handoff,
         delivery,
     })
 }

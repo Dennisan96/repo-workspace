@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtemp, mkdir, readFile, realpath, rename, watch, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -981,6 +982,219 @@ createInterface({input:process.stdin}).on('line',line=>{
     process.env.PATH = oldPath
     if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
     else process.env.REPO_WORKSPACE_WEB_DATA = oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('terminal handoff keeps the saved provider conversation, document and draft across clients', {timeout:90_000}, async () => {
+  const dir=await mkdtemp(join(tmpdir(),'workspace-handoff-'))
+  const repo=join(await realpath(dir),"Delivery team's repository")
+  const screenshots=process.env.REPO_WORKSPACE_HANDOFF_SCREENSHOTS
+  const env={PATH:process.env.PATH,REPO_WORKSPACE_WEB_DATA:process.env.REPO_WORKSPACE_WEB_DATA,CLAUDE_CONFIG_DIR:process.env.CLAUDE_CONFIG_DIR}
+  const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
+  let browser,server,child,page
+  try {
+    await mkdir(repo)
+    await writeFile(join(repo,'delivery.js'),'export const maxRetries = 3\n')
+    execFileSync('git',['init','--quiet',repo])
+    const fixture=await readFile(new URL('./fixtures/native-handoff.cjs',import.meta.url))
+    for (const provider of ['codex','claude']) await writeFile(join(dir,provider),fixture,{mode:0o700})
+    process.env.PATH=dir+':'+env.PATH
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,"workspace's saved chats")
+    process.env.CLAUDE_CONFIG_DIR=join(dir,'claude-config')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5296,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const context=await browser.newContext({viewport:{width:1320,height:820}})
+    const url='http://127.0.0.1:'+server.httpServer.address().port
+    await context.grantPermissions(['clipboard-read','clipboard-write'])
+    page=await context.newPage()
+    await page.goto(url)
+    const dialog=page.locator('#native-handoff')
+    const prompt=page.getByRole('textbox',{name:'Message'})
+    const prepare=button(dialog,'Prepare command')
+    const status=dialog.getByRole('status')
+    const mark=(provider,name)=>join(dir,provider+'-'+name)
+    const launch=async command=>{
+      child=spawn('/bin/sh',['-c','exec '+command],{stdio:['ignore','ignore','pipe']})
+      let stderr=''
+      child.stderr.on('data',data=>{stderr+=data})
+      return {exited:once(child,'exit'),stderr:()=>stderr}
+    }
+    const providers={
+      codex:'286e118b-09f5-4f43-8a42-9b414068a690',
+      claude:'74582da0-09a4-4dd9-9bcb-a388c6d4db04',
+    }
+    for (const [provider,id] of Object.entries(providers)) {
+      await chooseWorkspacePath(page,repo)
+      await setHarness(page,provider)
+      await prompt.fill('Create a delivery design.')
+      await prompt.press('Enter')
+      await page.getByText('Proposed the delivery design.',{exact:true}).waitFor()
+      const trigger=button(page,'Continue in terminal')
+      if (provider==='codex') {
+        await page.getByText('Waiting for your input',{exact:true}).waitFor()
+        await trigger.click()
+        await prepare.click()
+        await status.getByText(/This chat is in use/).waitFor()
+        await page.keyboard.press('Escape')
+        await button(page,'Decline').click()
+      }
+      const queue=page.getByRole('region',{name:'Review changes'})
+      if (!await queue.isVisible()) await page.locator('#document-changes').click()
+      await button(queue,'Accept all').click()
+      await button(queue,'Commit version').click()
+      await queue.waitFor({state:'hidden'})
+      await page.getByText('Response complete',{exact:true}).waitFor()
+
+      await prompt.fill('Draft for '+provider+' with evidence')
+      await button(page,'Attach code evidence').click()
+      const evidence=page.getByRole('dialog',{name:/code evidence/i})
+      await evidence.getByLabel('File relative to session folder').fill('delivery.js')
+      await button(evidence,'Inspect file').click()
+      await button(evidence,'Add to question').click()
+      await evidence.waitFor({state:'hidden'})
+      const draft=await prompt.inputValue()
+      assert.match(draft,/\[@1\]/)
+
+      await trigger.press('Enter')
+      await dialog.getByText(id,{exact:true}).waitFor()
+      await button(dialog,'Save to repository').click()
+      const save=page.getByRole('dialog',{name:'Save to repository'})
+      const relative="docs/Owner's "+provider+".md"
+      await save.getByLabel('New Markdown path').fill(relative)
+      await button(save,'Save Markdown').click()
+      await save.getByText('Saved version 2 to '+relative+'.',{exact:true}).waitFor()
+      await button(save,'Close repository save').press('Enter')
+      await dialog.getByText(relative,{exact:true}).waitFor()
+      await button(dialog,'Copy path').click()
+      await status.getByText('Path copied.',{exact:true}).waitFor()
+      assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),relative)
+      assert.match(await readFile(join(repo,relative),'utf8'),/Retry from the delivery queue/)
+
+      if (provider==='codex') {
+        await writeFile(mark(provider,'wrong-folder'),'yes')
+        await prepare.click()
+        await status.getByText(/unavailable in the selected project folder/).waitFor()
+        await rm(mark(provider,'wrong-folder'))
+        await writeFile(mark(provider,'provider-active'),'yes')
+        await prepare.click()
+        await status.getByText(/in use in Codex/).waitFor()
+        await rm(mark(provider,'provider-active'))
+        if(screenshots) await page.screenshot({path:join(screenshots,'01-handoff-ready.png')})
+      }
+
+      await prepare.click()
+      const copy=button(dialog,'Copy command')
+      await copy.waitFor()
+      await copy.press('Enter')
+      await status.getByText('Command copied.',{exact:true}).waitFor()
+      const command=await page.evaluate(()=>navigator.clipboard.readText())
+      assert.equal(command,await dialog.locator('pre').textContent())
+      assert.match(command,/--resume-native/)
+      assert.match(command,/saved chats/)
+      if (provider==='claude') await page.setViewportSize({width:390,height:844})
+      if(screenshots) await page.screenshot({path:join(screenshots,(`02-${provider}-command.png`))})
+      const bounds=await dialog.boundingBox()
+      assert.ok(bounds.x>=0 && bounds.x+bounds.width<=page.viewportSize().width)
+
+      const {exited,stderr}=await launch(command)
+      await Promise.race([
+        (async()=>{
+          for (let attempt=0;attempt<160;attempt++) {
+            try { await readFile(mark(provider,'terminal'));break } catch (error) {
+              if (error.code!=='ENOENT') throw error
+              if (attempt===159) assert.fail('Terminal fixture did not start.')
+              await new Promise(resolve=>setTimeout(resolve,50))
+            }
+          }
+        })(),
+        exited.then(()=>assert.fail(stderr() || 'Terminal exited before starting.')),
+      ])
+      await button(dialog,'Return to chat').click()
+      await status.getByText(/close its terminal/).waitFor()
+      assert.equal(await button(dialog,'End handoff').isVisible(),false)
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({state:'hidden'})
+      await page.waitForFunction(()=>document.activeElement?.id==='open-native-handoff')
+
+      const second=await context.newPage()
+      await second.goto(url)
+      await second.getByText('Terminal handoff active',{exact:true}).waitFor()
+      assert.equal(await button(second,'Send message').isEnabled(),false)
+      await page.reload()
+      await page.getByText('Terminal handoff active',{exact:true}).waitFor()
+      assert.equal(await prompt.inputValue(),draft)
+      await writeFile(mark(provider,'exit'),'exit')
+      assert.deepEqual(await exited,[0,null],stderr())
+      child=null
+
+      await button(page,'Return to chat').click()
+      await dialog.getByText(id,{exact:true}).waitFor()
+      if (provider==='codex') {
+        await writeFile(mark(provider,'provider-active'),'yes')
+        await button(dialog,'Return to chat').click()
+        await status.getByText(/in use in Codex/).waitFor()
+        await rm(mark(provider,'provider-active'))
+      }
+      await button(dialog,'Return to chat').click()
+      await page.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
+      await second.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
+      await second.close()
+      assert.equal(await page.getByText('Proposed the delivery design.',{exact:true}).count(),1)
+      assert.equal(await prompt.inputValue(),draft)
+      assert.equal(await page.getByRole('list',{name:'Document references'}).getByText(/delivery\.js/).count(),1)
+      const stale=await launch(command)
+      assert.deepEqual(await stale.exited,[1,null])
+      assert.match(stale.stderr(),/This handoff ended/)
+      child=null
+
+      if (provider==='claude') await page.setViewportSize({width:1320,height:820})
+      await trigger.click()
+      await prepare.click()
+      await copy.waitFor()
+      // Returning an unused command revokes it and preserves both the chat and its draft.
+      await button(dialog,'Return to chat').click()
+      await dialog.waitFor({state:'hidden'})
+      assert.equal(await prompt.inputValue(),draft)
+      await prompt.press('Enter')
+      await page.getByText('Resumed the workspace conversation.',{exact:true}).waitFor()
+      const audit=(await readFile(mark(provider,'audit'),'utf8')).trim().split('\n').map(JSON.parse)
+      assert.deepEqual(audit.filter(entry=>entry.mode==='terminal'),[
+        {mode:'terminal',args:provider==='codex' ? ['resume','--',id] : ['--resume',id],cwd:repo},
+      ])
+      assert.deepEqual(audit.filter(entry=>entry.mode==='workspace'),[
+        {mode:'workspace',resume:null,cwd:repo},{mode:'workspace',resume:id,cwd:repo},
+      ])
+      if (provider==='codex') {
+        assert.deepEqual(audit.filter(entry=>entry.mode==='approval'),[{mode:'approval',decision:'decline'}])
+        await trigger.click()
+        await prepare.click()
+        await copy.waitFor()
+        await writeFile(mark(provider,'missing'),'yes')
+        await button(dialog,'Return to chat').click()
+        await status.getByText(/Could not verify the original Codex conversation/).waitFor()
+        await button(dialog,'End handoff').click()
+        await dialog.waitFor({state:'hidden'})
+        await page.getByText('Terminal handoff ended. The saved conversation ID is unchanged.',{exact:true}).waitFor()
+        await rm(mark(provider,'missing'))
+        await button(page,'New agent session').click()
+      }
+    }
+  } catch(error) {
+    if(screenshots && page) await page.screenshot({path:join(screenshots,'failure.png')})
+    throw error
+  } finally {
+    if (child) {
+      for (const provider of ['codex','claude']) await writeFile(join(dir,provider+'-exit'),'exit').catch(()=>{})
+      if (child.exitCode===null) await once(child,'exit')
+    }
+    await browser?.close()
+    await server?.close()
+    for (const [key,value] of Object.entries(env)) {
+      if (value===undefined) delete process.env[key]
+      else process.env[key]=value
+    }
     await rm(dir,{recursive:true,force:true})
   }
 })
