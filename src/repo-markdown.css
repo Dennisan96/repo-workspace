@@ -33,3 +33,32 @@
   .repository-compare {grid-template-columns:minmax(0,1fr)}
   .repository-compare pre {max-height:145px}
 }
+.repository-git-status {display:flex;justify-content:flex-start;max-width:100%;gap:5px;margin:6px 0 0;padding:3px 5px;border-radius:5px;color:var(--muted);font:10.5px/1.35 var(--mono);text-align:left}
+.repository-git-status:hover {background:var(--wash)}
+.repository-git-status [data-icon] svg {width:13px;height:13px;color:#62816d}
+.repository-git-status[data-dirty] [data-icon] svg {color:#896332}
+#repository-git-label {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#repository-preferences {margin:9px 0 0}
+#repository-preferences summary,#repository-handoff summary {width:max-content;max-width:100%;cursor:pointer;color:#625e66;font-size:12px}
+#repository-roots-form {padding:10px 0 2px}
+#repository-roots-form textarea {margin:0;max-width:100%;font-family:var(--mono)}
+#repository-roots-form button {justify-self:start;min-height:30px}
+#repository-roots-status:empty,#repository-handoff-status:empty {display:none}
+#repository-load-more {display:flex;margin:7px auto 0}
+#repository-save:has(#repository-diff:not([hidden])) {width:min(740px,calc(100vw - 24px))}
+#repository-diff,#repository-handoff {margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+#repository-diff h3 {color:var(--ink);font-size:13px;font-weight:610}
+.repository-diff-controls {display:flex;flex-wrap:wrap;gap:3px;margin:4px 0 7px}
+.repository-diff-controls button {min-height:30px;padding-inline:8px}
+.repository-diff-controls button[aria-pressed="true"] {background:var(--wash);color:var(--ink);font-weight:560}
+#repository-diff-lines {margin-top:8px;max-height:290px;overflow:auto;overscroll-behavior:contain}
+#repository-diff-lines:empty {display:none}
+#repository-diff-lines section {border:1px solid var(--line);border-radius:7px;overflow:hidden}
+#repository-diff-lines section + section {margin-top:8px}
+#repository-diff-lines h4 {margin:0;padding:6px 8px;background:#faf9f7;color:#625e66;font-size:11px;font-weight:560}
+#repository-diff-lines pre,#repository-handoff pre {margin:0;padding:6px 8px;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.55 var(--mono)}
+#repository-diff-lines .removed {background:#fcf0ef;color:#743931}
+#repository-diff-lines .added {background:#edf7ef;color:#345e44}
+#repository-handoff p {margin-top:8px}
+#repository-handoff pre {margin:5px 0;border:1px solid var(--line);border-radius:7px;background:#faf9f7;user-select:text}
+#repository-handoff button {min-height:30px}

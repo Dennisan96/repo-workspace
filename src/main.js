@@ -142,10 +142,14 @@ function makeView(record) {
   paintIcons(root)
   const el=id=>root.querySelector('#'+id)
   let binding, folderStale=false
-  const providerReads=['list_harness_commands','list_external_sessions','read_external_session']
+  const scopedCommands=new Set([
+    'list_harness_commands','list_external_sessions','read_external_session','open_repo_document',
+    'list_repo_documents','repo_git_status','compare_repo_document','set_repo_document_roots',
+    'repo_document_status','save_repo_document','reconcile_repo_document',
+  ])
   const call=async(name,args={})=>{
     const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
-    const scoped=providerReads.includes(name) || name==='open_repo_document'
+    const scoped=scopedCommands.has(name)
     const requestedBinding=args.binding || (scoped ? binding : undefined)
     try {
       const result=await invoke(name,{...args,...(requestedBinding ? {binding:requestedBinding} : {}),sessionId:record.id})
@@ -155,7 +159,9 @@ function makeView(record) {
       if (saving) trace('artifact.'+name,{error:String(error)})
       if (String(error).includes('The session folder changed in another window.')) {
         const message=error.message || String(error)
-        if (requestedBinding===binding) {
+        // Periodic Git reads should retire the badge without dismissing an
+        // open picker or taking over the existing folder recovery flow.
+        if (name!=='repo_git_status' && requestedBinding===binding) {
           folderStale=true
           folderPicker.close()
           if (!docPane.hidden) panel(false,'folder_changed')
@@ -309,6 +315,7 @@ function makeView(record) {
     el('document-unsent').setAttribute('aria-label','Show '+unsent+' unsent feedback '+(unsent===1?'item':'items')+' in chat')
     folderTrigger.title=record.folder || 'Select workspace'
     repository.setAvailability({
+      context:bound && !archived && !folderStale && !choosing && !initializing,
       open:bound && !archived && !folderStale && artifact.loaded && !artifact.exists,
       save:bound && !archived && !folderStale && !!artifact.markdownTitle,
       disabled:initializing || choosing || artifact.busy,
@@ -496,13 +503,32 @@ function makeView(record) {
     openPendingFeedback()
   })
   controls()
-  return {root,artifactButton,subagentButton:chat.subagentButton,repositoryButton:repository.button,trace,pollDiagramPreview,pollChat(){if(!initializing)void chat.poll()},get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing && !folderStale)artifact.poll()},show(){
-    trace('ui.session_selected')
-    if (chat.parentAttention) exposeRequest()
-    folderPicker.close();controls()
-    prompt.focus()
-    openPendingFeedback()
-  }}
+  return {
+    root,
+    artifactButton,
+    subagentButton:chat.subagentButton,
+    repositoryButton:repository.button,
+    trace,
+    pollDiagramPreview,
+    pollChat() {
+      if (!initializing) void chat.poll()
+    },
+    get running() {return chat.busy},
+    get attention() {return chat.attention},
+    poll() {
+      if (initializing || folderStale) return
+      artifact.poll()
+      repository.pollGit()
+    },
+    show() {
+      trace('ui.session_selected')
+      if (chat.parentAttention) exposeRequest()
+      folderPicker.close()
+      controls()
+      prompt.focus()
+      openPendingFeedback()
+    },
+  }
 }
 const activeId=sessionStorage.getItem(activeSessionKey) || localStorage.getItem(activeSessionKey)
 const active=records.find(record=>record.id===activeId) || records[0]

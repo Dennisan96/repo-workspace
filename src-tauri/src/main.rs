@@ -40,6 +40,12 @@ async fn workspace_request(
             .await
             .map_err(|e| e.to_string())?;
     }
+    if let Some(job) = workspace::repository_request(&root, &state, &session_id, &request) {
+        let job = job?;
+        return tauri::async_runtime::spawn_blocking(move || job.run())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     workspace::dispatch(&root, &state, &session_id, request)
 }
 
