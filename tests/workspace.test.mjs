@@ -722,6 +722,22 @@ test('empty chats stay chat-only until a proposal exists, and dismissing it rest
   assert.equal(await page.locator('#messages').isVisible(),true)
 })
 
+test('the first agent-authored document becomes ready for review after the turn',async t=>{
+  const {page,state,store}=await workspace(t,false)
+  await page.getByRole('textbox',{name:'Message',exact:true}).fill('Draft the delivery plan')
+  await page.getByRole('button',{name:'Send message'}).click()
+  await state.accept(0)
+  store('create_document',{title:'Delivery plan',markdown:'Record failed deliveries before retrying.',op:'first-agent-document'})
+  await page.getByRole('heading',{name:'Delivery plan',exact:true}).waitFor()
+  await page.getByText('Working…',{exact:true}).waitFor()
+  assert.equal(await page.getByText('Ready for document review',{exact:true}).isVisible(),false)
+  state.complete(0)
+  await page.getByText('Ready for document review',{exact:true}).waitFor()
+  await page.locator('#apply').click()
+  await page.getByText('Response complete',{exact:true}).waitFor()
+  assert.equal(store('snapshot').pending.length,0)
+})
+
 test('the document takes most of the shared workspace while chat stays usable',async t=>{
   const {page,store}=await workspace(t,false)
   store('create_document',{title:'Delivery design',markdown:'## Architecture\n\nValidate each event before delivery.',op:'document-width'})
