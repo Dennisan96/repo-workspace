@@ -559,6 +559,7 @@ function makeView(record) {
   let hadArtifact=false
   function panel(open,reason){
     docPane.hidden=!open
+    if (!open) artifact.closeCitationCheck()
     if(reason==='user') artifact.setPanelState(open?'open':'closed')
     trace('ui.artifact_panel',{open,reason})
   }
@@ -981,6 +982,7 @@ function makeView(record) {
     hide() {
       folderPicker.close()
       chat.closeAgentSettings()
+      artifact.closeCitationCheck()
     },
     dispose() {
       disposed=true

@@ -210,7 +210,7 @@ export function mountDocumentNavigation(root,signal) {
   })
   document.addEventListener('keydown',event=>{
     if (event.key.toLowerCase()!=='f' || (!event.metaKey && !event.ctrlKey) || event.altKey ||
-      event.shiftKey || event.defaultPrevented || !tools.getClientRects().length ||
+      event.shiftKey || event.defaultPrevented || !find.getClientRects().length ||
       document.querySelector('dialog[open]')) return
     const focus=document.activeElement
     const selection=focus===document.body && document.getSelection()
@@ -227,8 +227,9 @@ export function mountDocumentNavigation(root,signal) {
       observer.disconnect()
       if (frame) cancelAnimationFrame(frame)
     },
-    render({visible,editable,contentChanged}) {
-      tools.hidden=!visible
+    render({visible,editable,contentChanged,canCheckCitations}) {
+      tools.hidden=!visible && !canCheckCitations
+      outline.hidden=find.hidden=!visible
       $('document-edit-source').hidden=!editable
       if (!visible) {
         showOutline(false)

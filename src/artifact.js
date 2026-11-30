@@ -7,6 +7,7 @@ import { openDiagramStructureEditor } from './diagram-editor.js'
 import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
+import { mountCitationCheck } from './citation-check.js'
 import { referenceAnchor, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 import { mountReviewImport } from './review-import.js'
 import { part } from './dom.js'
@@ -102,6 +103,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     getVersion:()=>historical?.version ?? doc?.version,
     drawLegacy:legacy.drawCopy,
   })
+  const citationCheck=mountCitationCheck(root,invoke,()=>{
+    const snapshot=historical || doc
+    if (!doc?.doc_id || !snapshot || (!historical && displayedPreviews().size) ||
+      (snapshot.version<2 && !snapshot.fields.repo_markdown)) return null
+    return {docId:doc.doc_id,version:snapshot.version}
+  })
   const status=$('document-update-status')
   const importNotes=$('import-review-notes')
   function reviewTarget() {
@@ -154,6 +161,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     historyButton.disabled=editingRequests>0 || changeQueue.busy
     documentCopy.button.hidden=!(historical || doc?.version>1 || doc?.fields.repo_markdown)
     documentCopy.button.disabled=changeQueue.busy
+    citationCheck.sync()
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
     changesButton.setAttribute('aria-expanded',String(changeQueue.open))
@@ -404,6 +412,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       nodeMove.cancel()
       documentSource.close()
       documentCopy.close()
+      citationCheck.close()
       reviewImport.close()
       selected.clear()
       target='body'
@@ -1309,7 +1318,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const {general,contentChanged}=documentRenderer.draw(historical || doc,historical?.fields || fields,{
       doc,historical,annotation,anchorKey:anchor?.key,
     })
-    navigation.render({visible:general,editable:general && !historical,contentChanged})
+    navigation.render({visible:general,editable:general && !historical,contentChanged,
+      canCheckCitations:!citationCheck.button.hidden})
     comments.render()
     comments.renderPeek()
   }
@@ -1330,8 +1340,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   return {
     fitGraph:legacy.fit,
+    closeCitationCheck:citationCheck.close,
     dispose() {
       listeners.abort()
+      citationCheck.close()
       cancelMarquee()
       nodeMove.cancel()
       resizeReview.disconnect()
@@ -1392,6 +1404,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       documentSource.close()
       nodeMove.cancel()
       documentCopy.close()
+      citationCheck.close()
       reviewImport.close()
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); scopeGeneration++
       refreshQueue=Promise.resolve()

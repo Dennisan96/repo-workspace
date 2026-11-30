@@ -400,6 +400,7 @@
             <button type="button" class="quiet" id="document-outline" aria-expanded="false" aria-controls="document-outline-panel">Outline</button>
             <button type="button" class="quiet" id="document-find" aria-expanded="false" aria-controls="document-find-panel" aria-keyshortcuts="Meta+F Control+F">Find</button>
             <button type="button" class="quiet" id="document-edit-source" aria-haspopup="dialog">Edit Markdown</button>
+            <button type="button" class="quiet" id="check-citations" aria-haspopup="dialog" hidden>Check citations</button>
           </div>
           <nav id="document-outline-panel" aria-label="Document outline" hidden>
             <ol id="document-outline-items"></ol>
@@ -412,6 +413,25 @@
             <button type="button" class="icon-button" id="document-find-close" aria-label="Close find"><span data-icon="close"></span></button>
           </form>
         </div>
+        <dialog id="citation-check" class="existing-session-dialog citation-check" aria-labelledby="citation-check-heading">
+          <header class="existing-session-header">
+            <div class="existing-session-heading-group">
+              <h2 id="citation-check-heading">Check citations</h2>
+              <p id="citation-check-version"></p>
+            </div>
+            <button type="button" class="icon-button" id="citation-check-close" aria-label="Close citation check" autofocus><span data-icon="close"></span></button>
+          </header>
+          <div class="citation-check-summary">
+            <p>Compares captured code with the working tree. Review the surrounding code to validate the document’s claims.</p>
+            <p id="citation-check-status" role="status"></p>
+          </div>
+          <div class="existing-session-content" id="citation-check-content" hidden>
+            <ul id="citation-check-results" aria-label="Citations"></ul>
+          </div>
+          <footer class="existing-session-footer" id="citation-check-footer" hidden>
+            <button type="button" class="quiet" id="citation-check-retry">Check again</button>
+          </footer>
+        </dialog>
         <dialog id="version-compare" class="existing-session-dialog document-version-compare" aria-labelledby="version-compare-heading">
           <header class="existing-session-header">
             <h2 id="version-compare-heading">Compare versions</h2>

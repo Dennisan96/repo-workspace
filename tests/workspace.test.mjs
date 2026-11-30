@@ -132,6 +132,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return null
     }
     if(cmd==='copy_review') return state.copyReview?.(data.content)
+    if(cmd==='check_citations') return state.checkCitations(data)
     if(cmd==='use_folder') {
       await state.beforeUseFolder?.()
       const path=state.bindings.get(args.sourceId)
@@ -312,7 +313,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if(cmd==='read_external_session') return state.readExternal?.(data)
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
     if(cmd==='record_diagram_preview_width') return null
-    if(cmd==='snapshot') await state.beforeArtifactSnapshot?.()
+    if(cmd==='snapshot') {
+      await state.beforeArtifactSnapshot?.()
+      if (state.artifactSnapshot) return state.artifactSnapshot(data)
+    }
     if(cmd==='suggest') await state.beforeSuggest?.()
     if(cmd==='resolve_comment') await state.beforeResolve?.()
     return store(cmd,data)
@@ -2230,6 +2234,156 @@ test('resolving a comment in an inline group leaves the other comment open',asyn
   await peek.getByRole('button',{name:'Resolve',exact:true}).click()
   await lastMarker.waitFor({state:'detached'})
   assert.equal(store('snapshot').version,3)
+})
+
+test('Check citations compares committed versions and preserves the document review',async t=>{
+  const {page,store,state}=await workspace(t,false,{viewport:{width:1440,height:900}})
+  const screenshots=process.env.CITATION_CHECK_SCREENSHOT_DIR
+  const button=name=>page.getByRole('button',{name,exact:true})
+  const check=button('Check citations')
+  const dialog=page.getByRole('dialog',{name:'Check citations'})
+  const status=dialog.getByRole('status')
+  const original={startLine:14,endLine:15,text:'const maxAttempts = 3;\nreturn enqueue(job);'}
+  const citations=[
+    {status:'changed',label:'Retry limit',path:'src/delivery/retry.ts',original,
+      current:{...original,text:original.text.replace('3','5')},
+      reason:'The code at the captured location differs.'},
+    {status:'moved',label:'Dispatch record',path:'src/delivery/dispatch.ts',original,
+      current:{...original,startLine:30,endLine:31}},
+    {status:'current',label:'Queue handoff',path:'src/delivery/queue.ts',original,current:original},
+    {status:'ambiguous',label:'Backoff guard',path:'src/delivery/backoff.ts',original,
+      reason:'Multiple passages match the captured text.'},
+    {status:'missing',label:'Fallback queue',path:'src/delivery/fallback.ts',original,
+      reason:'The source file is missing from the working tree.'},
+    {status:'unavailable',label:'Imported source',path:null,original:null,
+      reason:'The captured code could not be verified.'},
+  ].map((citation,index)=>({href:'repo-evidence:'+index,current:null,reason:null,...citation}))
+  const sections=Array.from({length:18},(_,i)=>
+    '## Rollout step '+(i+1)+'\n\nRecord the dispatch outcome before acknowledging delivery. Verify the worker log after each batch.')
+  const markdown='## Retry policy\n\nThe delivery worker retries timed-out requests and records each attempt.\n\n'+
+    citations.map(({label,href})=>'Review ['+label+']('+href+') against the current dispatch behavior.').join('\n\n')+
+    '\n\n'+sections.join('\n\n')
+  const first=store('create_document',{title:'Delivery retry proposal',markdown,op:'citation-create'})
+  await page.locator('#body').getByText('Retry policy',{exact:true}).waitFor()
+  assert.equal(await check.isVisible(),false)
+  store('apply',{head:1,ids:[first.proposal_id]})
+  const committed=store('snapshot')
+  const next=store('suggest',{base:2,op:'citation-new-version',edits:[{target:'body',value:markdown+'\n\n## Follow-up\n\nConfirm the fallback queue.'}]})
+  store('apply',{head:2,ids:[next.proposal_id]})
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  const requests=[]
+  let responseReady=Promise.withResolvers()
+  state.checkCitations=data=>{
+    requests.push(data)
+    return new Promise((resolve,reject)=>responseReady.resolve({data,resolve,reject}))
+  }
+  async function request() {
+    const reply=await responseReady.promise
+    responseReady=Promise.withResolvers()
+    return reply
+  }
+  const reviewed=page.locator('#body').getByRole('heading',{name:'Rollout step 11',exact:true})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  await reviewed.click()
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  const draft=page.getByRole('textbox',{name:'Comment for the agent'})
+  await draft.fill('Keep the pending note about dispatch.')
+  const scroll=page.locator('.document .scroll')
+  const readingPosition=await scroll.evaluate(element=>element.scrollTop)
+  assert.ok(readingPosition>500)
+  if (screenshots) await page.screenshot({path:join(screenshots,'citation-check-action.png')})
+  await check.click()
+  await status.getByText('Checking citations…',{exact:true}).waitFor()
+  const failed=await request()
+  failed.reject(new Error('Fixture transport unavailable.'))
+  await status.getByText('Could not check citations. Fixture transport unavailable.',{exact:true}).waitFor()
+  await dialog.getByRole('button',{name:'Retry',exact:true}).press('Enter')
+  await status.getByText('Checking citations…',{exact:true}).waitFor()
+  await dialog.getByRole('button',{name:'Retry',exact:true,disabled:true}).waitFor()
+  const retried=await request()
+  assert.equal(requests.length,2)
+  assert.deepEqual(requests[1],{docId:committed.doc_id,version:3})
+  retried.resolve({...retried.data,citations})
+  await status.getByText('6 citations · 1 unavailable',{exact:true}).waitFor()
+  assert.deepEqual(await dialog.locator('.citation-check-badge').allTextContents(),
+    ['Changed','Moved','Current','Ambiguous','Missing','Unavailable'])
+  const entry=(label)=>dialog.locator('summary').filter({hasText:label})
+  const details=(label)=>dialog.locator('details').filter({has:page.locator('summary').filter({hasText:label})})
+  await entry('Retry limit').press('Space')
+  await details('Retry limit').getByText('Current code at captured location',{exact:false}).waitFor()
+  assert.deepEqual(await details('Retry limit').locator('.citation-location').allTextContents(),['Lines 14–15','Lines 14–15'])
+  assert.deepEqual(await details('Retry limit').locator('pre').allTextContents(),[original.text,citations[0].current.text])
+  if (screenshots) await page.screenshot({path:join(screenshots,'citation-check-desktop.png')})
+  await entry('Dispatch record').click()
+  assert.deepEqual(await details('Dispatch record').locator('.citation-location').allTextContents(),['Lines 14–15','Lines 30–31'])
+  await entry('Backoff guard').click()
+  await details('Backoff guard').getByText('Multiple passages match the captured text.').waitFor()
+  assert.equal(await details('Backoff guard').locator('pre').count(),1)
+  await entry('Fallback queue').click()
+  await details('Fallback queue').getByText('The source file is missing from the working tree.').waitFor()
+  await entry('Imported source').click()
+  await details('Imported source').getByText('No excerpts available.').waitFor()
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(await scroll.evaluate(element=>element.scrollTop),readingPosition)
+  assert.equal(await draft.inputValue(),'Keep the pending note about dispatch.')
+  assert.equal(await check.evaluate(element=>element===document.activeElement),true)
+  await page.locator('#selection-cancel').click()
+
+  await reviewed.dblclick({position:{x:15,y:10}})
+  const selected=await page.evaluate(()=>document.getSelection().toString())
+  assert.equal(selected,'Rollout')
+  await check.click()
+  await status.getByText('Checking citations…',{exact:true}).waitFor()
+  const lateLatest=await request()
+  await dialog.getByRole('button',{name:'Close citation check'}).click()
+  assert.equal(await page.evaluate(()=>document.getSelection().toString()),selected)
+  await button('Close document').click()
+  await button('Document').click()
+  await button('Version history').click()
+  await button('Version 2').click()
+  await page.setViewportSize({width:390,height:740})
+  await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+  await button('Find').focus()
+  await page.keyboard.press('Tab')
+  assert.equal(await check.evaluate(element=>element===document.activeElement),true)
+  await page.keyboard.press('Enter')
+  await status.getByText('Checking citations…',{exact:true}).waitFor()
+  const historyRequest=await request()
+  assert.deepEqual(historyRequest.data,{docId:committed.doc_id,version:2})
+  historyRequest.resolve({...historyRequest.data,citations:citations.slice(0,2)})
+  await status.getByText('2 citations',{exact:true}).waitFor()
+  lateLatest.resolve({docId:committed.doc_id,version:3,citations:[]})
+  await entry('Retry limit').click()
+  assert.equal(await dialog.locator('#citation-check-version').textContent(),'Version 2')
+  const layout=await dialog.evaluate(element=>({
+    width:element.getBoundingClientRect().width,viewport:innerWidth,
+    scrollWidth:element.scrollWidth,clientWidth:element.clientWidth,
+    columns:element.querySelector('.citation-check-excerpts').getBoundingClientRect().width,
+  }))
+  assert.ok(layout.width<layout.viewport && layout.columns>0)
+  assert.equal(layout.scrollWidth,layout.clientWidth)
+  if (screenshots) await page.screenshot({path:join(screenshots,'citation-check-compact.png')})
+  await page.setViewportSize({width:320,height:640})
+  assert.equal(await dialog.evaluate(element=>element.scrollWidth),await dialog.evaluate(element=>element.clientWidth))
+  await dialog.getByRole('button',{name:'Check again'}).click()
+  await status.getByText('Checking citations…',{exact:true}).waitFor()
+  const lateHistory=await request()
+  state.artifactSnapshot=()=>({...committed,doc_id:'another-document',fields:{...committed.fields,title:'New document'}})
+  await state.emitArtifact()
+  await dialog.waitFor({state:'hidden'})
+  await page.locator('#artifact-title').getByText('New document',{exact:true}).waitFor()
+  await check.click()
+  await status.getByText('Checking citations…',{exact:true}).waitFor()
+  const newDocumentRequest=await request()
+  assert.deepEqual(newDocumentRequest.data,{docId:'another-document',version:2})
+  lateHistory.resolve({docId:committed.doc_id,version:2,citations})
+  newDocumentRequest.resolve({...newDocumentRequest.data,citations:[]})
+  await status.getByText('No code citations in this version.',{exact:true}).waitFor()
+  assert.equal(await dialog.locator('details').count(),0)
+  await page.keyboard.press('Escape')
+  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').fields.body,markdown+'\n\n## Follow-up\n\nConfirm the fallback queue.')
 })
 
 test('version history keeps drafts and pending previews separate from committed document views',async t=>{

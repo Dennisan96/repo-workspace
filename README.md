@@ -88,6 +88,8 @@ After selecting the session folder, choose **Attach code evidence** in the compo
 
 The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Open the citation in the chat's Document panel to see the captured lines. If the original file, Git revision, or session folder becomes unavailable, the citation shows the saved code.
 
+Choose **Check citations** while viewing a committed version in the Document panel, including from **Version history**. Expand a result to compare the captured excerpt and line range with the current working tree. The check reports text matches and changes. Review the surrounding code to validate a claim. Use **Check again** after editing the source.
+
 ## Open and save repository Markdown
 
 Select the workspace folder, then choose **Repository documents** in the header. Find a `.md` or `.markdown` file by title or path. In a Git workspace, discovery includes tracked files and unignored untracked files. The picker’s **Preferred folders** setting brings those folders to the top and suggests the first one for new documents. Use `.` to suggest the workspace root.
