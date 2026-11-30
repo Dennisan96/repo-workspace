@@ -103,7 +103,9 @@ fn error(actions: &[Action]) -> &str {
     actions
         .iter()
         .find_map(|action| match action {
-            Action::Finished { error: Some(error) } => Some(error.as_str()),
+            Action::Finished { error: Some(error) } | Action::Rejected(error) => {
+                Some(error.as_str())
+            }
             _ => None,
         })
         .expect("terminal failure")
@@ -285,6 +287,7 @@ fn codex_rejects_before_acceptance_and_handles_absent_or_unknown_native_fields()
     assert!(opened.contains(&Action::Delivery));
     let failed = provider.receive(json!({"id":3,"error":{"code":401,"message":"Not logged in"}}));
     assert!(error(&failed).contains("codex login"));
+    assert!(matches!(failed.as_slice(), [Action::Rejected(_)]));
     assert!(!failed.contains(&Action::Accepted));
     assert!(provider
         .receive(json!({"id":3,"result":{"turn":{"id":"unexpected"}}}))
@@ -349,9 +352,10 @@ fn claude_replays_streaming_tools_questions_request_cancellation_and_task_update
         json!([{"name":"review"},{"name":"compact"}])
     )));
     assert_eq!(
-        initialized[initialized.len() - 2..],
-        [Action::Identity(CLAUDE_SESSION.into()), Action::Accepted]
+        initialized.first(),
+        Some(&Action::Identity(CLAUDE_SESSION.into()))
     );
+    assert_eq!(initialized.last(), Some(&Action::Accepted));
     assert!(item(&provider.receive(replay[2].clone()), "msg_01:0").1);
 
     let approval = provider.receive(replay[3].clone());
@@ -405,19 +409,19 @@ fn claude_replays_streaming_tools_questions_request_cancellation_and_task_update
 }
 
 #[test]
-fn claude_sign_in_rejection_does_not_accept_or_save_the_draft_session() {
+fn claude_sign_in_rejection_clears_its_provisional_identity_without_acceptance() {
     let mut provider = adapter(ProviderKind::Claude, None, None);
     provider.start("Review the design").unwrap();
     let init =
         provider.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION}));
     assert_eq!(settings(&init)["permissionMode"], Value::Null);
     assert!(!init.contains(&Action::Accepted));
-    assert!(!init.contains(&Action::Identity(CLAUDE_SESSION.into())));
+    assert!(init.contains(&Action::Identity(CLAUDE_SESSION.into())));
     let sign_in = provider.receive(json!({"type":"assistant","is_api_error_message":true,
         "error":"authentication_failed","session_id":CLAUDE_SESSION,"message":{"content":[
             {"type":"text","text":"Not logged in · Please run /login"}]}}));
     assert!(error(&sign_in).contains("claude auth login"));
-    assert_eq!(sign_in.len(), 1);
+    assert!(matches!(sign_in.as_slice(), [Action::Rejected(_)]));
     assert!(provider
         .receive(json!({"type":"result","subtype":"error_during_execution","is_error":true}))
         .is_empty());
@@ -465,12 +469,10 @@ fn claude_waits_for_terminal_result_after_interrupt_and_resumes_the_same_identit
     );
     let mut resumed = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
     resumed.start("Continue the design").unwrap();
-    resumed.receive(replay[1].clone());
+    let identity = resumed.receive(replay[1].clone());
+    assert!(identity.contains(&Action::Identity(CLAUDE_SESSION.into())));
     let accepted = resumed.receive(replay[12].clone());
-    assert_eq!(
-        accepted[..2],
-        [Action::Identity(CLAUDE_SESSION.into()), Action::Accepted]
-    );
+    assert_eq!(accepted.first(), Some(&Action::Accepted));
 }
 
 #[test]

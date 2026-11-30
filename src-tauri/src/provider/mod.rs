@@ -29,6 +29,8 @@ pub enum Action {
     Request(Value),
     RequestClosed(String),
     Settings(Value),
+    // The harness explicitly rejected the prompt before accepting it.
+    Rejected(String),
     Finished { error: Option<String> },
 }
 
@@ -227,9 +229,17 @@ impl Context {
     }
 
     fn finish(&mut self, error: Option<String>, out: &mut Vec<Action>) {
+        self.end(Action::Finished { error }, out);
+    }
+
+    fn reject(&mut self, error: String, out: &mut Vec<Action>) {
+        self.end(Action::Rejected(error), out);
+    }
+
+    fn end(&mut self, action: Action, out: &mut Vec<Action>) {
         self.phase = Phase::Finished;
         self.close_requests(out);
-        out.push(Action::Finished { error });
+        out.push(action);
     }
 
     fn close_requests(&mut self, out: &mut Vec<Action>) {

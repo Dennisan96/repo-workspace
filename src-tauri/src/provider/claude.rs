@@ -9,7 +9,6 @@ pub(super) use crate::claude_sessions::valid_id as valid_resume_id;
 
 #[derive(Default)]
 pub(super) struct Claude {
-    session_id: Option<String>,
     root_stream: Option<String>,
     early_events: Vec<Value>,
     task_tools: HashMap<String, String>,
@@ -54,7 +53,11 @@ impl Claude {
         let parent = string(&m["parent_tool_use_id"]);
         let init = message_type == "system" && subtype == "init";
         if let Some(error) = failure(&m, parent.is_none()) {
-            cx.finish(Some(error), out);
+            match error {
+                Failure::SignIn if cx.phase != Phase::Accepted => cx.reject(SIGN_IN.into(), out),
+                Failure::SignIn => cx.finish(Some(SIGN_IN.into()), out),
+                Failure::Other(error) => cx.finish(Some(error), out),
+            }
             return;
         }
         if parent.is_none() {
@@ -63,19 +66,7 @@ impl Claude {
                     cx.finish(Some(error), out);
                     return;
                 }
-                if let Some(previous) = self.session_id.as_deref() {
-                    if previous != id {
-                        cx.finish(
-                            Some(
-                                "Claude Code changed its session identity during the turn.".into(),
-                            ),
-                            out,
-                        );
-                        return;
-                    }
-                } else {
-                    self.session_id = Some(id.to_owned());
-                }
+                cx.identify(id, out);
             }
         }
         if init {
@@ -108,7 +99,7 @@ impl Claude {
             // The turn can still report its final text and tools before the result.
             return;
         }
-        if self.session_id.is_none() {
+        if cx.identity.is_none() {
             if message_type == "control_request" {
                 out.push(control_error(
                     &m["request_id"],
@@ -137,7 +128,7 @@ impl Claude {
         self.event(cx, &m, out);
     }
 
-    fn accept(&self, cx: &mut Context, out: &mut Vec<Action>) -> bool {
+    fn accept(cx: &mut Context, out: &mut Vec<Action>) -> bool {
         if cx.phase != Phase::Accepted
             && cx.requested_mode.is_some()
             && cx.requested_mode != cx.settings.mode
@@ -148,10 +139,7 @@ impl Claude {
             );
             return false;
         }
-        if let Some(id) = &self.session_id {
-            cx.identify(id, out);
-            cx.accept(out);
-        }
+        cx.accept(out);
         cx.phase == Phase::Accepted
     }
 
@@ -159,7 +147,7 @@ impl Claude {
         let root = string(&m["parent_tool_use_id"]).is_none();
         match m["type"].as_str() {
             Some("control_request") if m["request"]["subtype"] == "can_use_tool" => {
-                if self.accept(cx, out) {
+                if Self::accept(cx, out) {
                     request(cx, m, out);
                 }
             }
@@ -172,7 +160,7 @@ impl Claude {
             Some("control_cancel_request") => cx.close_request(&m["request_id"], out),
             Some("stream_event") if root => self.stream(cx, &m["event"], out),
             Some("assistant") => {
-                if (root && self.accept(cx, out)) || (!root && cx.phase == Phase::Accepted) {
+                if (root && Self::accept(cx, out)) || (!root && cx.phase == Phase::Accepted) {
                     assistant(cx, &m["message"], root, out);
                 }
             }
@@ -200,7 +188,7 @@ impl Claude {
                 _ => {}
             },
             Some("result") => {
-                if self.accept(cx, out) {
+                if Self::accept(cx, out) {
                     if let Some(text) = string(&m["result"]).filter(|_| !cx.items.showed_text) {
                         cx.items.text("result", text, false, true, out);
                     }
@@ -229,7 +217,7 @@ impl Claude {
         match event["type"].as_str() {
             Some("message_start") if event["message"]["model"] != "<synthetic>" => {
                 if let Some(id) = string(&event["message"]["id"]) {
-                    if self.accept(cx, out) {
+                    if Self::accept(cx, out) {
                         self.root_stream = Some(id.into());
                         update_model(cx, &event["message"]["model"], out);
                     }
@@ -289,7 +277,12 @@ fn is_turn_message(m: &Value) -> bool {
     )
 }
 
-fn failure(m: &Value, root: bool) -> Option<String> {
+enum Failure {
+    SignIn,
+    Other(String),
+}
+
+fn failure(m: &Value, root: bool) -> Option<Failure> {
     if root
         && m["type"] == "assistant"
         && (m["is_api_error_message"] == true || string(&m["error"]).is_some())
@@ -300,14 +293,14 @@ fn failure(m: &Value, root: bool) -> Option<String> {
                 .flatten()
         });
         if m["error"] == "authentication_failed" || message.is_some_and(signed_out) {
-            return Some(SIGN_IN.into());
+            return Some(Failure::SignIn);
         }
-        return Some(
+        return Some(Failure::Other(
             message
                 .or_else(|| string(&m["error"]))
                 .unwrap_or("Claude Code reported an API error.")
                 .into(),
-        );
+        ));
     }
     if m["type"] == "result" {
         let subtype = str_or_empty(&m["subtype"]);
@@ -319,13 +312,13 @@ fn failure(m: &Value, root: bool) -> Option<String> {
         };
         if m["is_error"] != false || !matches!(subtype, "" | "success") {
             if signed_out(message) {
-                return Some(SIGN_IN.into());
+                return Some(Failure::SignIn);
             }
-            return Some(if message.is_empty() {
+            return Some(Failure::Other(if message.is_empty() {
                 "Claude Code could not finish the turn.".into()
             } else {
                 message.into()
-            });
+            }));
         }
     }
     None

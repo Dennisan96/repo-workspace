@@ -74,6 +74,15 @@ pub struct Turn {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provisional_identity: Option<ProvisionalIdentity>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+struct ProvisionalIdentity {
+    id: String,
+    harness: String,
+    external: bool,
 }
 
 #[derive(Clone, Serialize, PartialEq)]
@@ -92,6 +101,32 @@ impl Snapshot {
 
     pub fn turn_mut(&mut self) -> &mut Turn {
         self.turn.as_mut().expect("claimed turn")
+    }
+
+    // The harness can allocate an ID before it accepts a prompt. Journal it
+    // with the turn until acceptance or recovery from uncertain delivery.
+    pub fn identify(&mut self, id: String, harness: &str, external: bool) {
+        if self.chat["remote"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        {
+            return;
+        }
+        self.turn_mut()
+            .provisional_identity
+            .get_or_insert_with(|| ProvisionalIdentity {
+                id,
+                harness: harness.into(),
+                external,
+            });
+    }
+
+    fn promote_identity(&mut self) {
+        if let Some(identity) = self.turn_mut().provisional_identity.take() {
+            self.chat["remote"] = json!(identity.id);
+            self.chat["harness"] = json!(identity.harness);
+            self.chat["external"] = json!(identity.external);
+        }
     }
 
     pub fn publish(&mut self, item: Value, append: bool) {
@@ -124,6 +159,7 @@ impl Snapshot {
         if self.turn_mut().accepted {
             return;
         }
+        self.promote_identity();
         let turn = self.turn_mut();
         turn.accepted = true;
         turn.state = if turn.requests.is_empty() {
@@ -182,6 +218,11 @@ impl Snapshot {
     }
 
     pub fn finish(&mut self, status: Status, error: Option<String>) {
+        if status == Status::Uncertain {
+            self.promote_identity();
+        } else {
+            self.turn_mut().provisional_identity = None;
+        }
         let turn = self.turn_mut();
         turn.state = status;
         turn.error = error.clone();
@@ -507,6 +548,7 @@ pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<
         user_item: intent.submission.user_item.clone(),
         error: None,
         settings: None,
+        provisional_identity: None,
     };
     tx.execute(
         "INSERT INTO turn_runs VALUES (?,?,?,?,0)",

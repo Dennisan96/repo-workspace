@@ -164,13 +164,13 @@ impl Codex {
             }
             Some(TURN) if cx.phase == Phase::Delivered => {
                 let Some(turn_id) = string(&result["turn"]["id"]) else {
-                    cx.finish(
-                        Some(codex_error(
-                            &m["error"],
-                            "Codex did not confirm acceptance of the turn.",
-                        )),
-                        out,
-                    );
+                    let error =
+                        codex_error(&m["error"], "Codex did not confirm acceptance of the turn.");
+                    if m["error"].is_object() {
+                        cx.reject(error, out);
+                    } else {
+                        cx.finish(Some(error), out);
+                    }
                     return;
                 };
                 self.turn_id = Some(turn_id.into());

@@ -327,12 +327,10 @@ impl Worker {
                 Action::Write(message) => writes.push(message),
                 Action::Delivery => self.snapshot.delivery = true,
                 Action::Identity(id) => {
-                    self.snapshot.chat["remote"] = json!(id);
-                    self.snapshot.chat["harness"] = json!(self.harness);
-                    self.snapshot.chat["external"] = json!(self.external);
                     if let Some(trace) = &self.trace {
                         trace.note("chat.thread", json!({"thread":id}));
                     }
+                    self.snapshot.identify(id, &self.harness, self.external);
                 }
                 Action::Commands(commands) => self.snapshot.chat["commands"] = commands,
                 Action::Accepted => self.snapshot.accept(&self.harness, self.external),
@@ -363,9 +361,21 @@ impl Worker {
                     self.snapshot.turn_mut().settings = Some(settings.clone());
                     self.snapshot.chat["settings"] = settings;
                 }
+                Action::Rejected(error) => {
+                    if self.stopping.is_some() {
+                        self.snapshot
+                            .finish(Status::Interrupted, Some("Turn stopped.".into()));
+                    } else {
+                        self.snapshot.finish(Status::Failed, Some(error));
+                    }
+                }
                 Action::Finished { error } => {
                     if self.stopping.is_some() {
                         self.snapshot.lost("Turn stopped.".into());
+                    } else if self.snapshot.delivery && !self.snapshot.turn_mut().accepted {
+                        self.snapshot.lost(
+                            error.unwrap_or_else(|| "The agent did not confirm the turn.".into()),
+                        );
                     } else {
                         let state = if error.is_some() {
                             Status::Failed
