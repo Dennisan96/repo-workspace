@@ -303,8 +303,21 @@ impl Evidence {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct EvidenceRepo<'a> {
+    pub path: &'a Path,
+    pub available: bool,
+}
+
+impl<'a> EvidenceRepo<'a> {
+    fn source_folder(self) -> Option<&'a Path> {
+        self.available.then_some(self.path)
+    }
+}
+
 fn validate_and_store(
     db: &Connection,
+    folder: &Path,
     source: Source,
     start_line: Option<usize>,
     end_line: Option<usize>,
@@ -340,10 +353,19 @@ fn validate_and_store(
     };
     let snapshot = serde_json::to_string(&evidence)?;
     let id = digest(snapshot.as_bytes());
-    db.execute(
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
         "INSERT OR IGNORE INTO code_evidence(id, snapshot) VALUES (?,?)",
         [&id, &snapshot],
     )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO repo_code_evidence(repo_path, evidence_id) VALUES (?,?)",
+        [
+            folder.to_str().context("Folder name is not valid UTF-8")?,
+            &id,
+        ],
+    )?;
+    tx.commit()?;
     Ok((id, evidence))
 }
 
@@ -361,7 +383,7 @@ pub fn capture(
         source.revision == *revision,
         "The file or Git revision changed. Inspect the file again before attaching it."
     );
-    let (id, evidence) = validate_and_store(db, source, start_line, end_line, symbol)?;
+    let (id, evidence) = validate_and_store(db, folder, source, start_line, end_line, symbol)?;
     let kind = if evidence.source.revision.committed {
         "Verified current behavior"
     } else {
@@ -380,7 +402,7 @@ pub fn capture_for_agent(
     symbol: Option<String>,
 ) -> Result<Value> {
     let source = inspect(folder, path)?;
-    let (id, evidence) = validate_and_store(db, source, start_line, end_line, symbol)?;
+    let (id, evidence) = validate_and_store(db, folder, source, start_line, end_line, symbol)?;
     let mut payload = agent_payload(&evidence, &id, evidence.start_line)?;
     payload["id"] = json!(id);
     if let Some(url) = remote_permalink_for_evidence(folder, &evidence) {
@@ -389,16 +411,18 @@ pub fn capture_for_agent(
     Ok(payload)
 }
 
-fn lookup(db: &Connection, id: &str) -> Result<Evidence> {
+fn lookup(db: &Connection, repo: &Path, id: &str) -> Result<Evidence> {
     ensure!(id.len() == 64 && commit_id(id), "Invalid code evidence ID.");
     let saved: Option<String> = db
         .query_row(
-            "SELECT snapshot FROM code_evidence WHERE id=?",
-            [id],
+            "SELECT snapshot FROM repo_code_evidence JOIN code_evidence ON evidence_id=id
+             WHERE repo_path=? AND id=?",
+            [repo.to_str().context("Folder name is not valid UTF-8")?, id],
             |row| row.get(0),
         )
         .optional()?;
-    let saved = saved.ok_or_else(|| anyhow!("This code capture is unavailable in this chat."))?;
+    let saved =
+        saved.ok_or_else(|| anyhow!("This code capture is unavailable in this repository."))?;
     Ok(serde_json::from_str(&saved)?)
 }
 
@@ -416,8 +440,13 @@ fn agent_payload(evidence: &Evidence, id: &str, from_line: usize) -> Result<Valu
     }))
 }
 
-pub fn for_agent(db: &Connection, id: &str, from_line: Option<usize>) -> Result<Value> {
-    let evidence = lookup(db, id)?;
+pub fn for_agent(
+    db: &Connection,
+    folder: &Path,
+    id: &str,
+    from_line: Option<usize>,
+) -> Result<Value> {
+    let evidence = lookup(db, folder, id)?;
     let from_line = from_line.unwrap_or(evidence.start_line);
     agent_payload(&evidence, id, from_line)
 }
@@ -437,8 +466,9 @@ fn source_available(folder: Option<&Path>, evidence: &Evidence) -> bool {
     })
 }
 
-pub fn open(db: &Connection, folder: Option<&Path>, id: &str) -> Result<Value> {
-    let evidence = lookup(db, id)?;
+pub fn open(db: &Connection, repo: EvidenceRepo<'_>, id: &str) -> Result<Value> {
+    let evidence = lookup(db, repo.path, id)?;
+    let folder = repo.source_folder();
     let available = source_available(folder, &evidence);
     let remote_url = folder.and_then(|folder| remote_permalink_for_evidence(folder, &evidence));
     Ok(json!({"evidence":evidence,"sourceAvailable":available,"remoteUrl":remote_url}))
@@ -715,7 +745,12 @@ fn decode_path(encoded: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn relative_link_href(doc_path: Option<&str>, target_path: &str, start: usize, end: usize) -> String {
+fn relative_link_href(
+    doc_path: Option<&str>,
+    target_path: &str,
+    start: usize,
+    end: usize,
+) -> String {
     let from_doc = doc_path.unwrap_or("docs/document.md");
     let from_parts: Vec<_> = from_doc.split('/').collect();
     let from_dirs = &from_parts[..from_parts.len().saturating_sub(1)];
@@ -1017,47 +1052,55 @@ fn scan_markdown_links(markdown: &str) -> Vec<MarkdownLink> {
                     while dest_start < len && matches!(bytes[dest_start], b' ' | b'\t') {
                         dest_start += 1;
                     }
-                    let (href_start, href_end, close) = if dest_start < len && bytes[dest_start] == b'<'
-                    {
-                        let mut k = dest_start + 1;
-                        while k < len && bytes[k] != b'>' && bytes[k] != b'\n' {
-                            k += 1;
-                        }
-                        if k < len && bytes[k] == b'>' {
-                            let mut c = k + 1;
+                    let (href_start, href_end, close) =
+                        if dest_start < len && bytes[dest_start] == b'<' {
+                            let mut k = dest_start + 1;
+                            while k < len && bytes[k] != b'>' && bytes[k] != b'\n' {
+                                k += 1;
+                            }
+                            if k < len && bytes[k] == b'>' {
+                                let mut c = k + 1;
+                                while c < len && bytes[c] != b')' && bytes[c] != b'\n' {
+                                    c += 1;
+                                }
+                                (
+                                    dest_start + 1,
+                                    k,
+                                    (c < len && bytes[c] == b')').then_some(c),
+                                )
+                            } else {
+                                (dest_start, dest_start, None)
+                            }
+                        } else {
+                            let mut k = dest_start;
+                            let mut parens = 0usize;
+                            while k < len {
+                                match bytes[k] {
+                                    b'\\' => k = (k + 2).min(len),
+                                    b'(' => {
+                                        parens += 1;
+                                        k += 1;
+                                    }
+                                    b')' if parens == 0 => break,
+                                    b')' => {
+                                        parens -= 1;
+                                        k += 1;
+                                    }
+                                    b' ' | b'\t' | b'\n' | b'\r' => break,
+                                    _ => k += 1,
+                                }
+                            }
+                            let href_end = k;
+                            let mut c = k;
                             while c < len && bytes[c] != b')' && bytes[c] != b'\n' {
                                 c += 1;
                             }
-                            (dest_start + 1, k, (c < len && bytes[c] == b')').then_some(c))
-                        } else {
-                            (dest_start, dest_start, None)
-                        }
-                    } else {
-                        let mut k = dest_start;
-                        let mut parens = 0usize;
-                        while k < len {
-                            match bytes[k] {
-                                b'\\' => k = (k + 2).min(len),
-                                b'(' => {
-                                    parens += 1;
-                                    k += 1;
-                                }
-                                b')' if parens == 0 => break,
-                                b')' => {
-                                    parens -= 1;
-                                    k += 1;
-                                }
-                                b' ' | b'\t' | b'\n' | b'\r' => break,
-                                _ => k += 1,
-                            }
-                        }
-                        let href_end = k;
-                        let mut c = k;
-                        while c < len && bytes[c] != b')' && bytes[c] != b'\n' {
-                            c += 1;
-                        }
-                        (dest_start, href_end, (c < len && bytes[c] == b')').then_some(c))
-                    };
+                            (
+                                dest_start,
+                                href_end,
+                                (c < len && bytes[c] == b')').then_some(c),
+                            )
+                        };
                     if let Some(close) = close {
                         if href_end > href_start {
                             links.push(MarkdownLink {
@@ -1112,7 +1155,7 @@ pub fn rewrite_markdown_for_repo(
         let Some(id) = link.href.strip_prefix("repo-evidence:") else {
             continue;
         };
-        let Ok(evidence) = lookup(db, id) else {
+        let Ok(evidence) = lookup(db, folder, id) else {
             continue;
         };
         let replacement = remote_permalink_with(remote.as_ref(), prefix.as_deref(), &evidence)
@@ -1172,6 +1215,7 @@ fn parse_label_hints(label: Option<&str>) -> LabelHints {
 
 fn find_stored_evidence(
     db: &Connection,
+    repo: &Path,
     path: &str,
     start_line: usize,
     end_line: usize,
@@ -1179,10 +1223,12 @@ fn find_stored_evidence(
     prefix_12: Option<&str>,
 ) -> Option<(String, Evidence)> {
     let mut stmt = db
-        .prepare("SELECT id, snapshot FROM code_evidence")
+        .prepare("SELECT id, snapshot FROM repo_code_evidence JOIN code_evidence ON evidence_id=id WHERE repo_path=?")
         .ok()?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([repo.to_str()?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .ok()?;
     for row in rows.flatten() {
         let (id, raw) = row;
@@ -1205,11 +1251,8 @@ fn find_stored_evidence(
         }
         if let Some(prefix) = prefix_12 {
             let rev = &evidence.source.revision;
-            let matches_commit = rev.committed
-                && rev
-                    .commit
-                    .as_deref()
-                    .is_some_and(|c| c.starts_with(prefix));
+            let matches_commit =
+                rev.committed && rev.commit.as_deref().is_some_and(|c| c.starts_with(prefix));
             let matches_digest = rev.digest.starts_with(prefix);
             if matches_commit || matches_digest {
                 return Some((id, evidence));
@@ -1223,16 +1266,19 @@ fn find_stored_evidence(
 
 fn find_stored_evidence_suffix(
     db: &Connection,
+    repo: &Path,
     repo_path: &str,
     start_line: usize,
     end_line: usize,
     commit: &str,
 ) -> Option<(String, Evidence)> {
     let mut stmt = db
-        .prepare("SELECT id, snapshot FROM code_evidence")
+        .prepare("SELECT id, snapshot FROM repo_code_evidence JOIN code_evidence ON evidence_id=id WHERE repo_path=?")
         .ok()?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([repo.to_str()?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .ok()?;
     for row in rows.flatten() {
         let (id, raw) = row;
@@ -1264,7 +1310,7 @@ struct ResolvedCitation {
 
 fn resolve_relative_evidence(
     db: &Connection,
-    folder: Option<&Path>,
+    repo: EvidenceRepo<'_>,
     doc_path: Option<&str>,
     href: &str,
     label: Option<&str>,
@@ -1273,8 +1319,10 @@ fn resolve_relative_evidence(
         return Ok(None);
     };
     let hints = parse_label_hints(label);
+    let folder = repo.source_folder();
     if let Some((_, stored)) = find_stored_evidence(
         db,
+        repo.path,
         &rel_path,
         start_line,
         end_line,
@@ -1423,16 +1471,17 @@ fn evidence_from_bytes(
 
 pub fn open_citation(
     db: &Connection,
-    folder: Option<&Path>,
+    repo: EvidenceRepo<'_>,
     doc_path: Option<&str>,
     href: &str,
     label: Option<&str>,
 ) -> Result<Value> {
     if let Some(id) = href.strip_prefix("repo-evidence:") {
-        let mut opened = open(db, folder, id)?;
+        let mut opened = open(db, repo, id)?;
         opened["matched"] = json!(true);
         return Ok(opened);
     }
+    let folder = repo.source_folder();
     if let Some(parsed) = parse_forge_permalink(href) {
         let hints = parse_label_hints(label);
         if let Some(folder) = folder {
@@ -1471,6 +1520,7 @@ pub fn open_citation(
             }
             if let Some((_, stored)) = find_stored_evidence(
                 db,
+                repo.path,
                 rel_path,
                 parsed.start_line,
                 parsed.end_line,
@@ -1489,6 +1539,7 @@ pub fn open_citation(
         // Folder unavailable: fall back to stored snapshot if this chat captured it.
         if let Some((_, stored)) = find_stored_evidence_suffix(
             db,
+            repo.path,
             &parsed.repo_path,
             parsed.start_line,
             parsed.end_line,
@@ -1504,7 +1555,7 @@ pub fn open_citation(
         return Ok(json!({"matched": false}));
     }
 
-    if let Some(resolved) = resolve_relative_evidence(db, folder, doc_path, href, label)? {
+    if let Some(resolved) = resolve_relative_evidence(db, repo, doc_path, href, label)? {
         return Ok(json!({
             "matched": true,
             "evidence": resolved.evidence,
@@ -1518,11 +1569,12 @@ pub fn open_citation(
 
 pub fn resolve_for_copy(
     db: &Connection,
-    folder: Option<&Path>,
+    repo: EvidenceRepo<'_>,
     doc_path: Option<&str>,
     markdown: &str,
 ) -> Value {
     let links = scan_markdown_links(markdown);
+    let folder = repo.source_folder();
     let remote = folder.and_then(primary_remote);
     let prefix = folder.and_then(git_prefix);
     let mut resolved = Map::new();
@@ -1533,11 +1585,10 @@ pub fn resolve_for_copy(
             continue;
         }
         if let Some(id) = link.href.strip_prefix("repo-evidence:") {
-            let Ok(evidence) = lookup(db, id) else {
+            let Ok(evidence) = lookup(db, repo.path, id) else {
                 continue;
             };
-            let remote_url =
-                remote_permalink_with(remote.as_ref(), prefix.as_deref(), &evidence);
+            let remote_url = remote_permalink_with(remote.as_ref(), prefix.as_deref(), &evidence);
             let value = json!({
                 "key": id,
                 "location": evidence.location(),
@@ -1557,7 +1608,7 @@ pub fn resolve_for_copy(
             evidence,
             remote_url,
             ..
-        })) = resolve_relative_evidence(db, folder, doc_path, &link.href, Some(&link.label))
+        })) = resolve_relative_evidence(db, repo, doc_path, &link.href, Some(&link.label))
         {
             let key = format!(
                 "{}:{}:{}:{}",
@@ -1600,7 +1651,12 @@ mod tests {
 
     fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
-            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
             .args(args)
             .current_dir(dir)
             .output()?;
@@ -1705,7 +1761,12 @@ mod tests {
             run_git(&repo, &["config", "user.email", "test@example.invalid"])?;
             run_git(
                 &repo,
-                &["remote", "add", "origin", "git@github.com:acme/delivery.git"],
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "git@github.com:acme/delivery.git",
+                ],
             )?;
             run_git(&repo, &["add", "."])?;
             run_git(&repo, &["commit", "--quiet", "-m", "Initial commit"])?;
@@ -1771,8 +1832,36 @@ mod tests {
             )));
             assert!(rewritten.contains(&format!("```md\n{committed_citation}\n```")));
 
+            let captured_id = captured["id"].as_str().unwrap();
+            let archived = open(
+                &db,
+                EvidenceRepo {
+                    path: &folder,
+                    available: false,
+                },
+                captured_id,
+            )?;
+            assert_eq!(archived["sourceAvailable"], false);
+            assert!(open(
+                &db,
+                EvidenceRepo {
+                    path: &repo,
+                    available: true
+                },
+                captured_id
+            )
+            .is_err());
+
             // Resolve for Google Docs copy.
-            let copy_map = resolve_for_copy(&db, Some(&folder), Some("docs/design.md"), &markdown);
+            let copy_map = resolve_for_copy(
+                &db,
+                EvidenceRepo {
+                    path: &folder,
+                    available: true,
+                },
+                Some("docs/design.md"),
+                &markdown,
+            );
             let committed_href = format!("repo-evidence:{}", captured["id"].as_str().unwrap());
             let dirty_href = format!("repo-evidence:{}", dirty["id"].as_str().unwrap());
             assert_eq!(copy_map[&committed_href]["remoteUrl"], expected_remote);
@@ -1783,12 +1872,18 @@ mod tests {
                 .contains("LIMIT = 5"));
 
             // Remove the file in a new commit and reopen citations in a brand-new DB!
-            run_git(&repo, &["rm", "-f", "packages/delivery/src/retry [worker].js"])?;
+            run_git(
+                &repo,
+                &["rm", "-f", "packages/delivery/src/retry [worker].js"],
+            )?;
             run_git(&repo, &["commit", "--quiet", "-m", "Remove retry worker"])?;
             let fresh_db = crate::store::open(Path::new(":memory:"))?;
             let reopened = open_citation(
                 &fresh_db,
-                Some(&folder),
+                EvidenceRepo {
+                    path: &folder,
+                    available: true,
+                },
                 Some("docs/design.md"),
                 &expected_remote,
                 Some(&format!(
@@ -1810,7 +1905,10 @@ mod tests {
             assert_eq!(
                 open_citation(
                     &fresh_db,
-                    Some(&folder),
+                    EvidenceRepo {
+                        path: &folder,
+                        available: true
+                    },
                     Some("docs/design.md"),
                     &other_repo,
                     None
@@ -1822,7 +1920,10 @@ mod tests {
             assert_eq!(
                 open_citation(
                     &fresh_db,
-                    Some(&folder),
+                    EvidenceRepo {
+                        path: &folder,
+                        available: true
+                    },
                     Some("docs/design.md"),
                     &outside_sub,
                     None
@@ -1833,7 +1934,10 @@ mod tests {
             // Relative link reopening resolves historical commit via short SHA label.
             let rel_opened = open_citation(
                 &fresh_db,
-                Some(&folder),
+                EvidenceRepo {
+                    path: &folder,
+                    available: true,
+                },
                 Some("docs/design.md"),
                 "../src/retry%20%5Bworker%5D.js#L3-L6",
                 Some(&format!(

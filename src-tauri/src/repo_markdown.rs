@@ -251,90 +251,123 @@ struct Binding {
     format: Option<Format>,
 }
 
-fn binding(db: &Connection) -> Result<Option<Binding>> {
-    let stored: Option<(String, Option<String>, Option<String>)> = db
+fn binding_in(db: &Connection, doc_id: &str) -> Result<Option<Binding>> {
+    let stored: Option<(Option<String>, Option<String>, Option<String>)> = db
         .query_row(
-            "SELECT path, expected, format FROM repo_markdown_binding WHERE slot=1",
-            [],
+            "SELECT file_path, expected_hash, format FROM documents WHERE id = ?",
+            [doc_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    stored
-        .map(|(path, expected, format)| {
-            Ok(Binding {
-                path,
-                expected,
-                format: format
-                    .map(|encoded| serde_json::from_str(&encoded))
-                    .transpose()?,
-            })
-        })
-        .transpose()
+    match stored {
+        Some((Some(path), expected, format)) => Ok(Some(Binding {
+            path,
+            expected,
+            format: format
+                .map(|encoded| serde_json::from_str(&encoded))
+                .transpose()?,
+        })),
+        _ => Ok(None),
+    }
 }
 
-pub fn is_bound(db: &Connection) -> Result<bool> {
-    Ok(binding(db)?.is_some())
+#[allow(dead_code)]
+pub fn is_bound_doc(db: &Connection, doc_id: &str) -> Result<bool> {
+    Ok(binding_in(db, doc_id)?.is_some())
 }
 
-pub fn bound_path(db: &Connection) -> Result<Option<String>> {
-    Ok(binding(db)?.map(|bound| bound.path))
+pub fn bound_path(db: &Connection, doc_id: &str) -> Result<Option<String>> {
+    Ok(binding_in(db, doc_id)?.map(|bound| bound.path))
 }
 
-fn set_binding(
+fn set_binding_in(
     db: &Connection,
+    doc_id: &str,
     path: &str,
     expected: Option<&str>,
     format: Option<&Format>,
 ) -> Result<()> {
+    let now = crate::store::now_ms();
     db.execute(
-        "INSERT OR REPLACE INTO repo_markdown_binding VALUES(1,?,?,?)",
+        "UPDATE documents SET file_path = ?, expected_hash = ?, format = ?, updated_at = ? WHERE id = ?",
         params![
             path,
             expected,
-            format.map(serde_json::to_string).transpose()?
+            format.map(serde_json::to_string).transpose()?,
+            now,
+            doc_id,
         ],
     )?;
     Ok(())
 }
 
-fn new_revision(db: &Connection, fields: &Value) -> Result<i64> {
+fn new_revision_in(db: &Connection, doc_id: &str, fields: &Value) -> Result<i64> {
     crate::store::validate_document(fields)?;
-    db.execute("INSERT INTO versions(doc) VALUES(?)", [fields.to_string()])?;
-    let version = db.last_insert_rowid();
-    db.execute("INSERT INTO repo_markdown_revisions VALUES(?)", [version])?;
+    let version = crate::store::next_version_in(db, doc_id)?;
+    db.execute(
+        "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 1)",
+        params![doc_id, version, fields.to_string()],
+    )?;
+    crate::store::touch_document(db, doc_id, fields["title"].as_str())?;
     Ok(version)
 }
 
-pub fn open(db: &mut Connection, repo: &Repository, path: &str) -> Result<Value> {
+pub fn open_doc(
+    db: &mut Connection,
+    repo: &Repository,
+    repo_path: &str,
+    path: &str,
+    new_doc_id: &str,
+) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(binding) = binding(&tx)? {
-        ensure!(
-            binding.path == path,
-            "This chat already has a document. Open another chat to switch files."
-        );
-        let (version, fields) = workspace(&tx)?;
-        return Ok(json!({"path":path, "version":version, "title":fields["title"]}));
+    if let Some(existing_id) = crate::store::find_document_by_file(&tx, repo_path, path)? {
+        let (version, fields) = workspace_in(&tx, &existing_id)?;
+        crate::store::touch_document(&tx, &existing_id, fields["title"].as_str())?;
+        tx.commit()?;
+        return Ok(json!({
+            "docId": existing_id,
+            "path": path,
+            "version": version,
+            "title": fields["title"],
+            "existing": true
+        }));
     }
-    ensure!(
-        crate::store::can_create_artifact(&tx)?,
-        "This chat already has a document. Open another chat to switch files."
-    );
     let source = repo
         .read(path)?
         .context("This Markdown file is missing. Refresh the document list.")?;
     let (fields, format) = parse(path, &source.text);
-    let version = new_revision(&tx, &fields)?;
-    set_binding(&tx, path, Some(&source.hash), Some(&format))?;
+    let now = crate::store::now_ms();
+    tx.execute(
+        "INSERT INTO documents(id, repo_path, file_path, title, expected_hash, format, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            new_doc_id,
+            repo_path,
+            path,
+            fields["title"].as_str().unwrap_or(""),
+            source.hash,
+            serde_json::to_string(&format)?,
+            now,
+            now,
+        ],
+    )?;
+    let version = new_revision_in(&tx, new_doc_id, &fields)?;
     tx.commit()?;
-    Ok(json!({"path":path,"version":version,"title":fields["title"]}))
+    Ok(json!({
+        "docId": new_doc_id,
+        "path": path,
+        "version": version,
+        "title": fields["title"],
+        "existing": false
+    }))
 }
 
-fn workspace(db: &Connection) -> Result<(i64, Value)> {
-    let version = crate::store::committed_versions(db)?
+fn workspace_in(db: &Connection, doc_id: &str) -> Result<(i64, Value)> {
+    let version = crate::store::committed_versions_in(db, doc_id)?
         .first()
         .copied()
         .context("Commit the document before saving to the repository.")?;
-    let fields = crate::store::committed_version(db, version)?["fields"].take();
+    let fields = crate::store::committed_version_in(db, doc_id, version)?["fields"].take();
     ensure!(
         fields["title"].is_string(),
         "This document does not have a Markdown source."
@@ -346,14 +379,26 @@ fn current_hash(source: Option<&Source>) -> Option<&str> {
     source.map(|source| source.hash.as_str())
 }
 
-fn state(version: i64, bound: Option<&Binding>, disk: Option<&Source>, markdown: &str) -> Value {
-    let mut result = json!({"path":bound.map(|value| &value.path),"version":version});
+fn state(
+    doc_id: &str,
+    version: i64,
+    bound: Option<&Binding>,
+    disk: Option<&Source>,
+    markdown: &str,
+) -> Value {
+    let mut result = json!({
+        "docId": doc_id,
+        "path": bound.map(|value| &value.path),
+        "version": version
+    });
     if let Some(bound) = bound {
         let current = current_hash(disk);
         result["saved"] = json!(disk.is_some_and(|disk| disk.text == markdown));
         if current != bound.expected.as_deref() {
             result["conflict"] = json!({
-                "observed": current, "repository": disk.map(|source| &source.text), "workspace":markdown,
+                "observed": current,
+                "repository": disk.map(|source| &source.text),
+                "workspace": markdown,
             });
         }
     }
@@ -376,9 +421,9 @@ fn render_for_repo(
     ))
 }
 
-pub fn status(db: &Connection, repo: &Repository) -> Result<Value> {
-    let (version, fields) = workspace(db)?;
-    let bound = binding(db)?;
+pub fn status_doc(db: &Connection, doc_id: &str, repo: &Repository) -> Result<Value> {
+    let (version, fields) = workspace_in(db, doc_id)?;
+    let bound = binding_in(db, doc_id)?;
     let disk = match &bound {
         Some(bound) => repo.read(&bound.path)?,
         None => None,
@@ -390,21 +435,39 @@ pub fn status(db: &Connection, repo: &Repository) -> Result<Value> {
         &fields,
         bound.as_ref().and_then(|bound| bound.format.as_ref()),
     )?;
-    Ok(state(version, bound.as_ref(), disk.as_ref(), &markdown))
+    Ok(state(
+        doc_id,
+        version,
+        bound.as_ref(),
+        disk.as_ref(),
+        &markdown,
+    ))
 }
 
-pub fn save(db: &mut Connection, repo: &Repository, version: i64, path: &str) -> Result<Value> {
+pub fn save_doc(
+    db: &mut Connection,
+    doc_id: &str,
+    repo_path: &str,
+    repo: &Repository,
+    version: i64,
+    path: &str,
+) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (head, fields) = workspace(&tx)?;
+    let (head, fields) = workspace_in(&tx, doc_id)?;
     ensure!(
         head == version,
         "The workspace has a newer committed version. Review it before saving."
     );
-    let bound = binding(&tx)?;
+    let bound = binding_in(&tx, doc_id)?;
     if let Some(bound) = &bound {
         ensure!(
             bound.path == path,
             "The document path changed. Reopen Save to repository."
+        );
+    } else if let Some(other) = crate::store::find_document_by_file(&tx, repo_path, path)? {
+        ensure!(
+            other == doc_id,
+            "A file already exists at this path. Choose another path to create a document."
         );
     }
     let markdown = render_for_repo(
@@ -425,35 +488,37 @@ pub fn save(db: &mut Connection, repo: &Repository, version: i64, path: &str) ->
         }
         let current = repo.read(path)?;
         // An outside writer may have restored the expected bytes already.
-        let mut result = state(head, bound.as_ref(), current.as_ref(), &markdown);
+        let mut result = state(doc_id, head, bound.as_ref(), current.as_ref(), &markdown);
         result["changed"] = json!(true);
         return Ok(result);
     }
-    set_binding(
+    set_binding_in(
         &tx,
+        doc_id,
         path,
         Some(&hash(&markdown)),
         bound.as_ref().and_then(|bound| bound.format.as_ref()),
     )?;
     tx.commit()?;
-    Ok(json!({"path":path,"version":version,"saved":true}))
+    Ok(json!({"docId": doc_id, "path": path, "version": version, "saved": true}))
 }
 
-pub fn reconcile(
+pub fn reconcile_doc(
     db: &mut Connection,
+    doc_id: &str,
     repo: &Repository,
     version: i64,
     observed: Option<&str>,
     choice: Resolution,
 ) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (head, fields) = workspace(&tx)?;
-    let bound = binding(&tx)?.context("This document has no repository path.")?;
+    let (head, fields) = workspace_in(&tx, doc_id)?;
+    let bound = binding_in(&tx, doc_id)?.context("This document has no repository path.")?;
     let disk = repo.read(&bound.path)?;
     let current = current_hash(disk.as_ref());
     let previous = render_for_repo(&tx, repo, Some(&bound.path), &fields, bound.format.as_ref())?;
     if version != head || observed != current || current == bound.expected.as_deref() {
-        let mut result = state(head, Some(&bound), disk.as_ref(), &previous);
+        let mut result = state(doc_id, head, Some(&bound), disk.as_ref(), &previous);
         result["changed"] = json!(true);
         return Ok(result);
     }
@@ -485,14 +550,20 @@ pub fn reconcile(
         let revision = if fields == updated {
             head
         } else {
-            new_revision(&tx, &updated)?
+            new_revision_in(&tx, doc_id, &updated)?
         };
         (revision, Some(format))
     };
     let saved = disk.as_ref().is_some_and(|disk| disk.text == markdown);
-    set_binding(&tx, &bound.path, current, format.as_ref())?;
+    set_binding_in(&tx, doc_id, &bound.path, current, format.as_ref())?;
     tx.commit()?;
-    Ok(json!({"path":bound.path,"version":revision,"saved":saved,"reconciled":true}))
+    Ok(json!({
+        "docId": doc_id,
+        "path": bound.path,
+        "version": revision,
+        "saved": saved,
+        "reconciled": true
+    }))
 }
 
 #[cfg(test)]
@@ -555,12 +626,22 @@ mod tests {
                 &["init", "--quiet"][..],
                 &["config", "user.name", "Test"],
                 &["config", "user.email", "test@example.invalid"],
-                &["remote", "add", "origin", "https://github.com/acme/service.git"],
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/acme/service.git",
+                ],
                 &["add", "src/retry.js"],
                 &["commit", "--quiet", "-m", "Add retry"],
             ] {
                 let status = Command::new("git")
-                    .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                    .args([
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                    ])
                     .args(args)
                     .current_dir(&root)
                     .status()?;
@@ -597,31 +678,34 @@ mod tests {
             );
             let created =
                 crate::store::create_document(&mut db, "codex", "create", "Retry design", &body)?;
-            let version = crate::store::apply(
-                &mut db,
-                1,
-                &[created["proposal_id"].as_i64().unwrap()],
-            )?;
+            let version =
+                crate::store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
 
             let identity = crate::workspace::folder_identity(&root)?;
             let repo = Repository::open(&root, &identity)?;
-            let saved = save(&mut db, &repo, version, "docs/retry.md")?;
+            let repo_path = root.to_str().unwrap();
+            let doc_id = crate::store::DEFAULT_DOC;
+            let saved = save_doc(&mut db, doc_id, repo_path, &repo, version, "docs/retry.md")?;
             assert_eq!(saved["saved"], true);
-            assert_eq!(status(&db, &repo)?["saved"], true);
+            assert_eq!(status_doc(&db, doc_id, &repo)?["saved"], true);
 
             let on_disk = fs::read_to_string(root.join("docs/retry.md"))?;
-            let expected_url = format!("https://github.com/acme/service/blob/{commit}/src/retry.js#L2-L4");
+            let expected_url =
+                format!("https://github.com/acme/service/blob/{commit}/src/retry.js#L2-L4");
             assert!(on_disk.contains(&format!("({expected_url})")));
             assert!(on_disk.contains("(../src/retry.js#L1-L4)"));
             assert!(!on_disk.contains("repo-evidence:"));
 
             // Reopen in a brand-new DB and verify both citations open interactively.
             let mut reopened_db = crate::store::open(Path::new(":memory:"))?;
-            open(&mut reopened_db, &repo, "docs/retry.md")?;
-            assert_eq!(status(&reopened_db, &repo)?["saved"], true);
+            open_doc(&mut reopened_db, &repo, repo_path, "docs/retry.md", doc_id)?;
+            assert_eq!(status_doc(&reopened_db, doc_id, &repo)?["saved"], true);
             let from_permalink = crate::code_evidence::open_citation(
                 &reopened_db,
-                Some(&root),
+                crate::code_evidence::EvidenceRepo {
+                    path: &root,
+                    available: true,
+                },
                 Some("docs/retry.md"),
                 &expected_url,
                 None,
@@ -635,7 +719,10 @@ mod tests {
 
             let from_relative = crate::code_evidence::open_citation(
                 &reopened_db,
-                Some(&root),
+                crate::code_evidence::EvidenceRepo {
+                    path: &root,
+                    available: true,
+                },
                 Some("docs/retry.md"),
                 "../src/retry.js#L1-L4",
                 None,

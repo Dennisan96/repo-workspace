@@ -197,15 +197,25 @@ test('repository documents preserve Markdown through review, save, conflict reco
     assert.equal(git(repo,'status','--porcelain'),'M '+relative)
 
     await second.setViewportSize({width:360,height:740})
+    // Both chats share the same first-class Document, so second immediately reflects version 2.
+    await second.locator('#body').getByText('The worker retries five times.',{exact:true}).waitFor()
+    const compactExternal=published.replace('five times','six times')
+    await writeFile(file,compactExternal)
     const secondSave=await save(second)
     await secondSave.getByRole('heading',{name:'Reconcile repository edits'}).waitFor()
-    assert.match(await secondSave.getByLabel('Repository Markdown').textContent(),/five times/)
-    assert.match(await secondSave.getByLabel('Workspace Markdown').textContent(),/three times/)
+    assert.match(await secondSave.getByLabel('Repository Markdown').textContent(),/six times/)
+    assert.match(await secondSave.getByLabel('Workspace Markdown').textContent(),/five times/)
     if(screenshots) await second.screenshot({path:join(screenshots,'05-compact-conflict.png')})
     await getButton(secondSave,'Use repository version').click()
-    await secondSave.getByText('Repository version loaded as version 2.').waitFor()
+    await secondSave.getByText('Repository version loaded as version 3.').waitFor()
     await closeSave(second)
-    await second.locator('#body').getByText('The worker retries five times.',{exact:true}).waitFor()
+    await second.locator('#body').getByText('The worker retries six times.',{exact:true}).waitFor()
+    await writeFile(file,published)
+    const restoreSave=await save(second)
+    await getButton(restoreSave,'Use repository version').click()
+    await restoreSave.getByText('Repository version loaded as version 4.').waitFor()
+    await closeSave(second)
+    await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
 
     await submit(page,'Propose a second retry limit.','Proposed the retry limit.')
     await commit(page)
@@ -213,7 +223,7 @@ test('repository documents preserve Markdown through review, save, conflict reco
     const firstExternal=published.replace('Export attempt counts','Export attempt counts per route')
     const latestExternal=firstExternal.replace('Record failure reasons','Record all failure reasons')
     dialog=await save(page)
-    await dialog.getByText('Write committed version 3', {exact:false}).waitFor()
+    await dialog.getByText('Write committed version 5', {exact:false}).waitFor()
     // Change the file after seeing the save-ready state. Git behaves like any
     // other writer and cannot bypass the final check.
     await writeFile(file,firstExternal)
@@ -242,7 +252,7 @@ test('repository documents preserve Markdown through review, save, conflict reco
     assert.equal(await content(),latestExternal)
     if(screenshots) await page.screenshot({path:join(screenshots,'03-reconciled-local.png')})
     await getButton(dialog,'Save Markdown').click()
-    await dialog.getByText('Saved version 4 to '+relative+'.').waitFor()
+    await dialog.getByText('Saved version 6 to '+relative+'.').waitFor()
     await closeSave(page)
     assert.equal(await content(),mergedLatest)
 
@@ -254,13 +264,13 @@ test('repository documents preserve Markdown through review, save, conflict reco
     await dialog.getByText('Reconciliation recorded.',{exact:false}).waitFor()
     await assert.rejects(content,{code:'ENOENT'})
     await getButton(dialog,'Save Markdown').click()
-    await dialog.getByText('Saved version 4 to '+relative+'.').waitFor()
+    await dialog.getByText('Saved version 6 to '+relative+'.').waitFor()
     await closeSave(page)
     assert.equal(await content(),mergedLatest)
     await page.reload()
     await page.locator('#body').getByText('The worker retries seven times.',{exact:true}).waitFor()
     dialog=await save(page)
-    await dialog.getByText('Version 4 matches the repository file.').waitFor()
+    await dialog.getByText('Version 6 matches the repository file.').waitFor()
     await closeSave(page)
 
     fresh=await browser.newPage({viewport:{width:320,height:760}})
@@ -307,6 +317,210 @@ test('repository documents preserve Markdown through review, save, conflict reco
   } catch(error) {
     if(screenshots && page) await (fresh || page).screenshot({path:join(screenshots,'failure.png')})
     throw error
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if(oldPath===undefined) delete process.env.PATH
+    else process.env.PATH=oldPath
+    if(oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('multiple chats across harnesses share document history, comments and code evidence while one chat switches documents', async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-multidoc-'))
+  const repo=join(dir,'service')
+  const specPath='docs/spec.md', rolloutPath='docs/rollout.md', codePath='src/worker.js'
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser, server
+  const codexFixture=String.raw`#!/usr/bin/env node
+const assert=require('node:assert/strict')
+const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
+const thread='22222222-2222-4222-8222-222222222222'
+const send=msg=>console.log(JSON.stringify(msg))
+function config(key){
+  const prefix='mcp_servers.workspace_artifacts.'+key+'='
+  return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
+}
+function call(name,args={}){
+  const request={jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}}
+  const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\n',encoding:'utf8'})
+  assert.equal(child.status,0,child.stderr)
+  const {result}=JSON.parse(child.stdout)
+  if(result.isError) throw Error(result.content[0].text)
+  return JSON.parse(result.content[0].text)
+}
+createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method,params}=JSON.parse(line)
+  if(method==='initialize')send({id,result:{}})
+  if(method==='skills/list')send({id,result:{data:[]}})
+  if(method==='thread/start'||method==='thread/resume')send({id,result:{thread:{id:thread}}})
+  if(method==='turn/start'){
+    try {
+      const text=params.input[0].text
+      const commentId=text.match(/Comment ID: ([a-f0-9-]{36})/)?.[1]
+      const evidenceId=text.match(/Code evidence ID: ([a-f0-9]{64})/)?.[1]
+      const state=call('read_artifact')
+      let citation=''
+      if(evidenceId){
+        const ev=call('inspect_code_evidence',{id:evidenceId})
+        citation=' '+ev.citation
+      }
+      call('suggest_changes',{
+        base_version_id:state.version,
+        operation_id:'codex-edit-'+state.version,
+        edits:[{target:'body',value:state.fields.body.replace('Initial spec.','Codex updated spec.'+citation)}],
+        ...(commentId ? {comment_replies:[{comment_id:commentId,reply:'Codex addressed your comment with code evidence.'}]} : {}),
+      })
+      send({id,result:{turn:{id:'codex-turn'}}})
+      send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:'Codex staged version 2.'}})
+      send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
+    } catch(error){send({id,error:{code:-32603,message:error.message}})}
+  }
+})
+`
+  const claudeFixture=String.raw`#!/usr/bin/env node
+const assert=require('node:assert/strict')
+const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
+const session='33333333-3333-4333-8333-333333333333'
+const send=msg=>console.log(JSON.stringify(msg))
+const mcpIndex=process.argv.indexOf('--mcp-config')
+const serverConfig=JSON.parse(process.argv[mcpIndex+1]).mcpServers.workspace_artifacts
+function call(name,args={}){
+  const request={jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}}
+  const child=spawnSync(serverConfig.command,serverConfig.args,{input:JSON.stringify(request)+'\n',encoding:'utf8'})
+  assert.equal(child.status,0,child.stderr)
+  const {result}=JSON.parse(child.stdout)
+  if(result.isError) throw Error(result.content[0].text)
+  return JSON.parse(result.content[0].text)
+}
+send({type:'system',subtype:'init',session_id:session,model:'claude-test',permissionMode:'default',slash_commands:[]})
+createInterface({input:process.stdin}).on('line',line=>{
+  const msg=JSON.parse(line)
+  if(msg.type==='user'){
+    const state=call('read_artifact')
+    assert.equal(state.version,2)
+    assert.match(state.fields.body,/Codex updated spec\./)
+    call('suggest_changes',{
+      base_version_id:state.version,
+      operation_id:'claude-edit-v3',
+      edits:[{target:'body',value:state.fields.body+'\nClaude review complete.\n'}],
+    })
+    send({type:'assistant',session_id:session,message:{id:'claude-reply',content:[{type:'text',text:'Claude staged version 3.'}]}})
+    send({type:'result',subtype:'success',is_error:false,session_id:session})
+  }
+})
+`
+  try {
+    await mkdir(join(repo,'docs'),{recursive:true})
+    await mkdir(join(repo,'src'),{recursive:true})
+    await writeFile(join(repo,specPath),'# Shared Spec\n\nInitial spec.\n')
+    await writeFile(join(repo,rolloutPath),'# Rollout Plan\n\nRollout phase one.\n')
+    await writeFile(join(repo,codePath),'export const MAX_ATTEMPTS = 5\n')
+    await writeFile(join(dir,'codex'),codexFixture,{mode:0o700})
+    await writeFile(join(dir,'claude'),claudeFixture,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const url='http://127.0.0.1:'+server.httpServer.address().port
+    const page=await browser.newPage({viewport:{width:1360,height:860}})
+    page.setDefaultTimeout(30_000)
+
+    await page.goto(url)
+    await chooseWorkspacePath(page,repo)
+    await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+
+    // Chat 1 (Codex): open docs/spec.md, attach code evidence, leave a comment, and commit Version 2.
+    await getButton(page,'Repository documents').click()
+    await page.getByRole('button',{name:/Shared Spec.*docs\/spec\.md/}).click()
+    await page.getByRole('heading',{name:'Shared Spec',exact:true}).waitFor()
+
+    await getButton(page,'Attach code evidence').click()
+    const evidenceModal=page.getByRole('dialog',{name:/code evidence/i})
+    await evidenceModal.getByLabel('File relative to session folder').fill(codePath)
+    await evidenceModal.getByRole('button',{name:'Inspect file'}).click()
+    await evidenceModal.getByText('MAX_ATTEMPTS = 5').waitFor()
+    await evidenceModal.getByRole('button',{name:'Add to question'}).click()
+    await evidenceModal.waitFor({state:'hidden'})
+
+    await page.locator('#body').getByText('Initial spec.',{exact:true}).click()
+    await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Cite worker max attempts.')
+    await page.getByRole('button',{name:'Save comment',exact:true}).click()
+
+    await page.getByRole('textbox',{name:'Message'}).fill('Update spec using')
+    await getButton(page,'Send message').click()
+    await page.getByText('Codex staged version 2.',{exact:true}).waitFor()
+    await page.locator('#document-changes').click()
+    await getButton(page,'Accept all').click()
+    await getButton(page,'Commit version').click()
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+
+    // Attach Chat 2 (Claude Code!) to the SAME Document via "New chat on this document".
+    await page.getByRole('button',{name:'New chat on this document',exact:true}).click()
+    await page.locator('#harness:enabled').selectOption('claude')
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+
+    // Verify Chat 2 sees shared version history, comments, Codex's addressed reply, and captured code evidence!
+    await getButton(page,'Version history').click()
+    await page.getByRole('button',{name:/^Version 2/}).waitFor()
+    await page.getByRole('button',{name:/^Version 1/}).waitFor()
+    await getButton(page,'Version history').click()
+
+    await page.getByRole('link',{name:/Working copy · src\/worker\.js/}).click()
+    await page.getByText('export const MAX_ATTEMPTS = 5',{exact:true}).waitFor()
+    await getButton(page,'Close code evidence').click()
+
+    await getButton(page,'Comments').click()
+    await page.getByText('Cite worker max attempts.',{exact:true}).waitFor()
+    await page.getByText('Codex addressed your comment with code evidence.',{exact:true}).waitFor()
+    await getButton(page,'Resolve').click()
+    await page.getByText('Comment resolved.',{exact:true}).waitFor()
+    await page.locator('#close-comments').click()
+
+    // Claude Code proposes Version 3 on the SAME document.
+    await page.getByRole('textbox',{name:'Message'}).fill('Review with Claude.')
+    await getButton(page,'Send message').click()
+    await page.getByText('Claude staged version 3.',{exact:true}).waitFor()
+    await page.locator('#document-changes').click()
+    await getButton(page,'Accept all').click()
+    await getButton(page,'Commit version').click()
+    await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Claude review complete.',{exact:true}).waitFor()
+    const screenshots=process.env.REPO_WORKSPACE_MARKDOWN_SCREENSHOTS
+    if (screenshots) await page.screenshot({path:join(screenshots,'04-shared-chats.png')})
+
+    // Switch back to Chat 1 (Codex) via the attached chat chip -> sees Version 3 immediately!
+    await page.locator('#document-chats button').filter({hasText:'Codex'}).click()
+    await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Claude review complete.',{exact:true}).waitFor()
+
+    // In Chat 1 (same chat!), open a SECOND repository document docs/rollout.md without error!
+    await getButton(page,'Repository documents').click()
+    await page.getByRole('button',{name:/Rollout Plan.*docs\/rollout\.md/}).click()
+    await page.getByRole('heading',{name:'Rollout Plan',exact:true}).waitFor()
+    await page.locator('#body').getByText('Rollout phase one.',{exact:true}).waitFor()
+
+    // Reference passage from Rollout Plan, then switch back to Shared Spec and verify clicking [@1] switches back!
+    await page.locator('#body').getByText('Rollout phase one.',{exact:true}).click()
+    await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat',exact:true}).click()
+    await getButton(page,'Repository documents').click()
+    await page.getByRole('button',{name:/Shared Spec.*docs\/spec\.md/}).click()
+    await page.getByRole('heading',{name:'Shared Spec',exact:true}).waitFor()
+    await page.getByRole('button',{name:'Find [@1] in document',exact:true}).click()
+    await page.getByRole('heading',{name:'Rollout Plan',exact:true}).waitFor()
+    await page.reload()
+    await page.getByRole('heading',{name:'Rollout Plan',exact:true}).waitFor()
+    await page.getByRole('button',{name:'Find [@1] in document',exact:true}).waitFor()
+    await page.setViewportSize({width:390,height:844})
+    if (!(await page.locator('.document').isVisible())) await getButton(page,'Document').click()
+    await page.locator('#body').getByText('Rollout phase one.',{exact:true}).waitFor()
+    if (screenshots) await page.screenshot({path:join(screenshots,'05-rollout-after-reload.png')})
   } finally {
     await browser?.close()
     await server?.close()

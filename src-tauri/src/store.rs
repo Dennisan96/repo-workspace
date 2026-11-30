@@ -1,35 +1,306 @@
 use anyhow::{bail, ensure, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const ARTIFACT: &str = "event-delivery";
+pub const DEFAULT_DOC: &str = "default";
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 pub fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(3))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA foreign_keys=ON;",
+    )?;
     Ok(db)
 }
+
+pub fn ensure_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS documents(
+            id TEXT PRIMARY KEY,
+            repo_path TEXT NOT NULL DEFAULT '',
+            file_path TEXT,
+            title TEXT NOT NULL DEFAULT '',
+            expected_hash TEXT,
+            format TEXT,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_repo_file
+            ON documents(repo_path, file_path) WHERE file_path IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_documents_repo ON documents(repo_path);
+         CREATE TABLE IF NOT EXISTS doc_versions(
+            doc_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            doc TEXT NOT NULL,
+            is_repo_revision INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(doc_id, version)
+         );
+         CREATE TABLE IF NOT EXISTS doc_proposals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id TEXT NOT NULL,
+            author TEXT,
+            op TEXT,
+            base INTEGER NOT NULL,
+            edits TEXT NOT NULL,
+            committed INTEGER,
+            UNIQUE(doc_id, author, op)
+         );
+         CREATE INDEX IF NOT EXISTS idx_doc_proposals_doc ON doc_proposals(doc_id);
+         CREATE TABLE IF NOT EXISTS doc_dismissed(proposal_id INTEGER PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS doc_proposal_drafts(proposal_id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS doc_proposal_replacements(proposal_id INTEGER PRIMARY KEY, previous_id INTEGER NOT NULL UNIQUE);
+         CREATE TABLE IF NOT EXISTS doc_review_commits(
+            doc_id TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            base INTEGER NOT NULL,
+            picks TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            PRIMARY KEY(doc_id, operation)
+         );
+         CREATE TABLE IF NOT EXISTS doc_proposal_replies(
+            proposal_id INTEGER NOT NULL,
+            comment_id TEXT NOT NULL,
+            reply TEXT NOT NULL,
+            version INTEGER,
+            PRIMARY KEY(proposal_id, comment_id)
+         );
+         CREATE TABLE IF NOT EXISTS doc_comments(
+            doc_id TEXT NOT NULL,
+            comment_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            reference_json TEXT NOT NULL,
+            fallback_reply TEXT,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(doc_id, comment_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_doc_comments_doc ON doc_comments(doc_id);
+         CREATE TABLE IF NOT EXISTS doc_resolved_comments(
+            doc_id TEXT NOT NULL,
+            comment_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            PRIMARY KEY(doc_id, comment_id)
+         );
+         CREATE TABLE IF NOT EXISTS doc_reopened_comments(
+            doc_id TEXT NOT NULL,
+            comment_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            PRIMARY KEY(doc_id, comment_id)
+         );
+         CREATE TABLE IF NOT EXISTS code_evidence(id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS repo_code_evidence(
+            repo_path TEXT NOT NULL,
+            evidence_id TEXT NOT NULL REFERENCES code_evidence(id),
+            PRIMARY KEY(repo_path, evidence_id)
+         );",
+    )?;
+    Ok(())
+}
+
 pub fn open(path: &Path) -> Result<Connection> {
     let db = connect(path)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY, author TEXT, op TEXT, base INTEGER, edits TEXT, committed INTEGER, UNIQUE(author,op));
-        CREATE TABLE IF NOT EXISTS dismissed(proposal_id INTEGER PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS proposal_drafts(proposal_id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS proposal_replacements(proposal_id INTEGER PRIMARY KEY, previous_id INTEGER NOT NULL UNIQUE);
-        CREATE TABLE IF NOT EXISTS review_commits(operation TEXT PRIMARY KEY, base INTEGER NOT NULL, picks TEXT NOT NULL, version INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS proposal_replies(proposal_id INTEGER NOT NULL, comment_id TEXT NOT NULL, reply TEXT NOT NULL, version INTEGER, PRIMARY KEY(proposal_id,comment_id));
-        CREATE TABLE IF NOT EXISTS code_evidence(id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS resolved_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS reopened_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS repo_markdown_binding(slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL, expected TEXT, format TEXT);
-        CREATE TABLE IF NOT EXISTS repo_markdown_revisions(version INTEGER PRIMARY KEY);")?;
+    ensure_schema(&db)?;
     Ok(db)
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct DocumentMeta {
+    pub id: String,
+    pub repo_path: String,
+    pub file_path: Option<String>,
+    pub title: String,
+    pub expected_hash: Option<String>,
+    pub format: Option<String>,
+}
+
+pub fn ensure_document(db: &Connection, doc_id: &str, repo_path: &str, title: &str) -> Result<()> {
+    let now = now_ms();
+    db.execute(
+        "INSERT OR IGNORE INTO documents(id, repo_path, title, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)",
+        params![doc_id, repo_path, title, now, now],
+    )?;
+    Ok(())
+}
+
+pub fn touch_document(db: &Connection, doc_id: &str, title: Option<&str>) -> Result<()> {
+    let now = now_ms();
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        db.execute(
+            "UPDATE documents SET title = ?, updated_at = ? WHERE id = ?",
+            params![title, now, doc_id],
+        )?;
+    } else {
+        db.execute(
+            "UPDATE documents SET updated_at = ? WHERE id = ?",
+            params![now, doc_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn document_meta(db: &Connection, doc_id: &str) -> Result<Option<DocumentMeta>> {
+    Ok(db
+        .query_row(
+            "SELECT id, repo_path, file_path, title, expected_hash, format FROM documents WHERE id = ?",
+            [doc_id],
+            |row| {
+                Ok(DocumentMeta {
+                    id: row.get(0)?,
+                    repo_path: row.get(1)?,
+                    file_path: row.get(2)?,
+                    title: row.get(3)?,
+                    expected_hash: row.get(4)?,
+                    format: row.get(5)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub fn find_document_by_file(
+    db: &Connection,
+    repo_path: &str,
+    file_path: &str,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT id FROM documents WHERE repo_path = ? AND file_path = ?",
+            params![repo_path, file_path],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub fn find_proposal_doc(
+    db: &Connection,
+    author: &str,
+    op: &str,
+    doc_ids: &[String],
+) -> Result<Option<String>> {
+    for doc_id in doc_ids {
+        let found: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM doc_proposals WHERE doc_id = ? AND author = ? AND op = ?)",
+            params![doc_id, author, op],
+            |row| row.get(0),
+        )?;
+        if found {
+            return Ok(Some(doc_id.clone()));
+        }
+    }
+    Ok(None)
+}
+
+pub fn record_comment(
+    db: &Connection,
+    doc_id: &str,
+    comment_id: &str,
+    session_id: &str,
+    turn_id: &str,
+    reference: &Value,
+    fallback_reply: Option<&str>,
+) -> Result<()> {
+    if !valid_comment_id(comment_id) {
+        return Ok(());
+    }
+    let now = now_ms();
+    db.execute(
+        "INSERT OR IGNORE INTO doc_comments(doc_id, comment_id, session_id, turn_id, reference_json, fallback_reply, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            doc_id,
+            comment_id,
+            session_id,
+            turn_id,
+            serde_json::to_string(reference)?,
+            fallback_reply,
+            now
+        ],
+    )?;
+    if let Some(reply) = fallback_reply.filter(|text| !text.trim().is_empty()) {
+        db.execute(
+            "UPDATE doc_comments SET fallback_reply = coalesce(fallback_reply, ?)
+             WHERE doc_id = ? AND comment_id = ?",
+            params![reply, doc_id, comment_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn document_comments(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT comment_id, session_id, turn_id, reference_json, fallback_reply
+         FROM doc_comments WHERE doc_id = ? ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map([doc_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (_id, session_id, turn_id, reference_json, reply) = row?;
+        let Ok(reference) = serde_json::from_str::<Value>(&reference_json) else {
+            continue;
+        };
+        out.push(json!({
+            "reference": reference,
+            "reply": reply,
+            "turnId": turn_id,
+            "sessionId": session_id,
+        }));
+    }
+    Ok(out)
+}
+
+pub fn display_title_in(db: &Connection, doc_id: &str) -> Result<String> {
+    if let Some(meta) = document_meta(db, doc_id)? {
+        if !meta.title.trim().is_empty() {
+            return Ok(meta.title);
+        }
+    }
+    let s = snapshot_doc(db, doc_id, false)?;
+    if s.is_null() {
+        return Ok(String::new());
+    }
+    let title = s["fields"]["title"]
+        .as_str()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            s["pending"].as_array()?.iter().rev().find_map(|p| {
+                p["edits"]
+                    .as_array()?
+                    .iter()
+                    .find(|e| e["target"] == "title")?["value"]
+                    .as_str()
+                    .filter(|v| !v.trim().is_empty())
+            })
+        })
+        .unwrap_or("Event delivery");
+    Ok(title.to_owned())
 }
 
 fn delivery_template() -> Value {
@@ -38,34 +309,48 @@ fn delivery_template() -> Value {
         "router_pos":[85,135],"email_pos":[440,65],"webhook_pos":[440,208]})
 }
 
-fn version(db: &Connection, id: i64) -> Result<Value> {
+pub fn version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
     Ok(serde_json::from_str(&db.query_row(
-        "SELECT doc FROM versions WHERE id=?",
-        [id],
+        "SELECT doc FROM doc_versions WHERE doc_id = ? AND version = ?",
+        params![doc_id, id],
         |r| r.get::<_, String>(0),
     )?)?)
 }
+
+pub fn next_version_in(db: &Connection, doc_id: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(version), 0) + 1 FROM doc_versions WHERE doc_id = ?",
+        [doc_id],
+        |r| r.get(0),
+    )?)
+}
+
 // Opening repository Markdown and applying proposals create visible revisions. Draft creation
 // can leave baseline rows with no committed proposal, even in older stores.
-pub fn committed_versions(db: &Connection) -> Result<Vec<i64>> {
+pub fn committed_versions_in(db: &Connection, doc_id: &str) -> Result<Vec<i64>> {
     let mut stmt = db.prepare(
-        "SELECT id FROM versions WHERE id IN (
-            SELECT committed FROM proposals WHERE committed IS NOT NULL
-            UNION SELECT version FROM repo_markdown_revisions
-        ) ORDER BY id DESC",
+        "SELECT version FROM doc_versions WHERE doc_id = ? AND (
+            is_repo_revision = 1
+            OR version IN (SELECT committed FROM doc_proposals WHERE doc_id = ? AND committed IS NOT NULL)
+         ) ORDER BY version DESC",
     )?;
-    let rows = stmt.query_map([], |row| row.get(0))?;
+    let rows = stmt.query_map(params![doc_id, doc_id], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn committed_version(db: &Connection, id: i64) -> Result<Value> {
+#[allow(dead_code)]
+pub fn committed_versions(db: &Connection) -> Result<Vec<i64>> {
+    committed_versions_in(db, DEFAULT_DOC)
+}
+
+pub fn committed_version_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
     let fields: Option<String> = db
         .query_row(
-            "SELECT doc FROM versions WHERE id=? AND EXISTS (
-                SELECT 1 FROM proposals WHERE committed=?
-                UNION SELECT 1 FROM repo_markdown_revisions WHERE version=versions.id
-            )",
-            [id, id],
+            "SELECT doc FROM doc_versions WHERE doc_id = ? AND version = ? AND (
+                is_repo_revision = 1
+                OR EXISTS (SELECT 1 FROM doc_proposals WHERE doc_id = ? AND committed = ?)
+             )",
+            params![doc_id, id, doc_id, id],
             |row| row.get(0),
         )
         .optional()?;
@@ -76,19 +361,31 @@ pub fn committed_version(db: &Connection, id: i64) -> Result<Value> {
     } else {
         ARTIFACT
     };
-    Ok(json!({"version":id,"artifact_id":artifact,"fields":fields}))
+    Ok(json!({"version":id,"artifact_id":artifact,"fields":fields,"doc_id":doc_id}))
 }
 
-pub fn revision_for_copy(db: &Connection, id: i64) -> Result<Value> {
-    let mut revision = committed_version(db, id)?;
+#[allow(dead_code)]
+pub fn committed_version(db: &Connection, id: i64) -> Result<Value> {
+    committed_version_in(db, DEFAULT_DOC, id)
+}
+
+pub fn revision_for_copy_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
+    let mut revision = committed_version_in(db, doc_id, id)?;
     let mut source = Sha256::new();
     if let Some(name) = db.path().and_then(|path| Path::new(path).file_name()) {
         source.update(name.as_encoded_bytes());
     }
     source.update([0]);
+    source.update(doc_id.as_bytes());
+    source.update([0]);
     source.update(serde_json::to_vec(&revision)?);
     revision["source_id"] = json!(format!("{:x}", source.finalize())[..16]);
     Ok(revision)
+}
+
+#[allow(dead_code)]
+pub fn revision_for_copy(db: &Connection, id: i64) -> Result<Value> {
+    revision_for_copy_in(db, DEFAULT_DOC, id)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -103,7 +400,7 @@ pub struct CommentReply {
     reply: String,
 }
 
-fn valid_comment_id(id: &str) -> bool {
+pub fn valid_comment_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 100
         && id
@@ -111,17 +408,23 @@ fn valid_comment_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-pub fn resolve_comment(db: &Connection, comment_id: &str, version: i64) -> Result<()> {
+pub fn resolve_comment_in(
+    db: &Connection,
+    doc_id: &str,
+    comment_id: &str,
+    version: i64,
+) -> Result<()> {
     ensure!(valid_comment_id(comment_id), "Invalid comment ID");
     let count = db.execute(
-        "INSERT OR IGNORE INTO resolved_comments SELECT ?, id FROM versions
-         WHERE id=? AND id=(SELECT max(id) FROM versions)",
-        params![comment_id, version],
+        "INSERT OR IGNORE INTO doc_resolved_comments(doc_id, comment_id, version)
+         SELECT ?, ?, version FROM doc_versions
+         WHERE doc_id = ? AND version = ? AND version = (SELECT max(version) FROM doc_versions WHERE doc_id = ?)",
+        params![doc_id, comment_id, doc_id, version, doc_id],
     )?;
     if count == 0 {
         let resolved: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resolved_comments WHERE comment_id=?)",
-            [comment_id],
+            "SELECT EXISTS(SELECT 1 FROM doc_resolved_comments WHERE doc_id = ? AND comment_id = ?)",
+            params![doc_id, comment_id],
             |row| row.get(0),
         )?;
         ensure!(
@@ -132,17 +435,27 @@ pub fn resolve_comment(db: &Connection, comment_id: &str, version: i64) -> Resul
     Ok(())
 }
 
-pub fn reopen_comment(db: &mut Connection, comment_id: &str, resolved_version: i64) -> Result<()> {
+#[allow(dead_code)]
+pub fn resolve_comment(db: &Connection, comment_id: &str, version: i64) -> Result<()> {
+    resolve_comment_in(db, DEFAULT_DOC, comment_id, version)
+}
+
+pub fn reopen_comment_in(
+    db: &mut Connection,
+    doc_id: &str,
+    comment_id: &str,
+    resolved_version: i64,
+) -> Result<()> {
     ensure!(valid_comment_id(comment_id), "Invalid comment ID");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let removed = tx.execute(
-        "DELETE FROM resolved_comments WHERE comment_id=? AND version=?",
-        params![comment_id, resolved_version],
+        "DELETE FROM doc_resolved_comments WHERE doc_id = ? AND comment_id = ? AND version = ?",
+        params![doc_id, comment_id, resolved_version],
     )?;
     if removed == 0 {
         let still_resolved: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resolved_comments WHERE comment_id=?)",
-            [comment_id],
+            "SELECT EXISTS(SELECT 1 FROM doc_resolved_comments WHERE doc_id = ? AND comment_id = ?)",
+            params![doc_id, comment_id],
             |row| row.get(0),
         )?;
         ensure!(
@@ -151,60 +464,84 @@ pub fn reopen_comment(db: &mut Connection, comment_id: &str, resolved_version: i
         );
     } else {
         tx.execute(
-            "INSERT OR REPLACE INTO reopened_comments
-             SELECT ?, max(id) FROM versions",
-            [comment_id],
+            "INSERT OR REPLACE INTO doc_reopened_comments(doc_id, comment_id, version)
+             SELECT ?, ?, max(version) FROM doc_versions WHERE doc_id = ?",
+            params![doc_id, comment_id, doc_id],
         )?;
     }
     tx.commit()?;
     Ok(())
 }
 
-fn reopened_comments(db: &Connection) -> Result<Value> {
-    let mut stmt =
-        db.prepare("SELECT comment_id,version FROM reopened_comments ORDER BY comment_id")?;
-    let rows = stmt.query_map([], |row| {
+#[allow(dead_code)]
+pub fn reopen_comment(db: &mut Connection, comment_id: &str, resolved_version: i64) -> Result<()> {
+    reopen_comment_in(db, DEFAULT_DOC, comment_id, resolved_version)
+}
+
+fn reopened_comments_in(db: &Connection, doc_id: &str) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT comment_id, version FROM doc_reopened_comments WHERE doc_id = ? ORDER BY comment_id",
+    )?;
+    let rows = stmt.query_map([doc_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
     let comments = rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     Ok(json!(comments))
 }
 
-fn addressed_comments(db: &Connection) -> Result<Vec<Value>> {
+fn addressed_comments_in(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
-        "SELECT comment_id,version,reply,author FROM proposal_replies JOIN proposals ON proposals.id=proposal_replies.proposal_id WHERE version IS NOT NULL
-         UNION ALL SELECT comment_id,version,NULL,NULL FROM resolved_comments ORDER BY version",
+        "SELECT r.comment_id, r.version, r.reply, p.author
+         FROM doc_proposal_replies r
+         JOIN doc_proposals p ON p.id = r.proposal_id
+         WHERE p.doc_id = ? AND r.version IS NOT NULL
+         UNION ALL
+         SELECT comment_id, version, NULL, NULL
+         FROM doc_resolved_comments
+         WHERE doc_id = ?
+         ORDER BY version",
     )?;
-    let replies = stmt.query_map([], |row| {
-        Ok(
-            json!({"comment_id":row.get::<_,String>(0)?, "version":row.get::<_,i64>(1)?,
-          "reply":row.get::<_,Option<String>>(2)?, "author":row.get::<_,Option<String>>(3)?}),
-        )
+    let replies = stmt.query_map(params![doc_id, doc_id], |row| {
+        Ok(json!({
+            "comment_id": row.get::<_, String>(0)?,
+            "version": row.get::<_, i64>(1)?,
+            "reply": row.get::<_, Option<String>>(2)?,
+            "author": row.get::<_, Option<String>>(3)?
+        }))
     })?;
     Ok(replies.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn publish_replies(db: &Connection, proposal: i64, version: i64) -> Result<()> {
     db.execute(
-        "UPDATE proposal_replies SET version=? WHERE proposal_id=?",
+        "UPDATE doc_proposal_replies SET version = ? WHERE proposal_id = ?",
         params![version, proposal],
     )?;
     Ok(())
 }
-pub fn can_create_artifact(db: &Connection) -> Result<bool> {
+
+pub fn can_create_artifact_in(db: &Connection, doc_id: &str) -> Result<bool> {
     let active = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM proposals WHERE committed IS NOT NULL
-         OR id NOT IN (SELECT proposal_id FROM dismissed))",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM doc_proposals WHERE doc_id = ? AND (committed IS NOT NULL
+         OR id NOT IN (SELECT proposal_id FROM doc_dismissed)))",
+        [doc_id],
         |r| r.get::<_, bool>(0),
     )?;
     if active {
         return Ok(false);
     }
+    let has_repo_rev: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM doc_versions WHERE doc_id = ? AND is_repo_revision = 1)",
+        [doc_id],
+        |r| r.get(0),
+    )?;
+    if has_repo_rev {
+        return Ok(false);
+    }
     let latest: Option<String> = db
         .query_row(
-            "SELECT doc FROM versions ORDER BY id DESC LIMIT 1",
-            [],
+            "SELECT doc FROM doc_versions WHERE doc_id = ? ORDER BY version DESC LIMIT 1",
+            [doc_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -216,29 +553,42 @@ pub fn can_create_artifact(db: &Connection) -> Result<bool> {
     }))
 }
 
+#[allow(dead_code)]
+pub fn can_create_artifact(db: &Connection) -> Result<bool> {
+    can_create_artifact_in(db, DEFAULT_DOC)
+}
+
+#[allow(dead_code)]
 pub fn snapshot(db: &Connection) -> Result<Value> {
-    snapshot_with_draft(db, false)
+    snapshot_doc(db, DEFAULT_DOC, false)
+}
+
+#[allow(dead_code)]
+pub fn snapshot_with_draft(db: &Connection, has_local_draft: bool) -> Result<Value> {
+    snapshot_doc(db, DEFAULT_DOC, has_local_draft)
 }
 
 // Older builds inserted the delivery template when a folder was picked. A saved
 // local editor draft can still refer to that baseline even without a proposal.
-pub fn snapshot_with_draft(db: &Connection, has_local_draft: bool) -> Result<Value> {
+pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
-    let latest: Option<(i64, String)> = tx
+    let latest: Option<(i64, String, i64)> = tx
         .query_row(
-            "SELECT id,doc FROM versions ORDER BY id DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT version, doc, is_repo_revision FROM doc_versions WHERE doc_id = ? ORDER BY version DESC LIMIT 1",
+            [doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((head, doc)) = latest else {
+    let Some((head, doc, is_repo_rev)) = latest else {
         return Ok(Value::Null);
     };
     let mut stmt = tx.prepare(
-        "SELECT id,author,base,edits FROM proposals WHERE committed IS NULL AND id NOT IN (SELECT proposal_id FROM dismissed) ORDER BY id",
+        "SELECT id, author, base, edits FROM doc_proposals
+         WHERE doc_id = ? AND committed IS NULL AND id NOT IN (SELECT proposal_id FROM doc_dismissed)
+         ORDER BY id",
     )?;
     let mut pending = vec![];
-    for row in stmt.query_map([], |r| {
+    for row in stmt.query_map([doc_id], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -247,15 +597,21 @@ pub fn snapshot_with_draft(db: &Connection, has_local_draft: bool) -> Result<Val
         ))
     })? {
         let (id, author, base, edits) = row?;
-        pending.push(json!({"id":id,"author":author,"base":base,"edits":serde_json::from_str::<Value>(&edits)?}));
+        pending.push(json!({
+            "id": id,
+            "author": author,
+            "base": base,
+            "edits": serde_json::from_str::<Value>(&edits)?
+        }));
     }
     let fields: Value = serde_json::from_str(&doc)?;
     let generic = fields.get("title").is_some();
-    let baseline = (fields == delivery_template() || fields == json!({"title":"","body":""}))
+    let baseline = is_repo_rev == 0
+        && (fields == delivery_template() || fields == json!({"title":"","body":""}))
         && (head == 1
             || !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM proposals WHERE committed IS NOT NULL)",
-                [],
+                "SELECT EXISTS(SELECT 1 FROM doc_proposals WHERE doc_id = ? AND committed IS NOT NULL)",
+                [doc_id],
                 |r| r.get::<_, bool>(0),
             )?);
     if !has_local_draft && baseline && pending.is_empty() {
@@ -272,26 +628,45 @@ pub fn snapshot_with_draft(db: &Connection, has_local_draft: bool) -> Result<Val
         });
         complete.or_else(|| pending.first()).map(|p| &p["id"])
     };
-    Ok(
-        json!({"artifact_id":if generic {"document"} else {ARTIFACT},"version":head,"fields":fields,"pending":pending,"initial_proposal_id":initial,
-            "addressed_comments":addressed_comments(&tx)?,"reopened_comments":reopened_comments(&tx)?}),
-    )
+    let file_path: Option<String> = tx
+        .query_row(
+            "SELECT file_path FROM documents WHERE id = ?",
+            [doc_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(json!({
+        "doc_id": doc_id,
+        "file_path": file_path,
+        "artifact_id": if generic { "document" } else { ARTIFACT },
+        "version": head,
+        "fields": fields,
+        "pending": pending,
+        "initial_proposal_id": initial,
+        "addressed_comments": addressed_comments_in(&tx, doc_id)?,
+        "reopened_comments": reopened_comments_in(&tx, doc_id)?,
+        "comments": document_comments(&tx, doc_id)?,
+    }))
 }
+
 pub fn draft_parent(db: &Connection, id: i64) -> Result<Option<i64>> {
     Ok(db
         .query_row(
-            "SELECT draft_id FROM proposal_drafts WHERE proposal_id=?",
+            "SELECT draft_id FROM doc_proposal_drafts WHERE proposal_id = ?",
             [id],
             |row| row.get(0),
         )
         .optional()?)
 }
 
-pub fn draft_fields(db: &Connection, id: i64) -> Result<Value> {
+pub fn draft_fields_in(db: &Connection, doc_id: &str, id: i64) -> Result<Value> {
     let edits: String = db
-        .query_row("SELECT edits FROM proposals WHERE id=?", [id], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT edits FROM doc_proposals WHERE id = ? AND doc_id = ?",
+            params![id, doc_id],
+            |row| row.get(0),
+        )
         .optional()?
         .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
     let mut fields = json!({});
@@ -305,9 +680,15 @@ pub fn draft_fields(db: &Connection, id: i64) -> Result<Value> {
     Ok(fields)
 }
 
+#[allow(dead_code)]
+pub fn draft_fields(db: &Connection, id: i64) -> Result<Value> {
+    draft_fields_in(db, DEFAULT_DOC, id)
+}
+
 // The stored draft ID is also consulted on retries after the first version is committed.
-pub fn edit_draft(
+pub fn edit_draft_in(
     db: &Connection,
+    doc_id: &str,
     author: &str,
     op: &str,
     base: i64,
@@ -315,8 +696,8 @@ pub fn edit_draft(
 ) -> Result<Option<(i64, Value)>> {
     let existing = db
         .query_row(
-            "SELECT id FROM proposals WHERE author=? AND op=?",
-            params![author, op],
+            "SELECT id FROM doc_proposals WHERE doc_id = ? AND author = ? AND op = ?",
+            params![doc_id, author, op],
             |row| row.get::<_, i64>(0),
         )
         .optional()?;
@@ -330,18 +711,33 @@ pub fn edit_draft(
     } else if let Some(id) = requested {
         Some(id)
     } else {
-        let document = snapshot(db)?;
+        let document = snapshot_doc(db, doc_id, false)?;
         document["initial_proposal_id"]
             .as_i64()
             .filter(|_| document["artifact_id"] == "document" && document["version"] == base)
     };
-    id.map(|id| Ok((id, draft_fields(db, id)?))).transpose()
+    id.map(|id| Ok((id, draft_fields_in(db, doc_id, id)?)))
+        .transpose()
+}
+
+#[allow(dead_code)]
+pub fn edit_draft(
+    db: &Connection,
+    author: &str,
+    op: &str,
+    base: i64,
+    requested: Option<i64>,
+) -> Result<Option<(i64, Value)>> {
+    edit_draft_in(db, DEFAULT_DOC, author, op, base, requested)
 }
 
 pub fn retire_draft_parents(db: &Connection, proposal: i64) -> Result<()> {
     let mut child = proposal;
     while let Some(parent) = draft_parent(db, child)? {
-        db.execute("INSERT OR IGNORE INTO dismissed SELECT id FROM proposals WHERE id=? AND committed IS NULL", [parent])?;
+        db.execute(
+            "INSERT OR IGNORE INTO doc_dismissed SELECT id FROM doc_proposals WHERE id = ? AND committed IS NULL",
+            [parent],
+        )?;
         child = parent;
     }
     Ok(())
@@ -353,8 +749,10 @@ struct ProposalLinks {
     draft: Option<i64>,
 }
 
-pub fn propose_draft(
+#[allow(clippy::too_many_arguments)]
+pub fn propose_draft_in(
     db: &mut Connection,
+    doc_id: &str,
     author: &str,
     op: &str,
     base: i64,
@@ -385,6 +783,8 @@ pub fn propose_draft(
         .collect();
     propose_with_template(
         db,
+        doc_id,
+        "",
         author,
         op,
         base,
@@ -398,6 +798,43 @@ pub fn propose_draft(
     )
 }
 
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn propose_draft(
+    db: &mut Connection,
+    author: &str,
+    op: &str,
+    base: i64,
+    draft: i64,
+    fields: Value,
+    edits: Vec<Edit>,
+    replies: Vec<CommentReply>,
+) -> Result<Value> {
+    propose_draft_in(
+        db,
+        DEFAULT_DOC,
+        author,
+        op,
+        base,
+        draft,
+        fields,
+        edits,
+        replies,
+    )
+}
+
+pub fn propose_in(
+    db: &mut Connection,
+    doc_id: &str,
+    repo_path: &str,
+    author: &str,
+    op: &str,
+    base: i64,
+    edits: Vec<Edit>,
+) -> Result<Value> {
+    propose_with_replies_in(db, doc_id, repo_path, author, op, base, edits, Vec::new())
+}
+
+#[allow(dead_code)]
 pub fn propose(
     db: &mut Connection,
     author: &str,
@@ -405,10 +842,14 @@ pub fn propose(
     base: i64,
     edits: Vec<Edit>,
 ) -> Result<Value> {
-    propose_with_replies(db, author, op, base, edits, Vec::new())
+    propose_in(db, DEFAULT_DOC, "", author, op, base, edits)
 }
-pub fn propose_with_replies(
+
+#[allow(clippy::too_many_arguments)]
+pub fn propose_with_replies_in(
     db: &mut Connection,
+    doc_id: &str,
+    repo_path: &str,
     author: &str,
     op: &str,
     base: i64,
@@ -417,6 +858,8 @@ pub fn propose_with_replies(
 ) -> Result<Value> {
     propose_with_template(
         db,
+        doc_id,
+        repo_path,
         author,
         op,
         base,
@@ -426,8 +869,22 @@ pub fn propose_with_replies(
         ProposalLinks::default(),
     )
 }
-pub fn replace_suggestion(
+
+#[allow(dead_code)]
+pub fn propose_with_replies(
     db: &mut Connection,
+    author: &str,
+    op: &str,
+    base: i64,
+    edits: Vec<Edit>,
+    replies: Vec<CommentReply>,
+) -> Result<Value> {
+    propose_with_replies_in(db, DEFAULT_DOC, "", author, op, base, edits, replies)
+}
+
+pub fn replace_suggestion_in(
+    db: &mut Connection,
+    doc_id: &str,
     op: &str,
     base: i64,
     edits: Vec<Edit>,
@@ -436,6 +893,8 @@ pub fn replace_suggestion(
     let draft = draft_parent(db, previous_id)?;
     propose_with_template(
         db,
+        doc_id,
+        "",
         "You",
         op,
         base,
@@ -448,8 +907,22 @@ pub fn replace_suggestion(
         },
     )
 }
-pub fn create_document(
+
+#[allow(dead_code)]
+pub fn replace_suggestion(
     db: &mut Connection,
+    op: &str,
+    base: i64,
+    edits: Vec<Edit>,
+    previous_id: i64,
+) -> Result<Value> {
+    replace_suggestion_in(db, DEFAULT_DOC, op, base, edits, previous_id)
+}
+
+pub fn create_document_in(
+    db: &mut Connection,
+    doc_id: &str,
+    repo_path: &str,
     author: &str,
     op: &str,
     title: &str,
@@ -457,6 +930,8 @@ pub fn create_document(
 ) -> Result<Value> {
     propose_with_template(
         db,
+        doc_id,
+        repo_path,
         author,
         op,
         0,
@@ -475,8 +950,22 @@ pub fn create_document(
         ProposalLinks::default(),
     )
 }
+
+pub fn create_document(
+    db: &mut Connection,
+    author: &str,
+    op: &str,
+    title: &str,
+    markdown: &str,
+) -> Result<Value> {
+    create_document_in(db, DEFAULT_DOC, "", author, op, title, markdown)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn propose_with_template(
     db: &mut Connection,
+    doc_id: &str,
+    repo_path: &str,
     author: &str,
     op: &str,
     base: i64,
@@ -504,41 +993,51 @@ fn propose_with_template(
         "Supply at most 16 distinct comment IDs and a nonempty reply of up to 4000 bytes for each."
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let draft_title = edits
+        .iter()
+        .find(|e| e.target == "title")
+        .and_then(|e| e.value.as_str())
+        .unwrap_or("");
+    ensure_document(&tx, doc_id, repo_path, draft_title)?;
     // A null base from MCP is mapped to zero only for an explicit creation.
     let base = if base == 0 {
         if let Some(previous) = tx
             .query_row(
-                "SELECT base FROM proposals WHERE author=? AND op=?",
-                params![author, op],
+                "SELECT base FROM doc_proposals WHERE doc_id = ? AND author = ? AND op = ?",
+                params![doc_id, author, op],
                 |r| r.get(0),
             )
             .optional()?
         {
             previous
         } else {
-            ensure!(can_create_artifact(&tx)?, "An artifact already exists. Read it and suggest edits against its current version.");
+            ensure!(
+                can_create_artifact_in(&tx, doc_id)?,
+                "An artifact already exists. Read it and suggest edits against its current version."
+            );
             let latest: Option<(i64, String)> = tx
                 .query_row(
-                    "SELECT id,doc FROM versions ORDER BY id DESC LIMIT 1",
-                    [],
+                    "SELECT version, doc FROM doc_versions WHERE doc_id = ? ORDER BY version DESC LIMIT 1",
+                    [doc_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
             match latest {
                 Some((id, doc)) if serde_json::from_str::<Value>(&doc)? == template => id,
                 _ => {
+                    let next = next_version_in(&tx, doc_id)?;
                     tx.execute(
-                        "INSERT INTO versions(doc) VALUES(?)",
-                        [template.to_string()],
+                        "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 0)",
+                        params![doc_id, next, template.to_string()],
                     )?;
-                    tx.last_insert_rowid()
+                    next
                 }
             }
         }
     } else {
         base
     };
-    let doc = version(&tx, base)?;
+    let doc = version_in(&tx, doc_id, base)?;
     let mut seen = HashSet::new();
     for e in &edits {
         ensure!(seen.insert(&e.target), "Repeated field {}", e.target);
@@ -578,12 +1077,12 @@ fn propose_with_template(
     }
     let encoded = serde_json::to_string(&edits)?;
     let inserted = tx.execute(
-        "INSERT OR IGNORE INTO proposals(author,op,base,edits) VALUES(?,?,?,?)",
-        params![author, op, base, encoded],
+        "INSERT OR IGNORE INTO doc_proposals(doc_id, author, op, base, edits) VALUES (?, ?, ?, ?, ?)",
+        params![doc_id, author, op, base, encoded],
     )?;
     let (id, b, e, v): (i64, i64, String, Option<i64>) = tx.query_row(
-        "SELECT id,base,edits,committed FROM proposals WHERE author=? AND op=?",
-        params![author, op],
+        "SELECT id, base, edits, committed FROM doc_proposals WHERE doc_id = ? AND author = ? AND op = ?",
+        params![doc_id, author, op],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     ensure!(
@@ -593,34 +1092,42 @@ fn propose_with_template(
     if inserted == 1 {
         if let Some(draft) = draft {
             let active: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM proposals WHERE id=? AND id<>? AND base=? AND committed IS NULL
-                    AND id NOT IN (SELECT proposal_id FROM dismissed))
-                    AND ?=(SELECT max(id) FROM versions)",
-                params![draft,id,base,base], |row| row.get(0),
+                "SELECT EXISTS(SELECT 1 FROM doc_proposals WHERE id = ? AND doc_id = ? AND id <> ? AND base = ? AND committed IS NULL
+                    AND id NOT IN (SELECT proposal_id FROM doc_dismissed))
+                    AND ? = (SELECT max(version) FROM doc_versions WHERE doc_id = ?)",
+                params![draft, doc_id, id, base, base, doc_id],
+                |row| row.get(0),
             )?;
-            ensure!(active && doc["title"]=="" && doc["body"]=="",
-                "The draft changed. Read the document and review the current version before proposing another edit.");
+            ensure!(
+                active && doc["title"] == "" && doc["body"] == "",
+                "The draft changed. Read the document and review the current version before proposing another edit."
+            );
             tx.execute(
-                "INSERT INTO proposal_drafts VALUES (?,?)",
+                "INSERT INTO doc_proposal_drafts VALUES (?, ?)",
                 params![id, draft],
             )?;
         }
         if let Some(previous_id) = replaces {
             let changed = tx.execute(
-                "INSERT OR IGNORE INTO dismissed SELECT id FROM proposals
-                 WHERE id=? AND id<>? AND author='You' AND base=? AND committed IS NULL",
-                params![previous_id, id, base],
+                "INSERT OR IGNORE INTO doc_dismissed SELECT id FROM doc_proposals
+                 WHERE id = ? AND doc_id = ? AND id <> ? AND author = 'You' AND base = ? AND committed IS NULL",
+                params![previous_id, doc_id, id, base],
             )?;
             ensure!(changed == 1, "Only your pending suggestions can be edited.");
             tx.execute(
-                "INSERT INTO proposal_replacements VALUES(?,?)",
+                "INSERT INTO doc_proposal_replacements VALUES (?, ?)",
                 params![id, previous_id],
             )?;
+        }
+        if !draft_title.is_empty() && doc["title"] == "" {
+            touch_document(&tx, doc_id, Some(draft_title))?;
+        } else {
+            touch_document(&tx, doc_id, None)?;
         }
     } else {
         let previous: Option<i64> = tx
             .query_row(
-                "SELECT previous_id FROM proposal_replacements WHERE proposal_id=?",
+                "SELECT previous_id FROM doc_proposal_replacements WHERE proposal_id = ?",
                 [id],
                 |row| row.get(0),
             )
@@ -633,13 +1140,13 @@ fn propose_with_template(
     if inserted == 1 {
         for reply in replies {
             tx.execute(
-                "INSERT INTO proposal_replies(proposal_id,comment_id,reply) VALUES(?,?,?)",
+                "INSERT INTO doc_proposal_replies(proposal_id, comment_id, reply) VALUES (?, ?, ?)",
                 params![id, reply.comment_id, reply.reply],
             )?;
         }
     } else {
         let mut stmt = tx.prepare(
-            "SELECT comment_id,reply FROM proposal_replies WHERE proposal_id=? ORDER BY comment_id",
+            "SELECT comment_id, reply FROM doc_proposal_replies WHERE proposal_id = ? ORDER BY comment_id",
         )?;
         let previous = stmt
             .query_map([id], |row| {
@@ -655,7 +1162,7 @@ fn propose_with_template(
         );
     }
     let dismissed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM dismissed WHERE proposal_id=?)",
+        "SELECT EXISTS(SELECT 1 FROM doc_dismissed WHERE proposal_id = ?)",
         [id],
         |r| r.get(0),
     )?;
@@ -667,20 +1174,37 @@ fn propose_with_template(
         "pending"
     };
     tx.commit()?;
-    Ok(json!({"status":status,"proposal_id":id,"base_version_id":base,"committed_version_id":v}))
+    Ok(json!({
+        "status": status,
+        "proposal_id": id,
+        "base_version_id": base,
+        "committed_version_id": v,
+        "doc_id": doc_id,
+    }))
 }
-pub fn dismiss(db: &Connection, id: i64) -> Result<()> {
-    let count=db.execute("INSERT OR IGNORE INTO dismissed(proposal_id) SELECT id FROM proposals WHERE id=? AND committed IS NULL",[id])?;
+
+pub fn dismiss_in(db: &Connection, doc_id: &str, id: i64) -> Result<()> {
+    let count = db.execute(
+        "INSERT OR IGNORE INTO doc_dismissed(proposal_id)
+         SELECT id FROM doc_proposals WHERE id = ? AND doc_id = ? AND committed IS NULL",
+        params![id, doc_id],
+    )?;
     if count == 0 {
         let already: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM dismissed WHERE proposal_id=?)",
-            [id],
+            "SELECT EXISTS(SELECT 1 FROM doc_dismissed d JOIN doc_proposals p ON p.id = d.proposal_id WHERE d.proposal_id = ? AND p.doc_id = ?)",
+            params![id, doc_id],
             |r| r.get(0),
         )?;
         ensure!(already, "Suggestion is no longer pending");
     }
     Ok(())
 }
+
+#[allow(dead_code)]
+pub fn dismiss(db: &Connection, id: i64) -> Result<()> {
+    dismiss_in(db, DEFAULT_DOC, id)
+}
+
 pub fn validate_document(current: &Value) -> Result<()> {
     let limit = if current.get("title").is_some() {
         512_000
@@ -706,18 +1230,24 @@ pub fn validate_document(current: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
+pub fn apply_in(db: &mut Connection, doc_id: &str, head: i64, ids: &[i64]) -> Result<i64> {
     ensure!(!ids.is_empty(), "Select a suggestion");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current: i64 = tx.query_row("SELECT max(id) FROM versions", [], |r| r.get(0))?;
+    let current: i64 = tx.query_row(
+        "SELECT max(version) FROM doc_versions WHERE doc_id = ?",
+        [doc_id],
+        |r| r.get(0),
+    )?;
     if head != current {
         // The parent and immutable proposal set identify an already committed Apply.
         if head > 0 && head < current {
             let mut expected = ids.to_vec();
             expected.sort_unstable();
-            let mut stmt = tx.prepare("SELECT id FROM proposals WHERE committed=? ORDER BY id")?;
+            let mut stmt = tx.prepare(
+                "SELECT id FROM doc_proposals WHERE doc_id = ? AND committed = ? ORDER BY id",
+            )?;
             let committed = stmt
-                .query_map([head + 1], |row| row.get::<_, i64>(0))?
+                .query_map(params![doc_id, head + 1], |row| row.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if committed == expected {
                 return Ok(head + 1);
@@ -725,18 +1255,19 @@ pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
         }
         bail!("Version changed. Review the latest preview.");
     }
-    let mut doc = version(&tx, head)?;
+    let mut doc = version_in(&tx, doc_id, head)?;
     let mut seen = HashSet::new();
     for id in ids {
         let (base, edits): (i64, String) = tx
             .query_row(
-                "SELECT base,edits FROM proposals WHERE id=? AND committed IS NULL AND id NOT IN (SELECT proposal_id FROM dismissed)",
-                [id],
+                "SELECT base, edits FROM doc_proposals
+                 WHERE id = ? AND doc_id = ? AND committed IS NULL AND id NOT IN (SELECT proposal_id FROM doc_dismissed)",
+                params![id, doc_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("Suggestion no longer pending"))?;
-        let original = version(&tx, base)?;
+        let original = version_in(&tx, doc_id, base)?;
         for e in serde_json::from_str::<Vec<Edit>>(&edits)? {
             ensure!(
                 seen.insert(e.target.clone()) && doc[&e.target] == original[&e.target],
@@ -746,7 +1277,7 @@ pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
             doc[&e.target] = e.value;
         }
         tx.execute(
-            "UPDATE proposals SET committed=? WHERE id=?",
+            "UPDATE doc_proposals SET committed = ? WHERE id = ?",
             params![head + 1, id],
         )?;
         publish_replies(&tx, *id, head + 1)?;
@@ -754,11 +1285,319 @@ pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
     }
     validate_document(&doc)?;
     tx.execute(
-        "INSERT INTO versions VALUES(?,?)",
-        params![head + 1, doc.to_string()],
+        "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 0)",
+        params![doc_id, head + 1, doc.to_string()],
     )?;
+    touch_document(&tx, doc_id, doc["title"].as_str())?;
     tx.commit()?;
     Ok(head + 1)
+}
+
+#[allow(dead_code)]
+pub fn apply(db: &mut Connection, head: i64, ids: &[i64]) -> Result<i64> {
+    apply_in(db, DEFAULT_DOC, head, ids)
+}
+
+fn legacy_table_exists(db: &Connection, table: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+/// Migrate a legacy per-session or per-repo artifact SQLite database into the unified schema.
+/// Returns `Ok(Some(doc_id))` if the legacy DB contained a document (or matched an already migrated
+/// repo file), or `Ok(None)` if it had no active artifact.
+pub fn migrate_legacy_artifact_db(
+    tx: &Transaction,
+    legacy_path: &Path,
+    repo_path: &str,
+    fallback_doc_id: &str,
+) -> Result<Option<String>> {
+    if !legacy_path.is_file() {
+        return Ok(None);
+    }
+    let legacy = Connection::open_with_flags(
+        legacy_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    legacy.busy_timeout(Duration::from_secs(3))?;
+
+    if legacy_table_exists(&legacy, "code_evidence")? {
+        let mut stmt = legacy.prepare("SELECT id, snapshot FROM code_evidence")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, snapshot) = row?;
+            tx.execute(
+                "INSERT OR IGNORE INTO code_evidence(id, snapshot) VALUES (?, ?)",
+                params![id, snapshot],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO repo_code_evidence(repo_path, evidence_id) VALUES (?, ?)",
+                params![repo_path, id],
+            )?;
+        }
+    }
+
+    if !legacy_table_exists(&legacy, "versions")? {
+        return Ok(None);
+    }
+
+    let binding: Option<(String, Option<String>, Option<String>)> =
+        if legacy_table_exists(&legacy, "repo_markdown_binding")? {
+            legacy
+                .query_row(
+                    "SELECT path, expected, format FROM repo_markdown_binding WHERE slot = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+        } else {
+            None
+        };
+
+    let mut versions: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = legacy.prepare("SELECT id, doc FROM versions ORDER BY id ASC")?;
+        for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            versions.push(row?);
+        }
+    }
+    if versions.is_empty() && binding.is_none() {
+        return Ok(None);
+    }
+
+    let mut repo_revs = HashSet::new();
+    if legacy_table_exists(&legacy, "repo_markdown_revisions")? {
+        let mut stmt = legacy.prepare("SELECT version FROM repo_markdown_revisions")?;
+        for row in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+            repo_revs.insert(row?);
+        }
+    }
+
+    let mut dismissed = HashSet::new();
+    if legacy_table_exists(&legacy, "dismissed")? {
+        let mut stmt = legacy.prepare("SELECT proposal_id FROM dismissed")?;
+        for row in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+            dismissed.insert(row?);
+        }
+    }
+
+    type LegacyProposal = (
+        i64,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        Option<i64>,
+    );
+    let mut proposals: Vec<LegacyProposal> = Vec::new();
+    if legacy_table_exists(&legacy, "proposals")? {
+        let mut stmt = legacy.prepare(
+            "SELECT id, author, op, base, edits, committed FROM proposals ORDER BY id ASC",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })? {
+            proposals.push(row?);
+        }
+    }
+
+    let has_active_proposal = proposals
+        .iter()
+        .any(|(id, _, _, _, _, committed)| committed.is_some() || !dismissed.contains(id));
+    let has_non_template_version = versions.iter().any(|(_, doc)| {
+        serde_json::from_str::<Value>(doc).is_ok_and(|fields| {
+            fields != delivery_template() && fields != json!({"title":"","body":""})
+        })
+    });
+    if binding.is_none()
+        && repo_revs.is_empty()
+        && !has_active_proposal
+        && !has_non_template_version
+    {
+        return Ok(None);
+    }
+
+    if let Some((ref file_path, _, _)) = binding {
+        if let Some(existing) = find_document_by_file(tx, repo_path, file_path)? {
+            return Ok(Some(existing));
+        }
+    }
+
+    let latest_title = versions
+        .last()
+        .and_then(|(_, doc)| serde_json::from_str::<Value>(doc).ok())
+        .and_then(|v| v["title"].as_str().map(str::to_owned))
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            proposals.iter().rev().find_map(|(_, _, _, _, edits, _)| {
+                serde_json::from_str::<Vec<Edit>>(edits)
+                    .ok()?
+                    .into_iter()
+                    .find(|e| e.target == "title")?
+                    .value
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_owned)
+            })
+        })
+        .unwrap_or_default();
+
+    let now = now_ms();
+    let (file_path, expected_hash, format) = match binding {
+        Some((p, e, f)) => (Some(p), e, f),
+        None => (None, None, None),
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO documents(id, repo_path, file_path, title, expected_hash, format, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            fallback_doc_id,
+            repo_path,
+            file_path,
+            latest_title,
+            expected_hash,
+            format,
+            now,
+            now
+        ],
+    )?;
+
+    for (ver, doc) in &versions {
+        let is_repo = i64::from(repo_revs.contains(ver));
+        tx.execute(
+            "INSERT OR IGNORE INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, ?)",
+            params![fallback_doc_id, ver, doc, is_repo],
+        )?;
+    }
+
+    let mut id_map: HashMap<i64, i64> = HashMap::new();
+    for (old_id, author, op, base, edits, committed) in proposals {
+        tx.execute(
+            "INSERT INTO doc_proposals(doc_id, author, op, base, edits, committed) VALUES (?, ?, ?, ?, ?, ?)",
+            params![fallback_doc_id, author, op, base, edits, committed],
+        )?;
+        let new_id = tx.last_insert_rowid();
+        id_map.insert(old_id, new_id);
+        if dismissed.contains(&old_id) {
+            tx.execute(
+                "INSERT OR IGNORE INTO doc_dismissed(proposal_id) VALUES (?)",
+                [new_id],
+            )?;
+        }
+    }
+
+    if legacy_table_exists(&legacy, "proposal_drafts")? {
+        let mut stmt = legacy.prepare("SELECT proposal_id, draft_id FROM proposal_drafts")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (old_p, old_d) = row?;
+            if let (Some(&new_p), Some(&new_d)) = (id_map.get(&old_p), id_map.get(&old_d)) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO doc_proposal_drafts(proposal_id, draft_id) VALUES (?, ?)",
+                    params![new_p, new_d],
+                )?;
+            }
+        }
+    }
+
+    if legacy_table_exists(&legacy, "proposal_replacements")? {
+        let mut stmt =
+            legacy.prepare("SELECT proposal_id, previous_id FROM proposal_replacements")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (old_p, old_prev) = row?;
+            if let (Some(&new_p), Some(&new_prev)) = (id_map.get(&old_p), id_map.get(&old_prev)) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO doc_proposal_replacements(proposal_id, previous_id) VALUES (?, ?)",
+                    params![new_p, new_prev],
+                )?;
+            }
+        }
+    }
+
+    if legacy_table_exists(&legacy, "proposal_replies")? {
+        let mut stmt = legacy
+            .prepare("SELECT proposal_id, comment_id, reply, version FROM proposal_replies")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })? {
+            let (old_p, cid, reply, ver) = row?;
+            if let Some(&new_p) = id_map.get(&old_p) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO doc_proposal_replies(proposal_id, comment_id, reply, version) VALUES (?, ?, ?, ?)",
+                    params![new_p, cid, reply, ver],
+                )?;
+            }
+        }
+    }
+
+    if legacy_table_exists(&legacy, "review_commits")? {
+        let mut stmt =
+            legacy.prepare("SELECT operation, base, picks, version FROM review_commits")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })? {
+            let (op, base, picks_raw, ver) = row?;
+            let mapped_picks = if let Ok(mut picks) = serde_json::from_str::<Vec<Value>>(&picks_raw)
+            {
+                for pick in &mut picks {
+                    if let Some(old_p) = pick["proposal"].as_i64() {
+                        if let Some(&new_p) = id_map.get(&old_p) {
+                            pick["proposal"] = json!(new_p);
+                        }
+                    }
+                }
+                serde_json::to_string(&picks)?
+            } else {
+                picks_raw
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO doc_review_commits(doc_id, operation, base, picks, version) VALUES (?, ?, ?, ?, ?)",
+                params![fallback_doc_id, op, base, mapped_picks, ver],
+            )?;
+        }
+    }
+
+    if legacy_table_exists(&legacy, "resolved_comments")? {
+        let mut stmt = legacy.prepare("SELECT comment_id, version FROM resolved_comments")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (cid, ver) = row?;
+            tx.execute(
+                "INSERT OR IGNORE INTO doc_resolved_comments(doc_id, comment_id, version) VALUES (?, ?, ?)",
+                params![fallback_doc_id, cid, ver],
+            )?;
+        }
+    }
+
+    if legacy_table_exists(&legacy, "reopened_comments")? {
+        let mut stmt = legacy.prepare("SELECT comment_id, version FROM reopened_comments")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (cid, ver) = row?;
+            tx.execute(
+                "INSERT OR IGNORE INTO doc_reopened_comments(doc_id, comment_id, version) VALUES (?, ?, ?)",
+                params![fallback_doc_id, cid, ver],
+            )?;
+        }
+    }
+
+    Ok(Some(fallback_doc_id.to_owned()))
 }
 
 #[cfg(test)]
@@ -783,13 +1622,94 @@ mod tests {
             .as_i64()
             .unwrap()
     }
+
+    #[test]
+    fn unified_store_enables_wal_mode_on_disk() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "repo-workspace-wal-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("workspace.sqlite");
+        let db = open(&path)?;
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_documents_coexist_with_independent_versions_and_shared_evidence() -> Result<()> {
+        let mut db = open(Path::new(":memory:"))?;
+        let d1 = create_document_in(&mut db, "doc-a", "/repo", "codex", "c1", "Doc A", "Body A")?;
+        let d2 = create_document_in(&mut db, "doc-b", "/repo", "claude", "c1", "Doc B", "Body B")?;
+        assert_eq!(
+            apply_in(&mut db, "doc-a", 1, &[d1["proposal_id"].as_i64().unwrap()])?,
+            2
+        );
+        assert_eq!(
+            apply_in(&mut db, "doc-b", 1, &[d2["proposal_id"].as_i64().unwrap()])?,
+            2
+        );
+        let edit_a = propose_in(
+            &mut db,
+            "doc-a",
+            "/repo",
+            "claude",
+            "e1",
+            2,
+            vec![Edit {
+                target: "body".into(),
+                value: json!("Body A v3"),
+            }],
+        )?;
+        assert_eq!(
+            apply_in(
+                &mut db,
+                "doc-a",
+                2,
+                &[edit_a["proposal_id"].as_i64().unwrap()]
+            )?,
+            3
+        );
+        assert_eq!(committed_versions_in(&db, "doc-a")?, vec![3, 2]);
+        assert_eq!(committed_versions_in(&db, "doc-b")?, vec![2]);
+        assert_eq!(
+            snapshot_doc(&db, "doc-a", false)?["fields"]["body"],
+            "Body A v3"
+        );
+        assert_eq!(
+            snapshot_doc(&db, "doc-b", false)?["fields"]["body"],
+            "Body B"
+        );
+        // Cross-doc dismissal is rejected.
+        let pending_b = propose_in(
+            &mut db,
+            "doc-b",
+            "/repo",
+            "codex",
+            "e2",
+            2,
+            vec![Edit {
+                target: "body".into(),
+                value: json!("Body B pending"),
+            }],
+        )?;
+        let pid = pending_b["proposal_id"].as_i64().unwrap();
+        assert!(dismiss_in(&db, "doc-a", pid).is_err());
+        dismiss_in(&db, "doc-b", pid)?;
+        Ok(())
+    }
+
     #[test]
     fn opening_or_reading_a_chat_does_not_create_an_artifact() {
         let db = open(Path::new(":memory:")).unwrap();
         assert!(snapshot(&db).unwrap().is_null());
         assert!(snapshot_with_draft(&db, true).unwrap().is_null());
         let count: i64 = db
-            .query_row("SELECT count(*) FROM versions", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM doc_versions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
     }
@@ -818,9 +1738,10 @@ mod tests {
     #[test]
     fn legacy_sample_is_hidden_but_an_unsaved_draft_or_a_real_edit_survives() {
         let mut db = open(Path::new(":memory:")).unwrap();
+        ensure_document(&db, DEFAULT_DOC, "", "").unwrap();
         db.execute(
-            "INSERT INTO versions VALUES (1,?)",
-            [delivery_template().to_string()],
+            "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, 1, ?, 0)",
+            params![DEFAULT_DOC, delivery_template().to_string()],
         )
         .unwrap();
         assert!(snapshot(&db).unwrap().is_null());
@@ -848,6 +1769,7 @@ mod tests {
         );
         assert!(state["pending"].as_array().unwrap().is_empty());
     }
+
     #[test]
     fn document_creation_respects_versions_retries_and_dismissal() {
         let mut db = open(Path::new(":memory:")).unwrap();
@@ -876,6 +1798,7 @@ mod tests {
         assert_eq!(snapshot(&db).unwrap()["fields"]["title"], "Invoice scanner");
         assert!(create(&mut db, "overwrite").is_err());
     }
+
     #[test]
     fn history_returns_only_applied_versions_and_keeps_older_content() {
         let mut db = open(Path::new(":memory:")).unwrap();

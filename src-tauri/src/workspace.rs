@@ -1,24 +1,21 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::{
     code_evidence, diagram_preview,
     provider::{Provider, ProviderKind},
+    repo_markdown,
     session_runtime::{self, Control},
     session_store::{self, FolderBinding, Intent, Submission},
-    repo_markdown, store, trace,
+    store, trace,
 };
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default)]
@@ -50,65 +47,20 @@ use session_store::open as folders;
 
 fn saved_chats(root: &Path) -> Result<Value> {
     let db = folders(root)?;
-    let mut query = db.prepare(
-        "SELECT c.session, b.folder, json_extract(c.data, '$.harness'),
-                json_extract(c.data, '$.remote'), json_extract(c.data, '$.external'),
-                coalesce(nullif(json_extract(c.data, '$.title'), ''),
-                    (SELECT coalesce(json_extract(item.value, '$.displayText'), json_extract(item.value, '$.text'))
-                     FROM json_each(c.data, '$.items') AS item
-                     WHERE json_extract(item.value, '$.kind') = 'user' ORDER BY item.key LIMIT 1)),
-                json_extract(c.data, '$.documentOnly'), json_extract(c.data, '$.repositoryDocument')
-         FROM chats AS c JOIN bindings AS b ON c.session = b.session
-         WHERE json_valid(c.data) ORDER BY c.rowid DESC",
-    )?;
-    let mut rows = query.query([])?;
-    let mut chats = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let title: Option<String> = row.get(5)?;
-        let Some(title) = title.filter(|title| !title.trim().is_empty()) else {
-            continue;
-        };
-        let harness: Option<String> = row.get(2)?;
-        let harness = harness.or_else(|| recorded_harness(root, &id));
-        let Some(harness) = harness.filter(|name| ProviderKind::try_from(name.as_str()).is_ok())
-        else {
-            continue;
-        };
-        let folder: String = row.get(1)?;
-        let upstream: Option<String> = row.get(3)?;
-        let external: Option<bool> = row.get(4)?;
-        let document_only: Option<bool> = row.get(6)?;
-        let repo_document: Option<bool> = row.get(7)?;
-        let title: String = title
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(70)
-            .collect();
-        chats.push(json!({"id":id,"title":title,"folder":folder,"harness":harness,
-            "upstreamId":upstream,"external":external.unwrap_or(false),"started":!document_only.unwrap_or(false),
-            "repoDocument":repo_document.unwrap_or(false),"nativeChat":true,"draft":""}));
-    }
+    let state = session_store::list_sessions(&db, root)?;
+    let chats: Vec<Value> = state["sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| {
+            entry["folder"].as_str().is_some_and(|f| !f.is_empty())
+                && (entry["started"] == true || entry["repoDocument"] == true)
+        })
+        .collect();
     Ok(json!(chats))
 }
 
-fn recorded_harness(root: &Path, id: &str) -> Option<String> {
-    ensure_id(id).ok()?;
-    let path = root.join("session-events").join(format!("{id}.jsonl"));
-    let trace = BufReader::new(File::open(path).ok()?);
-    trace.lines().map_while(Result::ok).find_map(|line| {
-        let entry: Value = serde_json::from_str(&line).ok()?;
-        if matches!(
-            entry["event"].as_str(),
-            Some("harness.start" | "chat.submit")
-        ) {
-            return entry["detail"]["harness"].as_str().map(str::to_owned);
-        }
-        None
-    })
-}
 fn resolve_folder(path: &Path) -> Result<PathBuf> {
     let expanded = match path.strip_prefix("~") {
         Ok(rest) => {
@@ -174,33 +126,33 @@ fn bind_folder(
         .to_str()
         .ok_or_else(|| anyhow!("Folder name is not valid UTF-8"))?
         .to_owned();
-    let current: Option<String> = registry
-        .query_row(
-            "SELECT a.db FROM bindings b JOIN folder_identities f USING (session)
-             JOIN artifact_paths a ON a.session=b.session AND a.folder=b.folder
-             WHERE b.session=? AND b.folder=? AND f.identity=?",
-            [id, path.as_str(), identity.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(db) = current
-        .map(|file| root.join(file))
-        .filter(|path| path.is_file())
-    {
-        w.db = Some(db);
+    let unified = session_store::db_path(root);
+    let current_matches: bool = registry.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bindings b JOIN folder_identities f USING (session)
+         WHERE b.session=? AND b.folder=? AND f.identity=?)",
+        [id, path.as_str(), identity.as_str()],
+        |row| row.get(0),
+    )?;
+    if current_matches && unified.is_file() {
+        diagram_preview::initialize(&registry)?;
+        w.db = Some(unified);
         w.repo = Some(repo);
         w.folder_identity = Some(identity.clone());
-        return Ok(FolderBinding { folder: path, identity });
+        return Ok(FolderBinding {
+            folder: path,
+            identity,
+        });
     }
     let _claim = session_store::lock(root, id)?.context("This session is running.")?;
-    let hash = format!("{:x}", Sha256::digest(repo.as_os_str().as_encoded_bytes()));
     let tx = registry.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if session_store::read(&tx, id)?.chat["remote"].is_string() {
-        let original: Option<(String, Option<String>)> = tx.query_row(
-            "SELECT folder, identity FROM bindings LEFT JOIN folder_identities USING(session) WHERE session=?",
-            [id],
-            |row| Ok((row.get(0)?,row.get(1)?)),
-        ).optional()?;
+        let original: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT folder, identity FROM bindings LEFT JOIN folder_identities USING(session) WHERE session=?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         ensure!(
             original.is_none_or(
                 |(folder, saved)| folder == path && saved.is_none_or(|saved| saved == identity)
@@ -208,69 +160,34 @@ fn bind_folder(
             "Open the original folder for this conversation."
         );
     }
-    let previous: Option<String> = tx.query_row(
-        "SELECT a.db FROM bindings AS b JOIN artifact_paths AS a ON b.session=a.session AND b.folder=a.folder
-         WHERE b.session=? AND b.folder!=?",
-        [id, &path], |row| row.get(0),
-    ).optional()?;
-    if let Some(previous) = previous
-        .map(|name| root.join(name))
-        .filter(|path| path.is_file())
-    {
-        ensure!(
-            !repo_markdown::is_bound(&store::open(&previous)?)?,
-            "This chat has a repository document. Start a new chat to select a different folder."
-        );
-    }
-    let filename = artifact_file(&tx, root, id, &path, &hash)?;
-    let db = root.join(filename);
-    diagram_preview::initialize(&store::open(&db)?)?;
+    ensure!(
+        !session_store::has_document_in_other_folder(&tx, id, &path)?,
+        "This chat has a repository document. Start a new chat to select a different folder."
+    );
     tx.execute("INSERT OR REPLACE INTO bindings VALUES (?,?)", [id, &path])?;
     tx.execute(
         "INSERT OR REPLACE INTO folder_identities VALUES (?,?)",
         [id, &identity],
     )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO artifact_paths VALUES (?,?,?)",
+        [id, &path, session_store::UNIFIED_DB_NAME],
+    )?;
+    tx.execute(
+        "UPDATE session_catalog SET folder = ?, updated_at = ? WHERE session = ?",
+        rusqlite::params![&path, store::now_ms(), id],
+    )?;
     tx.commit()?;
-    w.db = Some(db);
+    diagram_preview::initialize(&registry)?;
+    w.db = Some(unified);
     w.repo = Some(repo);
     w.folder_identity = Some(identity.clone());
-    Ok(FolderBinding { folder: path, identity })
+    Ok(FolderBinding {
+        folder: path,
+        identity,
+    })
 }
-// Old releases kept one database per repository. An existing binding retains
-// that database; new sessions in the same folder get their own empty store.
-fn artifact_file(
-    registry: &rusqlite::Transaction,
-    root: &Path,
-    id: &str,
-    path: &str,
-    hash: &str,
-) -> Result<String> {
-    use rusqlite::OptionalExtension;
-    let saved: Option<String> = registry
-        .query_row(
-            "SELECT db FROM artifact_paths WHERE session=? AND folder=?",
-            [id, path],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(file) = saved {
-        return Ok(file);
-    }
-    let legacy = format!("{hash}.sqlite");
-    let old_binding:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM bindings WHERE session=? AND folder=?) OR NOT EXISTS(SELECT 1 FROM bindings WHERE folder=? UNION ALL SELECT 1 FROM artifact_paths WHERE folder=?)",[id,path,path,path],|r|r.get(0))?;
-    let filename = if old_binding && root.join(&legacy).is_file() {
-        legacy
-    } else {
-        format!("{id}-{hash}.sqlite")
-    };
-    registry.execute(
-        "INSERT INTO artifact_paths VALUES (?,?,?)",
-        [id, path, &filename],
-    )?;
-    Ok(filename)
-}
-// An empty per-repository store from older releases can still be shared
-// by several legacy chats. Migrate only the chat importing a new document.
+
 fn open_repository_document(
     root: &Path,
     w: &mut Workspace,
@@ -286,63 +203,182 @@ fn open_repository_document(
     ProviderKind::try_from(harness).map_err(|e| anyhow!(e))?;
     w.visible_folder(binding)?;
     let repo = w.markdown_repo()?;
-    let mut registry = folders(root)?;
-    let tx = registry.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    session_store::require_binding(&tx, session_id, binding)?;
+    let mut db = folders(root)?;
+    session_store::require_binding(&db, session_id, binding)?;
     let folder = &binding.folder;
-
-    let mut db = w.db()?;
-    let legacy_name = format!("{:x}.sqlite", Sha256::digest(folder.as_bytes()));
-    let legacy = db
-        .path()
-        .and_then(|path| Path::new(path).file_name())
-        .is_some_and(|name| name == legacy_name.as_str());
-    let destination = if legacy && store::can_create_artifact(&db)? {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let file = format!("{session_id}-repository-{nonce}.sqlite");
-        let copy = root.join(&file);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&copy)?;
-        Some((file, copy))
-    } else {
-        None
-    };
-    let import = (|| {
-        if let Some((file, copy)) = &destination {
-            db.execute(
-                "VACUUM INTO ?",
-                [copy.to_str().context("App data path is not UTF-8")?],
-            )?;
-            db = store::open(copy)?;
-            tx.execute(
-                "UPDATE artifact_paths SET db=? WHERE session=? AND folder=?",
-                [file, session_id, folder],
-            )?;
-        }
-        let result = repo_markdown::open(&mut db, &repo, path)?;
-        let chat = json!({"documentOnly":true,"repositoryDocument":true,
-            "harness":harness,"title":result["title"],"items":[]});
+    let new_doc_id = session_store::new_id(&db)?;
+    let result = repo_markdown::open_doc(&mut db, &repo, folder, path, &new_doc_id)?;
+    let doc_id = result["docId"]
+        .as_str()
+        .context("Missing document ID")?
+        .to_owned();
+    let title = result["title"].as_str().unwrap_or("");
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    session_store::set_active_doc(&tx, session_id, &doc_id)?;
+    let existing_chat = session_store::read(&tx, session_id)?;
+    if existing_chat.revision == 0 {
+        let chat = json!({
+            "documentOnly": true,
+            "repositoryDocument": true,
+            "harness": harness,
+            "title": title,
+            "items": []
+        });
         tx.execute(
             "INSERT OR IGNORE INTO chats VALUES (?,?)",
             [session_id, &chat.to_string()],
         )?;
-        tx.commit()?;
-        Ok(result)
-    })();
-    drop(db);
-    if let Some((_, copy)) = destination {
-        if import.is_ok() {
-            w.db = Some(copy);
-        } else {
-            let _ = fs::remove_file(copy);
-        }
+        session_store::upsert_session(
+            &tx,
+            session_id,
+            &json!({
+                "title": title,
+                "folder": folder,
+                "harness": harness,
+                "repoDocument": true,
+                "activeDocId": doc_id,
+                "nativeChat": true,
+            }),
+        )?;
+    } else if existing_chat.chat["documentOnly"] == true && existing_chat.chat["remote"].is_null() {
+        tx.execute(
+            "UPDATE chats SET data = json_set(data, '$.title', ?, '$.repositoryDocument', json('true')) WHERE session = ?",
+            rusqlite::params![title, session_id],
+        )?;
+        session_store::upsert_session(
+            &tx,
+            session_id,
+            &json!({
+                "title": title,
+                "folder": folder,
+                "repoDocument": true,
+                "activeDocId": doc_id,
+            }),
+        )?;
+    } else {
+        session_store::upsert_session(
+            &tx,
+            session_id,
+            &json!({
+                "activeDocId": doc_id,
+            }),
+        )?;
     }
-    import
+    tx.commit()?;
+    Ok(result)
+}
+
+fn open_workspace_document(
+    root: &Path,
+    w: &mut Workspace,
+    session_id: &str,
+    doc_id: &str,
+    harness: Option<&str>,
+) -> Result<Value> {
+    ensure!(
+        !w.running(),
+        "Wait for the agent turn to finish before switching documents."
+    );
+    let folder = w
+        .folder()?
+        .to_str()
+        .context("Folder name is not valid UTF-8")?
+        .to_owned();
+    let mut db = folders(root)?;
+    let meta = store::document_meta(&db, doc_id)?
+        .context("This document is unavailable in the workspace.")?;
+    ensure!(
+        meta.repo_path.is_empty() || meta.repo_path == folder,
+        "This document belongs to a different repository."
+    );
+    let snap = store::snapshot_doc(&db, doc_id, false)?;
+    ensure!(!snap.is_null(), "This document is unavailable.");
+    let title = store::display_title_in(&db, doc_id)?;
+    let version = snap["version"].as_i64().unwrap_or(1);
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    session_store::set_active_doc(&tx, session_id, doc_id)?;
+    let existing_chat = session_store::read(&tx, session_id)?;
+    if existing_chat.revision == 0 {
+        if let Some(harness) = harness {
+            ProviderKind::try_from(harness).map_err(|e| anyhow!(e))?;
+            let chat = json!({
+                "documentOnly": true,
+                "repositoryDocument": meta.file_path.is_some(),
+                "harness": harness,
+                "title": title,
+                "items": []
+            });
+            tx.execute(
+                "INSERT OR IGNORE INTO chats VALUES (?,?)",
+                [session_id, &chat.to_string()],
+            )?;
+            session_store::upsert_session(
+                &tx,
+                session_id,
+                &json!({
+                    "title": title,
+                    "folder": folder,
+                    "harness": harness,
+                    "repoDocument": meta.file_path.is_some(),
+                    "activeDocId": doc_id,
+                    "nativeChat": true,
+                }),
+            )?;
+        }
+    } else if existing_chat.chat["documentOnly"] == true && existing_chat.chat["remote"].is_null() {
+        tx.execute(
+            "UPDATE chats SET data = json_set(data, '$.title', ?) WHERE session = ?",
+            rusqlite::params![&title, session_id],
+        )?;
+        session_store::upsert_session(
+            &tx,
+            session_id,
+            &json!({
+                "title": title,
+                "repoDocument": meta.file_path.is_some(),
+                "activeDocId": doc_id,
+            }),
+        )?;
+    } else {
+        session_store::upsert_session(&tx, session_id, &json!({ "activeDocId": doc_id }))?;
+    }
+    tx.commit()?;
+    Ok(json!({
+        "docId": doc_id,
+        "path": meta.file_path,
+        "version": version,
+        "title": title,
+    }))
+}
+
+fn resolve_doc_id(
+    db: &rusqlite::Connection,
+    w: &Workspace,
+    session_id: &str,
+    explicit: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(doc_id) = explicit.filter(|s| !s.is_empty()) {
+        if let Some(meta) = store::document_meta(db, doc_id)? {
+            if let Some(repo) = w.repo.as_deref().and_then(|p| p.to_str()) {
+                ensure!(
+                    meta.repo_path.is_empty() || meta.repo_path == repo,
+                    "This document belongs to a different repository."
+                );
+            }
+        }
+        return Ok(Some(doc_id.to_owned()));
+    }
+    session_store::active_doc_id(db, session_id)
 }
 
 impl Workspace {
+    fn evidence_repo(&self) -> Result<code_evidence::EvidenceRepo<'_>> {
+        Ok(code_evidence::EvidenceRepo {
+            path: self.repo.as_deref().context("Choose a folder first")?,
+            available: self.folder().is_ok(),
+        })
+    }
+
     fn folder(&self) -> Result<&Path> {
         let folder = self.repo.as_deref().context("Choose a folder first")?;
         let identity = self
@@ -358,11 +394,11 @@ impl Workspace {
         repo_markdown::Repository::open(folder, self.folder_identity.as_deref().unwrap())
     }
     fn db(&self) -> Result<rusqlite::Connection> {
-        store::connect(
-            self.db
-                .as_deref()
-                .ok_or_else(|| anyhow!("Open a repository first"))?,
-        )
+        let path = self
+            .db
+            .as_deref()
+            .ok_or_else(|| anyhow!("Open a repository first"))?;
+        store::open(path)
     }
     pub fn running(&self) -> bool {
         self.turn.as_ref().is_some_and(|turn| turn.running())
@@ -372,7 +408,8 @@ impl Workspace {
         ensure!(
             self.repo.as_deref() == Some(Path::new(&binding.folder))
                 && self.folder_identity.as_deref() == Some(binding.identity.as_str()),
-            "{}", session_store::CHANGED_FOLDER
+            "{}",
+            session_store::CHANGED_FOLDER
         );
         self.folder()
     }
@@ -397,25 +434,25 @@ impl Workspace {
     }
 
     fn refresh_binding(&mut self, root: &Path, id: &str) -> Result<()> {
-        type Binding = (String, Option<String>, Option<String>);
+        type Binding = (String, Option<String>);
         let binding: Option<Binding> = folders(root)?
             .query_row(
-                "SELECT b.folder, f.identity, a.db FROM bindings b
-             LEFT JOIN folder_identities f USING (session)
-             LEFT JOIN artifact_paths a ON a.session = b.session AND a.folder = b.folder
-             WHERE b.session=?",
+                "SELECT b.folder, f.identity FROM bindings b
+                 LEFT JOIN folder_identities f USING (session)
+                 WHERE b.session=?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((folder, identity, db)) = binding else {
+        let Some((folder, identity)) = binding else {
             self.repo = None;
             self.folder_identity = None;
             self.db = None;
             return Ok(());
         };
         let folder = PathBuf::from(folder);
-        let db = db.map(|file| root.join(file)).filter(|path| path.is_file());
+        let unified = session_store::db_path(root);
+        let db = unified.is_file().then_some(unified);
         if (identity.is_none() || db.is_none())
             && folder_identity(&folder)
                 .is_ok_and(|actual| identity.as_ref().is_none_or(|expected| &actual == expected))
@@ -463,6 +500,11 @@ pub enum Command {
         expected_folder: Option<String>,
     },
     ListRepoDocuments {},
+    ListWorkspaceDocuments {},
+    OpenDocument {
+        doc_id: String,
+        harness: Option<String>,
+    },
     SetDocumentHarness {
         harness: String,
         expected_revision: i64,
@@ -473,15 +515,19 @@ pub enum Command {
         harness: String,
         binding: FolderBinding,
     },
-    RepoDocumentStatus {},
+    RepoDocumentStatus {
+        doc_id: Option<String>,
+    },
     SaveRepoDocument {
         path: String,
         version: i64,
+        doc_id: Option<String>,
     },
     ReconcileRepoDocument {
         version: i64,
         observed: Option<String>,
         choice: repo_markdown::Resolution,
+        doc_id: Option<String>,
     },
     ListCodeFiles {},
     InspectCodeFile {
@@ -500,6 +546,7 @@ pub enum Command {
     OpenCodeCitation {
         href: String,
         label: Option<String>,
+        doc_id: Option<String>,
     },
     SaveChat {
         data: String,
@@ -521,6 +568,45 @@ pub enum Command {
         run_id: String,
     },
     ListSavedChats {},
+    ListSessions {},
+    UpsertSession {
+        session: Value,
+    },
+    SetWorkspacePref {
+        key: String,
+        value: String,
+    },
+    MigrateClientState {
+        payload: Value,
+    },
+    ReadSessionDraft {
+        since_version: Option<String>,
+    },
+    SaveSessionDraft {
+        text: String,
+        text_id: String,
+        references: Value,
+        version: String,
+    },
+    SavePendingSubmission {
+        run_id: String,
+        text: String,
+        text_id: String,
+        references: Value,
+    },
+    ConsumePendingSubmission {
+        run_id: String,
+    },
+    DeletePendingSubmission {
+        run_id: String,
+    },
+    ReadDocReviewState {
+        doc_id: Option<String>,
+    },
+    SaveDocReviewState {
+        doc_id: Option<String>,
+        patch: Value,
+    },
     ReadChat {},
     ReadScreen {},
     ListHarnesses {},
@@ -541,6 +627,7 @@ pub enum Command {
     },
     Snapshot {
         has_local_draft: Option<bool>,
+        doc_id: Option<String>,
     },
     TakeDiagramPreview {
         run_id: String,
@@ -551,26 +638,35 @@ pub enum Command {
         preview: Option<diagram_preview::Preview>,
         error: Option<String>,
     },
-    ListVersions {},
-    ListChanges {},
+    ListVersions {
+        doc_id: Option<String>,
+    },
+    ListChanges {
+        doc_id: Option<String>,
+    },
     CommitChanges {
         head: i64,
         operation: String,
         picks: Vec<crate::review_queue::Pick>,
+        doc_id: Option<String>,
     },
     ReadVersion {
         version: i64,
+        doc_id: Option<String>,
     },
     ReadCopyVersion {
         version: i64,
+        doc_id: Option<String>,
     },
     ResolveComment {
         comment_id: String,
         version: i64,
+        doc_id: Option<String>,
     },
     ReopenComment {
         comment_id: String,
         resolved_version: i64,
+        doc_id: Option<String>,
     },
     Suggest {
         base: i64,
@@ -578,13 +674,16 @@ pub enum Command {
         edits: Vec<store::Edit>,
         replaces: Option<i64>,
         draft: Option<i64>,
+        doc_id: Option<String>,
     },
     Dismiss {
         id: i64,
+        doc_id: Option<String>,
     },
     Apply {
         head: i64,
         ids: Vec<i64>,
+        doc_id: Option<String>,
     },
     TraceUi {
         run_id: Option<String>,
@@ -642,7 +741,11 @@ pub fn bound_provider_request(
         Command::ListHarnessCommands { harness, binding } => {
             (ProviderQuery::Commands(harness.clone()), binding)
         }
-        Command::ListExternalSessions { harness, cursor, binding } => (
+        Command::ListExternalSessions {
+            harness,
+            cursor,
+            binding,
+        } => (
             ProviderQuery::ExternalSessions {
                 harness: harness.clone(),
                 upstream_id: None,
@@ -884,6 +987,17 @@ pub fn dispatch(
             request,
             Command::ListFolders { .. }
                 | Command::ListSavedChats {}
+                | Command::ListSessions {}
+                | Command::UpsertSession { .. }
+                | Command::SetWorkspacePref { .. }
+                | Command::MigrateClientState { .. }
+                | Command::ReadSessionDraft { .. }
+                | Command::SaveSessionDraft { .. }
+                | Command::SavePendingSubmission { .. }
+                | Command::ConsumePendingSubmission { .. }
+                | Command::DeletePendingSubmission { .. }
+                | Command::ReadDocReviewState { .. }
+                | Command::SaveDocReviewState { .. }
                 | Command::ListHarnesses {}
                 | Command::TraceUi { .. }
         ) {
@@ -927,10 +1041,26 @@ fn dispatch_workspace(
                 "The selected folder changed. Choose the folder again."
             );
             Ok(json!(bind_folder(
-                w, root, session_id, Path::new(&path), identity.as_deref()
+                w,
+                root,
+                session_id,
+                Path::new(&path),
+                identity.as_deref()
             )?))
         }
         Command::ListRepoDocuments {} => Ok(json!(repo_markdown::list(&w.markdown_repo()?)?)),
+        Command::ListWorkspaceDocuments {} => {
+            let folder = w
+                .folder()?
+                .to_str()
+                .context("Folder name is not valid UTF-8")?
+                .to_owned();
+            session_store::list_workspace_documents(&folders(root)?, session_id, &folder)
+        }
+        Command::OpenDocument { doc_id, harness } => {
+            w.refresh_binding(root, session_id)?;
+            open_workspace_document(root, w, session_id, &doc_id, harness.as_deref())
+        }
         Command::SetDocumentHarness {
             harness,
             expected_revision,
@@ -947,25 +1077,53 @@ fn dispatch_workspace(
                 &binding,
             )?)?)
         }
-        Command::OpenRepoDocument { path, harness, binding } => {
+        Command::OpenRepoDocument {
+            path,
+            harness,
+            binding,
+        } => {
             w.refresh_binding(root, session_id)?;
             open_repository_document(root, w, session_id, &path, &harness, &binding)
         }
-        Command::RepoDocumentStatus {} => repo_markdown::status(&w.db()?, &w.markdown_repo()?),
-        Command::SaveRepoDocument { path, version } => {
-            repo_markdown::save(&mut w.db()?, &w.markdown_repo()?, version, &path)
+        Command::RepoDocumentStatus { doc_id } => {
+            let db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("Commit the document before saving to the repository.")?;
+            repo_markdown::status_doc(&db, &id, &w.markdown_repo()?)
+        }
+        Command::SaveRepoDocument {
+            path,
+            version,
+            doc_id,
+        } => {
+            let mut db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("Commit the document before saving to the repository.")?;
+            let folder = w
+                .folder()?
+                .to_str()
+                .context("Folder name is not valid UTF-8")?
+                .to_owned();
+            repo_markdown::save_doc(&mut db, &id, &folder, &w.markdown_repo()?, version, &path)
         }
         Command::ReconcileRepoDocument {
             version,
             observed,
             choice,
-        } => repo_markdown::reconcile(
-            &mut w.db()?,
-            &w.markdown_repo()?,
-            version,
-            observed.as_deref(),
-            choice,
-        ),
+            doc_id,
+        } => {
+            let mut db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("This document has no repository path.")?;
+            repo_markdown::reconcile_doc(
+                &mut db,
+                &id,
+                &w.markdown_repo()?,
+                version,
+                observed.as_deref(),
+                choice,
+            )
+        }
         Command::ListCodeFiles {} => Ok(json!(code_evidence::list_files(w.folder()?)?)),
         Command::InspectCodeFile { path } => Ok(json!(code_evidence::inspect(w.folder()?, &path)?)),
         Command::CaptureCodeEvidence {
@@ -983,13 +1141,20 @@ fn dispatch_workspace(
             end_line,
             symbol,
         ),
-        Command::OpenCodeEvidence { id } => code_evidence::open(&w.db()?, w.folder().ok(), &id),
-        Command::OpenCodeCitation { href, label } => {
+        Command::OpenCodeEvidence { id } => code_evidence::open(&w.db()?, w.evidence_repo()?, &id),
+        Command::OpenCodeCitation {
+            href,
+            label,
+            doc_id,
+        } => {
             let db = w.db()?;
-            let doc_path = repo_markdown::bound_path(&db)?;
+            let doc_path = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .map(|id| repo_markdown::bound_path(&db, &id))
+                .transpose()?
+                .flatten();
             code_evidence::open_citation(
                 &db,
-                w.folder().ok(),
+                w.evidence_repo()?,
                 doc_path.as_deref(),
                 &href,
                 label.as_deref(),
@@ -1012,6 +1177,75 @@ fn dispatch_workspace(
             unreachable!()
         }
         Command::ListSavedChats {} => saved_chats(root),
+        Command::ListSessions {} => session_store::list_sessions(&folders(root)?, root),
+        Command::UpsertSession { session } => {
+            session_store::upsert_session(&folders(root)?, session_id, &session)
+        }
+        Command::SetWorkspacePref { key, value } => {
+            session_store::set_workspace_pref(&folders(root)?, &key, &value)?;
+            Ok(Value::Null)
+        }
+        Command::MigrateClientState { payload } => {
+            session_store::migrate_client_state(&mut folders(root)?, &payload)
+        }
+        Command::ReadSessionDraft { since_version } => {
+            session_store::read_session_draft(&folders(root)?, session_id, since_version.as_deref())
+        }
+        Command::SaveSessionDraft {
+            text,
+            text_id,
+            references,
+            version,
+        } => {
+            session_store::save_session_draft(
+                &folders(root)?,
+                session_id,
+                &text,
+                &text_id,
+                &references,
+                &version,
+            )?;
+            Ok(Value::Null)
+        }
+        Command::SavePendingSubmission {
+            run_id,
+            text,
+            text_id,
+            references,
+        } => {
+            session_store::save_pending_submission(
+                &folders(root)?,
+                session_id,
+                &run_id,
+                &text,
+                &text_id,
+                &references,
+            )?;
+            Ok(Value::Null)
+        }
+        Command::ConsumePendingSubmission { run_id } => {
+            session_store::consume_pending_submission(&mut folders(root)?, session_id, &run_id)
+        }
+        Command::DeletePendingSubmission { run_id } => {
+            session_store::delete_pending_submission(&folders(root)?, session_id, &run_id)?;
+            Ok(Value::Null)
+        }
+        Command::ReadDocReviewState { doc_id } => {
+            let db = folders(root)?;
+            let id = doc_id
+                .filter(|s| !s.is_empty())
+                .or(session_store::active_doc_id(&db, session_id)?)
+                .unwrap_or_else(|| store::DEFAULT_DOC.to_owned());
+            session_store::read_doc_review_state(&db, session_id, &id)
+        }
+        Command::SaveDocReviewState { doc_id, patch } => {
+            let mut db = folders(root)?;
+            let id = doc_id
+                .filter(|s| !s.is_empty())
+                .or(session_store::active_doc_id(&db, session_id)?)
+                .unwrap_or_else(|| store::DEFAULT_DOC.to_owned());
+            session_store::save_doc_review_state(&mut db, session_id, &id, &patch)
+        }
         Command::ReadChat {} | Command::ReadScreen {} => {
             let query = if matches!(request, Command::ReadChat {}) {
                 "SELECT data FROM chats WHERE session=?"
@@ -1023,8 +1257,19 @@ fn dispatch_workspace(
                 .optional()?;
             Ok(json!(data))
         }
-        Command::Snapshot { has_local_draft } => {
-            store::snapshot_with_draft(&w.db()?, has_local_draft.unwrap_or(false))
+        Command::Snapshot {
+            has_local_draft,
+            doc_id,
+        } => {
+            let db = w.db()?;
+            let Some(id) = resolve_doc_id(&db, w, session_id, doc_id.as_deref())? else {
+                return Ok(Value::Null);
+            };
+            let mut snap = store::snapshot_doc(&db, &id, has_local_draft.unwrap_or(false))?;
+            if !snap.is_null() {
+                snap["attached_sessions"] = json!(session_store::attached_sessions(&db, &id)?);
+            }
+            Ok(snap)
         }
         Command::TakeDiagramPreview { run_id } => {
             if w.turn
@@ -1049,28 +1294,50 @@ fn dispatch_workspace(
             }
             Ok(Value::Null)
         }
-        Command::ListVersions {} => Ok(json!(store::committed_versions(&w.db()?)?)),
-        Command::ListChanges {} => crate::review_queue::list(&w.db()?),
+        Command::ListVersions { doc_id } => {
+            let db = w.db()?;
+            let Some(id) = resolve_doc_id(&db, w, session_id, doc_id.as_deref())? else {
+                return Ok(json!([]));
+            };
+            Ok(json!(store::committed_versions_in(&db, &id)?))
+        }
+        Command::ListChanges { doc_id } => {
+            let db = w.db()?;
+            let Some(id) = resolve_doc_id(&db, w, session_id, doc_id.as_deref())? else {
+                return Ok(json!({"head": null, "changes": []}));
+            };
+            crate::review_queue::list_doc(&db, &id)
+        }
         Command::CommitChanges {
             head,
             operation,
             picks,
-        } => Ok(json!(crate::review_queue::commit(
-            &mut w.db()?,
-            head,
-            &operation,
-            picks
-        )?)),
-        Command::ReadVersion { version } => store::committed_version(&w.db()?, version),
-        Command::ReadCopyVersion { version } => {
+            doc_id,
+        } => {
+            let mut db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            Ok(json!(crate::review_queue::commit_doc(
+                &mut db, &id, head, &operation, picks
+            )?))
+        }
+        Command::ReadVersion { version, doc_id } => {
             let db = w.db()?;
-            let mut revision = store::revision_for_copy(&db, version)?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            store::committed_version_in(&db, &id, version)
+        }
+        Command::ReadCopyVersion { version, doc_id } => {
+            let db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            let mut revision = store::revision_for_copy_in(&db, &id, version)?;
             if revision["artifact_id"] == "document" {
                 if let Some(body) = revision["fields"]["body"].as_str() {
-                    let doc_path = repo_markdown::bound_path(&db)?;
+                    let doc_path = repo_markdown::bound_path(&db, &id)?;
                     revision["code_evidence"] = code_evidence::resolve_for_copy(
                         &db,
-                        w.folder().ok(),
+                        w.evidence_repo()?,
                         doc_path.as_deref(),
                         body,
                     );
@@ -1081,15 +1348,23 @@ fn dispatch_workspace(
         Command::ResolveComment {
             comment_id,
             version,
+            doc_id,
         } => {
-            store::resolve_comment(&w.db()?, &comment_id, version)?;
+            let db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            store::resolve_comment_in(&db, &id, &comment_id, version)?;
             Ok(Value::Null)
         }
         Command::ReopenComment {
             comment_id,
             resolved_version,
+            doc_id,
         } => {
-            store::reopen_comment(&mut w.db()?, &comment_id, resolved_version)?;
+            let mut db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            store::reopen_comment_in(&mut db, &id, &comment_id, resolved_version)?;
             Ok(Value::Null)
         }
         Command::Suggest {
@@ -1098,23 +1373,58 @@ fn dispatch_workspace(
             edits,
             replaces,
             draft,
+            doc_id,
         } => {
             let mut db = w.db()?;
+            let repo_path = w
+                .repo
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let id = match resolve_doc_id(&db, w, session_id, doc_id.as_deref())? {
+                Some(id) => id,
+                None if base == 0 => {
+                    let id = session_store::new_id(&db)?;
+                    session_store::set_active_doc(&db, session_id, &id)?;
+                    id
+                }
+                None => return Err(anyhow!("No active document.")),
+            };
             if let Some(previous) = replaces {
-                store::replace_suggestion(&mut db, &op, base, edits, previous)
+                store::replace_suggestion_in(&mut db, &id, &op, base, edits, previous)
             } else if let Some(draft) = draft {
-                let (draft, fields) = store::edit_draft(&db, "You", &op, base, Some(draft))?
-                    .ok_or_else(|| anyhow!("The draft is unavailable."))?;
-                store::propose_draft(&mut db, "You", &op, base, draft, fields, edits, Vec::new())
+                let (draft, fields) =
+                    store::edit_draft_in(&db, &id, "You", &op, base, Some(draft))?
+                        .ok_or_else(|| anyhow!("The draft is unavailable."))?;
+                store::propose_draft_in(
+                    &mut db,
+                    &id,
+                    "You",
+                    &op,
+                    base,
+                    draft,
+                    fields,
+                    edits,
+                    Vec::new(),
+                )
             } else {
-                store::propose(&mut db, "You", &op, base, edits)
+                store::propose_in(&mut db, &id, &repo_path, "You", &op, base, edits)
             }
         }
-        Command::Dismiss { id } => {
-            store::dismiss(&w.db()?, id)?;
+        Command::Dismiss { id, doc_id } => {
+            let db = w.db()?;
+            let doc = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            store::dismiss_in(&db, &doc, id)?;
             Ok(Value::Null)
         }
-        Command::Apply { head, ids } => Ok(json!(store::apply(&mut w.db()?, head, &ids)?)),
+        Command::Apply { head, ids, doc_id } => {
+            let mut db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            Ok(json!(store::apply_in(&mut db, &id, head, &ids)?))
+        }
         Command::TraceUi {
             run_id,
             event,
@@ -1129,51 +1439,108 @@ fn dispatch_workspace(
 #[cfg(test)]
 mod repo_markdown_tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn a_repository_import_isolates_older_shared_artifact_stores() -> Result<()> {
+    fn legacy_per_session_and_shared_dbs_migrate_cleanly_into_unified_wal_store() -> Result<()> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let temporary = std::env::temp_dir().join(format!("workspace-legacy-markdown-{nonce}"));
         fs::create_dir(&temporary)?;
         let result = (|| {
             let root = temporary.join("app-data");
             let repo = temporary.join("repo");
+            fs::create_dir_all(&root)?;
             fs::create_dir_all(repo.join("docs"))?;
             fs::write(repo.join("docs/design.md"), "# Design\n\nDisk text.\n")?;
+            fs::write(repo.join("docs/other.md"), "# Other\n\nOther text.\n")?;
             let repo = repo.canonicalize()?;
             let repo_text = repo.to_str().unwrap();
-            let registry = folders(&root)?;
+
+            // Construct legacy session-folders.sqlite + shared <hash>.sqlite with a dismissed draft.
             let first_id = "a0000000-0000-4000-8000-000000000000";
             let second_id = "b0000000-0000-4000-8000-000000000000";
-            for id in [first_id, second_id] {
-                registry.execute("INSERT INTO bindings VALUES (?,?)", [id, repo_text])?;
-            }
-            let legacy = root.join(format!("{:x}.sqlite", Sha256::digest(repo_text.as_bytes())));
-            let mut db = store::open(&legacy)?;
-            let proposal =
-                store::create_document(&mut db, "codex", "discarded", "Old document", "Old text.")?;
-            store::dismiss(
-                &db,
-                proposal["proposal_id"]
-                    .as_i64()
-                    .context("Expected proposal ID")?,
+            let legacy_sessions = rusqlite::Connection::open(root.join("session-folders.sqlite"))?;
+            legacy_sessions.execute_batch(
+                "CREATE TABLE chats(session TEXT PRIMARY KEY, data TEXT NOT NULL);
+                 CREATE TABLE bindings(session TEXT PRIMARY KEY, folder TEXT NOT NULL);",
             )?;
+            for id in [first_id, second_id] {
+                legacy_sessions.execute("INSERT INTO bindings VALUES (?,?)", [id, repo_text])?;
+            }
+            drop(legacy_sessions);
+
+            let legacy = root.join(format!("{:x}.sqlite", Sha256::digest(repo_text.as_bytes())));
+            let legacy_art = rusqlite::Connection::open(&legacy)?;
+            legacy_art.execute_batch(
+                "CREATE TABLE versions(id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
+                 CREATE TABLE proposals(id INTEGER PRIMARY KEY, author TEXT, op TEXT, base INTEGER, edits TEXT, committed INTEGER, UNIQUE(author,op));
+                 CREATE TABLE dismissed(proposal_id INTEGER PRIMARY KEY);
+                 INSERT INTO versions(id, doc) VALUES (1, '{\"title\":\"\",\"body\":\"\"}');
+                 INSERT INTO proposals(id, author, op, base, edits, committed) VALUES (1, 'codex', 'discarded', 1, '[{\"target\":\"title\",\"value\":\"Old\"},{\"target\":\"body\",\"value\":\"Old text.\"}]', NULL);
+                 INSERT INTO dismissed(proposal_id) VALUES (1);",
+            )?;
+            drop(legacy_art);
+
             let mut first = Workspace::default();
             let mut second = Workspace::default();
             let binding = bind_folder(&mut first, &root, first_id, &repo, None)?;
-            bind_folder(&mut second, &root, second_id, &repo, None)?;
-            assert_eq!(first.db.as_deref(), Some(legacy.as_path()));
-            assert_eq!(second.db.as_deref(), Some(legacy.as_path()));
+            let second_binding = bind_folder(&mut second, &root, second_id, &repo, None)?;
+            assert_eq!(
+                first.db.as_deref(),
+                Some(session_store::db_path(&root).as_path())
+            );
+            assert_eq!(
+                second.db.as_deref(),
+                Some(session_store::db_path(&root).as_path())
+            );
 
-            open_repository_document(
-                &root, &mut first, first_id, "docs/design.md", "codex", &binding
+            let opened = open_repository_document(
+                &root,
+                &mut first,
+                first_id,
+                "docs/design.md",
+                "codex",
+                &binding,
             )?;
-            assert_ne!(first.db.as_deref(), Some(legacy.as_path()));
-            assert_eq!(store::snapshot(&first.db()?)?["fields"]["title"], "Design");
-            assert!(store::snapshot(&second.db()?)?.is_null());
-            assert!(store::snapshot(&db)?.is_null());
+            let doc_id = opened["docId"].as_str().unwrap().to_owned();
+            assert_eq!(
+                store::snapshot_doc(&first.db()?, &doc_id, false)?["fields"]["title"],
+                "Design"
+            );
+            // Second chat has not opened a document yet.
+            assert!(session_store::active_doc_id(&folders(&root)?, second_id)?.is_none());
             assert_eq!(saved_chats(&root)?[0]["started"], false);
             assert!(bind_folder(&mut first, &root, first_id, &temporary, None).is_err());
+
+            // Second chat (with a different harness!) opens the SAME repo doc -> shares the exact doc_id!
+            let shared = open_repository_document(
+                &root,
+                &mut second,
+                second_id,
+                "docs/design.md",
+                "claude",
+                &second_binding,
+            )?;
+            assert_eq!(shared["docId"], doc_id);
+            assert_eq!(shared["existing"], true);
+
+            // First chat can open a SECOND repo doc in the same repo without failing!
+            let other = open_repository_document(
+                &root,
+                &mut first,
+                first_id,
+                "docs/other.md",
+                "codex",
+                &binding,
+            )?;
+            assert_ne!(other["docId"], doc_id);
+            assert_eq!(other["title"], "Other");
+
+            // First chat can switch back to the first document.
+            let back = open_workspace_document(&root, &mut first, first_id, &doc_id, None)?;
+            assert_eq!(back["docId"], doc_id);
             Ok(())
         })();
         fs::remove_dir_all(&temporary)?;

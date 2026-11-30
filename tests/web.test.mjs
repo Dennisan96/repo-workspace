@@ -860,3 +860,124 @@ createInterface({input:process.stdin}).on('line',line=>{
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('SQLite persists session catalog, unsent drafts, queued references and review selections across an isolated browser without localStorage', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workspace-sqlite-sot-'))
+  const repo = join(dir, 'repo')
+  const oldPath = process.env.PATH
+  const oldData = process.env.REPO_WORKSPACE_WEB_DATA
+  let browser, server
+  const codexFixture = String.raw`#!/usr/bin/env node
+const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
+const thread='44444444-4444-4444-8444-444444444444'
+const send=msg=>console.log(JSON.stringify(msg))
+const config=key=>{
+  const prefix='mcp_servers.workspace_artifacts.'+key+'='
+  return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
+}
+const call=(name,args={})=>{
+  const child=spawnSync(config('command'),config('args'),{
+    input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})+'\n',
+    encoding:'utf8',
+  })
+  return JSON.parse(JSON.parse(child.stdout).result.content[0].text)
+}
+createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method}=JSON.parse(line)
+  if(method==='initialize')send({id,result:{}})
+  if(method==='skills/list')send({id,result:{data:[]}})
+  if(method==='thread/start'||method==='thread/resume')send({id,result:{thread:{id:thread}}})
+  if(method==='turn/start'){
+    const doc=call('read_artifact')
+    if(!doc){
+      call('create_document',{title:'SQLite Truth',operation_id:'create-doc',markdown:'Alpha line.\n\nBeta line.\n'})
+    } else {
+      call('suggest_changes',{base_version_id:doc.version,operation_id:'two-hunks',edits:[{target:'body',value:'Alpha updated.\n\nBeta updated.\n'}]})
+    }
+    send({id,result:{turn:{id:'turn'}}})
+    send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply-'+Date.now(),delta:'Proposal staged.'}})
+    send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
+  }
+})
+`
+  try {
+    await mkdir(repo)
+    await writeFile(join(dir, 'codex'), codexFixture, {mode:0o700})
+    process.env.PATH = dir + ':' + oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA = join(dir, 'data')
+    server = await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false},logLevel:'error'})
+    await server.listen()
+    const url = 'http://127.0.0.1:' + server.httpServer.address().port
+    browser = await chromium.launch({channel:'chrome'})
+
+    const firstContext = await browser.newContext()
+    const firstPage = await firstContext.newPage()
+    firstPage.setDefaultTimeout(30_000)
+    await firstPage.goto(url)
+    await firstPage.locator('#open').click()
+    await firstPage.locator('#folder-path').fill(repo)
+    await firstPage.locator('#folder-path').press('Enter')
+    await firstPage.locator('#repo').getByText('repo', {exact:true}).waitFor()
+
+    await firstPage.locator('#prompt').fill('Draft the doc.')
+    await firstPage.locator('#start').click()
+    await firstPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
+    await firstPage.locator('#document-changes').click()
+    await firstPage.getByRole('button', {name:'Accept all', exact:true}).click()
+    await firstPage.getByRole('button', {name:'Commit version', exact:true}).click()
+    await firstPage.locator('#version').getByText('Version 2', {exact:true}).waitFor()
+
+    await firstPage.locator('#prompt').fill('Stage two hunks.')
+    await firstPage.locator('#start').click()
+    await firstPage.locator('#stop').waitFor({state:'hidden'})
+    await firstPage.locator('#document-changes').waitFor()
+
+    // Select only the first hunk in Changes (leaving it uncommitted as a pending review selection).
+    await firstPage.locator('#document-changes').click()
+    await firstPage.getByRole('button', {name:'Accept', exact:true}).first().click()
+    await firstPage.getByText('1 accepted for this version', {exact:true}).waitFor()
+    await firstPage.getByRole('button', {name:'View document', exact:true}).click()
+
+    // Add an unsent comment reference + unsent draft text.
+    await firstPage.locator('#body').getByText('Alpha line.', {exact:true}).click()
+    await firstPage.getByRole('group', {name:'Document review actions'}).getByRole('button', {name:'Comment', exact:true}).click()
+    await firstPage.getByRole('textbox', {name:'Comment for the agent'}).fill('Keep alpha crisp.')
+    await firstPage.getByRole('button', {name:'Save comment', exact:true}).click()
+    await firstPage.locator('#prompt').fill('Unsent draft stored only in SQLite')
+
+    // Verify localStorage is completely unused for workspace state and SQLite has flushed the draft.
+    assert.equal(await firstPage.evaluate(()=>localStorage.length), 0)
+    await firstPage.evaluate(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      const {activeSession}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
+      for (let i=0;i<20;i++) {
+        const draft=await invoke('read_session_draft',{sessionId:activeSession})
+        if (draft?.text==='Unsent draft stored only in SQLite') return
+        await new Promise(r=>setTimeout(r,25))
+      }
+      throw new Error('Draft did not flush to SQLite')
+    })
+    await firstContext.close()
+
+    // Open a completely isolated browser context (zero localStorage / zero sessionStorage).
+    const secondContext = await browser.newContext()
+    const secondPage = await secondContext.newPage()
+    secondPage.setDefaultTimeout(30_000)
+    await secondPage.goto(url)
+    await secondPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
+    assert.equal(await secondPage.evaluate(()=>localStorage.length), 0)
+    await secondPage.waitForFunction(()=>document.querySelector('#prompt')?.value==='Unsent draft stored only in SQLite')
+    await secondPage.getByRole('button', {name:'Edit unsent comment: Keep alpha crisp.', exact:true}).waitFor()
+    await secondPage.locator('#document-changes').click()
+    await secondPage.getByText('1 accepted for this version', {exact:true}).waitFor()
+    await secondContext.close()
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH = oldPath
+    if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA = oldData
+    await rm(dir, {recursive:true,force:true})
+  }
+})
