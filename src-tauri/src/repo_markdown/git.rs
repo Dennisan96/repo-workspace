@@ -2,7 +2,7 @@ use super::files::{components, Repository, LIMIT};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::{
-    io::Read,
+    io::{BufRead, BufReader, Read},
     process::{Child, Command, ExitStatus, Stdio},
 };
 
@@ -101,29 +101,57 @@ impl<'a> Git<'a> {
     }
 
     pub fn paths(&self) -> Result<Vec<String>> {
-        let (output, status) = self.run(
-            false,
-            &[
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "--deduplicate",
-                "-z",
-                "--",
-                ":(icase,glob)**/*.md",
-                ":(icase,glob)**/*.markdown",
-            ],
-            32 * 1024 * 1024,
-        )?;
-        ensure!(status.is_some_and(|status| status.success()),
-            "Could not list Markdown paths. For a very large repository, choose a narrower workspace folder.");
-        Ok(output
-            .split(|byte| *byte == 0)
-            .filter_map(|bytes| std::str::from_utf8(bytes).ok())
-            .filter(|path| components(path).is_ok())
-            .map(str::to_owned)
-            .collect())
+        // Git's glob pathspec can omit untracked files in a package once its
+        // last tracked path is removed. Stream the scoped, ignore-aware list
+        // and retain only Markdown paths.
+        let mut child = self
+            .command(
+                true,
+                &[
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--deduplicate",
+                    "-z",
+                ],
+            )?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let result =
+            (|| {
+                let mut paths = Vec::new();
+                let mut entry = Vec::new();
+                let mut total = 0;
+                while output.read_until(0, &mut entry)? != 0 {
+                    if let Some(path) = entry
+                        .strip_suffix(&[0])
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    {
+                        if components(path).is_ok() {
+                            total += path.len();
+                            ensure!(total <= 32 * 1024 * 1024,
+                            "Too many Markdown paths to list. Choose a narrower workspace folder.");
+                            paths.push(path.to_owned());
+                        }
+                    }
+                    entry.clear();
+                }
+                Ok(paths)
+            })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        let paths = result?;
+        ensure!(
+            status.success(),
+            "Could not list Markdown paths in this workspace."
+        );
+        self.0.path()?;
+        Ok(paths)
     }
 
     pub fn check_path(&self, path: &str) -> Result<()> {
