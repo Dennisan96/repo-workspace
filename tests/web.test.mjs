@@ -1204,6 +1204,12 @@ test('terminal handoff keeps the saved provider conversation, document and draft
         await status.getByText(/in use in Codex/).waitFor()
         await rm(mark(provider,'provider-active'))
         if(screenshots) await page.screenshot({path:join(screenshots,'01-handoff-ready.png')})
+      } else {
+        await page.keyboard.press('Escape')
+        await button(page,'Close document').click()
+        await page.setViewportSize({width:390,height:844})
+        await trigger.press('Enter')
+        await dialog.getByText(relative,{exact:true}).waitFor()
       }
 
       await prepare.click()
@@ -1215,7 +1221,6 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       assert.equal(command,await dialog.locator('pre').textContent())
       assert.match(command,/--resume-native/)
       assert.match(command,/saved chats/)
-      if (provider==='claude') await page.setViewportSize({width:390,height:844})
       if(screenshots) await page.screenshot({path:join(screenshots,(`02-${provider}-command.png`))})
       const bounds=await dialog.boundingBox()
       assert.ok(bounds.x>=0 && bounds.x+bounds.width<=page.viewportSize().width)
