@@ -6,12 +6,15 @@ import { graphIcon } from './icons.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
 import { mountReferenceHighlights, referenceAnchor, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
+import { mountReviewImport } from './review-import.js'
+import { indexReviewText, resolveReviewPassage } from './review-passages.js'
 
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,{onNewChatForDocument,onSwitchChat}={}) {
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})
   const $ = id => root.querySelector('#'+id)
   const svg=$('graph')
-  let repo, doc, target='body', selected=new Set(), base, refreshSequence=0
+  let repo, doc, target='body', selected=new Set(), base, scopeGeneration=0
+  let refreshQueue=Promise.resolve(), refreshPending=false, pushingRefresh=false
   let loaded=false
   let reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
   let reviewStateDocId=null
@@ -36,6 +39,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let selectedDiagramParts=new Set()
   let marqueeParts=[], keyboardMove
   let anchor, reviewDraft, renderedMarkdown, renderedInteractive, renderedEnvironment, savingReview=false
+  let reviewPassageIndex
   const documentCopy=mountDocumentCopy(root,callDocument,{
     getVersion:()=>historical?.version ?? doc?.version,
     drawLegacy(fields) {
@@ -45,14 +49,33 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
   })
   const status=$('document-update-status')
+  const importNotes=$('import-review-notes')
+  function reviewTarget() {
+    const snapshot=historical || doc
+    if (!doc?.doc_id || !snapshot || (snapshot.version<2 && !snapshot.fields.repo_markdown)) return null
+    return {docId:doc.doc_id,version:snapshot.version,artifact:snapshot.artifact_id,body:snapshot.fields.body,
+      title:snapshot.fields.title,path:doc.file_path}
+  }
+  const reviewImport=mountReviewImport($('review-import'),{
+    getTarget:reviewTarget,
+    enqueue:chat.addFeedbackBatch,
+    finished(count) {
+      if (historical) showVersion(null)
+      else closeComments(false)
+      status.textContent=count===1?'Review comment queued in chat.':count+' review comments queued in chat.'
+      $('document-unsent').focus({preventScroll:true})
+    },
+  })
+  importNotes.onclick=reviewImport.open
   const report=e=>{ status.textContent=String(e);trace('artifact.error',{error:String(e)}) }
   function saveReviewState(patch) {
     reviewState={...reviewState,...patch}
     const docId=doc?.doc_id || reviewStateDocId
     invoke('save_doc_review_state',{...(docId ? {docId} : {}),patch}).catch(()=>{})
   }
-  async function loadReviewState(docId) {
+  async function loadReviewState(docId,canApply) {
     const stored=await invoke('read_doc_review_state',docId ? {docId} : {}).catch(()=>null)
+    if (!canApply()) return
     reviewStateDocId=docId || stored?.docId || null
     reviewState={
       previewedProposal:stored?.previewedProposal ?? null,
@@ -80,9 +103,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
     changesButton.setAttribute('aria-expanded',String(changeQueue.open))
-    commentsButton.hidden=!doc || !commentThreads().length
+    const canImport=Boolean(reviewTarget())
+    commentsButton.hidden=!doc || (!canImport && !commentThreads().length)
     commentsButton.disabled=editingRequests>0 || changeQueue.busy
     commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
+    importNotes.hidden=!canImport
+    importNotes.disabled=commentsButton.disabled
     for (const button of root.querySelectorAll('.comment-status-action')) button.disabled=commentsButton.disabled
     const move=activeMovePreview()
     const previewAction=$('apply-preview')
@@ -97,6 +123,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     $('diagram-move-undo').hidden=!move || !!keyboardMove
     $('diagram-move-undo').disabled=editingRequests>0
     changed()
+    flushRefresh()
   }
   const movePreviews=new WeakMap()
   function activeMovePreview() {
@@ -342,7 +369,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const threads=commentThreads()
     const list=$('comment-threads')
     const previousSummary=list.querySelector('summary')
-    const restoreSummaryFocus=previousSummary && document.activeElement===previousSummary
+    const focused=document.activeElement
+    const focusedCard=list.contains(focused) ? focused.closest('[data-comment-id]') : null
+    const restoreSummaryFocus=previousSummary && focused===previousSummary
+    const focusedAction=focused?.classList.contains('comment-status-action')
     const resolvedOpen=expandResolved ?? previousSummary?.parentElement.open ?? false
     list.replaceChildren()
     for (const resolved of [false,true]) {
@@ -379,6 +409,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       list.append(section)
     }
     if (restoreSummaryFocus) list.querySelector('summary')?.focus({preventScroll:true})
+    if (focusedCard) {
+      const card=[...list.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===focusedCard.dataset.commentId)
+      const target=card?.closest('details:not([open])')?.querySelector('summary')
+        || (focusedAction ? card?.querySelector('.comment-status-action') : card) || commentsButton
+      target.focus({preventScroll:true})
+    }
   }
   async function updateCommentStatus(id,button,resolution) {
     if (editingRequests || historical || changeQueue.busy) return
@@ -537,17 +573,47 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
   }
   $('value').oninput = () => setFieldDraft(target,{base,text:$('value').value})
-  async function refresh(forceSwitch=false) {
-    const seq = ++refreshSequence
-    if (!loaded && reviewStateDocId===null) await loadReviewState(null)
-    if (seq !== refreshSequence) return
+  function refresh(forceSwitch=false,background=false) {
+    const generation=scopeGeneration
+    const applied=refreshQueue.catch(()=>{}).then(()=>applySnapshot(forceSwitch,generation,background))
+    refreshQueue=applied
+    return applied
+  }
+  function invalidate() {
+    refreshPending=true
+    flushRefresh()
+  }
+  function backgroundRefreshBlocked() {
+    return !repo || !root.isConnected || drag || nodeMove.active || editingRequests || changeQueue.busy
+  }
+  function flushRefresh() {
+    if (!refreshPending || pushingRefresh || backgroundRefreshBlocked()) return
+    refreshPending=false
+    pushingRefresh=true
+    refresh(false,true).catch(report).finally(()=>{
+      pushingRefresh=false
+      flushRefresh()
+    })
+  }
+  async function applySnapshot(forceSwitch,generation,background) {
+    const canApply=()=>{
+      if (generation!==scopeGeneration) return false
+      if (background && backgroundRefreshBlocked()) {
+        refreshPending=true
+        return false
+      }
+      return true
+    }
+    if (!canApply()) return
+    if (!loaded && reviewStateDocId===null) await loadReviewState(null,canApply)
+    if (!canApply()) return
     const hasLocalDraft=Object.keys(reviewState.fieldDrafts || {}).length > 0
     const result = await invoke('snapshot',{hasLocalDraft})
-    if (seq !== refreshSequence) return
+    if (!canApply()) return
     const switchedDoc=Boolean(result?.doc_id && doc?.doc_id && result.doc_id!==doc.doc_id)
     if (result?.doc_id && (switchedDoc || forceSwitch || reviewStateDocId!==result.doc_id)) {
-      await loadReviewState(result.doc_id)
-      if (seq !== refreshSequence) return
+      await loadReviewState(result.doc_id,canApply)
+      if (!canApply()) return
     }
     const unchanged=!forceSwitch && !switchedDoc && loaded && JSON.stringify(result)===JSON.stringify(doc)
     const firstSnapshot=!doc || switchedDoc || forceSwitch
@@ -558,6 +624,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (switchedDoc) {
       nodeMove.cancel()
       documentCopy.close()
+      reviewImport.close()
       selected.clear()
       target='body'
       renderedMarkdown=undefined
@@ -762,6 +829,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         controls()
       }
       scheduleReferenceHighlights()
+      queueMicrotask(flushRefresh)
     },
     async commit({diagram,initial,previous,source,version},position) {
       $('document-update-status').textContent=''
@@ -1028,6 +1096,14 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const source=anchor.key==='title' ? $('artifact-title') : $('body')
     if (!anchor.text) return source
+    if (anchor.review) {
+      const sameVersion=anchor.review.version===(historical?.version ?? doc.version) &&
+        (Boolean(historical) || !displayedPreviews().size)
+      reviewPassageIndex ||= indexReviewText(source)
+      const match=resolveReviewPassage(reviewPassageIndex,anchor,sameVersion)
+      if (!match) return null
+      anchor={...anchor,start:match.start,text:match.text}
+    }
     const nodes=document.createTreeWalker(source,NodeFilter.SHOW_TEXT)
     // Preserve saved offsets while excluding labels and accessibility text from prose matches.
     let text=source.textContent
@@ -1686,6 +1762,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if(general){
       const interactive=!historical
       if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
+        reviewPassageIndex=null
         cancelMarquee()
         nodeMove.cancel()
         if (anchor?.key==='body') hideToolbar()
@@ -1699,6 +1776,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (!historical && $('body').querySelector('.workspace-diagram')) $('body').setAttribute('role','group')
       for (const img of $('body').querySelectorAll('img')) img.tabIndex=historical?-1:0
     } else {
+      reviewPassageIndex=null
       cancelMarquee()
       nodeMove.cancel()
       renderedMarkdown=undefined
@@ -1873,8 +1951,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       const element=svg.querySelector('[data-target="'+key+'"]')
       openToolbar({key,element})
     }
+    flushRefresh()
   }
-  svg.onpointercancel = () => {if(drag){drag=null;render()}}
+  svg.onpointercancel = () => {if(drag){drag=null;render();flushRefresh()}}
   function scrollDiagramTargetIntoView(target) {
     if (Array.isArray(target) && targetRect(target)) return
     const stage=diagramStage(target)
@@ -1942,6 +2021,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         ? doc.fields.title : null
     },
     refresh,
+    invalidate,
     get busy() {return editingRequests>0 || changeQueue.busy},
     get savingFeedback(){return feedbackRequests>0 || savingReview || savingText},
     get feedbackEditDirty(){return feedbackEditDirty()},
@@ -1950,7 +2030,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     async bind(path) {
       nodeMove.cancel()
       documentCopy.close()
-      repo=path; loaded=false; doc=null; target='body'; selected.clear(); refreshSequence++
+      reviewImport.close()
+      repo=path; loaded=false; doc=null; target='body'; selected.clear(); scopeGeneration++
+      refreshQueue=Promise.resolve()
       reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
       reviewStateDocId=null
       renderedMarkdown=undefined
@@ -1966,6 +2048,5 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       status.textContent=''
       await refresh()
     },
-    poll() {if (repo && !drag && !nodeMove.active && !changeQueue.busy && root.isConnected) refresh().catch(report)}
   }
 }

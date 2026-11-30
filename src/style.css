@@ -502,6 +502,24 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 #document-comments {gap:5px;white-space:nowrap}
 #document-comments svg {width:14px;height:14px}
 #comment-panel {display:flex;flex:1;flex-direction:column;min-height:0;background:#fff}
+#comment-panel .change-queue-heading {flex-wrap:wrap}
+#comment-panel .change-heading-actions {margin-left:auto}
+#import-review-notes {color:#685575}
+.review-import-content {padding:14px 16px;font-size:13px}
+#review-import-paste label,.review-import-location {display:block;font-weight:560}
+#review-import-format,#review-import-version,.review-import-context {margin:5px 0 10px;color:var(--muted);font-size:12px}
+#review-import-format code {font:12px var(--mono);color:var(--ink)}
+#review-import-input {width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;resize:vertical}
+#review-import-items {display:grid;gap:8px}
+.review-import-card {padding:10px 12px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
+.review-import-card h3 {margin:0 0 5px;font-size:12px;color:var(--muted)}
+.review-import-text,.review-import-quote {margin:0 0 8px;white-space:pre-wrap}
+.review-import-quote {padding-left:8px;border-left:2px solid #ded5e8;color:var(--muted);font-size:12px}
+.review-import-location {font-size:12px}
+.review-import-location + select {display:block;width:100%;min-height:32px;margin-top:4px;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font-size:12px}
+.review-import-match {margin:6px 0 0}
+#review-import .existing-session-footer {flex-wrap:wrap;justify-content:flex-end}
+#review-import-status:not(:empty) {flex-basis:100%}
 #comment-threads {flex:1;min-height:0;overflow:auto;padding:14px 16px}
 .comment-group + .comment-group {margin-top:20px}
 .comment-group h3 {margin:0 0 8px;font-size:12px;font-weight:600;color:var(--muted)}

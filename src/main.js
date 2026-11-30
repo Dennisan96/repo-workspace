@@ -1,4 +1,4 @@
-import { invoke, browserMode } from './transport.js'
+import { invoke, browserMode, subscribeArtifactUpdates } from './transport.js'
 import { chatDraftKey, mountChat } from './chat.js'
 import { findHarness, harnesses, labelForHarness, loadHarnessCatalog } from './harness-catalog.js'
 import './style.css'
@@ -151,8 +151,7 @@ function save(record, fields=record) {
 function documentPreviewSize(root) {
   const width=root.querySelector('#body').clientWidth
   if (width) return {width,source:'open_panel'}
-  // Reuse the document layout when a draft is still chat-only or the session
-  // is in the background. Measuring a hidden panel would give zero.
+  // A chat-only view still has a predictable document width at its current layout.
   const area=$('workspace')
   const probe=document.createElement('div')
   probe.className='workspace-view has-document'
@@ -323,7 +322,7 @@ function makeView(record) {
     'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','open_repo_document',
     'list_repo_documents','repo_git_status','compare_repo_document','set_repo_document_roots',
     'repo_document_status','save_repo_document','reconcile_repo_document',
-    'native_handoff',
+    'record_diagram_preview_width','native_handoff',
   ])
   const call=async(name,args={})=>{
     const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
@@ -339,7 +338,7 @@ function makeView(record) {
         const message=error.message || String(error)
         // Periodic Git reads should retire the badge without dismissing an
         // open picker or taking over the existing folder recovery flow.
-        if (name!=='repo_git_status' && requestedBinding===binding) {
+        if (!['repo_git_status','record_diagram_preview_width'].includes(name) && requestedBinding===binding) {
           folderStale=true
           folderPicker.close()
           if (!docPane.hidden) panel(false,'folder_changed')
@@ -442,31 +441,31 @@ function makeView(record) {
     editFeedback,
   })
   const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder,documentId:()=>artifact?.docId})
-  let renderingPreview=false
-  async function pollDiagramPreview() {
-    const runId=chat.runId
-    if (!bound || folderStale || !runId || renderingPreview) return
-    renderingPreview=true
-    try {
-      const request=await call('take_diagram_preview',{runId})
-      if (!request || chat.runId!==runId) return
-      let result
-      try {
-        const {renderDiagramPreview}=await import('./diagram-preview.js')
-        if (chat.runId!==runId) return
-        const {width:panelWidth,source}=documentPreviewSize(root)
-        const {diagram,scrollX,scrollY}=request
-        const preview=await renderDiagramPreview(diagram,{panelWidth,scrollX,scrollY})
-        preview.report.widthSource=source
-        result={preview}
-      } catch(error) {
-        result={error:String(error.message || error).slice(0,400)}
-      }
-      if (chat.runId===runId) await call('finish_diagram_preview',{runId,id:request.id,...result})
-    } catch(error) {
-      if (chat.runId===runId) console.warn('Diagram preview request failed',error)
-    } finally {renderingPreview=false}
+  let previewWidthKey,previewWidthFrame,previewWidthDoc
+  let previewWidthWrite=Promise.resolve()
+  function recordPreviewWidth(force=false) {
+    if (!binding || folderStale || !root.isConnected || document.hidden) return Promise.resolve()
+    const docId=artifact?.docId
+    const {width,source}=documentPreviewSize(root)
+    if (width<3 || width>10_000) return Promise.resolve()
+    const key=JSON.stringify([binding.identity,docId,width,source])
+    if (!force && key===previewWidthKey) return previewWidthWrite
+    previewWidthKey=key
+    previewWidthWrite=call('record_diagram_preview_width',{docId,width,source}).catch(()=>{
+      if (key===previewWidthKey) previewWidthKey=null
+    })
+    return previewWidthWrite
   }
+  function schedulePreviewWidth() {
+    if (previewWidthFrame) return
+    previewWidthFrame=requestAnimationFrame(()=>{
+      previewWidthFrame=null
+      void recordPreviewWidth()
+    })
+  }
+  const previewObserver=new ResizeObserver(schedulePreviewWidth)
+  previewObserver.observe(root)
+  previewObserver.observe(el('body'))
   artifact=mountArtifact(docPane,call,record.id,attachReference,chat,controls,trace,(turnId,originSessionId)=>{
     if (originSessionId && originSessionId!==record.id) {
       void switchToSession(originSessionId,turnId)
@@ -582,6 +581,10 @@ function makeView(record) {
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
     root.classList.toggle('has-history',record.started || chat.busy)
     root.classList.toggle('has-document',!docPane.hidden)
+    if (previewWidthDoc!==artifact.docId) {
+      previewWidthDoc=artifact.docId
+      schedulePreviewWidth()
+    }
   }
   async function showBinding(current) {
     archived=current.available===false
@@ -593,6 +596,7 @@ function makeView(record) {
       await save(record,{folder:current.folder})
     }
     await artifact.bind(current.folder)
+    schedulePreviewWidth()
     drawSidebar()
   }
 
@@ -646,7 +650,7 @@ function makeView(record) {
     } else panel(docPane.hidden,'user')
     controls()
     artifact.fitGraph()
-    artifact.poll()
+    artifact.invalidate()
   }
   el('expand-doc').onclick=()=>{const expanded=root.classList.toggle('review-focus');trace('ui.artifact_focus',{expanded});controls();artifact.fitGraph()}
   el('close-doc').onclick=()=>{panel(false,'user');controls();artifactButton.focus()}
@@ -716,7 +720,8 @@ function makeView(record) {
       return
     }
     if(!bound){folderPicker.open();return}
-    void chat.submit(binding)
+    const expected=binding
+    void recordPreviewWidth(true).then(()=>chat.submit(expected))
   }
   async function restore() {
     let chatError
@@ -747,17 +752,18 @@ function makeView(record) {
     subagentButton:chat.subagentButton,
     repositoryButton:repository.button,
     trace,
-    pollDiagramPreview,
     locateTurn:turnId=>chat.locateTurn(turnId),
     pollChat() {
       if (!initializing) void chat.poll()
     },
     get running() {return chat.busy},
     get attention() {return chat.attention},
-    poll() {
+    pollGit() {
       if (initializing || folderStale) return
-      artifact.poll()
       repository.pollGit()
+    },
+    artifactUpdated() {
+      if (!initializing && bound && !folderStale) artifact.invalidate()
     },
     show() {
       trace('ui.session_selected')
@@ -765,6 +771,8 @@ function makeView(record) {
       folderPicker.close()
       chat.closeAgentSettings()
       controls()
+      if (!initializing && bound && !folderStale) artifact.invalidate()
+      schedulePreviewWidth()
       prompt.focus()
       openPendingFeedback()
     },
@@ -801,11 +809,11 @@ async function openWorkspace() {
   }
 }
 retryStartup.onclick=openWorkspace
+const artifactUpdated=()=>views.get(current?.id)?.artifactUpdated()
+void subscribeArtifactUpdates(artifactUpdated).catch(error=>console.warn('Could not subscribe to workspace documents',error))
+window.addEventListener('focus',artifactUpdated)
 void openWorkspace()
-setInterval(()=>views.get(current?.id)?.poll(),900)
+setInterval(()=>views.get(current?.id)?.pollGit(),900)
 setInterval(()=>{
-  for (const view of views.values()) {
-    view.pollChat()
-    void view.pollDiagramPreview()
-  }
+  for (const view of views.values()) view.pollChat()
 },300)

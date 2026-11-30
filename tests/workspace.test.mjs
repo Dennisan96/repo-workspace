@@ -100,9 +100,15 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     return submission
   }
   state.complete=(index,items=[])=>state.update(index,{state:'completed',requests:[],items})
-  const store = (cmd,args) => JSON.parse(execFileSync(resolve('src-tauri/target/debug/examples/test_host'),[db],{
-    input:JSON.stringify({cmd,args:args ?? {}}),encoding:'utf8'
-  }))
+  const mutations=new Set(['create_document','suggest','apply','dismiss','commit_changes','resolve_comment','reopen_comment'])
+  state.emitArtifact=()=>Promise.all(context.pages().map(tab=>tab.evaluate(()=>window.pushWorkspaceArtifact?.()).catch(()=>{})))
+  const store = (cmd,args) => {
+    const result=JSON.parse(execFileSync(resolve('src-tauri/target/debug/examples/test_host'),[db],{
+      input:JSON.stringify({cmd,args:args ?? {}}),encoding:'utf8',
+    }))
+    if (mutations.has(cmd)) void state.emitArtifact()
+    return result
+  }
   if (withArtifact) {
     const creation=store('suggest',{base:0,op:'fixture',edits:[{target:'body',value:'The router dispatches delivery events.'}]})
     store('apply',{head:1,ids:[creation.proposal_id]})
@@ -281,15 +287,37 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
     if(cmd==='read_external_session') return state.readExternal?.(data)
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
-    if(cmd==='take_diagram_preview') return null
+    if(cmd==='record_diagram_preview_width') return null
+    if(cmd==='snapshot') await state.beforeArtifactSnapshot?.()
     if(cmd==='suggest') await state.beforeSuggest?.()
     if(cmd==='resolve_comment') await state.beforeResolve?.()
     return store(cmd,data)
   })
   await page.context().addInitScript(() => {
+    const callbacks=new Map()
+    const listeners=new Map()
+    let sequence=0
+    window.pushWorkspaceArtifact=()=>{
+      for (const [id,{event,handler}] of listeners) {
+        if (event==='workspace-artifact-update') callbacks.get(handler)?.({id,event,payload:sequence++})
+      }
+    }
     window.__TAURI_INTERNALS__ = {
-      transformCallback: () => 1,
+      transformCallback: callback=>{
+        const id=++sequence
+        callbacks.set(id,callback)
+        return id
+      },
       invoke: (cmd,args) => {
+        if(cmd==='plugin:event|listen') {
+          const id=++sequence
+          listeners.set(id,args)
+          return Promise.resolve(id)
+        }
+        if(cmd==='plugin:event|unlisten') {
+          listeners.delete(args.eventId)
+          return Promise.resolve()
+        }
         if(cmd==='workspace_request')return window.host(args.request.command,{sessionId:args.sessionId,...args.request.args})
         return window.host(cmd,args)
       }
@@ -1888,8 +1916,24 @@ test('comments leave the document on resolution and remain in the collapsed arch
   const toolbar=page.getByRole('button',{name:'Comments',exact:true})
   const resolved=panel.locator('details')
   const summary=resolved.locator('summary')
+  async function updateWithConcurrentPush(button) {
+    const started=Promise.withResolvers()
+    const released=Promise.withResolvers()
+    state.beforeArtifactSnapshot=()=>{
+      state.beforeArtifactSnapshot=null
+      started.resolve()
+      return released.promise
+    }
+    try {
+      await button.press('Enter')
+      await started.promise
+      await state.emitArtifact()
+    } finally {
+      released.resolve()
+    }
+  }
   await toolbar.click()
-  await panel.locator('.comment-card').filter({hasText:'Confirm log retention.'}).getByRole('button',{name:'Resolve',exact:true}).click()
+  await updateWithConcurrentPush(panel.locator('.comment-card').filter({hasText:'Confirm log retention.'}).getByRole('button',{name:'Resolve',exact:true}))
   await panel.getByText('Comment resolved.',{exact:true}).waitFor()
   assert.equal(await resolved.getAttribute('open'),null)
   assert.equal(await resolved.getByText('Confirm log retention.',{exact:true}).isVisible(),false)
@@ -1971,7 +2015,7 @@ test('comments leave the document on resolution and remain in the collapsed arch
   assert.equal(await resolved.getByRole('button',{name:'Resolve',exact:true}).count(),0)
 
   const originalLogComment=resolved.locator('.comment-card').filter({hasText:'Confirm log retention.'})
-  await originalLogComment.getByRole('button',{name:'Reopen',exact:true}).click()
+  await updateWithConcurrentPush(originalLogComment.getByRole('button',{name:'Reopen',exact:true}))
   const openLogComment=open.locator('.comment-card').filter({hasText:'Confirm log retention.'})
   await openLogComment.getByText('Confirm log retention.',{exact:true}).waitFor()
   assert.equal(await openLogComment.evaluate(el=>el===document.activeElement),true)

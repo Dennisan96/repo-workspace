@@ -61,8 +61,9 @@ function labelSignals(svg,stageRect,viewport,scroll) {
   for (const part of svg.querySelectorAll('[data-diagram-kind]')) {
     const {diagramKind:kind,diagramElement:id,diagramLabel}=part.dataset
     const text=part.querySelector('text')
+    if (!text) continue
     const label={kind,id}
-    const intended=(diagramLabel.trim() || id).replace(/\s+/gu,' ')
+    const intended=(diagramLabel?.trim() || id).replace(/\s+/gu,' ')
     if (part.hasAttribute('data-diagram-truncated') && text.textContent.trim()!==intended) {
       truncatedLabels.push(label)
     }
