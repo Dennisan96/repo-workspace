@@ -67,8 +67,6 @@ struct ClaudeChild {
 impl Adapter for Claude {
     fn launch(&self, cmd: &mut Command, cx: &Context, app: &Path, args: Value) {
         cmd.args([
-            "--append-system-prompt",
-            ARTIFACT_INSTRUCTIONS,
             "-p",
             "--verbose",
             "--input-format",
@@ -79,8 +77,27 @@ impl Adapter for Claude {
             "--permission-prompt-tool",
             "stdio",
             "--mcp-config",
-        ])
-        .arg(json!({"mcpServers":{"workspace_artifacts":{"command":app,"args":args}}}).to_string());
+        ]);
+        if cx.private {
+            cmd.args([
+                r#"{"mcpServers":{}}"#,
+                "--strict-mcp-config",
+                "--tools",
+                "",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+                "--setting-sources",
+                "user",
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+            ]);
+        } else {
+            cmd.arg(
+                json!({"mcpServers":{"workspace_artifacts":{"command":app,"args":args}}})
+                    .to_string(),
+            )
+            .args(["--append-system-prompt", ARTIFACT_INSTRUCTIONS]);
+        }
         if let Some(id) = &cx.expected_id {
             cmd.arg("--resume").arg(id);
         }

@@ -730,6 +730,10 @@ pub enum Command {
     SetCitationUpkeep {
         mode: citation_upkeep::Mode,
     },
+    ReadCitationUpkeepHistory {
+        doc_id: String,
+        version: i64,
+    },
     CheckCitations {
         doc_id: String,
         version: i64,
@@ -1726,6 +1730,17 @@ fn dispatch_workspace(
             end_line,
             symbol,
         ),
+        Command::ReadCitationUpkeepHistory { doc_id, version } => {
+            let db = w.db()?;
+            let repo = w.evidence_repo()?;
+            let doc =
+                store::document_meta(&db, &doc_id)?.context("This document is unavailable.")?;
+            ensure!(
+                repo.path.to_str() == Some(doc.repo_path.as_str()),
+                "This document belongs to a different repository."
+            );
+            code_evidence::upkeep::history(&db, &doc_id, version)
+        }
         Command::OpenCodeEvidence { id } => code_evidence::open(&w.db()?, w.evidence_repo()?, &id),
         Command::OpenCodeCitation {
             href,

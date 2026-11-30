@@ -167,6 +167,11 @@ fn desktop_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "--citation-upkeep-worker") {
+        ensure!(args.len() == 2, "Expected a citation upkeep job on stdin.");
+        return code_evidence::upkeep::worker();
+    }
+    citation_upkeep::enable_worker();
     if args.get(1).is_some_and(|a| a == "--diagram-preview-worker") {
         ensure!(
             args.len() == 5,
