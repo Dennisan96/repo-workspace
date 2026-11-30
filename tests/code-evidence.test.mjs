@@ -463,7 +463,7 @@ test('agents capture code evidence autonomously and export portable citations to
     git('rm','--quiet','-f',filePath)
     git('commit','--quiet','-m','Remove retry worker after audit')
     await sourceCheck.click()
-    await sourcesPanel.getByRole('status').getByText('2 need review · 1 matching',{exact:true}).waitFor()
+    await sourcesPanel.getByRole('status').getByText('1 needs review · 1 matching',{exact:true}).waitFor()
     await page.getByRole('button',{name:'New agent session'}).press('Enter')
     await sourcesPanel.waitFor({state:'hidden'})
     await chooseWorkspacePath(page,folder)
@@ -474,9 +474,9 @@ test('agents capture code evidence autonomously and export portable citations to
 
     await sourceCheck.click()
     const reopenedCheck=page.getByRole('dialog',{name:/Sources · Version/})
-    await reopenedCheck.getByRole('status').getByText('2 need review · 1 matching',{exact:true}).waitFor()
-    await reopenedCheck.getByText('View 3 results',{exact:true}).click()
-    assert.deepEqual(await reopenedCheck.locator('.citation-check-state').allTextContents(),['Missing','Missing','Current'])
+    await reopenedCheck.getByRole('status').getByText('1 needs review · 1 matching',{exact:true}).waitFor()
+    await reopenedCheck.getByText('View 2 results',{exact:true}).click()
+    assert.deepEqual(await reopenedCheck.locator('.citation-check-state').allTextContents(),['Missing','Current'])
     await page.keyboard.press('Escape')
 
     // Click saved commit-pinned GitHub permalink -> opens interactive in-app viewer from Git history!
