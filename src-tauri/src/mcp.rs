@@ -409,7 +409,7 @@ enum FolderGuard<'a> {
 }
 
 impl<'a> FolderGuard<'a> {
-    fn require(&self, session_run: Option<(&str, &str)>) -> Result<&'a Path> {
+    fn require(&self, session_run: Option<(&str, &str)>) -> Result<(&'a Path, String)> {
         match *self {
             Self::Session { root, folder } => {
                 let (session, run) = session_run.ok_or_else(|| {
@@ -417,19 +417,23 @@ impl<'a> FolderGuard<'a> {
                         "Code evidence capture needs an active Repo Workspace chat with a bound folder."
                     )
                 })?;
-                verify_bound_folder(root, session, run, folder)?;
-                Ok(folder)
+                verify_bound_folder(root, session, run, folder)
             }
             #[cfg(test)]
             Self::Verified { folder, identity } => {
                 crate::workspace::require_folder(folder, identity)?;
-                Ok(folder)
+                Ok((folder, identity.to_owned()))
             }
         }
     }
 }
 
-fn verify_bound_folder(root: &Path, session: &str, run: &str, folder: &Path) -> Result<()> {
+fn verify_bound_folder<'a>(
+    root: &Path,
+    session: &str,
+    run: &str,
+    folder: &'a Path,
+) -> Result<(&'a Path, String)> {
     let registry = crate::session_store::open(root)?;
     let raw: Option<String> = registry
         .query_row(
@@ -450,7 +454,8 @@ fn verify_bound_folder(root: &Path, session: &str, run: &str, folder: &Path) -> 
         Path::new(bound_folder) == folder,
         "The session folder is unavailable or has changed."
     );
-    crate::workspace::require_folder(folder, identity)
+    crate::workspace::require_folder(folder, identity)?;
+    Ok((folder, identity.to_owned()))
 }
 
 fn tool_result(
@@ -459,6 +464,7 @@ fn tool_result(
     params: &Value,
     session_run: Option<(&str, &str)>,
     folder: Option<&FolderGuard<'_>>,
+    root: Option<&Path>,
 ) -> Result<Value> {
     if params["name"] == "capture_code_evidence" {
         ensure!(
@@ -470,7 +476,11 @@ fn tool_result(
                 "Code evidence capture needs an active Repo Workspace chat with a bound folder."
             )
         })?;
-        let folder = guard.require(session_run)?;
+        let (folder, identity) = guard.require(session_run)?;
+        let repo = code_evidence::EvidenceRepo {
+            path: folder,
+            identity: Some(&identity),
+        };
         let arguments = &params["arguments"];
         let path = arguments["path"]
             .as_str()
@@ -491,7 +501,7 @@ fn tool_result(
             .map(serde_json::from_value)
             .transpose()?;
         let evidence =
-            code_evidence::capture_for_agent(db, folder, path, start_line, end_line, symbol)?;
+            code_evidence::capture_for_agent(db, repo, path, start_line, end_line, symbol)?;
         return Ok(json!({"content":[{"type":"text","text":evidence.to_string()}]}));
     }
     if params["name"] == "inspect_code_evidence" {
@@ -509,7 +519,8 @@ fn tool_result(
             .map(serde_json::from_value)
             .transpose()?;
         let guard = folder.context("Code evidence needs a bound Repo Workspace chat.")?;
-        let evidence = code_evidence::for_agent(db, guard.require(session_run)?, id, from_line)?;
+        let (folder, _) = guard.require(session_run)?;
+        let evidence = code_evidence::for_agent(db, folder, id, from_line)?;
         return Ok(json!({"content":[{"type":"text","text":evidence.to_string()}]}));
     }
     if params["name"] == "preview_diagram" {
@@ -520,7 +531,8 @@ fn tool_result(
         })?;
         let request = serde_json::from_value(params["arguments"].clone())?;
         let doc_id = session_store::turn_doc_id(db, session, run)?;
-        let preview = diagram_preview::render(db, session, doc_id.as_deref(), request)?;
+        let root = root.context("Diagram preview needs a workspace data directory.")?;
+        let preview = diagram_preview::render(db, session, doc_id.as_deref(), request, root, run)?;
         return Ok(json!({"content":[
             {"type":"text","text":preview.report.to_string()},
             {"type":"image","mimeType":"image/png","data":preview.png}
@@ -551,6 +563,7 @@ pub fn serve(
         path.parent()
             .map(|root| FolderGuard::Session { root, folder })
     });
+    let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let Ok(m) = serde_json::from_str::<Value>(&line?) else {
             continue;
@@ -589,28 +602,29 @@ pub fn serve(
                         &m["params"],
                         session_run,
                         folder_guard.as_ref(),
+                        path.parent(),
                     )
                 }) {
                 Ok(content) => content,
                 Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
             },
-            _ => {
-                println!(
-                    "{}",
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unknown method"}})
-                );
-                continue;
-            }
+            _ => Value::Null,
         };
-        if let Some(t) = trace {
-            let a = &m["params"]["arguments"];
-            let body = a["markdown"].as_str().unwrap_or("");
-            let failed = result["isError"] == true;
-            t.note("artifact.mcp",json!({"method":m["method"],"tool":m["params"]["name"],"op":a["operation_id"],"body_bytes":body.len(),"failed":failed,
-                "error":if failed{result["content"][0]["text"].clone()}else{Value::Null}}));
-        }
-        println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
-        io::stdout().flush()?;
+        let response = if result.is_null() {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unknown method"}})
+        } else {
+            if let Some(t) = trace {
+                let a = &m["params"]["arguments"];
+                let body = a["markdown"].as_str().unwrap_or("");
+                let failed = result["isError"] == true;
+                t.note("artifact.mcp",json!({"method":m["method"],"tool":m["params"]["name"],"op":a["operation_id"],"body_bytes":body.len(),"failed":failed,
+                    "error":if failed{result["content"][0]["text"].clone()}else{Value::Null}}));
+            }
+            json!({"jsonrpc":"2.0","id":id,"result":result})
+        };
+        serde_json::to_writer(&mut stdout, &response)?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()?;
     }
     Ok(())
 }
@@ -618,6 +632,16 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_result(
+        db: &mut rusqlite::Connection,
+        author: &str,
+        params: &Value,
+        session_run: Option<(&str, &str)>,
+        folder: Option<&FolderGuard<'_>>,
+    ) -> Result<Value> {
+        super::tool_result(db, author, params, session_run, folder, None)
+    }
 
     fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value> {
         super::call(db, author, p, None)

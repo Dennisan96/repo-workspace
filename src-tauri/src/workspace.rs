@@ -13,7 +13,8 @@ use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    os::unix::fs::MetadataExt,
+    ffi::OsString,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -437,7 +438,7 @@ impl Workspace {
     fn evidence_repo(&self) -> Result<code_evidence::EvidenceRepo<'_>> {
         Ok(code_evidence::EvidenceRepo {
             path: self.repo.as_deref().context("Choose a folder first")?,
-            available: self.folder().is_ok(),
+            identity: self.folder_identity.as_deref(),
         })
     }
 
@@ -528,19 +529,101 @@ impl Workspace {
         Ok(())
     }
 }
-pub(crate) fn binary(kind: ProviderKind) -> Result<PathBuf> {
-    let name = kind.as_str();
-    let mut dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|p| p.is_absolute())
+fn nvm_version(path: &Path) -> Option<(u32, u32, u32)> {
+    let mut parts = path.file_name()?.to_str()?.strip_prefix('v')?.split('.');
+    let version = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(version)
+}
+
+fn provider_dirs(
+    path: &OsString,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let absolute = |key| {
+        env(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let home = absolute("HOME");
+    let explicit = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
         .collect();
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(Path::new(&home).join(".local/bin"));
+    let mut fallback = Vec::new();
+    if let Some(home) = &home {
+        fallback
+            .extend([".local/bin", ".claude/local", ".claude/local/bin"].map(|dir| home.join(dir)));
     }
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    if let Some(volta) =
+        absolute("VOLTA_HOME").or_else(|| home.as_ref().map(|home| home.join(".volta")))
+    {
+        fallback.push(volta.join("bin"));
+    }
+    fallback.extend(absolute("NVM_BIN"));
+    if let Some(nvm) = absolute("NVM_DIR").or_else(|| home.as_ref().map(|home| home.join(".nvm"))) {
+        fallback.push(nvm.join("current/bin"));
+        if let Ok(versions) = std::fs::read_dir(nvm.join("versions/node")) {
+            let mut versions: Vec<_> = versions
+                .flatten()
+                .map(|entry| entry.path())
+                .filter_map(|path| Some((nvm_version(&path)?, path.join("bin"))))
+                .collect();
+            versions.sort_unstable_by(|left, right| right.cmp(left));
+            fallback.extend(versions.into_iter().map(|(_, path)| path));
+        }
+    }
+    if let Some(prefix) = absolute("NPM_CONFIG_PREFIX").or_else(|| absolute("npm_config_prefix")) {
+        fallback.push(prefix.join("bin"));
+    }
+    if let Some(home) = home {
+        fallback.push(home.join(".npm-global/bin"));
+    }
+    fallback.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    (explicit, fallback)
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+fn find_provider(kind: ProviderKind, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     dirs.into_iter()
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-        .ok_or_else(|| anyhow!("Install {name} and make its executable available on PATH."))
+        .map(|dir| dir.join(kind.as_str()))
+        .find(|path| executable(path))
+}
+
+pub(crate) fn binary(kind: ProviderKind) -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let (explicit, fallback) = provider_dirs(&path, |key| std::env::var_os(key));
+    find_provider(kind, explicit.into_iter().chain(fallback)).ok_or_else(|| {
+        anyhow!(
+            "Install {} and make its executable available on PATH.",
+            kind.as_str()
+        )
+    })
+}
+
+pub(crate) fn provider_command(exe: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let (explicit, fallback) = provider_dirs(&path, |key| std::env::var_os(key));
+    // Scripts installed by npm can use /usr/bin/env node. Give them access to
+    // the selected installation and the same user-level Node locations.
+    let paths = explicit.into_iter()
+        .chain(
+            exe.parent()
+                .filter(|dir| dir.is_absolute())
+                .map(Path::to_owned),
+        )
+        .chain(fallback);
+    if let Ok(path) = std::env::join_paths(paths) {
+        command.env("PATH", path);
+    }
+    command
 }
 
 #[derive(Deserialize)]
@@ -1558,7 +1641,9 @@ fn dispatch_workspace(
             )
         }
         Command::ListCodeFiles {} => Ok(json!(code_evidence::list_files(w.folder()?)?)),
-        Command::InspectCodeFile { path } => Ok(json!(code_evidence::inspect(w.folder()?, &path)?)),
+        Command::InspectCodeFile { path } => {
+            Ok(json!(code_evidence::inspect(w.evidence_repo()?, &path)?))
+        }
         Command::CaptureCodeEvidence {
             path,
             revision,
@@ -1567,7 +1652,7 @@ fn dispatch_workspace(
             symbol,
         } => code_evidence::capture(
             &w.db()?,
-            w.folder()?,
+            w.evidence_repo()?,
             &path,
             &revision,
             start_line,
@@ -1930,6 +2015,44 @@ mod repo_markdown_tests {
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn provider_discovery_prefers_explicit_executables_then_user_installations() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path();
+        let make = |rel: &str, mode| -> Result<PathBuf> {
+            let path = home.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            Ok(path)
+        };
+        let explicit = make("explicit/codex", 0o600)?;
+        fs::create_dir(home.join("explicit/claude"))?;
+        let old_nvm = make(".nvm/versions/node/v9.12.1/bin/codex", 0o700)?;
+        let new_nvm = make(".nvm/versions/node/v22.0.1/bin/codex", 0o700)?;
+        make(".nvm/versions/node/v23.0.1/bin/codex", 0o600)?;
+        let global = make(".npm-global/bin/codex", 0o700)?;
+        let volta = make(".volta/bin/claude", 0o700)?;
+        let local = make(".claude/local/claude", 0o700)?;
+        let path = std::env::join_paths([Path::new("relative"), &home.join("explicit")])?;
+        let (explicit_dirs, fallback) = provider_dirs(&path, |key| {
+            (key == "HOME").then(|| home.as_os_str().to_owned())
+        });
+        assert_eq!(explicit_dirs, [home.join("explicit")]);
+        let candidate = |kind| find_provider(kind, explicit_dirs.iter().chain(&fallback).cloned());
+        assert_eq!(candidate(ProviderKind::Codex), Some(new_nvm.clone()));
+        fs::remove_file(new_nvm)?;
+        assert_eq!(candidate(ProviderKind::Codex), Some(old_nvm.clone()));
+        fs::remove_file(old_nvm)?;
+        assert_eq!(candidate(ProviderKind::Codex), Some(global));
+        fs::set_permissions(&explicit, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(candidate(ProviderKind::Codex), Some(explicit));
+        assert_eq!(candidate(ProviderKind::Claude), Some(local.clone()));
+        fs::remove_file(local)?;
+        assert_eq!(candidate(ProviderKind::Claude), Some(volta));
+        Ok(())
+    }
 
     #[test]
     fn legacy_per_session_and_shared_dbs_migrate_cleanly_into_unified_wal_store() -> Result<()> {

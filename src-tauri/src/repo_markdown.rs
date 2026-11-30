@@ -904,9 +904,14 @@ mod tests {
             let commit = String::from_utf8(commit_out.stdout)?.trim().to_owned();
 
             let mut db = crate::store::open(Path::new(":memory:"))?;
+            let identity = crate::workspace::folder_identity(&root)?;
+            let evidence_repo = crate::code_evidence::EvidenceRepo {
+                path: &root,
+                identity: Some(&identity),
+            };
             let committed = crate::code_evidence::capture_for_agent(
                 &db,
-                &root,
+                evidence_repo,
                 "src/retry.js",
                 Some(2),
                 Some(4),
@@ -915,7 +920,7 @@ mod tests {
             fs::write(&file, original.replace("LIMIT = 3", "LIMIT = 5"))?;
             let dirty = crate::code_evidence::capture_for_agent(
                 &db,
-                &root,
+                evidence_repo,
                 "src/retry.js",
                 Some(1),
                 Some(4),
@@ -931,7 +936,6 @@ mod tests {
             let version =
                 crate::store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
 
-            let identity = crate::workspace::folder_identity(&root)?;
             let repo = Repository::open(&root, &identity)?;
             let repo_path = root.to_str().unwrap();
             let doc_id = crate::store::DEFAULT_DOC;
@@ -968,10 +972,7 @@ mod tests {
             assert_eq!(status_doc(&reopened_db, doc_id, &repo)?["saved"], true);
             let from_permalink = crate::code_evidence::open_citation(
                 &reopened_db,
-                crate::code_evidence::EvidenceRepo {
-                    path: &root,
-                    available: true,
-                },
+                evidence_repo,
                 Some("docs/retry.md"),
                 &expected_url,
                 None,
@@ -985,10 +986,7 @@ mod tests {
 
             let from_relative = crate::code_evidence::open_citation(
                 &reopened_db,
-                crate::code_evidence::EvidenceRepo {
-                    path: &root,
-                    available: true,
-                },
+                evidence_repo,
                 Some("docs/retry.md"),
                 "../src/retry.js#L1-L4",
                 None,

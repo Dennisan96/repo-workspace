@@ -14,6 +14,7 @@ use std::{
 };
 
 pub const LIMIT: u64 = 512_000;
+const READ_FILE: i32 = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
 
 pub struct Repository {
     root: File,
@@ -37,9 +38,12 @@ fn c_path(name: &str) -> CString {
 }
 
 pub fn relative_parts(path: &str) -> Option<Vec<&str>> {
+    relative_file_parts(path).filter(|parts| parts.len() <= 32)
+}
+
+fn relative_file_parts(path: &str) -> Option<Vec<&str>> {
     let parts: Vec<_> = path.split('/').collect();
     (path.len() <= 4096
-        && parts.len() <= 32
         && parts.iter().all(|part| {
             !part.is_empty()
                 && part.len() <= 255
@@ -138,12 +142,7 @@ fn stable_source(mut file: File) -> Result<Source> {
 
 fn read_at(directory: &File, name: &CStr) -> Result<Option<Source>> {
     let file =
-        match raw_open(
-            directory,
-            name,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            0,
-        ) {
+        match raw_open(directory, name, READ_FILE, 0) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).context(
@@ -151,13 +150,8 @@ fn read_at(directory: &File, name: &CStr) -> Result<Option<Source>> {
             ),
         };
     let source = stable_source(file)?;
-    let open_again = raw_open(
-        directory,
-        name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        0,
-    )
-    .context("The file changed while it was being read. Try again.")?;
+    let open_again = raw_open(directory, name, READ_FILE, 0)
+        .context("The file changed while it was being read. Try again.")?;
     ensure!(
         same_state(&source.metadata, &open_again.metadata()?),
         "The file changed while it was being read. Try again."
@@ -222,6 +216,30 @@ impl Repository {
         read_at(&directory, &c_path(filename))
     }
 
+    pub fn open_regular(&self, path: &str) -> Result<File> {
+        let parts =
+            relative_file_parts(path).context("Choose a file path inside the session folder.")?;
+        let (filename, directories) = parts.split_last().unwrap();
+        let directory = self
+            .directory(directories, false)
+            .context("Choose a file inside the session folder without symbolic links.")?
+            .context("This file is unavailable in the session folder.")?;
+        let file = raw_open(&directory, &c_path(filename), READ_FILE, 0).map_err(|error| {
+            let message = match error.raw_os_error() {
+                Some(libc::ELOOP) => {
+                    "Choose a file inside the session folder without symbolic links."
+                }
+                _ => "This file is unavailable in the session folder.",
+            };
+            anyhow::Error::new(error).context(message)
+        })?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "Choose a regular file inside the session folder."
+        );
+        Ok(file)
+    }
+
     pub fn path(&self) -> Result<&Path> {
         let metadata = self.path.symlink_metadata()?;
         ensure!(
@@ -237,12 +255,7 @@ impl Repository {
         let Some(directory) = self.directory(directories, false)? else {
             return Ok(None);
         };
-        let file = raw_open(
-            &directory,
-            &c_path(filename),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            0,
-        )?;
+        let file = raw_open(&directory, &c_path(filename), READ_FILE, 0)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > LIMIT {
             return Ok(None);
@@ -353,12 +366,7 @@ impl Repository {
 }
 
 fn named_metadata(directory: &File, name: &CStr) -> Result<Option<Metadata>> {
-    match raw_open(
-        directory,
-        name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        0,
-    ) {
+    match raw_open(directory, name, READ_FILE, 0) {
         Ok(file) => Ok(Some(file.metadata()?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("The Markdown file changed. Try again."),

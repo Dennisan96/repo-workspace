@@ -1,3 +1,4 @@
+use crate::{repo_markdown::Repository, workspace::require_folder};
 use anyhow::{anyhow, ensure, Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -5,9 +6,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs::{self, File},
     io::Read,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -48,32 +48,6 @@ fn valid_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
-}
-
-fn worktree_file(folder: &Path, path: &str) -> Result<PathBuf> {
-    ensure!(
-        valid_path(path),
-        "Enter a file path relative to the session folder."
-    );
-    let mut file = folder.to_owned();
-    ensure!(
-        folder.canonicalize()? == folder,
-        "The session folder has moved."
-    );
-    for component in path.split('/') {
-        file.push(component);
-        let metadata = fs::symlink_metadata(&file)
-            .context("This file is unavailable in the session folder.")?;
-        ensure!(
-            !metadata.is_symlink(),
-            "Choose a file inside the session folder without symbolic links."
-        );
-    }
-    ensure!(
-        file.is_file(),
-        "Choose a regular file inside the session folder."
-    );
-    Ok(file)
 }
 
 fn read_limited(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>> {
@@ -163,10 +137,29 @@ pub fn list_files(folder: &Path) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-pub fn inspect(folder: &Path, path: &str) -> Result<Source> {
-    let bytes = read_limited(File::open(worktree_file(folder, path)?)?, MAX_SOURCE_BYTES)?;
+fn working_bytes(repo: EvidenceRepo<'_>, path: &str) -> Result<Vec<u8>> {
     ensure!(
-        bytes.len() <= MAX_SOURCE_BYTES && !bytes.contains(&0),
+        valid_path(path),
+        "Enter a file path relative to the session folder."
+    );
+    let identity = repo
+        .identity
+        .context("The session folder is unavailable or has changed.")?;
+    let repository = Repository::open(repo.path, identity)?;
+    repository.path()?;
+    let bytes = read_limited(repository.open_regular(path)?, MAX_SOURCE_BYTES)?;
+    ensure!(
+        bytes.len() <= MAX_SOURCE_BYTES,
+        "Choose a UTF-8 text file up to 256 KiB."
+    );
+    Ok(bytes)
+}
+
+pub fn inspect(repo: EvidenceRepo<'_>, path: &str) -> Result<Source> {
+    let bytes = working_bytes(repo, path)?;
+    let folder = repo.source_folder().context("The session folder is unavailable or has changed.")?;
+    ensure!(
+        !bytes.contains(&0),
         "Choose a UTF-8 text file up to 256 KiB."
     );
     let text = String::from_utf8(bytes).context("Choose a UTF-8 text file.")?;
@@ -306,12 +299,13 @@ impl Evidence {
 #[derive(Clone, Copy)]
 pub struct EvidenceRepo<'a> {
     pub path: &'a Path,
-    pub available: bool,
+    pub identity: Option<&'a str>,
 }
 
 impl<'a> EvidenceRepo<'a> {
     fn source_folder(self) -> Option<&'a Path> {
-        self.available.then_some(self.path)
+        require_folder(self.path, self.identity?).ok()?;
+        Some(self.path)
     }
 }
 
@@ -371,14 +365,15 @@ fn validate_and_store(
 
 pub fn capture(
     db: &Connection,
-    folder: &Path,
+    repo: EvidenceRepo<'_>,
     path: &str,
     revision: &Revision,
     start_line: Option<usize>,
     end_line: Option<usize>,
     symbol: Option<String>,
 ) -> Result<Value> {
-    let source = inspect(folder, path)?;
+    let source = inspect(repo, path)?;
+    let folder = repo.path;
     ensure!(
         source.revision == *revision,
         "The file or Git revision changed. Inspect the file again before attaching it."
@@ -395,13 +390,14 @@ pub fn capture(
 
 pub fn capture_for_agent(
     db: &Connection,
-    folder: &Path,
+    repo: EvidenceRepo<'_>,
     path: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
     symbol: Option<String>,
 ) -> Result<Value> {
-    let source = inspect(folder, path)?;
+    let source = inspect(repo, path)?;
+    let folder = repo.path;
     let (id, evidence) = validate_and_store(db, folder, source, start_line, end_line, symbol)?;
     let mut payload = agent_payload(&evidence, &id, evidence.start_line)?;
     payload["id"] = json!(id);
@@ -451,25 +447,24 @@ pub fn for_agent(
     agent_payload(&evidence, id, from_line)
 }
 
-fn source_available(folder: Option<&Path>, evidence: &Evidence) -> bool {
+fn source_available(repo: EvidenceRepo<'_>, evidence: &Evidence) -> bool {
     let revision = &evidence.source.revision;
     let path = &evidence.source.path;
-    folder.is_some_and(|folder| {
-        let bytes = if let Some(commit) = revision.commit.as_deref().filter(|_| revision.committed)
-        {
-            committed_file(folder, path, commit)
-        } else {
-            worktree_file(folder, path)
-                .and_then(|path| read_limited(File::open(path)?, MAX_SOURCE_BYTES))
+    let bytes = if let Some(commit) = revision.commit.as_deref().filter(|_| revision.committed) {
+        let Some(folder) = repo.source_folder() else {
+            return false;
         };
-        bytes.is_ok_and(|bytes| digest(&bytes) == revision.digest)
-    })
+        committed_file(folder, path, commit)
+    } else {
+        working_bytes(repo, path)
+    };
+    bytes.is_ok_and(|bytes| digest(&bytes) == revision.digest)
 }
 
 pub fn open(db: &Connection, repo: EvidenceRepo<'_>, id: &str) -> Result<Value> {
     let evidence = lookup(db, repo.path, id)?;
     let folder = repo.source_folder();
-    let available = source_available(folder, &evidence);
+    let available = source_available(repo, &evidence);
     let remote_url = folder.and_then(|folder| remote_permalink_for_evidence(folder, &evidence));
     Ok(json!({"evidence":evidence,"sourceAvailable":available,"remoteUrl":remote_url}))
 }
@@ -1316,7 +1311,7 @@ fn resolve_relative_evidence(
         None,
         hints.revision_prefix.as_deref(),
     ) {
-        let available = source_available(folder, &stored);
+        let available = source_available(repo, &stored);
         let remote_url = folder.and_then(|f| remote_permalink_for_evidence(f, &stored));
         return Ok(Some(ResolvedCitation {
             evidence: stored,
@@ -1359,7 +1354,7 @@ fn resolve_relative_evidence(
             }
         }
     }
-    let source = inspect(folder, &rel_path)?;
+    let source = inspect(repo, &rel_path)?;
     let total = source.text.lines().count();
     let clamped_start = start_line.min(total).max(1);
     let clamped_end = end_line.min(total).max(clamped_start);
@@ -1628,6 +1623,7 @@ pub fn resolve_for_copy(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{fs, path::PathBuf};
 
     fn temp_dir(prefix: &str) -> Result<PathBuf> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -1654,6 +1650,37 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    #[test]
+    fn working_evidence_uses_the_bound_folder_and_retains_its_snapshot() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let base = fixture.path().canonicalize()?;
+        let folder = base.join("repo");
+        fs::create_dir_all(folder.join("src"))?;
+        let identity = crate::workspace::folder_identity(&folder)?;
+        let binding = EvidenceRepo { path: &folder, identity: Some(&identity) };
+        let source = "fn retry() {}\n";
+        fs::write(folder.join("src/retry.rs"), source)?;
+        let db = crate::store::open(Path::new(":memory:"))?;
+        let captured = capture_for_agent(&db, binding, "src/retry.rs", None, None, None)?;
+        let id = captured["id"].as_str().unwrap();
+        assert_eq!(open(&db, binding, id)?["sourceAvailable"], true);
+
+        fs::rename(folder.join("src"), base.join("moved-src"))?;
+        std::os::unix::fs::symlink(base.join("moved-src"), folder.join("src"))?;
+        assert!(inspect(binding, "src/retry.rs").is_err());
+        let archived = open(&db, binding, id)?;
+        assert_eq!(archived["sourceAvailable"], false);
+        assert_eq!(archived["evidence"]["source"]["text"], source);
+        let fresh_db = crate::store::open(Path::new(":memory:"))?;
+        assert!(open_citation(&fresh_db, binding, None, "src/retry.rs#L1-L1", None).is_err());
+        fs::rename(&folder, base.join("moved-repo"))?;
+        fs::create_dir_all(folder.join("src"))?;
+        fs::write(folder.join("src/retry.rs"), source)?;
+        assert!(inspect(binding, "src/retry.rs").is_err());
+        assert_eq!(open(&db, binding, id)?["sourceAvailable"], false);
+        Ok(())
     }
 
     #[test]
@@ -1760,9 +1787,14 @@ mod tests {
             let commit = run_git(&repo, &["rev-parse", "HEAD"])?;
 
             let db = crate::store::open(Path::new(":memory:"))?;
+            let identity = crate::workspace::folder_identity(&folder)?;
+            let evidence_repo = EvidenceRepo {
+                path: &folder,
+                identity: Some(&identity),
+            };
             let captured = capture_for_agent(
                 &db,
-                &folder,
+                evidence_repo,
                 rel_file,
                 Some(3),
                 Some(6),
@@ -1781,13 +1813,14 @@ mod tests {
 
             // Reject traversal, symlinks, and missing symbol.
             assert!(
-                capture_for_agent(&db, &folder, "../../outside.txt", None, None, None).is_err()
+                capture_for_agent(&db, evidence_repo, "../../outside.txt", None, None, None)
+                    .is_err()
             );
             #[cfg(unix)]
-            assert!(capture_for_agent(&db, &folder, "link.js", None, None, None).is_err());
+            assert!(capture_for_agent(&db, evidence_repo, "link.js", None, None, None).is_err());
             assert!(capture_for_agent(
                 &db,
-                &folder,
+                evidence_repo,
                 rel_file,
                 Some(1),
                 Some(2),
@@ -1797,7 +1830,7 @@ mod tests {
 
             // Modify file to capture a working-copy snippet.
             fs::write(&file_path, original.replace("LIMIT = 3", "LIMIT = 5"))?;
-            let dirty = capture_for_agent(&db, &folder, rel_file, Some(1), Some(6), None)?;
+            let dirty = capture_for_agent(&db, evidence_repo, rel_file, Some(1), Some(6), None)?;
             assert_eq!(dirty["provenance"], "working_copy");
             assert!(dirty.get("remoteUrl").is_none());
             let dirty_citation = dirty["citation"].as_str().unwrap().to_owned();
@@ -1824,7 +1857,7 @@ mod tests {
                 &db,
                 EvidenceRepo {
                     path: &folder,
-                    available: false,
+                    identity: None,
                 },
                 captured_id,
             )?;
@@ -1833,22 +1866,14 @@ mod tests {
                 &db,
                 EvidenceRepo {
                     path: &repo,
-                    available: true
+                    identity: Some(&crate::workspace::folder_identity(&repo)?)
                 },
                 captured_id
             )
             .is_err());
 
             // Resolve for Google Docs copy.
-            let copy_map = resolve_for_copy(
-                &db,
-                EvidenceRepo {
-                    path: &folder,
-                    available: true,
-                },
-                Some("docs/design.md"),
-                &markdown,
-            );
+            let copy_map = resolve_for_copy(&db, evidence_repo, Some("docs/design.md"), &markdown);
             let committed_href = format!("repo-evidence:{}", captured["id"].as_str().unwrap());
             let dirty_href = format!("repo-evidence:{}", dirty["id"].as_str().unwrap());
             assert_eq!(copy_map[&committed_href]["remoteUrl"], expected_remote);
@@ -1867,10 +1892,7 @@ mod tests {
             let fresh_db = crate::store::open(Path::new(":memory:"))?;
             let reopened = open_citation(
                 &fresh_db,
-                EvidenceRepo {
-                    path: &folder,
-                    available: true,
-                },
+                evidence_repo,
                 Some("docs/design.md"),
                 &expected_remote,
                 Some(&format!(
@@ -1892,10 +1914,7 @@ mod tests {
             assert_eq!(
                 open_citation(
                     &fresh_db,
-                    EvidenceRepo {
-                        path: &folder,
-                        available: true
-                    },
+                    evidence_repo,
                     Some("docs/design.md"),
                     &other_repo,
                     None
@@ -1907,10 +1926,7 @@ mod tests {
             assert_eq!(
                 open_citation(
                     &fresh_db,
-                    EvidenceRepo {
-                        path: &folder,
-                        available: true
-                    },
+                    evidence_repo,
                     Some("docs/design.md"),
                     &outside_sub,
                     None
@@ -1921,10 +1937,7 @@ mod tests {
             // Relative link reopening resolves historical commit via short SHA label.
             let rel_opened = open_citation(
                 &fresh_db,
-                EvidenceRepo {
-                    path: &folder,
-                    available: true,
-                },
+                evidence_repo,
                 Some("docs/design.md"),
                 "../src/retry%20%5Bworker%5D.js#L3-L6",
                 Some(&format!(

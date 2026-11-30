@@ -19,8 +19,24 @@ export async function subscribeArtifactUpdates(listener) {
 
 function connect() {
   if (connection) return connection
-  connection = new Promise((resolve, reject) => {
-    const ws = new WebSocket('ws://' + location.host + '/api/workspace')
+  const attempt = openConnection()
+  connection = attempt
+  attempt.catch(()=> {
+    if (connection === attempt) connection = undefined
+  })
+  return attempt
+}
+
+async function openConnection() {
+  const response = await fetch('/api/workspace-credentials', {
+    headers: {'X-Workspace-Client': '1'},
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error('Could not connect to the local workspace.')
+  const {credential} = await response.json()
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket('ws://' + location.host + '/api/workspace',
+      ['repo-workspace', 'auth.' + credential])
     const pending = new Map()
     ws.onopen = () => {
       resolve({ws,pending})
@@ -46,7 +62,6 @@ function connect() {
       pending.clear()
     }
   })
-  return connection
 }
 
 export async function invoke(command, {sessionId, ...args}) {
