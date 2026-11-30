@@ -25,6 +25,22 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
     await server.listen()
     browser=await chromium.launch({channel:'chrome'})
     const page=await browser.newPage({viewport:{width:1280,height:840}})
+    let holdHome
+    await page.routeWebSocket('**/api/workspace',socket=>{
+      const upstream=socket.connectToServer()
+      let homeRequest
+      socket.onMessage(message=>{
+        const {id,request}=JSON.parse(message)
+        if (holdHome && request.command==='list_folders' && request.args.path==='~') homeRequest=id
+        upstream.send(message)
+      })
+      upstream.onMessage(message=>{
+        if (holdHome && JSON.parse(message).id===homeRequest) {
+          holdHome(()=>socket.send(message))
+          holdHome=undefined
+        } else socket.send(message)
+      })
+    })
     await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
     const trigger=page.getByRole('button',{name:'Select workspace',exact:true})
     const prompt=page.getByRole('textbox',{name:'Message'})
@@ -36,7 +52,10 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
     const chooser=page.getByRole('dialog',{name:'Open folder',exact:true})
     const field=chooser.getByRole('textbox',{name:'Folder path'})
     await chooser.waitFor()
-    await page.waitForFunction(home=>document.querySelector('#folder-path').value===home,await realpath(homedir()))
+    const home=await realpath(homedir())
+    const waitForHome=()=>page.waitForFunction(folder=>document.querySelector('#folder-path').title===folder,home)
+    await waitForHome()
+    assert.equal(await field.inputValue(),home)
     assert.equal(await switcher.count(),0)
     await page.keyboard.press('Escape')
     await chooser.waitFor({state:'hidden'})
@@ -44,14 +63,22 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
     assert.equal(await prompt.inputValue(),draft)
     assert.equal(await trigger.isVisible(),true)
 
+    // Deliver Home after the path is focused and selected, just before a fast paste.
+    const pendingHome=new Promise(resolve=>{holdHome=resolve})
     await trigger.click()
-    await field.fill(fixtures)
+    await field.selectText()
+    const deliverHome=await pendingHome
+    deliverHome()
+    await waitForHome()
+    await page.keyboard.insertText(fixtures)
+    assert.equal(await field.inputValue(),fixtures)
     await field.press('Enter')
     const northRow=chooser.getByRole('button',{name:'north',exact:true})
     await northRow.waitFor()
+    await northRow.focus()
+    assert.equal(await field.inputValue(),await realpath(fixtures))
     if (screenshots) await page.screenshot({path:join(screenshots,'desktop-browser-folder-chooser.png')})
     await page.setViewportSize({width:390,height:844})
-    await northRow.focus()
     await northRow.press('ArrowDown')
     await chooser.locator('button:focus').getByText('south',{exact:true}).waitFor()
     await page.keyboard.press('ArrowUp')
