@@ -35,6 +35,31 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
         }}
     }});
+    let mut add_node = diagram["properties"]["nodes"]["items"].clone();
+    let mut add_edge = diagram["properties"]["edges"]["items"].clone();
+    for (schema, name) in [(&mut add_node, "add_node"), (&mut add_edge, "add_edge")] {
+        schema["required"].as_array_mut().unwrap().push(json!("op"));
+        schema["properties"]["op"] = json!({"const":name});
+    }
+    let diagram_operations = json!({
+        "type":"object","required":["diagram_id","edits"],"additionalProperties":false,
+        "description":"Modify an existing diagram by stable ID. Edits run in order and the entire batch must leave a valid graph. Copy the latest document version, preserve other elements, and reuse operation_id on retry.",
+        "properties":{
+            "diagram_id":id,
+            "edits":{"type":"array","minItems":1,"maxItems":diagram::MAX_OPERATIONS,"items":{"oneOf":[
+                add_node,
+                add_edge,
+                {"type":"object","required":["op","id","from","to"],"additionalProperties":false,
+                    "description":"Reconnect an existing edge while keeping its ID and label. The existing layout hints must still be valid.",
+                    "properties":{"op":{"const":"reconnect_edge"},"id":id,"from":id,"to":id}},
+                {"type":"object","required":["op","id"],"additionalProperties":false,
+                    "description":"Update an existing group. Supply its label, its complete node list, or both. Omitted fields are kept.",
+                    "anyOf":[{"required":["label"]},{"required":["nodes"]}],
+                    "properties":{"op":{"const":"update_group"},"id":id,"label":label,
+                        "nodes":diagram["properties"]["groups"]["items"]["properties"]["nodes"]}}
+            ]}}
+        }
+    });
     let patch_item = json!({
         "oneOf":[
             {"type":"object","description":"Replace a unique exact text match in the Markdown body.","required":["kind","find","replace"],"additionalProperties":false,"properties":{
@@ -70,9 +95,10 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "base_proposal_id":proposal,"operation_id":operation,
             "comment_replies":replies,
             "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string","description":"Use title or body for Markdown documents, or a field from an existing legacy diagram."},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}},
-        {"name":"suggest_diagram","description":"Stage a diagram edit for review. Supply exactly one of diagram or label_edit.","inputSchema":{"type":"object","required":["base_version_id","operation_id"],"additionalProperties":false,"properties":{
+        {"name":"suggest_diagram","description":"Stage a diagram edit for review. Supply exactly one of diagram, label_edit, or operations.","inputSchema":{"type":"object","required":["base_version_id","operation_id"],"additionalProperties":false,"oneOf":[{"required":["diagram"]},{"required":["label_edit"]},{"required":["operations"]}],"properties":{
             "base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
             "diagram":diagram,
+            "operations":diagram_operations,
             "label_edit":{"description":"Rename a single node or arrow. Copy its IDs and kind from the user's reference.","type":"object","required":["diagram_id","element_kind","element_id","label"],"additionalProperties":false,"properties":{
                 "diagram_id":id,"element_kind":{"enum":["node","edge"]},"element_id":id,"label":label
             }}
@@ -267,9 +293,10 @@ fn call(
             } else {
                 a.get("label_edit")
             };
+            let operations = a.get("operations");
             ensure!(
-                graph.is_some() ^ label.is_some(),
-                "Pass exactly one of diagram or label_edit."
+                [graph, label, operations].into_iter().flatten().count() == 1,
+                "Pass exactly one of diagram, label_edit, or operations."
             );
             let doc_id = resolve_active(db)?
                 .ok_or_else(|| anyhow::anyhow!("Create a document with create_document first."))?;
@@ -278,14 +305,14 @@ fn call(
                 .filter(|version| *version > 0)
                 .ok_or_else(|| anyhow::anyhow!("Expected a document version"))?;
             let op = a["operation_id"].as_str().unwrap_or("");
-            let draft = store::edit_draft_in(
-                db,
-                &doc_id,
-                author,
-                op,
-                base,
-                a["base_proposal_id"].as_i64(),
-            )?;
+            let requested_draft = a["base_proposal_id"].as_i64();
+            if operations.is_some() && a.get("base_proposal_id").is_some() {
+                ensure!(
+                    requested_draft.is_some_and(|id| id > 0),
+                    "Expected a positive base_proposal_id."
+                );
+            }
+            let draft = store::edit_draft_in(db, &doc_id, author, op, base, requested_draft)?;
             let accepted;
             let fields = if let Some((_, fields)) = &draft {
                 fields
@@ -302,6 +329,12 @@ fn call(
                 .ok_or_else(|| anyhow::anyhow!("The selected version has no Markdown body"))?;
             let updated = if let Some(graph) = graph {
                 diagram::upsert(body, serde_json::from_value(graph.clone())?)?
+            } else if let Some(operations) = operations {
+                ensure!(
+                    operations.is_object(),
+                    "Supply a diagram operations object."
+                );
+                diagram::apply_operations(body, serde_json::from_value(operations.clone())?)?
             } else {
                 let label = label.unwrap();
                 diagram::relabel(
@@ -323,6 +356,18 @@ fn call(
                 Some((id, fields)) => store::propose_draft_in(
                     db, &doc_id, author, op, base, id, fields, edits, replies,
                 ),
+                None if operations.is_some() => store::proposal_transaction(db, |tx| {
+                    // Compare the head in the same transaction that stages a new proposal.
+                    // A retry still needs the stored receipt through normal proposal validation.
+                    ensure!(
+                        store::next_version_in(tx, &doc_id)? - 1 == base
+                            || store::find_proposal_doc(tx, author, op, std::slice::from_ref(&doc_id))?.is_some(),
+                        "The document version changed. Read the current version and retry with a new operation ID."
+                    );
+                    store::propose_with_replies_tx(
+                        tx, &doc_id, "", author, op, base, edits, replies,
+                    )
+                }),
                 None => store::propose_with_replies_in(
                     db, &doc_id, "", author, op, base, edits, replies,
                 ),
@@ -1069,6 +1114,140 @@ mod tests {
     }
 
     #[test]
+    fn diagram_operations_stage_atomically_and_retry_against_the_original_version() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let graph = json!({
+            "id":"delivery","title":"Delivery","nodes":[
+                {"id":"a","label":"Router","kind":"service","position":[-40,100]},
+                {"id":"b","label":"Worker"}
+            ],
+            "edges":[{"id":"send","from":"a","to":"b","label":"Send"}],
+            "groups":[{"id":"cluster","label":"Cluster","nodes":["b"]}],
+            "layout":{"main_path":["send"]}
+        });
+        let before = format!(
+            "Intro.\r\n\r\n```workspace-diagram\r\n{graph}\r\n```  \r\n\r\nUnchanged.\n\n```workspace-diagram\n{}\n```",
+            json!({"id":"other","nodes":[{"id":"x","label":"Outside"}],"edges":[]})
+        );
+        let created = store::create_document(&mut db, "codex", "create", "Delivery", &before)?;
+        let initial = created["proposal_id"].as_i64().unwrap();
+        assert_eq!(store::apply(&mut db, 1, &[initial])?, 2);
+        let operations = json!({"diagram_id":"delivery","edits":[
+            {"op":"add_node","id":"c","label":"Buffer","position":[-40,200]},
+            {"op":"add_edge","id":"drain","from":"c","to":"b","label":"Drain"},
+            {"op":"reconnect_edge","id":"send","from":"a","to":"c"},
+            {"op":"update_group","id":"cluster","nodes":["b","c"]}
+        ]});
+        let request = |base, op, edits: Value| {
+            json!({"name":"suggest_diagram","arguments":{
+                "base_version_id":base,"operation_id":op,"operations":edits
+            }})
+        };
+        for (invalid, expected) in [
+            (
+                json!({"op":"add_node","id":"c","label":"Duplicate"}),
+                "duplicate node ID",
+            ),
+            (
+                json!({"op":"add_edge","id":"send","from":"a","to":"c"}),
+                "duplicate edge ID",
+            ),
+            (
+                json!({"op":"reconnect_edge","id":"send","from":"a","to":"missing"}),
+                "unknown node",
+            ),
+            (
+                json!({"op":"reconnect_edge","id":"missing","from":"a","to":"c"}),
+                "Unknown edge missing",
+            ),
+            (
+                json!({"op":"reconnect_edge","id":"send","from":"a","to":"a"}),
+                "Main path cannot revisit",
+            ),
+            (
+                json!({"op":"update_group","id":"cluster","nodes":["c","c"]}),
+                "repeated",
+            ),
+            (
+                json!({"op":"update_group","id":"missing","label":"No group"}),
+                "Unknown group missing",
+            ),
+            (
+                json!({"op":"update_group","id":"cluster","label":null}),
+                "invalid type",
+            ),
+            (
+                json!({"op":"add_edge","id":"extra","from":"a","to":"c","typo":true}),
+                "unknown field",
+            ),
+        ] {
+            let mut batch = operations.clone();
+            batch["edits"].as_array_mut().unwrap().push(invalid);
+            let error = call(&mut db, "codex", &request(2, "batch", batch)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let mut wrong_graph = operations.clone();
+        wrong_graph["diagram_id"] = json!("missing");
+        assert!(call(&mut db, "codex", &request(2, "batch", wrong_graph)).is_err());
+        assert_eq!(store::snapshot(&db)?["pending"], json!([]));
+        assert_eq!(store::snapshot(&db)?["fields"]["body"], before);
+
+        let proposal = request(2, "batch", operations.clone());
+        let staged = call(&mut db, "codex", &proposal)?;
+        assert_eq!(call(&mut db, "codex", &proposal)?, staged);
+        let mut changed = operations.clone();
+        changed["edits"][0]["label"] = json!("Different buffer");
+        assert!(call(&mut db, "codex", &request(2, "batch", changed))
+            .unwrap_err()
+            .to_string()
+            .contains("Operation ID already used"));
+        let id = staged["proposal_id"].as_i64().unwrap();
+        let queue = crate::review_queue::list(&db)?;
+        assert_eq!(queue["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(queue["changes"][0]["diagram"], true);
+        let picks = serde_json::from_value(json!([{"proposal":id,"index":0}]))?;
+        assert_eq!(
+            crate::review_queue::commit(&mut db, 2, "commit-batch", picks)?,
+            3
+        );
+        let snapshot = store::snapshot(&db)?;
+        let body = snapshot["fields"]["body"].as_str().unwrap();
+        let (prefix, suffix) = before.split_once(&graph.to_string()).unwrap();
+        let mut expected = graph;
+        expected["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c","label":"Buffer","position":[-40,200]}));
+        expected["edges"][0]["to"] = json!("c");
+        expected["edges"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"drain","from":"c","to":"b","label":"Drain"}));
+        expected["groups"][0]["nodes"] = json!(["b", "c"]);
+        let revised = body
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix(suffix)
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(revised)?, expected);
+        assert_eq!(call(&mut db, "codex", &proposal)?["status"], "applied");
+        assert!(
+            call(&mut db, "codex", &request(2, "stale", operations.clone()))
+                .unwrap_err()
+                .to_string()
+                .contains("document version changed")
+        );
+        assert!(
+            call(&mut db, "codex", &request(3, "duplicate-ids", operations))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate node ID")
+        );
+        assert_eq!(store::snapshot(&db)?["pending"], json!([]));
+        Ok(())
+    }
+
+    #[test]
     fn diagram_tools_stage_reviewable_edits_and_publish_comment_replies() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         let created = call(
@@ -1106,7 +1285,7 @@ mod tests {
         }});
         assert_eq!(
             call(&mut db, "codex", &ambiguous).unwrap_err().to_string(),
-            "Pass exactly one of diagram or label_edit."
+            "Pass exactly one of diagram, label_edit, or operations."
         );
         let receipt = call(&mut db, "codex", &label)?;
         assert_eq!(call(&mut db, "codex", &label)?, receipt);

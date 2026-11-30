@@ -1198,6 +1198,137 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
 })
 
+test('targeted diagram operations surface a human move conflict and commit against the saved layout in Chrome', {timeout:120_000}, async () => {
+  const dir=await mkdtemp(join(tmpdir(),'workspace-diagram-operations-'))
+  const realClick=process.env.DIAGRAM_OPERATIONS_CLICK_REPO
+  const repo=realClick || join(dir,'click')
+  const screenshots=process.env.DIAGRAM_OPERATIONS_SCREENSHOT_DIR
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const normal={width:1360,height:940}, compact={width:390,height:844}
+  let browser,server
+  try {
+    if (realClick) {
+      const core=await readFile(join(repo,'src/click/core.py'),'utf8')
+      const completion=await readFile(join(repo,'src/click/shell_completion.py'),'utf8')
+      assert.match(core,/rv = shell_complete\(/)
+      assert.match(completion,/completions = self.get_completions/)
+    } else {
+      await mkdir(repo)
+    }
+    const harness=await readFile(new URL('./fixtures/diagram-operations.cjs',import.meta.url))
+    await writeFile(join(dir,'codex'),harness,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:normal,reducedMotion:'reduce'})
+    const errors=[]
+    page.on('pageerror',error=>errors.push(error.message))
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    await chooseWorkspacePath(page,repo)
+    const send=async (message,reply)=>{
+      await page.getByRole('textbox',{name:'Message',exact:true}).fill(message)
+      await page.getByRole('button',{name:'Send message',exact:true}).click()
+      await page.getByText(reply,{exact:true}).waitFor()
+      await page.locator('#stop').waitFor({state:'hidden'})
+    }
+    const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
+    const changes=page.getByRole('button',{name:'Changes',exact:true})
+    const queue=page.getByRole('region',{name:'Review changes'})
+    const commit=()=>queue.getByRole('button',{name:'Commit version',exact:true}).click()
+    const acceptAll=()=>queue.getByRole('button',{name:'Accept all',exact:true}).click()
+    const body=page.locator('#body')
+    const node=(id,scope=body)=>scope.locator('[data-diagram-element="'+id+'"]')
+    const box=node('request').locator('[data-diagram-anchor]')
+    const center=()=>box.evaluate(el=>{
+      const {x,y,width,height}=el.getBBox()
+      return [x+width/2,y+height/2]
+    })
+    const openDocument=async ()=>{
+      const button=page.getByRole('button',{name:'Document',exact:true,expanded:false})
+      if (await button.isVisible()) await button.click()
+    }
+    const capture=async name=>{
+      if (!screenshots) return
+      await page.screenshot({path:join(screenshots,name+'-normal.png')})
+      await page.setViewportSize(compact)
+      await openDocument()
+      await page.screenshot({path:join(screenshots,name+'-compact.png')})
+      await page.setViewportSize(normal)
+    }
+
+    await send('Draft Click’s shell completion flow.','Staged the Click completion diagram.')
+    await changes.click()
+    await acceptAll()
+    await commit()
+    await version(2)
+    await box.waitFor()
+    const original=await center()
+    assert.equal(await node('resolve').count(),0)
+    await capture('01-before')
+
+    await send('Show where Click resolves completion candidates.','Staged candidate resolution for review.')
+    await changes.click()
+    const agent=queue.locator('.change-group').filter({has:page.getByRole('heading',{name:/^Codex · Suggestion/})})
+    const proposed=agent.locator('.added')
+    await node('resolve',proposed).waitFor()
+    assert.equal(await agent.getByRole('article').count(),1)
+    const preview=agent.getByRole('checkbox',{name:/^Preview suggestion/})
+    const viewDocument=()=>queue.getByRole('button',{name:'View document',exact:true}).click()
+    await preview.check()
+    await viewDocument()
+    await node('resolve').waitFor()
+    await capture('02-preview')
+    await changes.click()
+    await preview.uncheck()
+    await viewDocument()
+
+    await box.scrollIntoViewIfNeeded()
+    const rect=await box.boundingBox()
+    await page.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2)
+    await page.mouse.down()
+    await page.mouse.move(rect.x+rect.width/2+26,rect.y+rect.height/2+12,{steps:6})
+    await page.mouse.up()
+    await page.getByText('Previewing move for Completion request.',{exact:true}).waitFor()
+    const moved=await center()
+    assert.notDeepEqual(moved,original)
+    await page.getByRole('button',{name:'Review move',exact:true}).click()
+    await agent.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
+    const human=queue.getByRole('article').filter({hasText:'Node position · request'})
+    await human.getByRole('button',{name:'Accept',exact:true}).click()
+    await commit()
+    await version(3)
+    assert.deepEqual(await center(),moved)
+
+    await changes.click()
+    await agent.getByRole('button',{name:'Use proposed change',exact:true}).waitFor()
+    await agent.getByRole('button',{name:'Dismiss suggestion',exact:true}).click()
+    await viewDocument()
+    await send('Restage candidate resolution on the saved layout.','Staged candidate resolution on the saved layout.')
+    await changes.click()
+    await node('resolve',proposed).waitFor()
+    await acceptAll()
+    await commit()
+    await version(4)
+    await page.reload()
+    await openDocument()
+    await version(4)
+    await node('resolve').waitFor()
+    assert.deepEqual(await center(),moved)
+    await capture('03-reopened')
+    await send('Verify the committed Click completion diagram.','Verified the reopened diagram and saved layout.')
+    assert.deepEqual(errors,[])
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('authored diagram drag previews, preserves anchors and reviews competing moves over the browser bridge', {timeout:120_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-node-move-'))
   const repo=join(dir,'delivery-service')
