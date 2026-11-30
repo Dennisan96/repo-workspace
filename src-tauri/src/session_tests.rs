@@ -183,8 +183,8 @@ fn recovery_keeps_ambiguous_delivery_distinct_from_an_accepted_partial_turn() ->
         let (mut db, claim, starting) = fixture.claim(&submission)?;
         let mut around_delivery = starting.clone();
         around_delivery.delivery = true;
-        around_delivery.chat["remote"] = json!("original");
-        around_delivery.chat["harness"] = json!("codex");
+        around_delivery.identify("original".into(), "codex", false);
+        assert!(around_delivery.chat["remote"].is_null());
         if accepted {
             around_delivery.accept("codex", false);
             around_delivery.publish(
@@ -329,6 +329,197 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
             .join(format!("{CHAT}.jsonl")),
     ] {
         assert!(!String::from_utf8_lossy(&fs::read(file)?).contains("workspace-secret-answer"));
+    }
+    Ok(())
+}
+
+fn start_identity_fixture(
+    fixture: &WorkspaceFixture,
+    submission: &Submission,
+    native_reply: &str,
+) -> Result<()> {
+    fixture.wait(|_| !fixture.host.lock().unwrap().get(CHAT).unwrap().running())?;
+    let (db, claim, snapshot) = fixture.claim(submission)?;
+    let gate = fixture.home.join("release-turn-ack");
+    let pending = fixture.home.join("native-received-prompt");
+    let lifecycle = fixture.home.join("native-thread-requests");
+    let thread_id = if submission.run_id == RUN {
+        "first-native-thread"
+    } else {
+        "second-native-thread"
+    };
+    let mut command = process::Command::new("/bin/sh");
+    command.args(["-c", r#"
+        while IFS= read -r line; do
+            case "$line" in
+                *'"method":"initialize"'*)
+                    printf '%s\n' '{"id":1,"result":{}}' ;;
+                *'"method":"thread/start"'*)
+                    printf 'start %s\n' "$1" >> "$5"
+                    printf '{"id":2,"result":{"thread":{"id":"%s"},"approvalPolicy":"on-request"}}\n' "$1" ;;
+                *'"method":"thread/resume"'*)
+                    case "$line" in *first-native-thread*) printf 'resume first-native-thread\n' >> "$5" ;; esac
+                    printf '%s\n' '{"id":2,"result":{"thread":{"id":"first-native-thread"},"approvalPolicy":"on-request"}}' ;;
+                *'"method":"turn/start"'*)
+                    printf '%s\n' "$line" >> "$4"
+                    case "$2" in
+                        'reject')
+                            printf '%s\n' '{"id":3,"error":{"code":-32603,"message":"The provider rejected the prompt."}}' ;;
+                        'accept')
+                            printf '%s\n' '{"id":3,"result":{"turn":{"id":"native-turn","status":"completed"}}}' ;;
+                        'malformed')
+                            printf '%s\n' '{"id":3,"result":{"turn":{}}}' ;;
+                        'stop-unknown'|'stop-rejected')
+                            while [ ! -f "$3" ]; do /bin/sleep 0.02; done
+                            if [ "$2" = 'stop-rejected' ]; then
+                                printf '%s\n' '{"id":3,"error":{"code":-32603,"message":"The provider rejected the prompt."}}'
+                            else
+                                exit 0
+                            fi ;;
+                    esac ;;
+            esac
+        done
+    "#, "workspace-identity-fixture", thread_id, native_reply])
+        .arg(gate).arg(pending).arg(lifecycle);
+    let provider = Provider::new(
+        ProviderKind::Codex,
+        fixture.repo.clone(),
+        submission.resume.clone(),
+        submission.settings.clone(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut sessions = fixture.host.lock().unwrap();
+    let workspace = sessions.get_mut(CHAT).unwrap();
+    workspace.turn = Some(session_runtime::start(session_runtime::Start {
+        db,
+        root: fixture.data.clone(),
+        artifact_db: workspace.db.clone().unwrap(),
+        folder: fixture.repo.clone(),
+        identity: workspace.folder_identity.clone().unwrap(),
+        session: CHAT.into(),
+        harness: submission.harness.clone(),
+        external: submission.external,
+        prompt: submission.prompt.clone(),
+        provider,
+        command: Ok(command),
+        snapshot,
+        claim,
+    })?);
+    Ok(())
+}
+
+#[test]
+fn first_turn_definite_rejection_retries_in_a_fresh_thread_in_the_same_chat() -> Result<()> {
+    for mode_mismatch in [false, true] {
+        let fixture = WorkspaceFixture::new()?;
+        let mut original = submission(RUN, 0);
+        if mode_mismatch {
+            original.settings = json!({"permissionMode":"untrusted"});
+        }
+        start_identity_fixture(&fixture, &original, "reject")?;
+        let failed = fixture.wait(|shot| shot["turn"]["state"] == "failed")?;
+        assert_eq!(failed["turn"]["accepted"], false);
+        assert_eq!(failed["turn"]["userItem"], original.user_item);
+        assert!(failed["chat"]["remote"].is_null());
+        assert!(failed["turn"]["provisionalIdentity"].is_null());
+        assert_eq!(failed["chat"]["items"], json!([]));
+        assert_eq!(
+            fixture.home.join("native-received-prompt").exists(),
+            !mode_mismatch
+        );
+
+        // The registry snapshot drives resume selection for the retry.
+        let mut retry = submission(NEXT_RUN, failed["revision"].as_i64().unwrap());
+        retry.resume = failed["chat"]["remote"].as_str().map(str::to_owned);
+        start_identity_fixture(&fixture, &retry, "accept")?;
+        let completed = fixture.wait(|shot| shot["turn"]["state"] == "completed")?;
+        assert_eq!(completed["chat"]["remote"], "second-native-thread");
+        assert_eq!(completed["chat"]["items"], json!([retry.user_item]));
+        assert_eq!(
+            fs::read_to_string(fixture.home.join("native-thread-requests"))?,
+            "start first-native-thread\nstart second-native-thread\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_delivery_keeps_its_identity_through_a_subsequent_rejection() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let original = submission(RUN, 0);
+    start_identity_fixture(&fixture, &original, "malformed")?;
+    let uncertain = fixture.wait(|shot| shot["turn"]["state"] == "uncertain")?;
+    assert_eq!(uncertain["chat"]["remote"], "first-native-thread");
+    assert_eq!(uncertain["turn"]["accepted"], false);
+    assert_eq!(uncertain["chat"]["items"], json!([]));
+
+    let mut retry = submission(NEXT_RUN, uncertain["revision"].as_i64().unwrap());
+    retry.resume = uncertain["chat"]["remote"].as_str().map(str::to_owned);
+    start_identity_fixture(&fixture, &retry, "reject")?;
+    let failed = fixture.wait(|shot| shot["turn"]["state"] == "failed")?;
+    assert_eq!(failed["chat"]["remote"], "first-native-thread");
+    assert_eq!(failed["chat"]["items"], json!([]));
+    assert_eq!(
+        fs::read_to_string(fixture.home.join("native-thread-requests"))?,
+        "start first-native-thread\nresume first-native-thread\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_rejection_keeps_an_imported_conversation() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let chat = json!({"remote":"first-native-thread","harness":"codex","external":true,
+        "items":[{"id":"external:previous","kind":"user","text":"An earlier design question."}]});
+    fixture.call(
+        "save_chat",
+        json!({"data":chat.to_string(),"expectedRevision":0}),
+    )?;
+    let mut submitted = submission(RUN, 1);
+    submitted.external = true;
+    submitted.resume = Some("first-native-thread".into());
+    start_identity_fixture(&fixture, &submitted, "reject")?;
+    let rejected = fixture.wait(|shot| shot["turn"]["state"] == "failed")?;
+    assert_eq!(rejected["chat"]["remote"], "first-native-thread");
+    assert_eq!(rejected["chat"]["external"], true);
+    assert_eq!(rejected["chat"]["items"], chat["items"]);
+    Ok(())
+}
+
+#[test]
+fn stopping_before_acceptance_distinguishes_unknown_delivery_from_explicit_rejection() -> Result<()>
+{
+    for ambiguous in [false, true] {
+        let fixture = WorkspaceFixture::new()?;
+        let original = submission(RUN, 0);
+        let response = if ambiguous {
+            "stop-unknown"
+        } else {
+            "stop-rejected"
+        };
+        start_identity_fixture(&fixture, &original, response)?;
+        let starting = fixture.wait(|_| fixture.home.join("native-received-prompt").exists())?;
+        assert_eq!(starting["turn"]["state"], "starting");
+        assert!(starting["chat"]["remote"].is_null());
+        fixture.call("turn_stop", json!({"runId":RUN}))?;
+        fs::write(fixture.home.join("release-turn-ack"), [])?;
+        let expected = if ambiguous {
+            "uncertain"
+        } else {
+            "interrupted"
+        };
+        let stopped = fixture.wait(|shot| shot["turn"]["state"] == expected)?;
+        assert_eq!(stopped["turn"]["accepted"], false);
+        assert_eq!(stopped["chat"]["items"], json!([]));
+        assert_eq!(stopped["turn"]["error"], "Turn stopped.");
+        assert_eq!(
+            stopped["chat"]["remote"],
+            if ambiguous {
+                json!("first-native-thread")
+            } else {
+                Value::Null
+            }
+        );
     }
     Ok(())
 }
