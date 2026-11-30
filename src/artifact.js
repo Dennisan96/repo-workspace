@@ -741,16 +741,20 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (!diagramElement(documentDiagram(source,diagram.diagramId)?.diagram,'node',diagram.elementId)) return null
       return {diagram,initial,previous,source,version:doc.version}
     },
-    started({diagram},keyboard) {
+    started({diagram},keyboard,node) {
       cancelMarquee()
       closeCommentPeek()
       hideToolbar()
       if (keyboard) {
         keyboardMove=diagram
         controls()
+        scrollDiagramTargetIntoView(node)
       }
     },
-    preview:scheduleReferenceHighlights,
+    preview(node,keyboard) {
+      if (keyboard) scrollDiagramTargetIntoView(node)
+      scheduleReferenceHighlights()
+    },
     ended() {
       if (keyboardMove) {
         keyboardMove=null
@@ -1846,9 +1850,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function scrollDiagramTargetIntoView(target) {
     if (Array.isArray(target) && targetRect(target)) return
     const stage=diagramStage(target)
-    const {left,right}=stage.getBoundingClientRect()
+    const left=stage.getBoundingClientRect().left
+    const right=left+stage.clientWidth
     const label=targetRect(Array.isArray(target)?target[0]:target)
-    if (label.left<left || label.right>right) stage.scrollLeft+=label.left-(left+right-label.width)/2
+    if (label.left<left-1 || label.right>right+1) {
+      stage.scrollLeft+=label.left-(left+right-label.width)/2
+    }
   }
   function locateAnchor(anchor) {
     const target=referenceTarget(anchor)
