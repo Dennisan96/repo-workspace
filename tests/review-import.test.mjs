@@ -143,6 +143,33 @@ test('pasted teammate notes reach agent replies and preserve passage choices acr
     assert.equal(await marker.getAttribute('data-reference-id'),noteId)
     await nearRollout()
     if (screens) await page.screenshot({path:join(screens,'04-reopened-reply.png')})
+
+    await button(page,'Comments').click()
+    const outcome=cards.filter({hasText:'Who records the outcome?'})
+    await button(outcome,'Resolve').click()
+    await comments.getByRole('status').getByText('Comment resolved.',{exact:true}).waitFor()
+    await button(comments,'View document').click()
+    await button(page,'New chat on this document').click()
+    await page.locator('.chat-item.user').getByText(/Assess the incoming notes/).waitFor({state:'hidden'})
+    await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await prompt.fill('Answer the two follow-up questions in their threads.')
+    await button(page,'Send message').click()
+    await page.getByText('Answered both questions on their threads.',{exact:true}).waitFor()
+    await page.reload()
+    await button(page,'Comments').click()
+    await comments.locator('summary').filter({hasText:'Resolved'}).click()
+    const assertReply=async(card,text,earlier)=>{
+      const replies=card.locator('.comment-reply')
+      await card.getByText(text,{exact:true}).waitFor()
+      assert.deepEqual((await replies.locator('.comment-reply-text').allTextContents()).map(text=>text.trim()),[earlier,text])
+      await replies.last().getByText('Codex · Version 3',{exact:true}).waitFor()
+    }
+    await assertReply(outcome,'The reviewer records the outcome in the pilot log.','Teammate reply 1.')
+    await assertReply(anchored,'The rollout owner can automate the preflight after pilot sign-off.','Teammate reply 2.')
+    await outcome.getByText('Resolved in Version 3',{exact:true}).waitFor()
+    if (screens) await page.screenshot({path:join(screens,'05-direct-replies-shared.png')})
+    await button(outcome,'View in chat').click()
+    await page.locator('.chat-item.user').getByText(/Assess the incoming notes/).waitFor()
   } catch(error) {
     if (screens && page) await page.screenshot({path:join(screens,'failure.png')})
     throw error

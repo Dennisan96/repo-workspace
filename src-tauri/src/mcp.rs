@@ -9,6 +9,8 @@ use std::{
     io::{self, BufRead, Write},
     path::Path,
 };
+mod comments;
+
 fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
@@ -80,6 +82,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     ]);
     if workspace_available {
         if capture_available {
+            list.as_array_mut().unwrap().extend(comments::tools());
             list.as_array_mut().unwrap().push(json!({
                 "name":"check_citations",
                 "description":"Compare the committed Markdown document pinned to this turn with the bound working tree, including uncommitted edits. Returns citation statuses, captured excerpts, and current excerpts where available. Omit version to check the latest committed version.",
@@ -473,6 +476,24 @@ fn tool_result(
     folder: Option<&FolderGuard<'_>>,
     root: Option<&Path>,
 ) -> Result<Value> {
+    if matches!(
+        params["name"].as_str(),
+        Some("list_comments" | "reply_to_comment")
+    ) {
+        let session_run =
+            session_run.context("Comment tools need an active Repo Workspace turn.")?;
+        let guard = folder.context("Comment tools need a bound Repo Workspace folder.")?;
+        let (folder, identity) = guard.require(Some(session_run))?;
+        let binding = session_store::FolderBinding {
+            folder: folder
+                .to_str()
+                .context("Invalid workspace folder.")?
+                .to_owned(),
+            identity,
+        };
+        let receipt = comments::call(db, author, params, session_run, &binding)?;
+        return Ok(json!({"content":[{"type":"text","text":receipt.to_string()}]}));
+    }
     if params["name"] == "check_citations" {
         let mut version = None;
         if let Some(args) = params.get("arguments") {
@@ -822,6 +843,8 @@ mod tests {
                 "patch_document",
                 "suggest_changes",
                 "suggest_diagram",
+                "list_comments",
+                "reply_to_comment",
                 "check_citations",
                 "capture_code_evidence",
                 "inspect_code_evidence",
