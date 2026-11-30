@@ -47,8 +47,12 @@ fn line_edits<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<LineEdit<'a>> {
     }
     let width = new.len() + 1;
     // Bound memory and time when a proposal replaces a very large section.
-    if old.is_empty() || new.is_empty() || (old.len() + 1).saturating_mul(width) > 1_000_000 {
+    if old.is_empty() || new.is_empty() {
         return vec![(prefix..prefix + old.len(), new.to_vec())];
+    }
+    if (old.len() + 1).saturating_mul(width) > 1_000_000 {
+        return myers_line_edits(prefix, old, new)
+            .unwrap_or_else(|| vec![(prefix..prefix + old.len(), new.to_vec())]);
     }
     let mut common = vec![0u32; (old.len() + 1) * width];
     for i in (0..old.len()).rev() {
@@ -84,6 +88,134 @@ fn line_edits<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<LineEdit<'a>> {
         changes.push((prefix + start..prefix + i, new[insert..j].to_vec()));
     }
     changes
+}
+
+fn myers_step(
+    prev: &[i32],
+    d: usize,
+    k: isize,
+    n: usize,
+    m: usize,
+) -> Option<(bool, usize, usize)> {
+    const INVALID: i32 = -1;
+    let d_isize = d as isize;
+    let prev_offset = (d - 1) as isize;
+    let right_x = if k > -d_isize {
+        let px = prev[(k - 1 + prev_offset) as usize];
+        (px != INVALID && (px as usize) < n).then_some(px as usize + 1)
+    } else {
+        None
+    };
+    let down_x = if k < d_isize {
+        let px = prev[(k + 1 + prev_offset) as usize];
+        if px != INVALID {
+            let py = px as isize - (k + 1);
+            (py >= 0 && (py as usize) < m).then_some(px as usize)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match (right_x, down_x) {
+        (None, None) => None,
+        (Some(rx), None) => Some((false, rx - 1, (rx as isize - k) as usize)),
+        (None, Some(dx)) => Some((true, dx, (dx as isize - (k + 1)) as usize)),
+        (Some(rx), Some(dx)) => {
+            if rx <= dx {
+                Some((true, dx, (dx as isize - (k + 1)) as usize))
+            } else {
+                Some((false, rx - 1, (rx as isize - k) as usize))
+            }
+        }
+    }
+}
+
+fn myers_line_edits<'a>(
+    prefix: usize,
+    old: &[&'a str],
+    new: &[&'a str],
+) -> Option<Vec<LineEdit<'a>>> {
+    const MAX_D: usize = 1000;
+    const INVALID: i32 = -1;
+    let n = old.len();
+    let m = new.len();
+    let max_d = MAX_D.min(n + m);
+    let mut trace: Vec<Vec<i32>> = Vec::new();
+    let mut found_d = None;
+
+    for d in 0..=max_d {
+        let mut curr = vec![INVALID; 2 * d + 1];
+        let d_isize = d as isize;
+        let mut k = -d_isize;
+        while k <= d_isize {
+            let start = if d == 0 {
+                Some((0usize, 0usize))
+            } else {
+                myers_step(&trace[d - 1], d, k, n, m).map(|(go_down, px, py)| {
+                    if go_down {
+                        (px, py + 1)
+                    } else {
+                        (px + 1, py)
+                    }
+                })
+            };
+            if let Some((mut x, mut y)) = start {
+                while x < n && y < m && old[x] == new[y] {
+                    x += 1;
+                    y += 1;
+                }
+                curr[(k + d_isize) as usize] = x as i32;
+                if x == n && y == m {
+                    found_d = Some(d);
+                    break;
+                }
+            }
+            k += 2;
+        }
+        trace.push(curr);
+        if found_d.is_some() {
+            break;
+        }
+    }
+
+    let final_d = found_d?;
+    let mut ops = Vec::with_capacity(final_d);
+    let mut x = n;
+    let mut y = m;
+    for d in (1..=final_d).rev() {
+        let k = x as isize - y as isize;
+        let (go_down, prev_x, prev_y) = myers_step(&trace[d - 1], d, k, n, m)?;
+        let (mid_x, mid_y) = if go_down {
+            (prev_x, prev_y + 1)
+        } else {
+            (prev_x + 1, prev_y)
+        };
+        while x > mid_x && y > mid_y {
+            x -= 1;
+            y -= 1;
+        }
+        ops.push((prev_x, mid_x, prev_y, mid_y));
+        x = prev_x;
+        y = prev_y;
+    }
+    ops.reverse();
+
+    let mut changes: Vec<LineEdit<'a>> = Vec::new();
+    for (o_start, o_end, n_start, n_end) in ops {
+        if let Some((last_range, last_insert)) = changes.last_mut() {
+            if last_range.end == prefix + o_start {
+                last_range.end = prefix + o_end;
+                last_insert.extend_from_slice(&new[n_start..n_end]);
+                continue;
+            }
+        }
+        changes.push((
+            prefix + o_start..prefix + o_end,
+            new[n_start..n_end].to_vec(),
+        ));
+    }
+    Some(changes)
 }
 
 fn body_edits<'a>(before: &'a str, after: &'a str, markdown: bool) -> Vec<LineEdit<'a>> {
@@ -877,6 +1009,100 @@ mod tests {
         .is_err());
         assert_eq!(store::committed_versions(&db)?, vec![3, 2]);
         Ok(())
+    }
+
+    #[test]
+    fn large_document_multi_hunk_patch_stays_granular_and_selectively_committable() -> Result<()> {
+        let mut lines = Vec::with_capacity(1400);
+        lines.push("# Large Spec\n".to_owned());
+        for i in 2..=1400 {
+            lines.push(format!("Line {i} original content.\n"));
+        }
+        let base_body = lines.concat();
+        let mut updated_lines = lines.clone();
+        updated_lines[4] = "Line 5 revised by patch.\n".to_owned();
+        updated_lines[1394] = "Line 1395 revised by patch.\n".to_owned();
+        let patched_body = updated_lines.concat();
+
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created = store::create_document(&mut db, "codex", "create", "Large", &base_body)?;
+        assert_eq!(
+            store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?,
+            2
+        );
+        let proposal = store::propose(
+            &mut db,
+            "codex",
+            "large-patch",
+            2,
+            vec![edit("body", &patched_body)],
+        )?["proposal_id"]
+            .as_i64()
+            .unwrap();
+
+        let queued = list(&db)?;
+        let hunks = queued["changes"].as_array().unwrap();
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0]["line"], 5);
+        assert_eq!(hunks[0]["before"], "Line 5 original content.\n");
+        assert_eq!(hunks[0]["after"], "Line 5 revised by patch.\n");
+        assert_eq!(hunks[1]["line"], 1395);
+        assert_eq!(hunks[1]["before"], "Line 1395 original content.\n");
+        assert_eq!(hunks[1]["after"], "Line 1395 revised by patch.\n");
+
+        // Selective commit of hunk 0 leaves hunk 1 cleanly rebased.
+        assert_eq!(
+            commit(
+                &mut db,
+                2,
+                "commit-first-large-hunk",
+                vec![Pick {
+                    proposal,
+                    index: 0,
+                    replace: false,
+                }]
+            )?,
+            3
+        );
+        let v3 = snapshot(&db, 3)?;
+        assert!(v3["body"]
+            .as_str()
+            .unwrap()
+            .contains("Line 5 revised by patch.\n"));
+        assert!(v3["body"]
+            .as_str()
+            .unwrap()
+            .contains("Line 1395 original content.\n"));
+
+        let remaining = list(&db)?;
+        let rem_hunks = remaining["changes"].as_array().unwrap();
+        assert_eq!(rem_hunks.len(), 1);
+        assert_eq!(rem_hunks[0]["status"], "ready");
+        assert_eq!(rem_hunks[0]["line"], 1395);
+        assert_eq!(rem_hunks[0]["after"], "Line 1395 revised by patch.\n");
+        Ok(())
+    }
+
+    #[test]
+    fn myers_line_edits_reconstructs_target_across_varied_cases() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["a\n", "b\n", "c\n"], &["x\n", "b\n", "y\n"]),
+            (&["a\n", "b\n"], &["x\n", "y\n", "z\n", "a\n", "b\n"]),
+            (&["a\n", "b\n", "c\n", "d\n"], &["b\n", "c\n"]),
+            (
+                &["k\n", "a\n", "k\n", "k\n", "b\n", "k\n"],
+                &["k\n", "A\n", "k\n", "X\n", "k\n", "k\n"],
+            ),
+            (&["same\n", "same\n", "same\n"], &["same\n", "diff\n", "same\n"]),
+        ];
+        for (old, new) in cases {
+            let edits = myers_line_edits(0, old, new).expect("small diff should succeed");
+            let mut result: Vec<&str> = old.to_vec();
+            for (range, insert) in edits.into_iter().rev() {
+                result.splice(range, insert);
+            }
+            assert_eq!(result.as_slice(), *new);
+        }
     }
 
     use std::path::Path;

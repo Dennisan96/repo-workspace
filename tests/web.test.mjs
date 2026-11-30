@@ -627,3 +627,239 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('patch_document stages targeted multi-hunk edits through MCP and commits selectively in the browser', {timeout:120_000}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workspace-patch-document-'))
+  const repo = join(dir, 'delivery-spec')
+  const oldPath = process.env.PATH
+  const oldData = process.env.REPO_WORKSPACE_WEB_DATA
+  let server, browser
+  try {
+    await mkdir(repo)
+    await writeFile(join(dir, 'codex'), `#!/usr/bin/env node
+const assert=require('node:assert/strict')
+const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
+const thread='22222222-2222-2222-2222-222222222222'
+const send=msg=>console.log(JSON.stringify(msg))
+const config=key=>{
+  const prefix='mcp_servers.workspace_artifacts.'+key+'='
+  return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
+}
+const mcp=(method,params={})=>{
+  const request={id:1,jsonrpc:'2.0',method,params}
+  const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\\n',encoding:'utf8'})
+  if (child.status!==0) throw Error(child.stderr || 'MCP process failed.')
+  return JSON.parse(child.stdout).result
+}
+const call=(name,args={})=>{
+  const result=mcp('tools/call',{name,arguments:args})
+  if (result.isError) throw Error(result.content[0].text)
+  return JSON.parse(result.content[0].text)
+}
+const callError=(name,args={})=>{
+  const result=mcp('tools/call',{name,arguments:args})
+  assert.equal(result.isError,true,'Expected error from '+name)
+  return result.content[0].text
+}
+const initialBody=[
+  '# Delivery Spec',
+  '',
+  'Retry three times before dead-lettering.',
+  '',
+  '## Architecture',
+  '',
+  '\`\`\`workspace-diagram',
+  '{"id":"delivery","nodes":[{"id":"router","label":"Router"},{"id":"worker","label":"Worker"}],"edges":[{"id":"send","from":"router","to":"worker","label":"Send"}]}',
+  '\`\`\`',
+  '',
+  '### Router',
+  '',
+  'Routes incoming events.',
+  '',
+  '## Rollout',
+  '',
+  '### Router',
+  '',
+  'Start at 5% traffic.',
+  '',
+  '## Risks',
+  '',
+  'Queue backlog.',
+  '',
+].join('\\n')
+
+createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method,params}=JSON.parse(line)
+  if(method==='initialize')send({id,result:{}})
+  if(method==='skills/list')send({id,result:{data:[]}})
+  if(method==='thread/start'||method==='thread/resume')send({id,result:{thread:{id:thread}}})
+  if(method==='turn/start'){
+    try {
+      const text=params.input[0].text
+      let reply=''
+      if(text==='Draft and refine the delivery spec.'){
+        const init=mcp('initialize',{protocolVersion:'2025-11-25'})
+        assert.match(init.instructions,/patch_document/)
+        const listed=mcp('tools/list',{})
+        assert.ok(listed.tools.some(tool=>tool.name==='patch_document'))
+        const created=call('create_document',{
+          title:'Delivery Spec',
+          markdown:initialBody,
+          operation_id:'spec-create',
+        })
+        const draftPatchArgs={
+          base_version_id:1,
+          base_proposal_id:created.proposal_id,
+          operation_id:'spec-draft-patch',
+          comment_replies:[{comment_id:'draft-note',reply:'Clarified router ownership in the draft.'}],
+          patches:[
+            {kind:'section',heading:'Architecture > Router',mode:'replace_body',content:'Routes signed incoming events.'}
+          ],
+        }
+        const draftPatched=call('patch_document',draftPatchArgs)
+        assert.equal(draftPatched.status,'pending')
+        assert.equal(draftPatched.review_location,'Document → Changes')
+        assert.deepEqual(call('patch_document',draftPatchArgs),draftPatched)
+        reply='Draft spec refined with patch_document.'
+      } else if(text==='Apply targeted multi-hunk revisions.'){
+        const current=call('read_artifact',{})
+        assert.equal(current.version,2)
+        assert.match(
+          callError('patch_document',{
+            base_version_id:2,operation_id:'bad-ambiguous-anchor',
+            patches:[{kind:'anchor',find:'### Router',replace:'### Edge Router'}],
+          }),
+          /Ambiguous anchor text matched 2 locations/
+        )
+        assert.match(
+          callError('patch_document',{
+            base_version_id:2,operation_id:'bad-ambiguous-section',
+            patches:[{kind:'section',heading:'Router',mode:'replace_body',content:'Ambiguous.'}],
+          }),
+          /Ambiguous section heading/
+        )
+        assert.match(
+          callError('patch_document',{
+            base_version_id:2,operation_id:'bad-diagram-slice',
+            patches:[{kind:'line_range',start_line:7,end_line:8,mode:'replace',content:'Corrupted.'}],
+          }),
+          /partially overlaps a workspace-diagram fence/
+        )
+        const multiArgs={
+          base_version_id:2,
+          operation_id:'spec-multi-hunk',
+          comment_replies:[{comment_id:'review-42',reply:'Updated retry budget, canary rollout, and risk mitigation.'}],
+          patches:[
+            {kind:'anchor',find:'Retry three times',replace:'Retry five times'},
+            {kind:'section',heading:'Rollout > Router',mode:'replace_body',content:'Start at 15% canary traffic.'},
+            {kind:'line_range',start_line:23,mode:'insert_after',content:'Alert if backlog exceeds 1,000 events.'},
+          ],
+        }
+        const staged=call('patch_document',multiArgs)
+        assert.equal(staged.status,'pending')
+        assert.equal(staged.review_location,'Document → Changes')
+        assert.deepEqual(call('patch_document',multiArgs),staged)
+        reply='Staged three targeted hunks for review.'
+      } else if(text==='Verify committed patches and retries.'){
+        const current=call('read_artifact',{})
+        assert.equal(current.version,4)
+        assert.ok(current.fields.body.includes('Retry five times before dead-lettering.'))
+        assert.ok(current.fields.body.includes('Start at 15% canary traffic.'))
+        assert.ok(current.fields.body.includes('Alert if backlog exceeds 1,000 events.'))
+        assert.ok(current.fields.body.includes('"id":"delivery"'))
+        assert.ok(current.addressed_comments.some(c=>c.comment_id==='review-42' && c.version===4))
+        const retried=call('patch_document',{
+          base_version_id:2,
+          operation_id:'spec-multi-hunk',
+          comment_replies:[{comment_id:'review-42',reply:'Updated retry budget, canary rollout, and risk mitigation.'}],
+          patches:[
+            {kind:'anchor',find:'Retry three times',replace:'Retry five times'},
+            {kind:'section',heading:'Rollout > Router',mode:'replace_body',content:'Start at 15% canary traffic.'},
+            {kind:'line_range',start_line:23,mode:'insert_after',content:'Alert if backlog exceeds 1,000 events.'},
+          ],
+        })
+        assert.equal(retried.status,'applied')
+        assert.match(
+          callError('patch_document',{
+            base_version_id:4,operation_id:'stale-anchor-v4',
+            patches:[{kind:'anchor',find:'Retry three times',replace:'Retry seven times'}],
+          }),
+          /Anchor text not found/
+        )
+        reply='Verified committed patches, retries, and stale anchor rejection.'
+      }
+      send({id,result:{turn:{id:'turn'}}})
+      send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply-'+Date.now(),delta:reply}})
+      send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
+    } catch(error){
+      send({id,error:{code:-32603,message:error.stack || error.message}})
+    }
+  }
+})
+`, {mode:0o700})
+    process.env.PATH = dir + ':' + oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA = join(dir, 'data')
+    server = await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false},logLevel:'error'})
+    await server.listen()
+    browser = await chromium.launch({channel:'chrome'})
+    const page = await browser.newPage()
+    page.setDefaultTimeout(30000)
+    await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
+    await page.locator('#open').click()
+    await page.locator('#folder-path').fill(repo)
+    await page.locator('#folder-path').press('Enter')
+    await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+
+    // Turn 1: draft creation + chained draft patch_document
+    await page.locator('#prompt').fill('Draft and refine the delivery spec.')
+    await page.locator('#start').click()
+    await page.getByText('Draft spec refined with patch_document.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+    await page.locator('#document-changes').click()
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Routes signed incoming events.',{exact:true}).waitFor()
+
+    // Turn 2: multi-hunk patch_document + selective commit across two versions
+    await page.locator('#prompt').fill('Apply targeted multi-hunk revisions.')
+    await page.locator('#start').click()
+    await page.getByText('Staged three targeted hunks for review.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+    await page.locator('#document-changes').click()
+    const queue = page.locator('#change-queue')
+    const acceptButtons = queue.locator('.change-accept')
+    await queue.getByText('Retry five times', {exact:false}).waitFor()
+    assert.equal(await acceptButtons.count(), 3)
+    // Accept only the first hunk and commit Version 3.
+    await acceptButtons.first().click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Retry five times before dead-lettering.',{exact:true}).waitFor()
+
+    // Remaining two hunks stay queued and cleanly rebased on Version 3.
+    await page.locator('#document-changes').click()
+    await queue.getByText('Retry five times', {exact:false}).waitFor({state:'detached'})
+    await queue.getByText('Start at 15% canary traffic.', {exact:false}).waitFor()
+    assert.equal(await acceptButtons.count(), 2)
+    await page.getByRole('button',{name:'Accept all',exact:true}).click()
+    await page.getByRole('button',{name:'Commit version',exact:true}).click()
+    await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Start at 15% canary traffic.',{exact:true}).waitFor()
+    await page.locator('#body').getByText('Alert if backlog exceeds 1,000 events.',{exact:false}).waitFor()
+
+    // Turn 3: verify read_artifact, published comment reply, idempotent retry, and stale anchor rejection
+    await page.locator('#prompt').fill('Verify committed patches and retries.')
+    await page.locator('#start').click()
+    await page.getByText('Verified committed patches, retries, and stale anchor rejection.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH = oldPath
+    if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA = oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})

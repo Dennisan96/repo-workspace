@@ -1,5 +1,5 @@
 use crate::{
-    code_evidence, diagram, diagram_preview,
+    code_evidence, diagram, diagram_preview, document_patch,
     store::{self, ARTIFACT},
 };
 use anyhow::{ensure, Result};
@@ -25,10 +25,36 @@ fn tools(workspace_available: bool) -> Value {
             "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
         }}
     }});
+    let patch_item = json!({
+        "oneOf":[
+            {"type":"object","description":"Replace a unique exact text match in the Markdown body.","required":["kind","find","replace"],"additionalProperties":false,"properties":{
+                "kind":{"const":"anchor"},
+                "find":{"type":"string","minLength":1,"description":"Exact unique text to locate in the base Markdown body."},
+                "replace":{"type":"string","description":"Replacement text. Pass an empty string to delete the matched text."}
+            }},
+            {"type":"object","description":"Replace a 1-indexed inclusive line range, or insert lines before or after a line.","required":["kind","start_line","content"],"additionalProperties":false,"properties":{
+                "kind":{"const":"line_range"},
+                "start_line":{"type":"integer","minimum":1,"description":"1-indexed start line (or target line for insert_before/insert_after; use line_count + 1 with insert_before to append)."},
+                "end_line":{"type":"integer","minimum":1,"description":"1-indexed inclusive end line for replace mode. Defaults to start_line when omitted."},
+                "mode":{"type":"string","enum":["replace","insert_before","insert_after"],"default":"replace"},
+                "content":{"type":"string","description":"Replacement or inserted text. Pass an empty string in replace mode to delete the line range."}
+            }},
+            {"type":"object","description":"Edit a Markdown section identified by heading title or ancestor path (e.g. \"Rollout\" or \"Architecture > Router\").","required":["kind","heading","content"],"additionalProperties":false,"properties":{
+                "kind":{"const":"section"},
+                "heading":{"type":"string","minLength":1,"description":"Heading title or ' > '-separated ancestor heading path (optional leading '#' prefix supported)."},
+                "mode":{"type":"string","enum":["replace_body","replace_section","prepend","append","insert_before"],"default":"replace_body"},
+                "content":{"type":"string","description":"New section content. Pass an empty string in replace_body or replace_section to clear or delete."}
+            }}
+        ]
+    });
     let mut list = json!([
         {"name":"create_document","description":"Open a new editable document in the side panel. Supply its title and complete Markdown body. For a standalone diagram, include a workspace-diagram fence in the body.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":operation}}},
         {"name":"read_artifact","description":"Read this chat's document, version, and pending proposals. Returns null before creation. Before the first commit, read the Markdown from the pending proposal identified by initial_proposal_id.","annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":empty},
-        {"name":"suggest_changes","description":"Stage edits to the title or Markdown body for review. Use the complete new value for each edited field. To insert a diagram at a specific place, include its workspace-diagram fence in the body.","inputSchema":{"type":"object","required":["base_version_id","operation_id","edits"],"properties":{
+        {"name":"patch_document","description":"Stage targeted edits to a Markdown document body without rewriting untouched sections. Supports one or more non-overlapping patches by exact unique anchor text, 1-indexed line range, or Markdown section heading, applied atomically against the base document.","inputSchema":{"type":"object","required":["base_version_id","operation_id","patches"],"additionalProperties":false,"properties":{
+            "base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
+            "patches":{"type":"array","minItems":1,"maxItems":document_patch::MAX_PATCHES,"items":patch_item}
+        }}},
+        {"name":"suggest_changes","description":"Stage edits to the title or Markdown body for review. Use the complete new value for each edited field. Reserve full-body writes for title changes, major restructures, or whole-document rewrites; prefer patch_document for targeted prose edits.","inputSchema":{"type":"object","required":["base_version_id","operation_id","edits"],"properties":{
             "artifact_id":{"enum":[ARTIFACT,"document"],"type":"string","description":"Defaults to the current artifact. Use event-delivery when explicitly creating the legacy demo."},
             "base_version_id":{"type":["integer","null"],"minimum":1,"description":"Copy version from read_artifact. Null is only for creating the legacy event-delivery demo."},
             "base_proposal_id":proposal,"operation_id":operation,
@@ -94,6 +120,61 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             Ok(json!([{"artifact_id":s["artifact_id"],"title":title,"version":s["version"]}]))
         }
         Some("read_artifact") => store::snapshot(db),
+        Some("patch_document") => {
+            let base = a["base_version_id"]
+                .as_i64()
+                .filter(|version| *version > 0)
+                .ok_or_else(|| anyhow::anyhow!("Expected a document version"))?;
+            let requested_proposal = match a.get("base_proposal_id") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_i64()
+                        .filter(|id| *id > 0)
+                        .ok_or_else(|| anyhow::anyhow!("Expected a positive base_proposal_id."))?,
+                ),
+            };
+            let op = a["operation_id"].as_str().unwrap_or("");
+            ensure!(
+                !op.is_empty() && op.len() <= 200,
+                "Supply an operation ID up to 200 bytes."
+            );
+            let patches: Vec<document_patch::PatchOp> = serde_json::from_value(
+                a.get("patches")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("Supply a non-empty patches array."))?,
+            )?;
+            let draft = store::edit_draft(db, author, op, base, requested_proposal)?;
+            let accepted;
+            let fields = if let Some((_, fields)) = &draft {
+                fields
+            } else {
+                if store::snapshot(db)?.is_null() {
+                    anyhow::bail!("Create a document with create_document first.");
+                }
+                accepted = store::committed_version(db, base)?;
+                ensure!(
+                    accepted["artifact_id"] == "document",
+                    "Targeted document patches require a Markdown document."
+                );
+                &accepted["fields"]
+            };
+            let body = fields["body"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("The selected version has no Markdown body"))?;
+            let updated = document_patch::apply_patches(body, &patches)?;
+            let edits = vec![store::Edit {
+                target: "body".into(),
+                value: json!(updated),
+            }];
+            let replies = comment_replies(a)?;
+            match draft {
+                Some((id, fields)) => {
+                    store::propose_draft(db, author, op, base, id, fields, edits, replies)
+                }
+                None => store::propose_with_replies(db, author, op, base, edits, replies),
+            }
+        }
         Some(name @ ("suggest_diagram" | "suggest_diagram_label")) => {
             let graph = a.get("diagram");
             let label = if name == "suggest_diagram_label" {
@@ -329,6 +410,7 @@ mod tests {
             [
                 "create_document",
                 "read_artifact",
+                "patch_document",
                 "suggest_changes",
                 "suggest_diagram",
                 "inspect_code_evidence",
@@ -517,6 +599,318 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Unknown edge"));
+        Ok(())
+    }
+
+    #[test]
+    fn patch_document_supports_multi_hunk_edits_review_queue_rebase_replies_and_retries() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let before_create = call(
+            &mut db,
+            "codex",
+            &json!({"name":"patch_document","arguments":{
+                "base_version_id":1,"operation_id":"too-early",
+                "patches":[{"kind":"anchor","find":"x","replace":"y"}]
+            }}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(before_create.contains("Create a document"));
+
+        let initial_body = concat!(
+            "# Delivery Spec\n\n",
+            "Retry three times before dead-lettering.\n\n",
+            "## Architecture\n\n",
+            "```workspace-diagram\n",
+            r#"{"id":"delivery","nodes":[{"id":"router","label":"Router"},{"id":"worker","label":"Worker"}],"edges":[{"id":"send","from":"router","to":"worker","label":"Send"}]}"#,
+            "\n```\n\n",
+            "### Router\n\n",
+            "Dispatches messages.\n\n",
+            "## Rollout\n\n",
+            "### Router\n\n",
+            "Start with 5% traffic.\n\n",
+            "## Risks\n\n",
+            "Queue growth.\n"
+        );
+        let created = call(
+            &mut db,
+            "codex",
+            &json!({"name":"create_document","arguments":{
+                "title":"Delivery Spec","markdown":initial_body,"operation_id":"create-spec"
+            }}),
+        )?;
+        assert_eq!(
+            store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?,
+            2
+        );
+
+        let patch_req = json!({"name":"patch_document","arguments":{
+            "base_version_id":2,
+            "operation_id":"targeted-multi-hunk",
+            "comment_replies":[{"comment_id":"rev-1","reply":"Updated retry count, rollout, and risks."}],
+            "patches":[
+                {"kind":"anchor","find":"Retry three times","replace":"Retry five times"},
+                {"kind":"section","heading":"Rollout > Router","mode":"replace_body","content":"Start with 10% canary traffic."},
+                {"kind":"section","heading":"Risks","mode":"append","content":"Alert when queue depth exceeds 1,000."},
+                {"kind":"line_range","start_line":11,"end_line":11,"mode":"replace","content":"Dispatches signed messages."}
+            ]
+        }});
+        let receipt = call(&mut db, "codex", &patch_req)?;
+        assert_eq!(receipt["status"], "pending");
+        assert_eq!(receipt["base_version_id"], 2);
+        // Idempotent retry while pending returns the exact same receipt.
+        assert_eq!(call(&mut db, "codex", &patch_req)?, receipt);
+
+        // Reusing operation_id with different edits fails.
+        let mut changed_op = patch_req.clone();
+        changed_op["arguments"]["patches"] =
+            json!([{"kind":"anchor","find":"Retry three times","replace":"Retry nine times"}]);
+        assert!(call(&mut db, "codex", &changed_op)
+            .unwrap_err()
+            .to_string()
+            .contains("Operation ID already used"));
+
+        // Verify review_queue produces 4 discrete, readable hunks and keeps the diagram untouched.
+        let queued = crate::review_queue::list(&db)?;
+        let hunks = queued["changes"].as_array().unwrap();
+        assert_eq!(hunks.len(), 4);
+        assert!(hunks.iter().all(|h| h["status"] == "ready"));
+        assert!(hunks[0]["after"]
+            .as_str()
+            .unwrap()
+            .contains("Retry five times"));
+
+        // Stage a competing non-overlapping edit from another author and commit it first.
+        let other = call(
+            &mut db,
+            "claude",
+            &json!({"name":"patch_document","arguments":{
+                "base_version_id":2,
+                "operation_id":"claude-intro",
+                "patches":[{"kind":"line_range","start_line":1,"mode":"insert_after","content":"Status: Draft"}]
+            }}),
+        )?;
+        let other_id = other["proposal_id"].as_i64().unwrap();
+        assert_eq!(
+            crate::review_queue::commit(
+                &mut db,
+                2,
+                "commit-claude",
+                serde_json::from_value(json!([{"proposal":other_id,"index":0}]))?
+            )?,
+            3
+        );
+
+        // All 4 hunks of the multi-hunk patch cleanly rebase onto version 3!
+        let rebased = crate::review_queue::list(&db)?;
+        let rebased_hunks = rebased["changes"].as_array().unwrap();
+        assert_eq!(rebased_hunks.len(), 4);
+        assert!(rebased_hunks.iter().all(|h| h["status"] == "ready"));
+
+        // Selectively commit 2 hunks first, then commit the remaining 2 hunks.
+        let proposal_id = receipt["proposal_id"].as_i64().unwrap();
+        assert_eq!(
+            crate::review_queue::commit(
+                &mut db,
+                3,
+                "commit-half",
+                serde_json::from_value(json!([
+                    {"proposal":proposal_id,"index":0},
+                    {"proposal":proposal_id,"index":1}
+                ]))?
+            )?,
+            4
+        );
+        // Comment reply is not published until the remaining hunks are also committed.
+        assert_eq!(store::snapshot(&db)?["addressed_comments"], json!([]));
+
+        let remainder = crate::review_queue::list(&db)?;
+        let rem_hunks = remainder["changes"].as_array().unwrap();
+        assert_eq!(rem_hunks.len(), 2);
+        let rem_proposal = rem_hunks[0]["proposal"].as_i64().unwrap();
+        assert_eq!(
+            crate::review_queue::commit(
+                &mut db,
+                4,
+                "commit-rest",
+                serde_json::from_value(json!([
+                    {"proposal":rem_proposal,"index":0},
+                    {"proposal":rem_proposal,"index":1}
+                ]))?
+            )?,
+            5
+        );
+
+        let final_doc = call(&mut db, "codex", &json!({"name":"read_artifact"}))?;
+        let final_body = final_doc["fields"]["body"].as_str().unwrap();
+        assert!(final_body.contains("Status: Draft"));
+        assert!(final_body.contains("Retry five times before dead-lettering."));
+        assert!(final_body.contains("Dispatches signed messages."));
+        assert!(final_body.contains("Start with 10% canary traffic."));
+        assert!(final_body.contains("Alert when queue depth exceeds 1,000."));
+        assert!(final_body.contains("\"id\":\"delivery\""));
+        assert_eq!(
+            final_doc["addressed_comments"],
+            json!([{
+                "comment_id":"rev-1","version":5,"reply":"Updated retry count, rollout, and risks.","author":"codex"
+            }])
+        );
+
+        // Idempotent retry after commit returns applied status.
+        assert_eq!(call(&mut db, "codex", &patch_req)?["status"], "applied");
+
+        // Stale anchor against version 5 fails cleanly with an actionable error.
+        let stale = call(
+            &mut db,
+            "codex",
+            &json!({"name":"patch_document","arguments":{
+                "base_version_id":5,
+                "operation_id":"stale-anchor",
+                "patches":[{"kind":"anchor","find":"Retry three times","replace":"Retry six times"}]
+            }}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stale.contains("Anchor text not found"));
+        Ok(())
+    }
+
+    #[test]
+    fn patch_document_supports_draft_chaining_and_retires_ancestors_on_commit() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let draft_body = "# Plan\n\n## Goals\n\nShip v1.\n\n## Timeline\n\nWeek 1.\n";
+        let initial = call(
+            &mut db,
+            "codex",
+            &json!({"name":"create_document","arguments":{
+                "title":"Plan","markdown":draft_body,"operation_id":"draft-0"
+            }}),
+        )?["proposal_id"]
+            .as_i64()
+            .unwrap();
+
+        let first_req = json!({"name":"patch_document","arguments":{
+            "base_version_id":1,
+            "base_proposal_id":initial,
+            "operation_id":"draft-1",
+            "comment_replies":[{"comment_id":"c-1","reply":"First draft refinement."}],
+            "patches":[{"kind":"section","heading":"Goals","mode":"replace_body","content":"Ship v1 with observability."}]
+        }});
+        let first = call(&mut db, "codex", &first_req)?;
+        assert_eq!(call(&mut db, "codex", &first_req)?, first);
+        let first_id = first["proposal_id"].as_i64().unwrap();
+
+        let second_req = json!({"name":"patch_document","arguments":{
+            "base_version_id":1,
+            "base_proposal_id":first_id,
+            "operation_id":"draft-2",
+            "comment_replies":[{"comment_id":"c-2","reply":"Updated timeline."}],
+            "patches":[{"kind":"anchor","find":"Week 1.","replace":"Weeks 1–2."}]
+        }});
+        let second = call(&mut db, "codex", &second_req)?;
+        let second_id = second["proposal_id"].as_i64().unwrap();
+
+        let queue = crate::review_queue::list(&db)?;
+        let body_row = queue["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["proposal"] == second_id && row["target"] == "body")
+            .unwrap();
+        assert_eq!(body_row["draft_parent"], first_id);
+        assert_eq!(body_row["draft_diff"].as_array().unwrap().len(), 1);
+        assert_eq!(body_row["draft_diff"][0]["before"], "Week 1.\n");
+        assert_eq!(body_row["draft_diff"][0]["after"], "Weeks 1–2.\n");
+
+        assert_eq!(
+            crate::review_queue::commit(
+                &mut db,
+                1,
+                "commit-draft",
+                serde_json::from_value(json!([
+                    {"proposal":second_id,"index":0},
+                    {"proposal":second_id,"index":1}
+                ]))?
+            )?,
+            2
+        );
+        let state = store::snapshot(&db)?;
+        assert_eq!(state["fields"]["title"], "Plan");
+        assert!(state["fields"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Ship v1 with observability."));
+        assert!(state["fields"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Weeks 1–2."));
+        assert_eq!(state["pending"], json!([]));
+        assert_eq!(state["addressed_comments"][0]["comment_id"], "c-2");
+        assert_eq!(call(&mut db, "codex", &second_req)?["status"], "applied");
+
+        // Rejecting a new draft edit after commit with a new operation_id.
+        let mut stale_draft = second_req;
+        stale_draft["arguments"]["operation_id"] = json!("draft-3-stale");
+        assert!(call(&mut db, "codex", &stale_draft)
+            .unwrap_err()
+            .to_string()
+            .contains("draft changed"));
+        Ok(())
+    }
+
+    #[test]
+    fn patch_document_rejects_legacy_artifact_and_invalid_diagrams() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let legacy = call(
+            &mut db,
+            "codex",
+            &json!({"name":"suggest_changes","arguments":{
+                "artifact_id":ARTIFACT,"base_version_id":null,"operation_id":"legacy-init",
+                "edits":[{"target":"router","value":"API router"}]
+            }}),
+        )?;
+        assert_eq!(
+            store::apply(&mut db, 1, &[legacy["proposal_id"].as_i64().unwrap()])?,
+            2
+        );
+        let err = call(
+            &mut db,
+            "codex",
+            &json!({"name":"patch_document","arguments":{
+                "base_version_id":2,"operation_id":"patch-legacy",
+                "patches":[{"kind":"anchor","find":"router","replace":"gateway"}]
+            }}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Markdown document"));
+
+        // Diagram validation on a real Markdown document.
+        let mut db2 = store::open(Path::new(":memory:"))?;
+        let created = call(
+            &mut db2,
+            "codex",
+            &json!({"name":"create_document","arguments":{
+                "title":"Flow","markdown":"Intro.\n","operation_id":"doc"
+            }}),
+        )?;
+        assert_eq!(
+            store::apply(&mut db2, 1, &[created["proposal_id"].as_i64().unwrap()])?,
+            2
+        );
+        let bad_diagram = call(
+            &mut db2,
+            "codex",
+            &json!({"name":"patch_document","arguments":{
+                "base_version_id":2,"operation_id":"bad-graph",
+                "patches":[{"kind":"line_range","start_line":1,"mode":"insert_after",
+                    "content":"\n```workspace-diagram\n{\"id\":\"broken\",\"nodes\":[],\"edges\":[]}\n```"}]
+            }}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bad_diagram.contains("needs 1–24 nodes"));
+        assert_eq!(store::snapshot(&db2)?["pending"], json!([]));
         Ok(())
     }
 }

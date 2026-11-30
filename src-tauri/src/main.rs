@@ -5,6 +5,7 @@ mod code_evidence;
 mod codex_sessions;
 mod diagram;
 mod diagram_preview;
+mod document_patch;
 mod harness;
 mod mcp;
 mod provider;
