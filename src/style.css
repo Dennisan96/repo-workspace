@@ -83,11 +83,12 @@ h1,h2,h3,p,figure {margin:0}
 .composer-message .reference-backdrop,#prompt {padding:1px 4px;font-size:15px;line-height:1.5}
 #prompt {resize:none;outline:none;border:0;box-shadow:none;background:transparent;width:100%;min-height:49px}
 #prompt::placeholder {color:#93928c}
-.composer-tools {display:flex;align-items:center;gap:4px}
-.folder-wrap {position:relative;min-width:0;max-width:58%}
+.composer-tools {position:relative;display:flex;align-items:center;gap:4px}
+.folder-wrap {min-width:0;max-width:58%}
 .folder-trigger,.harness-choice {height:28px;display:inline-flex;align-items:center;gap:6px;color:#65645e;border-radius:6px;font-size:12px;max-width:100%}
 .folder-trigger {padding:0 6px}
 .folder-trigger svg {width:15px;height:15px}
+.folder-compact-label {display:none}
 #repo {text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
 .harness-choice {position:relative;margin-left:4px}
 .harness-choice select {appearance:none;border:0;background:transparent;padding:3px 20px 3px 8px;cursor:pointer;font-size:12px}
@@ -130,13 +131,22 @@ h1,h2,h3,p,figure {margin:0}
 .send {width:30px;height:30px;margin-left:auto;border-radius:100%;color:#fff;background:#2e2e2b}
 .send:hover {background:#111}
 .send svg {width:18px;height:18px}
-.folder-menu {position:absolute;z-index:3;top:calc(100% + 8px);left:0;width:224px;max-height:min(255px,32vh);overflow:auto;background:white;border:1px solid #e1e1dc;border-radius:11px;padding:5px;box-shadow:0 8px 25px #24242014}
-.menu-title {font-size:11px;font-weight:550;color:var(--muted);padding:5px 8px}
-.folder-menu button {width:100%;justify-content:flex-start;padding:7px 8px;font-size:12px;text-align:left;overflow-wrap:anywhere}
+.folder-menu {position:absolute;z-index:3;bottom:calc(100% + 8px);left:0;display:flex;flex-direction:column;width:min(315px,100%);max-height:min(360px,44dvh);background:#fff;border:1px solid #e1e1dc;border-radius:12px;padding:5px;box-shadow:0 8px 25px #2424201c}
+.folder-menu h2 {font-size:12px;font-weight:550;color:var(--muted);padding:6px 9px}
+.folder-menu button {width:100%;justify-content:flex-start;padding:8px 9px;font-size:13px;text-align:left}
 .folder-menu button:hover,.folder-menu button:focus-visible {background:var(--wash)}
-.folder-menu button svg {flex:none}
-.folder-menu button svg:last-child:not(:first-child) {margin-left:auto}
-#recent-folders:not(:empty) {border-bottom:1px solid var(--line);margin-bottom:4px;padding-bottom:4px}
+.folder-menu button:focus-visible,#folder-entries button:focus-visible {outline-offset:-2px}
+.folder-menu button svg {flex:none;color:var(--muted)}
+.folder-menu button[aria-current] {background:#f5f5f3}
+.recent-workspace-label {flex:1;min-width:0;display:grid;gap:1px}
+.recent-workspace-label strong,.recent-workspace-label small {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recent-workspace-label strong {font-weight:550}
+.recent-workspace-label small {direction:rtl;text-align:left;color:var(--muted);font-size:11px}
+#recent-folders {min-height:0;overflow:auto;overscroll-behavior:contain}
+#browse {flex:none;border-radius:7px;margin-top:4px;position:relative}
+#browse::before {content:'';position:absolute;top:-2px;left:4px;right:4px;border-top:1px solid var(--line)}
+.folder-feedback {color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+#recent-folder-feedback:not(:empty) {padding:6px 9px 2px;max-height:66px;overflow:auto}
 #folder-recovery {width:min(100%,660px);padding-inline:2px}
 #status:not(:empty) {padding:9px 2px;color:var(--muted);font-size:12px;width:min(100%,660px)}
 #messages {display:none}
@@ -144,7 +154,6 @@ h1,h2,h3,p,figure {margin:0}
 .has-history .chat-center {padding:0 clamp(18px,4vw,64px) 18px;justify-content:flex-end}
 .has-history #messages {display:block;flex:1;min-height:0;width:min(100%,730px);overflow-y:auto;overscroll-behavior:contain;padding:24px 8px 12px}
 .has-history .composer {width:min(100%,730px);flex:none}
-.has-history .folder-menu {top:auto;bottom:calc(100% + 8px)}
 .chat-item {margin:0 0 22px;font-size:15px;line-height:1.58;overflow-wrap:anywhere}
 .chat-item.user {background:#f3f3f0;border-radius:16px 16px 4px 16px;padding:10px 15px;max-width:86%;width:fit-content;margin-left:auto}
 .byline {display:block;font-weight:620;color:#5d5852;font-size:12px;margin-bottom:5px}
@@ -413,11 +422,29 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 #selection-feedback {font-size:12px;color:var(--muted)}
 #selection-feedback:not(:empty) {margin:6px 0}
 
-#web-folder {padding:6px}
-#web-folder label {display:block;font-size:12px;margin-bottom:5px}
-#folder-path {width:100%;box-sizing:border-box;font:inherit;font-size:13px;border:1px solid #ccc;border-radius:5px;padding:6px}
-#folder-feedback {display:block;font-size:12px;overflow-wrap:anywhere}
-#folder-entries:not(:empty) {border-top:1px solid var(--line);padding-top:3px}
+.folder-chooser {width:min(540px,calc(100vw - 24px));max-height:calc(100dvh - 24px)}
+.folder-chooser .existing-session-header {padding:16px 18px 13px}
+.folder-navigation {display:grid;gap:9px;padding:10px 16px;border-bottom:1px solid var(--line);flex:none}
+.folder-shortcuts {display:flex;align-items:center;flex-wrap:wrap;gap:3px}
+.folder-shortcuts button {min-height:32px;padding:4px 8px}
+.folder-shortcuts button:not(:disabled):hover {background:var(--wash)}
+.folder-shortcuts svg {width:14px;height:14px}
+#folder-parent {margin-left:auto}
+#folder-location {display:flex;gap:6px}
+#folder-path {flex:1;min-width:0;border:1px solid #deddda;border-radius:7px;background:#fafaf9;color:var(--ink);font:12px var(--mono);padding:8px 9px}
+#folder-path:focus-visible {outline:2px solid #888681;outline-offset:1px}
+#go-to-folder {padding-inline:12px}
+#folder-entries {height:250px;min-height:60px;overflow:auto;overscroll-behavior:contain;padding:6px 9px}
+#folder-entries button {width:100%;justify-content:flex-start;gap:9px;padding:7px 9px;min-height:34px;text-align:left;overflow-wrap:anywhere;font-size:13px}
+#folder-entries button:hover,#folder-entries button:focus-visible {background:var(--wash)}
+#folder-entries button svg {flex:none;color:var(--muted)}
+#folder-entries button svg:last-child {width:13px;margin-left:auto}
+#folder-feedback:not(:empty) {padding:9px 18px 2px;max-height:75px;overflow:auto}
+.folder-chooser-footer {display:flex;align-items:center;justify-content:flex-end;gap:7px;flex:none;padding:12px 16px;border-top:1px solid var(--line)}
+.folder-chooser-footer button {flex:none;min-height:34px;padding-inline:12px}
+#folder-target {margin-right:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:550}
+.folder-choose {background:#2e2e2b;color:#fff;font-size:12px;font-weight:550}
+.folder-choose:not(:disabled):hover {background:#111}
 .reviewing-changes .scroll,.reviewing-changes #document-update-status {display:none}
 #change-queue {display:flex;flex:1;flex-direction:column;min-height:0;background:#fff}
 .change-queue-heading,.change-queue-footer {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px;flex:none}
@@ -531,9 +558,11 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
   .topbar .document-button {min-height:32px;white-space:nowrap}
   .chat-center,.has-history .chat-center {padding-inline:10px}
   .composer {padding-inline:10px}
-  .composer-tools {position:relative;flex-wrap:wrap}
-  .composer-tools .folder-wrap {position:static;max-width:44%}
-  .folder-menu {width:min(224px,100%)}
+  .composer-tools {flex-wrap:wrap}
+  .composer-tools .folder-wrap {max-width:44%}
+  .composer-tools .folder-wrap:has(.folder-trigger[data-unbound]) {max-width:100%}
+  .folder-trigger[data-unbound] #repo,.folder-trigger[data-unbound] [data-icon='down'] {display:none}
+  .folder-trigger[data-unbound] .folder-compact-label {display:inline}
   .composer-tools .harness-choice {margin-left:0}
   .composer-tools .harness-choice select {padding-inline:4px 16px}
   .existing-session-trigger > span:last-child {display:none}

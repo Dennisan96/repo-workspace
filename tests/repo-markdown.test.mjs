@@ -6,6 +6,7 @@ import {basename,join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {chromium} from 'playwright-core'
 import {createServer} from 'vite'
+import { chooseWorkspacePath } from './fixtures/workspace-picker.mjs'
 
 const harness=String.raw`#!/usr/bin/env node
 const assert=require('node:assert/strict')
@@ -109,9 +110,7 @@ test('repository documents preserve Markdown through review, save, conflict reco
     page=await browser.newPage({viewport:{width:1320,height:860}})
     page.setDefaultTimeout(30_000)
     const choose=async(page,folder)=>{
-      await page.locator('#open').click()
-      await page.locator('#folder-path').fill(folder)
-      await page.locator('#folder-path').press('Enter')
+      await chooseWorkspacePath(page,folder)
       await page.locator('#repo').getByText(basename(folder),{exact:true}).waitFor()
     }
     const open=async(page,query)=>{

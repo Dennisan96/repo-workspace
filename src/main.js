@@ -7,6 +7,7 @@ import { mountArtifact } from './artifact.js'
 import { mountExistingSessions } from './existing-sessions.js'
 import { mountCodeEvidence } from './code-evidence.js'
 import { mountRepoMarkdown } from './repo-markdown.js'
+import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
@@ -27,7 +28,6 @@ function save(record,fields=record) {
   else catalog.unshift(record)
   localStorage.setItem(catalogKey,JSON.stringify(catalog))
 }
-function basename(path) { return path?.split(/[\\/]/).filter(Boolean).pop() || path }
 function documentPreviewSize(root) {
   const width=root.querySelector('#body').clientWidth
   if (width) return {width,source:'open_panel'}
@@ -157,7 +157,7 @@ function makeView(record) {
         const message=error.message || String(error)
         if (requestedBinding===binding) {
           folderStale=true
-          setMenu(false)
+          folderPicker.close()
           if (!docPane.hidden) panel(false,'folder_changed')
           status.textContent=message
           controls()
@@ -168,7 +168,7 @@ function makeView(record) {
     }
   }
   const docPane=root.querySelector('.document')
-  const prompt=el('prompt'), menu=el('folder-menu'), status=el('status')
+  const prompt=el('prompt'), status=el('status')
   const artifactButton=document.createElement('button')
   const artifactUpdates=document.createElement('span')
   artifactUpdates.className='document-updates'
@@ -281,8 +281,9 @@ function makeView(record) {
   })
   function controls() {
     const agent=findHarness(record.harness)
+    const folderTrigger=el('open')
     const locked=record.started || chat.hasConversationIdentity || chat.busy || choosing || initializing
-    el('open').disabled=locked || record.repoDocument || artifact.busy
+    folderTrigger.disabled=locked || record.repoDocument || artifact.busy
     el('folder-recovery').hidden=!folderStale
     el('refresh-folder').disabled=choosing || initializing
     el('harness').disabled=locked || folderStale
@@ -297,12 +298,16 @@ function makeView(record) {
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
     chat.renderState(artifact.agentReviewReady,bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent))
-    el('repo').textContent=basename(record.folder) || 'Select folder'
+    const folderName=workspaceName(record.folder)
+    el('repo').textContent=folderName || 'Select workspace'
+    folderTrigger.toggleAttribute('data-unbound',!folderName)
+    if (folderName) folderTrigger.removeAttribute('aria-label')
+    else folderTrigger.setAttribute('aria-label','Select workspace')
     const unsent=chat.pendingFeedback().length
     el('document-unsent').hidden=!unsent
     el('document-unsent').textContent=unsent+' unsent'
     el('document-unsent').setAttribute('aria-label','Show '+unsent+' unsent feedback '+(unsent===1?'item':'items')+' in chat')
-    el('open').title=record.folder || 'Select folder'
+    folderTrigger.title=record.folder || 'Select workspace'
     repository.setAvailability({
       open:bound && !archived && !folderStale && artifact.loaded && !artifact.exists,
       save:bound && !archived && !folderStale && !!artifact.markdownTitle,
@@ -332,28 +337,6 @@ function makeView(record) {
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
     root.classList.toggle('has-history',record.started || chat.busy)
     root.classList.toggle('has-document',!docPane.hidden)
-  }
-  let browseRequest=0
-  function setMenu(open) {
-    if(menu.hidden===open)trace('ui.folder_menu',{open})
-    menu.hidden=!open
-    el('open').setAttribute('aria-expanded',String(open))
-    browseRequest++
-    if (!open) return
-    const seen=new Set()
-    el('recent-folders').replaceChildren()
-    for (const other of records) {
-      if (!other.folder || seen.has(other.folder)) continue
-      seen.add(other.folder)
-      const button=document.createElement('button')
-      button.type='button';button.title=other.folder
-      button.append(graphIcon('folder'),document.createTextNode(basename(other.folder)))
-      if (record.folder===other.folder) button.append(graphIcon('check'))
-      button.onclick=()=>choose(other.id,undefined,other.folder)
-      el('recent-folders').append(button)
-    }
-    const firstChoice=(el('recent-folders').firstChild || (browserMode ? el('folder-path') : el('browse')))
-    firstChoice.focus()
   }
   async function showBinding(current) {
     archived=current.available===false
@@ -387,84 +370,29 @@ function makeView(record) {
     }
   }
 
-  async function choose(sourceId, typedPath, expectedFolder) {
-    if (record.started || chat.hasConversationIdentity || record.repoDocument || choosing || chat.busy || artifact.busy) return
-    if(!typedPath)setMenu(false)
-    choosing=true;controls()
-    el('folder-feedback').textContent=''
+  async function chooseWorkspace({sourceId,path,expectedFolder}) {
+    if (el('open').disabled) return false
+    choosing=true
+    controls()
     try {
-      const next=sourceId ? await call('use_folder',{sourceId,expectedFolder}) : browserMode
-        ? await call('bind_folder',{path:typedPath}) : await call('choose_repo')
-      if (next) {
-        setMenu(false)
-        trace('ui.folder_selected',{source:sourceId?'recent':'picker'})
-        await showBinding(next)
-        chat.commandScopeChanged()
-        status.textContent=''
-      }
-    } catch(error) {
-      const feedback=typedPath && !menu.hidden ? el('folder-feedback') : status
-      feedback.textContent=error.message || String(error)
+      const next=sourceId ? await call('use_folder',{sourceId,expectedFolder}) : path
+        ? await call('bind_folder',{path}) : await call('choose_repo')
+      if (!next) return false
+      if (next.available===false) throw new Error('The session folder is unavailable or has changed.')
+      if (expectedFolder && next.folder!==expectedFolder) throw new Error('The selected folder changed. Choose the folder again.')
+      trace('ui.folder_selected',{source:sourceId?'recent':'picker'})
+      await showBinding(next)
+      chat.commandScopeChanged()
+      status.textContent=''
+      return true
     } finally {
-      choosing=false;controls()
-      if(current===record)(menu.hidden ? prompt : el('folder-path')).focus()
+      choosing=false
+      controls()
     }
   }
-  el('open').onclick=()=>setMenu(menu.hidden)
-  el('browse').hidden=browserMode
-  el('web-folder').hidden=!browserMode
-  el('browse').onclick=()=>choose()
-  const folderPath=el('folder-path')
-  const folderEntries=el('folder-entries'), folderAction=el('bind-path'), folderFeedback=el('folder-feedback')
-  function updateFolderAction(){
-    folderAction.textContent=folderPath.value.trim()?'Open folder':'Browse folders…'
-  }
-  folderPath.oninput=()=>{
-    browseRequest++
-    folderEntries.replaceChildren()
-    folderFeedback.textContent=''
-    updateFolderAction()
-  }
-  async function browse(path){
-    const request=++browseRequest
-    folderFeedback.textContent='Loading folders…'
-    try {
-      const listing=await call('list_folders',{path})
-      if(request!==browseRequest)return
-      folderPath.value=listing.path
-      updateFolderAction()
-      folderEntries.replaceChildren()
-      function addFolder(label,nextPath,icon){
-        const button=document.createElement('button')
-        button.type='button'
-        button.append(graphIcon(icon),document.createTextNode(label))
-        button.onclick=()=>browse(nextPath)
-        folderEntries.append(button)
-      }
-      if(listing.parent)addFolder('Parent folder',listing.parent,'folder')
-      for(const name of listing.folders)addFolder(name,listing.path.replace(/\/$/,'')+'/'+name,'folder')
-      folderFeedback.textContent=listing.folders.length?'':'No subfolders'
-      folderAction.focus()
-    } catch(error) {
-      if(request===browseRequest)folderFeedback.textContent=error.message || String(error)
-    }
-  }
-  function openOrBrowse(){
-    const path=folderPath.value.trim()
-    if(path)void choose(null,path)
-    else void browse(record.folder || '.')
-  }
-  folderAction.onclick=openOrBrowse
-  folderPath.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();openOrBrowse()}}
-  root.addEventListener('focusout',e=>{
-    // WebKit can blur a menu button to no target between pointerdown and click.
-    if (!menu.hidden && e.relatedTarget && !root.querySelector('.folder-wrap').contains(e.relatedTarget)) setMenu(false)
-  })
-  root.addEventListener('keydown',e=>{
-    if (e.key==='Escape' && !menu.hidden) {setMenu(false);el('open').focus()}
-  })
-  root.addEventListener('pointerdown',e=>{
-    if (!menu.hidden && !e.target.closest('.folder-wrap')) setMenu(false)
+  const folderPicker=mountWorkspacePicker(root,{
+    call,choose:chooseWorkspace,currentFolder:()=>record.folder,records:()=>[record,...records],trace,
+    focusComposer:()=>{if (current===record) prompt.focus()},
   })
   artifactButton.onclick=()=>{
     if (artifact.updates && !artifact.reviewingChanges) {
@@ -542,7 +470,7 @@ function makeView(record) {
       artifact.focusFeedbackEdit()
       return
     }
-    if(!bound){setMenu(true);return}
+    if(!bound){folderPicker.open();return}
     void chat.submit(binding)
   }
   async function restore() {
@@ -571,7 +499,7 @@ function makeView(record) {
   return {root,artifactButton,repositoryButton:repository.button,trace,pollDiagramPreview,pollChat(){if(!initializing)void chat.poll()},get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing && !folderStale)artifact.poll()},show(){
     trace('ui.session_selected')
     if (chat.attention) exposeRequest()
-    setMenu(false);controls()
+    folderPicker.close();controls()
     prompt.focus()
     openPendingFeedback()
   }}
