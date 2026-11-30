@@ -7,6 +7,7 @@ import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, 
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
 const activeTurn=turn=>['starting','running','awaiting_input'].includes(turn?.state)
+const requiresDeliveryReview=turn=>turn?.state==='uncertain' && !turn.uncertainAcknowledged
 const sameValue=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
 const messageFor=error=>String(error?.message || error)
 
@@ -27,7 +28,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const turnStatus=$('turn-state'), turnMessage=$('turn-message'), permissionChoice=$('permission-mode')
   let toolHistory=mountToolHistory(list)
   const entries=new Map(), cards=new Map(), requests=new Map()
-  let turn=null,remote=null,commands=[],settings={},revision,follow=true
+  let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true
   let submission,stopping,polling,connectionProblem='',operationError=''
   let requestedMode='',renderedOptions
   const draftKey=chatDraftKey(record.id)
@@ -514,6 +515,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     turn=nextTurn
     if (stopping && (stopping!==turn?.runId || !activeTurn(turn))) stopping=null
     remote=chat.remote
+    remoteHarness=remote ? chat.harness : undefined
     settings=turn?.settings || chat.settings || {}
     if (!sameValue(commands,chat.commands || [])) {
       commands=chat.commands || []
@@ -594,12 +596,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
   function renderState(reviewReady,enabled) {
     const state=turn?.state
+    const reviewDelivery=requiresDeliveryReview(turn)
     const interrupted=turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
     const sending=Boolean(submission && (!turn || submission.id!==turn.runId))
     const label=stopping ? 'Stopping…' : sending ? 'Starting…' : ({
       starting:'Starting…',running:'Working…',awaiting_input:'Waiting for your input',
       completed:reviewReady ? 'Ready for document review' : 'Response complete',
-      failed:'Turn failed',interrupted,uncertain:'Delivery uncertain',
+      failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
     })[state]
     turnStatus.hidden=!label
     turnStatus.dataset.state=sending ? 'starting' : state || ''
@@ -607,13 +610,16 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const headline=label===archivedError ? label?.replace(/\.$/,'') : label
     if (turnStatus.textContent!==(headline || '')) turnStatus.textContent=headline || ''
     const turnError=!sending && !archivedError && turn?.error!==label ? turn?.error : ''
-    const uncertain=!sending && state==='uncertain'
-      ? ' The provider may have received this message. Check the conversation before sending again.' : ''
+    const uncertain=!sending && reviewDelivery
+      ? ' Review delivery before sending another message.' : ''
     const unavailable=!findHarness(record.harness) ?
       labelForHarness(record.harness)+' is unavailable in this workspace.' : ''
     const error=operationError || connectionProblem || unavailable || ((turnError || '')+uncertain).trim()
     if (turnMessage.textContent!==error) turnMessage.textContent=error
     turnMessage.hidden=!error
+    const recovery=$('review-uncertain-delivery')
+    recovery.parentElement.hidden=!reviewDelivery
+    recovery.disabled=Boolean(connectionProblem || submission)
 
     const pane=$('session-settings'), model=$('active-model'), permission=$('active-permission')
     pane.hidden=!enabled && !record.started && !settings.model && !settings.permissionMode
@@ -651,7 +657,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const raw=prompt.value
     const draftText=raw.trim()
     const references=[...draftReferences()]
-    if (!binding || submission || activeTurn(turn) || (!draftText && !references.length) || revision===undefined) return
+    if (!binding || submission || activeTurn(turn) || requiresDeliveryReview(turn) || (!draftText && !references.length) || revision===undefined) return
     mentions.dismiss()
     const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : '')
     const ids=new Map(references.map(item=>[item.number,item.id]))
@@ -717,10 +723,24 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     }
   }
 
+  function deliveryReview() {
+    if (!requiresDeliveryReview(turn)) return null
+    const runId=turn.runId
+    const harness=remoteHarness || record.harness
+    return {
+      folder:record.folder,harness,agent:labelForHarness(harness),
+      upstreamId:remote,canRead:Boolean(findHarness(harness)?.canListSessions),
+      async acknowledge() {
+        applySnapshot(await call('turn_acknowledge_uncertain',{runId}))
+      },
+    }
+  }
+
   return {
     get busy(){return Boolean(submission || activeTurn(turn))},
+    get hasConversationIdentity(){return Boolean(remote)},
     get canStop(){return activeTurn(turn) && !stopping},
-    get canSubmit(){return revision!==undefined && !connectionProblem},
+    get canSubmit(){return revision!==undefined && !connectionProblem && !requiresDeliveryReview(turn)},
     get attention(){return requests.size>0},
     get runId(){return activeTurn(turn) ? turn.runId : undefined},
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
@@ -749,7 +769,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       insertReference(editor,reference.number)
       return reference
     },
-    submit,refreshCommands,stop,poll,renderState,
+    submit,refreshCommands,stop,poll,renderState,deliveryReview,
     async setDocumentHarness(harness,binding) {
       applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
     },

@@ -513,6 +513,9 @@ pub enum Command {
     TurnStop {
         run_id: String,
     },
+    TurnAcknowledgeUncertain {
+        run_id: String,
+    },
     ListSavedChats {},
     ReadChat {},
     ReadScreen {},
@@ -860,6 +863,16 @@ pub fn dispatch(
             ensure_id(session_id).map_err(|error| error.to_string())?;
             return turn_state(root, session_id, since).map_err(|error| error.to_string());
         }
+        Command::TurnAcknowledgeUncertain { run_id } => {
+            ensure_id(session_id).map_err(|error| error.to_string())?;
+            ensure_id(&run_id).map_err(|error| error.to_string())?;
+            let acknowledge = || -> Result<Value> {
+                let snapshot =
+                    session_store::acknowledge_uncertain(&mut folders(root)?, session_id, &run_id)?;
+                Ok(serde_json::to_value(snapshot)?)
+            };
+            return acknowledge().map_err(|error| error.to_string());
+        }
         request => request,
     };
     with(state, session_id, |w| {
@@ -977,7 +990,10 @@ fn dispatch_workspace(
             expected_revision,
         )?)?),
         Command::TurnSubmit(submission) => submit(root, w, session_id, submission),
-        Command::TurnSnapshot { .. } | Command::TurnAnswer { .. } | Command::TurnStop { .. } => {
+        Command::TurnSnapshot { .. }
+        | Command::TurnAnswer { .. }
+        | Command::TurnStop { .. }
+        | Command::TurnAcknowledgeUncertain { .. } => {
             unreachable!()
         }
         Command::ListSavedChats {} => saved_chats(root),

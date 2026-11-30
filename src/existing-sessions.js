@@ -7,9 +7,10 @@ function element(tag,cls,text='') {
 const sessionDate=new Intl.DateTimeFormat(undefined,{dateStyle:'medium'})
 const sources={cli:'CLI',vscode:'VS Code',appServer:'Local'}
 
-export function mountExistingSessions(root,{call,attach,scope}) {
+export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
   const el=id=>root.querySelector('#'+id)
   const trigger=el('open-existing-session')
+  const reviewTrigger=el('review-uncertain-delivery')
   const dialog=el('existing-session-dialog')
   const heading=el('existing-session-heading')
   const listView=el('external-session-list-view')
@@ -23,7 +24,9 @@ export function mountExistingSessions(root,{call,attach,scope}) {
   const retry=el('retry-external-session')
   const continueSession=el('continue-external-session')
   const close=el('close-existing-session')
+  const back=el('back-external-sessions')
   let scopeAtOpen,selection,listCursor,olderCursor,session,history=[]
+  let opener,review
   let sequence=0,busy=false,attaching=false,retryAction=null
   const seen=new Set()
 
@@ -32,9 +35,9 @@ export function mountExistingSessions(root,{call,attach,scope}) {
     older.hidden=!olderCursor
     more.disabled=older.disabled=busy
     retry.hidden=!retryAction
-    continueSession.hidden=preview.hidden || !session
-    continueSession.disabled=busy || Boolean(session?.active)
-    close.disabled=el('back-external-sessions').disabled=attaching
+    continueSession.hidden=preview.hidden || !(review || session)
+    continueSession.disabled=busy || (!review && Boolean(session?.active))
+    close.disabled=back.disabled=attaching
   }
 
   async function load(action,apply,message,again) {
@@ -86,7 +89,7 @@ export function mountExistingSessions(root,{call,attach,scope}) {
     },cursor?'Loading more sessions…':'Finding saved sessions…',()=>listSessions(cursor))
   }
 
-  function openPreview(item,button) {
+  function openPreview(item,button,{read=true}={}) {
     selection={id:item.id,button}
     session=null
     history=[]
@@ -97,12 +100,26 @@ export function mountExistingSessions(root,{call,attach,scope}) {
     preview.hidden=false
     preview.scrollTop=0
     title.focus({preventScroll:true})
-    readHistory(null)
+    if (read) readHistory(null)
+    else controls()
   }
 
   function readHistory(cursor) {
     const id=selection.id
-    void load(()=>call('read_external_session',{harness:scopeAtOpen.harness,upstreamId:id,cursor}), result=>{
+    const {harness,folder,agent}=scopeAtOpen
+    const readOnlyReview=Boolean(review)
+    void load(async()=>{
+      try {
+        const result=await call('read_external_session',{harness,upstreamId:id,cursor})
+        if (readOnlyReview && (result.session?.id!==id || result.session?.folder!==folder)) {
+          throw new Error('The provider did not return the original conversation in this folder.')
+        }
+        return result
+      } catch(error) {
+        if (!readOnlyReview) throw error
+        throw new Error('Native transcript unavailable. '+(error.message || String(error)))
+      }
+    }, result=>{
       session=result.session
       olderCursor=result.nextCursor
       title.textContent=session.title || 'Untitled session'
@@ -117,7 +134,7 @@ export function mountExistingSessions(root,{call,attach,scope}) {
         const body=element('div','message-body')
         if (item.kind==='assistant') body.innerHTML=markdown.render(item.text)
         else body.textContent=item.text
-        row.append(element('strong','',item.kind==='user'?'You':scopeAtOpen.agent),body)
+        row.append(element('strong','',item.kind==='user'?'You':agent),body)
         incoming.append(row)
       }
       history=[...page,...history]
@@ -125,27 +142,50 @@ export function mountExistingSessions(root,{call,attach,scope}) {
       messages.prepend(incoming)
       if(cursor) preview.scrollTop+=preview.scrollHeight-before
       else preview.scrollTop=preview.scrollHeight
-      if (session.active) status.textContent='This session is in use. Close it in '+scopeAtOpen.agent+' before continuing here.'
+      if (session.active) status.textContent=readOnlyReview ? 'This conversation is currently in use in '+agent+'.' :
+        'This session is in use. Close it in '+agent+' before continuing here.'
       else if (!history.length && !olderCursor) status.textContent='This session has no messages to preview.'
     },cursor?'Loading earlier messages…':'Loading transcript…',()=>readHistory(cursor))
   }
 
-  trigger.onclick=()=>{
-    scopeAtOpen=scope()
-    if (!scopeAtOpen || dialog.open) return
-    el('existing-session-scope').textContent=scopeAtOpen.agent+' · '+scopeAtOpen.folder
+  function openDialog(next,control) {
+    if (!next || dialog.open) return false
+    scopeAtOpen=next
+    opener=control
+    review=next.acknowledge
+    dialog.toggleAttribute('data-recovery',Boolean(review))
+    if (review) dialog.setAttribute('aria-describedby','external-session-recovery-note')
+    else dialog.removeAttribute('aria-describedby')
+    heading.textContent=review ? 'Review uncertain delivery' : 'Open existing session'
+    el('external-session-recovery-note').hidden=!review
+    el('existing-session-scope').textContent=[next.agent,next.folder].filter(Boolean).join(' · ')
+    back.hidden=Boolean(review)
+    continueSession.textContent=review ? 'Acknowledge and enable sending' : 'Continue session'
     listCursor=olderCursor=null
     session=selection=null
+    retryAction=null
     history=[]
     seen.clear()
     list.replaceChildren()
     messages.replaceChildren()
     preview.hidden=true
     listView.hidden=false
+    status.textContent=''
     listView.scrollTop=0
     dialog.showModal()
     heading.focus({preventScroll:true})
-    listSessions(null)
+    return true
+  }
+  trigger.onclick=()=>{
+    if (openDialog(scope(),trigger)) listSessions(null)
+  }
+  reviewTrigger.onclick=()=>{
+    const next=deliveryReview()
+    if (!openDialog(next,reviewTrigger)) return
+    const read=Boolean(next.upstreamId && next.canRead)
+    openPreview({id:next.upstreamId,title:'Recent native transcript'},null,{read})
+    if (!read) status.textContent=next.upstreamId ? 'This provider cannot open a saved transcript here.' :
+      'The provider did not confirm a conversation ID. A transcript is unavailable.'
   }
   close.onclick=()=>dialog.close()
   dialog.addEventListener('cancel',event=>{if(attaching)event.preventDefault()})
@@ -153,12 +193,16 @@ export function mountExistingSessions(root,{call,attach,scope}) {
     sequence++
     busy=attaching=false
     session=selection=null
+    review=null
     history=[]
     list.replaceChildren()
     messages.replaceChildren()
-    if (trigger.isConnected) trigger.focus({preventScroll:true})
+    if (opener?.isConnected) {
+      const focus=opener.closest('[hidden]') ? el('prompt') : opener
+      focus.focus({preventScroll:true})
+    }
   })
-  el('back-external-sessions').onclick=()=>{
+  back.onclick=()=>{
     sequence++
     busy=false
     retryAction=null
@@ -175,14 +219,19 @@ export function mountExistingSessions(root,{call,attach,scope}) {
   older.onclick=()=>readHistory(olderCursor)
   retry.onclick=()=>retryAction?.()
   continueSession.onclick=async()=>{
-    if (busy || !session || session.active) return
+    if (busy || (!review && (!session || session.active))) return
     busy=attaching=true
     controls()
-    status.textContent='Opening session…'
+    status.textContent=review ? 'Saving acknowledgement…' : 'Opening session…'
     try {
-      const open=await attach(scopeAtOpen,session,history)
-      dialog.close()
-      open()
+      if (review) {
+        await review()
+        dialog.close()
+      } else {
+        const open=await attach(scopeAtOpen,session,history)
+        dialog.close()
+        open()
+      }
     } catch(error) {
       status.textContent=error.message || String(error)
     } finally {

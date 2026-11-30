@@ -281,7 +281,7 @@ function makeView(record) {
   })
   function controls() {
     const agent=findHarness(record.harness)
-    const locked=record.started || chat.busy || choosing || initializing
+    const locked=record.started || chat.hasConversationIdentity || chat.busy || choosing || initializing
     el('open').disabled=locked || record.repoDocument || artifact.busy
     el('folder-recovery').hidden=!folderStale
     el('refresh-folder').disabled=choosing || initializing
@@ -388,7 +388,7 @@ function makeView(record) {
   }
 
   async function choose(sourceId, typedPath, expectedFolder) {
-    if (record.started || record.repoDocument || choosing || chat.busy || artifact.busy) return
+    if (record.started || chat.hasConversationIdentity || record.repoDocument || choosing || chat.busy || artifact.busy) return
     if(!typedPath)setMenu(false)
     choosing=true;controls()
     el('folder-feedback').textContent=''
@@ -515,7 +515,7 @@ function makeView(record) {
     controls()
   }
   mountExistingSessions(root,{
-    call,attach:attachExistingSession,
+    call,attach:attachExistingSession,deliveryReview:chat.deliveryReview,
     scope:()=>bound && !archived && !folderStale && !initializing && !choosing && !chat.busy && findHarness(record.harness)?.canListSessions ? {
       sessionId:record.id,folder:record.folder,binding,harness:record.harness,agent:labelForHarness(record.harness),
     } : null,
