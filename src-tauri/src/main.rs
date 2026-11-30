@@ -13,6 +13,9 @@ mod native_handoff;
 mod provider;
 mod repo_markdown;
 mod review_queue;
+mod session_followup;
+mod session_images;
+mod session_management;
 mod session_runtime;
 mod session_store;
 mod store;
@@ -214,9 +217,12 @@ fn main() -> Result<()> {
             match artifact_updates::watch(&app.path().app_data_dir()?, move |revision| {
                 let _ = handle.emit(artifact_updates::EVENT, revision);
             }) {
-                Ok(watcher) => { app.manage(watcher); }
+                Ok(watcher) => {
+                    app.manage(watcher);
+                }
                 Err(error) => eprintln!("Could not watch workspace documents: {error}"),
             }
+            workspace::recover_followups(&app.path().app_data_dir()?, &app.state::<Shared>());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

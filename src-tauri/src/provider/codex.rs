@@ -328,6 +328,11 @@ impl Codex {
                 input.push(json!({"type":"skill","name":skill["name"],"path":skill["path"]}));
             }
         }
+        input.extend(
+            std::mem::take(&mut cx.images)
+                .into_iter()
+                .map(|image| json!({"type":"image","url":image.data_url()})),
+        );
         cx.deliver(
             rpc_value(
                 TURN,

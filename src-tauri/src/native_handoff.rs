@@ -234,6 +234,7 @@ pub fn request(
     // The same lock order is used by normal turns and the terminal launcher.
     let _session = session_store::lock(root, session)?
         .context("This chat is in use. Finish its turn or close its terminal and try again.")?;
+    crate::session_management::require_open(&db, session)?;
     let _native = lease(root, kind, id)?.context(
         "This conversation is in use in another chat or terminal. Close it and try again.",
     )?;

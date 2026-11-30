@@ -59,6 +59,7 @@ pub fn serve(root: &Path) -> Result<()> {
             None
         }
     };
+    workspace::recover_followups(root, &state);
     // Keep live turns responsive during provider discovery. Terminal handoffs
     // also have their own queue so background settings reads cannot block them.
     let discovery = provider_worker();
@@ -95,10 +96,9 @@ pub fn serve(root: &Path) -> Result<()> {
                 Err(err) => respond(id, Err(err))?,
                 Ok(job) => match worker.try_send((id, job)) {
                     Ok(()) => {}
-                    Err(TrySendError::Full((id, _))) => respond(
-                        id,
-                        Err(format!("{label} is busy. Try again shortly.")),
-                    )?,
+                    Err(TrySendError::Full((id, _))) => {
+                        respond(id, Err(format!("{label} is busy. Try again shortly.")))?
+                    }
                     Err(TrySendError::Disconnected((id, _))) => respond(
                         id,
                         Err(format!("{label} has stopped. Reload to reconnect.")),

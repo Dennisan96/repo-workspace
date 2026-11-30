@@ -104,8 +104,14 @@ impl Provider {
                 requests: HashMap::new(),
                 seen_requests: HashSet::new(),
                 items: Items::default(),
+                images: Vec::new(),
             },
         })
+    }
+
+    pub fn with_images(mut self, images: Vec<crate::session_images::Image>) -> Self {
+        self.context.images = images;
+        self
     }
 
     pub fn launch(
@@ -203,6 +209,7 @@ struct Context {
     requests: HashMap<String, Reply>,
     seen_requests: HashSet<String>,
     items: Items,
+    images: Vec<crate::session_images::Image>,
 }
 
 impl Context {

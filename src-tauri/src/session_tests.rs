@@ -72,6 +72,7 @@ impl WorkspaceFixture {
                 resume: submission.resume.as_deref(),
                 external: submission.external,
             },
+            None,
         )?;
         Ok((db, claim, snapshot))
     }
@@ -297,6 +298,7 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
             command: Ok(command),
             snapshot,
             claims: (claim, None),
+            after_turn: None,
         })?);
     }
     let streaming =
@@ -424,6 +426,7 @@ fn start_identity_fixture(
         command: Ok(command),
         snapshot,
         claims: (claim, None),
+        after_turn: None,
     })?);
     Ok(())
 }
@@ -1002,6 +1005,7 @@ fn unified_wal_store_migrates_legacy_per_session_dbs_and_client_state() -> Resul
                 resume: None,
                 external: false,
             },
+            None,
         )?;
         let mut next = previous.clone();
         next.chat["items"]
@@ -1240,5 +1244,75 @@ fn multi_chat_cross_harness_attachment_and_multi_doc_switching_preserve_shared_s
         call_for(chat_codex, "snapshot", json!({}))?["fields"]["title"],
         "Delivery Spec"
     );
+    Ok(())
+}
+
+#[test]
+fn deleting_a_chat_keeps_the_shared_document_and_rejects_stale_writes() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let sibling = "00000000-0000-4000-8000-000000000004";
+    let document = "shared-decision";
+    let mut db = folders(&fixture.data)?;
+    store::create_document_in(
+        &mut db,
+        document,
+        fixture.repo.to_str().unwrap(),
+        "codex",
+        "create",
+        "Deployment",
+        "Shared content",
+    )?;
+    let before = store::snapshot_doc(&db, document, false)?;
+    assert!(!before.is_null());
+    for session in [CHAT, sibling] {
+        session_store::upsert_session(&db, session, &json!({"title":"Deployment chat"}))?;
+        session_store::set_active_doc(&db, session, document)?;
+    }
+    fixture.call(
+        "manage_session",
+        json!({"operation":{"kind":"rename","title":"First deployment discussion"}}),
+    )?;
+    assert!(session_store::attached_sessions(&db, document)?
+        .iter()
+        .any(|record| record["id"] == CHAT && record["title"] == "First deployment discussion"));
+    let attachment = fixture.call(
+        "add_session_image",
+        json!({"image":{"name":"sketch.png","mime":"image/png","data":
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/uioAAAAASUVORK5CYII="}}),
+    )?;
+    let id = attachment["images"][0]["id"].as_str().unwrap();
+    assert!(crate::session_images::read(&db, sibling, id).is_err());
+    fixture.call(
+        "trace_ui",
+        json!({"event":"ui.session_selected","detail":{}}),
+    )?;
+    fixture.call("manage_session", json!({"operation":{"kind":"delete"}}))?;
+    assert!(crate::session_images::read(&db, CHAT, id).is_err());
+    assert!(fixture
+        .call("upsert_session", json!({"session":{"title":"Stale title"}}))
+        .is_err());
+    assert!(fixture
+        .call(
+            "save_session_draft",
+            json!({"text":"Stale draft","textId":"stale","version":"stale","references":[]}),
+        )
+        .is_err());
+    fixture.call(
+        "trace_ui",
+        json!({"event":"ui.session_selected","detail":{}}),
+    )?;
+    assert!(!fixture
+        .data
+        .join("session-events")
+        .join(format!("{CHAT}.jsonl"))
+        .exists());
+    let remaining = session_store::attached_sessions(&db, document)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], sibling);
+    assert_eq!(
+        store::document_meta(&db, document)?.unwrap().title,
+        "Deployment"
+    );
+    assert_eq!(store::snapshot_doc(&db, document, false)?, before);
     Ok(())
 }

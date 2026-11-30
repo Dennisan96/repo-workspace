@@ -15,7 +15,7 @@ Open [Repo Workspace in your browser](http://127.0.0.1:5173/). Use **Select work
 
 Vite picks up frontend changes. The first workspace connection starts a local Rust host shared by the tabs on that web server. Refreshing or closing a tab leaves its turn running. Reopen the chat to see its progress or answer an outstanding approval. Restart the development server after editing Rust. Server shutdown stops its active harness processes. On reopening, check the saved turn status before sending again. Compile errors appear in the dev server terminal.
 
-The web app saves chats and documents in `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. Opening the same web instance in another browser recovers saved chats from that directory. Unsent drafts and the active chat stay in browser storage for this URL. Run `npm run test:web` for the browser reload and recovery regression with headless Chrome.
+The web app saves chats and documents in `~/Library/Application Support/org.repo-workspace.web`. Set `REPO_WORKSPACE_WEB_DATA` to choose another directory. Opening the same web instance in another browser recovers saved chats from that directory. Unsent drafts and attachments are saved in the workspace database. Each browser tab remembers its selected chat. Run `npm run test:web` for the browser reload and recovery regression with headless Chrome.
 
 For a direct `cargo test --manifest-path src-tauri/Cargo.toml` on a fresh checkout, first run `npm ci` and `npm run build` to generate the frontend assets and bundled renderer. `npm test` builds the assets before running the suites.
 
@@ -29,6 +29,12 @@ npm run desktop
 ```
 
 Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements.
+
+Use **Search sessions** and the workspace filter to find chats in the sidebar. Open a chat’s actions to rename, archive, or delete it. **Archived** shows archived chats and lets you restore them. Deleting removes the local chat, drafts, and images. Repository files, shared documents, and the provider’s original conversation remain available.
+
+Paste a screenshot into the message field or choose **Attach image**. Codex and Claude Code receive PNG, JPEG, or WebP images with your message. A message can contain up to four images of 3 MB each, with an 8 MB combined limit.
+
+While the agent works, use **Queue message** to save one follow-up with its attachments. It sends after the current turn completes. **Move to draft** returns the queued message to an empty composer. If the previous turn stops or fails, the follow-up stays saved so you can review it before sending.
 
 Run `npm run package` to build a local macOS application bundle. Without Apple signing settings, Tauri seals the bundle with an ad-hoc signature. For distribution outside the Mac App Store, configure a Developer ID Application identity and notarization credentials before packaging. [Tauri macOS code signing](https://v2.tauri.app/distribute/sign/macos/)
 

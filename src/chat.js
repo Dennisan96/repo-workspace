@@ -3,6 +3,7 @@ import { mountAgentSettings } from './agent-settings.js'
 import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { graphIcon } from './icons.js'
+import { readImageFile, renderImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
 import { mountToolHistory, toolIsRunning } from './tool-history.js'
 import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
@@ -50,6 +51,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   let submission=null
   let stopping,polling,connectionProblem='',operationError=''
   let draft={text:record.draft || '',textId:'initial',references:record.references || [],version:''}
+  let images=[], imagePending=false, followup, queueMutation=false
   let saveDraftPromise=Promise.resolve(), savingDraftCount=0, draftSaveError='', preparingSubmit=false
   const dirty=new Set()
   const referenceList=$('chat-references')
@@ -63,6 +65,108 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const sending=id=>submission && (submission.id!==turn?.runId || !turn.accepted) &&
     submission.references.some(reference=>reference.id===id) ||
     activeTurn(turn) && !turn.accepted && turn.userItem?.references?.some(reference=>reference.id===id)
+
+  const previewImage=id=>call('read_session_image',{id})
+  const attachmentList=$('chat-images'), imageFile=$('image-file')
+  function setImages(next) {
+    if (sameValue(images,next)) return
+    images=next
+    renderImages(attachmentList,images,previewImage,id=>void changeImages(async update=>{
+      await update(()=>call('remove_session_image',{id}))
+      requestAnimationFrame(()=>$('attach-image').focus())
+    }))
+  }
+  async function changeImages(operation) {
+    if (prompt.readOnly || imagePending || queueMutation) return
+    imagePending=true
+    operationError=''
+    changed()
+    try {
+      await saveDraftPromise
+      await operation(async request=>{
+        const version=draft.version
+        await draftUpdate(await request(),version)
+      })
+    } catch (error) {
+      operationError=messageFor(error)
+    } finally {
+      imagePending=false
+      changed()
+    }
+  }
+  async function draftUpdate(raw,version) {
+    if (!raw) return
+    const pending=savingDraftCount>0
+    if (pending) await saveDraftPromise
+    const next=pending || version!==draft.version ? await call('read_session_draft',{}) : raw
+    setImages(next.images || [])
+    if (savingDraftCount===0 && (!pending || next.version===draft.version)) applyDraft(next)
+    syncChannel?.postMessage({type:'draft',sessionId:record.id,version:next.version})
+  }
+  function attachImages(files) {
+    const supported=['image/png','image/jpeg','image/webp']
+    if (!files.length) return
+    void changeImages(async update=>{
+      for (const file of files) {
+        if (!supported.includes(file.type)) throw new Error('Choose a PNG, JPEG, or WebP image.')
+        if (file.size>3*1024*1024) throw new Error('Each image must be 3 MB or smaller.')
+        const name=file.name || 'Pasted image'
+        const data=await readImageFile(file)
+        await update(()=>call('add_session_image',{image:{name,mime:file.type,data}}))
+      }
+    })
+  }
+  $('attach-image').onclick=()=>imageFile.click()
+  imageFile.onchange=()=>{
+    attachImages(Array.from(imageFile.files || []))
+    imageFile.value=''
+  }
+  prompt.addEventListener('paste',event=>{
+    const pasted=Array.from(event.clipboardData?.files || []).filter(file=>file.type.startsWith('image/'))
+    if (!pasted.length || prompt.readOnly) return
+    event.preventDefault()
+    attachImages(pasted)
+  })
+  function applyFollowup(next) {
+    if (sameValue(next,followup)) return
+    followup=next
+    const box=$('queued-followup')
+    box.hidden=!next
+    if (next) {
+      $('queued-followup-state').textContent=next.reason || (next.sending?'Sending queued message…':'Queued for after this response')
+      $('queued-followup-text').textContent=next.text || ''
+      renderImages($('queued-followup-images'),next.images,previewImage)
+    }
+    changed()
+  }
+  async function changeFollowup(send) {
+    if (!followup || followup.sending || queueMutation || imagePending) return
+    queueMutation=true
+    operationError=''
+    changed()
+    try {
+      await saveDraftPromise
+      if (send) {
+        applySnapshot(await call('send_followup',{id:followup.id,runId:crypto.randomUUID()}))
+        const latest=await call('turn_snapshot',{})
+        applySnapshot(latest)
+        applyFollowup(latest?.followup || null)
+      } else {
+        const version=draft.version
+        const next=await call('restore_followup',{id:followup.id})
+        await draftUpdate(next,version)
+        applyFollowup(null)
+        prompt.focus()
+      }
+    } catch (error) {
+      operationError=messageFor(error)
+    } finally {
+      queueMutation=false
+      changed()
+    }
+  }
+  $('restore-followup').onclick=()=>void changeFollowup(false)
+  $('send-followup').onclick=()=>void changeFollowup(true)
 
   function saveDraft() {
     draft={text:record.draft,references:record.references,textId:draft.textId,version:crypto.randomUUID()}
@@ -88,6 +192,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
   function applyDraft(next) {
     if (!next || next.version===draft.version) return
+    if (Array.isArray(next.images)) setImages(next.images)
     const compacted=compactDraft(next.references || [], next.text || '')
     const numbers=new Map(record.references.map(item=>[item.number,
       compacted.items.find(reference=>reference.id===item.id)?.number ?? null]))
@@ -105,20 +210,21 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
 
   async function syncDraft(force=false) {
-    if (draftSaveError || savingDraftCount>0) return
+    if (imagePending || queueMutation || draftSaveError || savingDraftCount>0) return
     const version=draft.version
     const next=await call('read_session_draft',force ? {} : {sinceVersion:draft.version}).catch(()=>null)
-    if (!next || savingDraftCount>0 || draftSaveError || version!==draft.version) return
+    if (!next || imagePending || queueMutation || savingDraftCount>0 || draftSaveError || version!==draft.version) return
     if (next.version===draft.version) return
     applyDraft(next)
     changed()
   }
 
-  syncChannel?.addEventListener('message',event=>{
+  const draftChangedElsewhere=event=>{
     if (event.data?.type==='draft' && event.data.sessionId===record.id && event.data.version!==draft.version) {
       void syncDraft(false)
     }
-  })
+  }
+  syncChannel?.addEventListener('message',draftChangedElsewhere)
 
   function sentReferences() {
     return [...new Map(Array.from(entries.values()).flatMap(item=>item.references || [])
@@ -346,7 +452,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         }
         card.lastChild.replaceChildren(body,details)
       }
-      else card.lastChild.textContent=item.text
+      else card.lastChild.textContent=item.displayText ?? item.text
+      if (item.kind==='user' && item.images?.length) {
+        const attachments=node('ul','chat-images sent-images')
+        attachments.setAttribute('aria-label','Sent images')
+        renderImages(attachments,item.images,previewImage)
+        card.lastChild.append(attachments)
+      }
     }
     toolHistory.refresh()
     dirty.clear()
@@ -576,7 +688,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
 
   function applySnapshot(snapshot) {
-    if (!snapshot || (revision!==undefined && snapshot.revision<=revision)) return
+    if (!snapshot?.chat || (revision!==undefined && snapshot.revision<=revision)) return
     const {chat,turn:nextTurn}=snapshot
     const parentItems=chat.items.filter(item=>item.kind!=='subagent' && !item.childId)
     revision=snapshot.revision
@@ -594,7 +706,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
     const metadata={}
     if (chat.harness && record.harness!==chat.harness) metadata.harness=chat.harness
-    if (chat.title && record.title!==chat.title) metadata.title=chat.title
+    if (!record.customTitle && chat.title && record.title!==chat.title) metadata.title=chat.title
     if (remote && record.upstreamId!==remote) metadata.upstreamId=remote
     if (chat.external && !record.external) metadata.external=true
     if (turn?.accepted || parentItems.some(item=>item.kind==='user') || chat.external) {
@@ -615,7 +727,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     }
     let transcriptChanged=false
     for (const item of parentItems) {
-      if (item.kind==='user' && !entries.has(item.id)) consumeSubmission(item.id)
+      if (item.kind==='user' && !entries.has(item.id)) {
+        if (item.images?.length) {
+          const used=new Set(item.images.map(image=>image.id))
+          setImages(images.filter(image=>!used.has(image.id)))
+        }
+        consumeSubmission(item.id)
+      }
       transcriptChanged=restoreItem(item,!turn) || transcriptChanged
     }
     if (turn && !activeTurn(turn) && !turn.accepted) {
@@ -647,6 +765,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       const recovered=Boolean(connectionProblem)
       connectionProblem=''
       applySnapshot(snapshot)
+      if (!queueMutation) applyFollowup(snapshot?.followup || null)
       if (uncertain && submission===uncertain) {
         submission=null
         if (snapshot?.turn?.runId!==uncertain.id && !snapshot?.chat?.items?.some(item=>item.id===uncertain.id)) {
@@ -697,6 +816,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     recovery.parentElement.hidden=!reviewDelivery
     recovery.disabled=Boolean(connectionProblem || submission)
 
+    $('attach-image').disabled=prompt.readOnly || imagePending || !findHarness(record.harness)
+    for (const remove of attachmentList.querySelectorAll('button')) remove.disabled=prompt.readOnly || imagePending
+    $('restore-followup').disabled=queueMutation || imagePending || Boolean(followup?.sending)
+    $('send-followup').hidden=!followup?.reason
+    $('send-followup').disabled=!enabled || nativeHandoff || queueMutation || imagePending || activeTurn(turn) || !followup?.reason || reviewDelivery
     const effective=(!settings.harness || settings.harness===record.harness) ? settings : {}
     agentSettings.render({effective,binding,canChooseAgent,enabled:enabled && !connectionProblem})
   }
@@ -707,11 +831,17 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     saveDraft()
     changed()
   }
-  async function submit(binding) {
-    if (!binding || preparingSubmit || submission || nativeHandoff || activeTurn(turn) || requiresDeliveryReview(turn) || revision===undefined) return
+  async function submit(binding,queue=false) {
+    if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
+    if (queue && !activeTurn(turn)) {
+      operationError='The current turn ended. Your draft is ready to send.'
+      changed()
+      return
+    }
+    if (queue ? (!turn?.accepted || followup) : activeTurn(turn)) return
     preparingSubmit=true
     try {
-      await submitDraft(binding)
+      await submitDraft(binding,queue)
     } catch (error) {
       operationError='Could not prepare your message. Send again to retry. '+messageFor(error)
       changed()
@@ -719,7 +849,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       preparingSubmit=false
     }
   }
-  async function submitDraft(binding) {
+  async function submitDraft(binding,queue) {
     await saveDraftPromise
     if (draftSaveError || !draft.version) {
       saveDraft()
@@ -738,12 +868,12 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const raw=prompt.value
     const draftText=raw.trim()
     const references=[...draftReferences()]
-    if (nativeHandoff || (!draftText && !references.length)) return
+    if (nativeHandoff || (!draftText && !references.length && !images.length)) return
     const {settings,error}=agentSettings.read()
     if (error) {agentSettings.open();return}
     agentSettings.close()
     mentions.dismiss()
-    const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : '')
+    const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : images.length ? 'Review the attached image content.' : '')
     const ids=new Map(references.map(item=>[item.number,item.id]))
     const contextItems=references.map(item=>({...item,links:Object.fromEntries(
       referenceNumbers(item.comment || '').filter(number=>ids.has(number)).map(number=>[number,ids.get(number)])
@@ -756,9 +886,28 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const value=[instruction,context].filter(Boolean).join('\n\n')
     const id=crypto.randomUUID()
     const expectedRevision=revision
-    const title=!record.started ? draftText || references[0].label : undefined
-    const userItem={id,kind:'user',text:value,...(title!==undefined ? {title} : {}),...(contextItems.length
-      ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})}
+    const title=!record.started ? draftText || references[0]?.label || images[0]?.name : undefined
+    const userItem={id,kind:'user',text:value,...(title!==undefined ? {title} : {}),
+      ...(contextItems.length ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {}),
+      ...(images.length ? {images:[...images]} : {}),
+      ...(images.length && !draftText && !contextItems.length ? {displayText:''} : {})}
+    const payload={runId:id,harness:record.harness,resume:remote,
+      external:record.external===true,prompt:value,userItem,binding,
+      commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
+      ...(Object.keys(settings).length ? {settings} : {})}
+    if (queue) {
+      queueMutation=true
+      changed()
+      try {
+        const next=await call('queue_followup',{afterRun:turn?.runId,draftVersion:version,submission:payload})
+        await draftUpdate(next.draft,version)
+        applyFollowup(next.followup)
+      } finally {
+        queueMutation=false
+        changed()
+      }
+      return
+    }
     const sent={text:raw,textId:draft.textId,references}
     await call('save_pending_submission',{runId:id,...sent})
     submission={id,references}
@@ -770,9 +919,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     trace('chat.submit',{harness:record.harness,characters:value.length},id)
     changed()
     try {
-      const snapshot=await call('turn_submit',{runId:id,harness:record.harness,resume:remote,
-        external:record.external===true,prompt:value,userItem,binding,commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
-        ...(Object.keys(settings).length ? {settings} : {})})
+      const snapshot=await call('turn_submit',payload)
       applySnapshot(snapshot)
     } catch (error) {
       trace('chat.start_failed',{},id)
@@ -829,7 +976,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     get hasConversationIdentity(){return Boolean(remote)},
     get nativeHandoff(){return nativeHandoff},
     get canStop(){return activeTurn(turn) && !stopping},
-    get canSubmit(){return revision!==undefined && !nativeHandoff && !connectionProblem && !requiresDeliveryReview(turn)},
+    get composerLocked(){return queueMutation},
+    get canQueue(){return activeTurn(turn) && turn.accepted && !followup && !queueMutation && !imagePending
+      && !preparingSubmit && Boolean(record.draft.trim() || images.length || draftReferences().length)},
+    get canSubmit(){return !queueMutation && !imagePending && revision!==undefined && !nativeHandoff && !connectionProblem && !requiresDeliveryReview(turn)},
     get attention(){return requests.size>0 || subagents.attention},
     get parentAttention(){return [...requests.values()].some(view=>!view.request.childId)},
     subagentButton:subagents.button,
@@ -861,6 +1011,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       return reference
     },
     submit,refreshCommands,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
+    dispose:()=>syncChannel?.removeEventListener('message',draftChangedElsewhere),
     async setDocumentHarness(harness,binding) {
       applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
     },

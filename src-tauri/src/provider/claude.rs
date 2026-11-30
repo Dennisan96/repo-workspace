@@ -93,7 +93,17 @@ impl Adapter for Claude {
     }
 
     fn start(&mut self, cx: &mut Context, prompt: &str, out: &mut Vec<Action>) {
-        cx.deliver(json!({"type":"user","message":{"role":"user","content":prompt},"parent_tool_use_id":null}), out);
+        let images = std::mem::take(&mut cx.images);
+        let content = if images.is_empty() {
+            json!(prompt)
+        } else {
+            let mut blocks = vec![json!({"type":"text","text":prompt})];
+            blocks.extend(images.into_iter().map(|image| json!({
+                "type":"image","source":{"type":"base64","media_type":image.mime,"data":image.base64}
+            })));
+            json!(blocks)
+        };
+        cx.deliver(json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null}), out);
     }
 
     fn interrupt(&mut self, _: &Context, out: &mut Vec<Action>) {
