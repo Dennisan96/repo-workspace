@@ -13,7 +13,7 @@ before(async () => {
 })
 after(async () => { await browser?.close() })
 
-async function workspace(t, withArtifact=true, pageOptions) {
+async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-ui-'))
   const db = join(dir, 'artifact.sqlite')
   const context=await browser.newContext(pageOptions)
@@ -26,7 +26,7 @@ async function workspace(t, withArtifact=true, pageOptions) {
   const state = {beforeSuggest:undefined,harnesses:[
     {id:'codex',label:'Codex',canDiscoverCommands:false,canListSessions:true},
     {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
-  ], folder:dir, bindings:new Map(), screens:new Map(),
+  ], folder:dir, bindings:new Map(), screens:new Map(), nativeSelections:0,
     chats:new Map(), submissions:[], answers:[], events:[]}
   const binding=folder=>({folder,identity:'fixture:'+folder})
   const snapshot=sessionId=>state.chats.get(sessionId) || {revision:0,chat:{remote:null,commands:[],items:[]},turn:null}
@@ -90,7 +90,13 @@ async function workspace(t, withArtifact=true, pageOptions) {
   await page.context().exposeFunction('host', async (cmd,args) => {
     const {sessionId, ...data}=args
     if(cmd==='trace_ui'){state.events.push({sessionId,...data});return}
-    if(cmd==='choose_repo') {state.bindings.set(sessionId,state.folder);return binding(state.folder)}
+    if(cmd==='choose_repo') {
+      state.nativeSelections++
+      const folder=state.nativeFolder ? await state.nativeFolder() : state.folder
+      if (!folder) return null
+      state.bindings.set(sessionId,folder)
+      return binding(folder)
+    }
     if(cmd==='copy_review') return state.copyReview?.(data.content)
     if(cmd==='use_folder') {
       await state.beforeUseFolder?.()
@@ -172,9 +178,9 @@ async function workspace(t, withArtifact=true, pageOptions) {
   })
   async function open() {
     await page.goto('https://workspace.test')
-    if (!state.bindings.size) {
+    if (bindOnOpen && !state.bindings.size) {
       await page.locator('#open').click()
-      await page.locator('#browse').click()
+      await page.locator('#repo').getByText(state.folder.split('/').pop(),{exact:true}).waitFor()
     }
     if (withArtifact) {
       await page.locator('.document-button').waitFor()
@@ -361,7 +367,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await prompt.fill(draft)
   await sidebar.getByRole('button',{name:'New agent session'}).tap()
   await page.locator('#open').tap()
-  const picker=page.getByRole('dialog',{name:'Session folder'})
+  const picker=page.getByRole('dialog',{name:'Recent workspaces'})
   await picker.waitFor()
   const pickerBounds=await picker.boundingBox()
   assert.ok(pickerBounds.x>=0 && pickerBounds.x+pickerBounds.width<=320)
@@ -582,7 +588,7 @@ test('collapse the session list and create a new chat at the minimum window size
   await page.locator('#sidebar-toggle').click()
   assert.equal(await page.locator('#sidebar').isVisible(),false)
   await page.locator('#compact-new').click()
-  assert.equal(await page.locator('#repo').innerText(),'Select folder')
+  assert.equal(await page.locator('#repo').innerText(),'Select workspace')
   await page.locator('#sidebar-toggle').click()
   assert.equal(await page.locator('.session-row').count(),2)
   assert.equal(await page.evaluate(()=>document.body.scrollWidth<=innerWidth),true)
@@ -596,7 +602,7 @@ test('two running chats route input to separate agents in different folders',asy
   await state.accept(0)
   await page.locator('.session-row').filter({hasText:'Review delivery retries'}).waitFor()
   await page.locator('#new-session').click()
-  assert.equal(await page.locator('#repo').innerText(),'Select folder')
+  assert.equal(await page.locator('#repo').innerText(),'Select workspace')
   state.folder='/test/mobile-client'
   await page.locator('#open').click()
   await page.locator('#browse').click()
@@ -628,6 +634,41 @@ test('drafts, recent folder picks and the active chat survive reopening',async t
   assert.equal(await page.locator('#prompt').inputValue(),'Second draft')
   await page.locator('.session-row').last().click()
   assert.equal(await page.locator('#prompt').inputValue(),'First draft')
+})
+
+test('the desktop composer opens its native chooser on first use and preserves the draft on cancel',async t=>{
+  const {page,state}=await workspace(t,false,undefined,false)
+  const trigger=page.locator('#open')
+  const prompt=page.getByRole('textbox',{name:'Message'})
+  const draft='Read the retry worker.'
+  await prompt.fill(draft)
+  assert.equal(state.nativeSelections,0)
+  const nativeOpened=new Promise(opened=>{
+    state.nativeFolder=()=>new Promise(resolve=>opened(resolve))
+  })
+  await trigger.click()
+  const finishNative=await nativeOpened
+  await page.locator('#open:disabled').waitFor()
+  assert.equal(state.nativeSelections,1)
+  assert.equal(await page.getByRole('dialog',{name:'Recent workspaces'}).count(),0)
+  finishNative(null)
+  await page.locator('#open:focus:enabled').waitFor()
+  assert.equal(await prompt.inputValue(),draft)
+  assert.equal(await trigger.innerText(),'Select workspace')
+  assert.equal(state.bindings.size,0)
+  delete state.nativeFolder
+  await trigger.press('Enter')
+  await page.locator('#prompt:focus').waitFor()
+  assert.equal(state.nativeSelections,2)
+  assert.equal(state.bindings.size,1)
+  assert.equal(await prompt.inputValue(),draft)
+  await trigger.click()
+  const recent=page.getByRole('dialog',{name:'Recent workspaces'})
+  await recent.locator('button[aria-current="true"]').waitFor()
+  await recent.getByRole('button',{name:'Open folder…',exact:true}).click()
+  await page.locator('#prompt:focus').waitFor()
+  assert.equal(state.nativeSelections,3)
+  assert.equal(await prompt.inputValue(),draft)
 })
 
 test('structured replies restore and a follow-up resumes the same agent conversation',async t=>{

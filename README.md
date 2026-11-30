@@ -11,7 +11,7 @@ npm ci
 npm run web
 ```
 
-Open [Repo Workspace in your browser](http://127.0.0.1:5173/). Use **Select folder** in the composer, then **Browse folders…** to navigate and **Open folder** to select the displayed directory. You can also enter a local repository path directly. A dot (`.`) selects this project. The browser runs the same Rust commands, SQLite artifact store, and installed agent harnesses as the desktop app. Keep the dev server running while you work.
+Open [Repo Workspace in your browser](http://127.0.0.1:5173/). Use **Select workspace** in the composer to choose a recent folder or **Open folder…** to browse. The browser starts in your home folder for a new chat. Use **Working folder** to open the folder where the server is running, or enter a path and press Enter to go there. Select **Choose folder** to use the displayed folder for the chat. The browser runs the same Rust commands, SQLite artifact store, and installed agent harnesses as the desktop app. Keep the dev server running while you work.
 
 Vite picks up frontend changes. The first workspace connection starts a local Rust host shared by the tabs on that web server. Refreshing or closing a tab leaves its turn running. Reopen the chat to see its progress or answer an outstanding approval. Restart the development server after editing Rust. Server shutdown stops its active harness processes. On reopening, check the saved turn status before sending again. Compile errors appear in the dev server terminal.
 

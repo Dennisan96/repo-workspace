@@ -5,6 +5,8 @@ import close from 'lucide-static/icons/x.svg?raw'
 import send from 'lucide-static/icons/arrow-up.svg?raw'
 import chat from 'lucide-static/icons/message-square.svg?raw'
 import folder from 'lucide-static/icons/folder-closed.svg?raw'
+import folderOpen from 'lucide-static/icons/folder-open.svg?raw'
+import home from 'lucide-static/icons/house.svg?raw'
 import file from 'lucide-static/icons/file-text.svg?raw'
 import book from 'lucide-static/icons/panels-top-left.svg?raw'
 import panel from 'lucide-static/icons/panel-right.svg?raw'
@@ -26,7 +28,7 @@ import webhook from 'lucide-static/icons/webhook.svg?raw'
 import router from 'lucide-static/icons/git-fork.svg?raw'
 import code from 'lucide-static/icons/code-xml.svg?raw'
 
-const icons = {plus, sidebar, close, send, chat, folder, file, book, panel, switch:toggle, layers, drive, history, workflow,
+const icons = {plus, sidebar, close, send, chat, folder, 'folder-open':folderOpen, home, file, book, panel, switch:toggle, layers, drive, history, workflow,
   move, cursor, at, check, reopen, terminal, down, arrow, email:mail, webhook, router, code}
 export function paintIcons(root) {
  for (const slot of root.querySelectorAll('[data-icon]')) {

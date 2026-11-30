@@ -43,11 +43,12 @@
             </div>
             <div class="composer-tools">
               <div class="folder-wrap">
-                <button type="button" class="folder-trigger" id="open" aria-haspopup="dialog" aria-expanded="false" title="Select folder"><span data-icon="folder"></span><span id="repo">Select folder</span><span data-icon="down"></span></button>
-                <div id="folder-menu" class="folder-menu" role="dialog" aria-label="Session folder" hidden>
-                  <div class="menu-title">Session folder</div><div id="recent-folders"></div>
-                  <div id="web-folder" hidden><label for="folder-path">Local folder path</label><input id="folder-path" type="text" placeholder="/path/to/repository" autocomplete="off" spellcheck="false"><button type="button" id="bind-path">Browse folders…</button><span id="folder-feedback" role="status"></span><div id="folder-entries"></div></div>
-                  <button id="browse" type="button"><span data-icon="folder"></span>Choose folder…</button>
+                <button type="button" class="folder-trigger" id="open" aria-haspopup="dialog" aria-expanded="false" title="Select workspace"><span data-icon="folder"></span><span id="repo">Select workspace</span><span class="folder-compact-label" aria-hidden="true">Workspace</span><span data-icon="down"></span></button>
+                <div id="folder-menu" class="folder-menu" role="dialog" aria-labelledby="recent-workspaces-heading" hidden>
+                  <h2 id="recent-workspaces-heading">Recent workspaces</h2>
+                  <div id="recent-folders"></div>
+                  <p id="recent-folder-feedback" class="folder-feedback" role="status"></p>
+                  <button id="browse" type="button"><span data-icon="folder-open"></span>Open folder…</button>
                 </div>
               </div>
               <label class="harness-choice"><select id="harness" aria-label="Coding agent"></select><span data-icon="down"></span></label>
@@ -65,6 +66,29 @@
           <div id="folder-recovery" hidden><button id="refresh-folder" class="secondary" type="button">Refresh folder</button></div>
         </div>
       </section>
+      <dialog id="folder-chooser" class="existing-session-dialog folder-chooser" aria-labelledby="folder-chooser-heading">
+        <header class="existing-session-header">
+          <h2 id="folder-chooser-heading">Open folder</h2>
+        </header>
+        <div class="folder-navigation">
+          <div class="folder-shortcuts" role="group" aria-label="Folder shortcuts">
+            <button type="button" class="quiet" id="folder-home" autofocus><span data-icon="home"></span>Home</button>
+            <button type="button" class="quiet" id="folder-working"><span data-icon="terminal"></span>Working folder</button>
+            <button type="button" class="quiet" id="folder-parent" aria-label="Parent folder" title="Parent folder"><span data-icon="send"></span>Up</button>
+          </div>
+          <form id="folder-location">
+            <input id="folder-path" type="text" aria-label="Folder path" placeholder="/path/to/folder" autocomplete="off" spellcheck="false">
+            <button type="submit" class="secondary" id="go-to-folder">Go</button>
+          </form>
+        </div>
+        <p id="folder-feedback" class="folder-feedback" role="status"></p>
+        <div id="folder-entries" role="group" aria-label="Subfolders"></div>
+        <footer class="folder-chooser-footer">
+          <p id="folder-target" hidden></p>
+          <button type="button" id="cancel-folder" class="secondary">Cancel</button>
+          <button type="button" id="bind-path" class="folder-choose">Choose folder</button>
+        </footer>
+      </dialog>
       <dialog id="code-evidence-dialog" class="code-evidence-dialog" aria-labelledby="code-evidence-heading">
         <header class="existing-session-header">
           <div class="existing-session-heading-group">
