@@ -781,21 +781,23 @@ pub fn propose_draft_in(
             value: fields[target].clone(),
         })
         .collect();
-    propose_with_template(
-        db,
-        doc_id,
-        "",
-        author,
-        op,
-        base,
-        edits,
-        replies,
-        delivery_template(),
-        ProposalLinks {
-            draft: Some(draft),
-            ..Default::default()
-        },
-    )
+    proposal_transaction(db, |tx| {
+        propose_with_template(
+            tx,
+            doc_id,
+            "",
+            author,
+            op,
+            base,
+            edits,
+            replies,
+            delivery_template(),
+            ProposalLinks {
+                draft: Some(draft),
+                ..Default::default()
+            },
+        )
+    })
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -856,8 +858,24 @@ pub fn propose_with_replies_in(
     edits: Vec<Edit>,
     replies: Vec<CommentReply>,
 ) -> Result<Value> {
+    proposal_transaction(db, |tx| {
+        propose_with_replies_tx(tx, doc_id, repo_path, author, op, base, edits, replies)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn propose_with_replies_tx(
+    tx: &Transaction,
+    doc_id: &str,
+    repo_path: &str,
+    author: &str,
+    op: &str,
+    base: i64,
+    edits: Vec<Edit>,
+    replies: Vec<CommentReply>,
+) -> Result<Value> {
     propose_with_template(
-        db,
+        tx,
         doc_id,
         repo_path,
         author,
@@ -891,21 +909,23 @@ pub fn replace_suggestion_in(
     previous_id: i64,
 ) -> Result<Value> {
     let draft = draft_parent(db, previous_id)?;
-    propose_with_template(
-        db,
-        doc_id,
-        "",
-        "You",
-        op,
-        base,
-        edits,
-        Vec::new(),
-        delivery_template(),
-        ProposalLinks {
-            replaces: Some(previous_id),
-            draft,
-        },
-    )
+    proposal_transaction(db, |tx| {
+        propose_with_template(
+            tx,
+            doc_id,
+            "",
+            "You",
+            op,
+            base,
+            edits,
+            Vec::new(),
+            delivery_template(),
+            ProposalLinks {
+                replaces: Some(previous_id),
+                draft,
+            },
+        )
+    })
 }
 
 #[allow(dead_code)]
@@ -928,8 +948,22 @@ pub fn create_document_in(
     title: &str,
     markdown: &str,
 ) -> Result<Value> {
+    proposal_transaction(db, |tx| {
+        create_document_tx(tx, doc_id, repo_path, author, op, title, markdown)
+    })
+}
+
+pub fn create_document_tx(
+    tx: &Transaction,
+    doc_id: &str,
+    repo_path: &str,
+    author: &str,
+    op: &str,
+    title: &str,
+    markdown: &str,
+) -> Result<Value> {
     propose_with_template(
-        db,
+        tx,
         doc_id,
         repo_path,
         author,
@@ -961,9 +995,19 @@ pub fn create_document(
     create_document_in(db, DEFAULT_DOC, "", author, op, title, markdown)
 }
 
+pub fn proposal_transaction<T>(
+    db: &mut Connection,
+    stage: impl FnOnce(&Transaction) -> Result<T>,
+) -> Result<T> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = stage(&tx)?;
+    tx.commit()?;
+    Ok(result)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn propose_with_template(
-    db: &mut Connection,
+    tx: &Transaction,
     doc_id: &str,
     repo_path: &str,
     author: &str,
@@ -992,13 +1036,12 @@ fn propose_with_template(
                 .all(|pair| pair[0].comment_id != pair[1].comment_id),
         "Supply at most 16 distinct comment IDs and a nonempty reply of up to 4000 bytes for each."
     );
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let draft_title = edits
         .iter()
         .find(|e| e.target == "title")
         .and_then(|e| e.value.as_str())
         .unwrap_or("");
-    ensure_document(&tx, doc_id, repo_path, draft_title)?;
+    ensure_document(tx, doc_id, repo_path, draft_title)?;
     // A null base from MCP is mapped to zero only for an explicit creation.
     let base = if base == 0 {
         if let Some(previous) = tx
@@ -1012,7 +1055,7 @@ fn propose_with_template(
             previous
         } else {
             ensure!(
-                can_create_artifact_in(&tx, doc_id)?,
+                can_create_artifact_in(tx, doc_id)?,
                 "An artifact already exists. Read it and suggest edits against its current version."
             );
             let latest: Option<(i64, String)> = tx
@@ -1025,7 +1068,7 @@ fn propose_with_template(
             match latest {
                 Some((id, doc)) if serde_json::from_str::<Value>(&doc)? == template => id,
                 _ => {
-                    let next = next_version_in(&tx, doc_id)?;
+                    let next = next_version_in(tx, doc_id)?;
                     tx.execute(
                         "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 0)",
                         params![doc_id, next, template.to_string()],
@@ -1037,7 +1080,7 @@ fn propose_with_template(
     } else {
         base
     };
-    let doc = version_in(&tx, doc_id, base)?;
+    let doc = version_in(tx, doc_id, base)?;
     let mut seen = HashSet::new();
     for e in &edits {
         ensure!(seen.insert(&e.target), "Repeated field {}", e.target);
@@ -1120,9 +1163,9 @@ fn propose_with_template(
             )?;
         }
         if !draft_title.is_empty() && doc["title"] == "" {
-            touch_document(&tx, doc_id, Some(draft_title))?;
+            touch_document(tx, doc_id, Some(draft_title))?;
         } else {
-            touch_document(&tx, doc_id, None)?;
+            touch_document(tx, doc_id, None)?;
         }
     } else {
         let previous: Option<i64> = tx
@@ -1133,7 +1176,7 @@ fn propose_with_template(
             )
             .optional()?;
         ensure!(
-            previous == replaces && draft_parent(&tx, id)? == draft,
+            previous == replaces && draft_parent(tx, id)? == draft,
             "Operation ID already used for a different suggestion."
         );
     }
@@ -1173,7 +1216,6 @@ fn propose_with_template(
     } else {
         "pending"
     };
-    tx.commit()?;
     Ok(json!({
         "status": status,
         "proposal_id": id,

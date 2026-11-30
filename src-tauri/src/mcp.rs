@@ -124,23 +124,27 @@ fn call(
             let title = a["title"].as_str().unwrap_or("");
             let markdown = a["markdown"].as_str().unwrap_or("");
             if let Some((sid, run)) = session_run {
-                let active = resolve_active(db)?;
-                let doc_ids = session_store::session_doc_ids(db, sid)?;
-                if let Some(existing) = store::find_proposal_doc(db, author, op, &doc_ids)? {
-                    return store::create_document_in(
-                        db, &existing, "", author, op, title, markdown,
-                    );
-                }
-                let repo_path = session_store::session_folder(db, sid)?.unwrap_or_default();
-                let target = match active.as_deref() {
-                    Some(active) if store::can_create_artifact_in(db, active)? => active.to_owned(),
-                    _ => session_store::new_id(db)?,
-                };
-                let receipt = store::create_document_in(
-                    db, &target, &repo_path, author, op, title, markdown,
-                )?;
-                session_store::set_turn_doc(db, sid, run, active.as_deref(), &target)?;
-                Ok(receipt)
+                store::proposal_transaction(db, |tx| {
+                    let doc_ids = session_store::session_doc_ids(tx, sid)?;
+                    if let Some(existing) = store::find_proposal_doc(tx, author, op, &doc_ids)? {
+                        return store::create_document_tx(
+                            tx, &existing, "", author, op, title, markdown,
+                        );
+                    }
+                    let active = resolve_active(tx)?;
+                    let repo_path = session_store::session_folder(tx, sid)?.unwrap_or_default();
+                    let target = match active.as_deref() {
+                        Some(active) if store::can_create_artifact_in(tx, active)? => {
+                            active.to_owned()
+                        }
+                        _ => session_store::new_id(tx)?,
+                    };
+                    let receipt = store::create_document_tx(
+                        tx, &target, &repo_path, author, op, title, markdown,
+                    )?;
+                    session_store::set_turn_doc(tx, sid, run, active.as_deref(), &target)?;
+                    Ok(receipt)
+                })
             } else {
                 store::create_document(db, author, op, title, markdown)
             }
@@ -344,6 +348,7 @@ fn call(
             let op = a["operation_id"].as_str().unwrap_or("");
             let edits = serde_json::from_value(a["edits"].clone())?;
             let replies = comment_replies(a)?;
+            let attach = session_run.filter(|_| active.is_none());
             let doc_id = match active {
                 Some(id) => id,
                 None => {
@@ -361,15 +366,15 @@ fn call(
                         .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
                 store::propose_draft_in(db, &doc_id, author, op, base, id, fields, edits, replies)
             } else {
-                let receipt = store::propose_with_replies_in(
-                    db, &doc_id, &repo_path, author, op, base, edits, replies,
-                )?;
-                if let Some((sid, run)) = session_run {
-                    if resolve_active(db)?.is_none() {
-                        session_store::set_turn_doc(db, sid, run, None, &doc_id)?;
+                store::proposal_transaction(db, |tx| {
+                    let receipt = store::propose_with_replies_tx(
+                        tx, &doc_id, &repo_path, author, op, base, edits, replies,
+                    )?;
+                    if let Some((sid, run)) = attach {
+                        session_store::set_turn_doc(tx, sid, run, None, &doc_id)?;
                     }
-                }
-                Ok(receipt)
+                    Ok(receipt)
+                })
             }
         }
         _ => anyhow::bail!("Unknown tool"),
@@ -660,6 +665,55 @@ mod tests {
             session_store::active_doc_id(&db, "chat")?.as_deref(),
             Some("rollout")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_turn_attachment_rolls_back_document_creation_before_retry() -> Result<()> {
+        let requests = [
+            json!({"name":"create_document","arguments":{
+                "operation_id":"retry","title":"Delivery policy","markdown":"Retry once."
+            }}),
+            json!({"name":"suggest_changes","arguments":{
+                "artifact_id":store::ARTIFACT,"operation_id":"retry","base_version_id":null,
+                "edits":[{"target":"body","value":"Retry once."}]
+            }}),
+        ];
+        for request in requests {
+            let mut db = store::open(Path::new(":memory:"))?;
+            session_store::ensure_schema(&db)?;
+            db.execute(
+                "INSERT INTO turn_runs VALUES ('turn','chat','{}','{}',0)",
+                [],
+            )?;
+            db.execute_batch(
+                "CREATE TRIGGER fail_attach BEFORE INSERT ON session_documents
+                 BEGIN SELECT RAISE(ABORT, 'forced attach failure'); END;",
+            )?;
+            let turn = Some(("chat", "turn"));
+            let failure = super::call(&mut db, "codex", &request, turn).unwrap_err();
+            assert!(
+                failure.to_string().contains("forced attach failure"),
+                "{failure}"
+            );
+            let counts = |db: &rusqlite::Connection| -> rusqlite::Result<(i64, i64)> {
+                db.query_row(
+                    "SELECT (SELECT count(*) FROM documents), (SELECT count(*) FROM doc_proposals)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            };
+            assert_eq!(counts(&db)?, (0, 0));
+            db.execute_batch("DROP TRIGGER fail_attach;")?;
+            let receipt = super::call(&mut db, "codex", &request, turn)?;
+            assert_eq!(receipt["status"], "pending");
+            assert_eq!(super::call(&mut db, "codex", &request, turn)?, receipt);
+            assert_eq!(counts(&db)?, (1, 1));
+            assert_eq!(
+                session_store::turn_doc_id(&db, "chat", "turn")?.as_deref(),
+                receipt["doc_id"].as_str()
+            );
+        }
         Ok(())
     }
 
