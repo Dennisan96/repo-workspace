@@ -8,7 +8,12 @@
   </aside>
   <main class="main">
     <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-title"></span><div id="header-actions"></div></header>
-    <div id="workspace"></div>
+    <div id="workspace">
+      <section id="workspace-startup" aria-label="Workspace connection">
+        <p id="startup-status" role="status">Connecting to the workspace…</p>
+        <button id="retry-startup" class="secondary" type="button" hidden>Retry connection</button>
+      </section>
+    </div>
   </main>
   <template id="session-template">
     <div class="workspace-view">
@@ -42,7 +47,7 @@
                   <button id="browse" type="button"><span data-icon="folder"></span>Choose folder…</button>
                 </div>
               </div>
-              <label class="harness-choice"><select id="harness" aria-label="Coding agent"><option value="codex">Codex</option><option value="claude">Claude Code</option></select><span data-icon="down"></span></label>
+              <label class="harness-choice"><select id="harness" aria-label="Coding agent"></select><span data-icon="down"></span></label>
               <button id="open-existing-session" type="button" class="quiet existing-session-trigger" aria-label="Open existing session" title="Open existing session" aria-haspopup="dialog" hidden><span data-icon="history"></span><span>Open existing session</span></button>
               <button id="attach-code" type="button" class="quiet icon-button" aria-label="Attach code evidence" title="Attach code evidence" aria-haspopup="dialog" hidden><span data-icon="code"></span></button>
               <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
