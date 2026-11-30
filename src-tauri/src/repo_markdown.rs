@@ -276,6 +276,10 @@ pub fn is_bound(db: &Connection) -> Result<bool> {
     Ok(binding(db)?.is_some())
 }
 
+pub fn bound_path(db: &Connection) -> Result<Option<String>> {
+    Ok(binding(db)?.map(|bound| bound.path))
+}
+
 fn set_binding(
     db: &Connection,
     path: &str,
@@ -356,6 +360,22 @@ fn state(version: i64, bound: Option<&Binding>, disk: Option<&Source>, markdown:
     result
 }
 
+fn render_for_repo(
+    db: &Connection,
+    repo: &Repository,
+    path: Option<&str>,
+    fields: &Value,
+    format: Option<&Format>,
+) -> Result<String> {
+    let markdown = render(fields, format)?;
+    Ok(crate::code_evidence::rewrite_markdown_for_repo(
+        db,
+        repo.path(),
+        path,
+        &markdown,
+    ))
+}
+
 pub fn status(db: &Connection, repo: &Repository) -> Result<Value> {
     let (version, fields) = workspace(db)?;
     let bound = binding(db)?;
@@ -363,7 +383,10 @@ pub fn status(db: &Connection, repo: &Repository) -> Result<Value> {
         Some(bound) => repo.read(&bound.path)?,
         None => None,
     };
-    let markdown = render(
+    let markdown = render_for_repo(
+        db,
+        repo,
+        bound.as_ref().map(|bound| bound.path.as_str()),
         &fields,
         bound.as_ref().and_then(|bound| bound.format.as_ref()),
     )?;
@@ -384,7 +407,10 @@ pub fn save(db: &mut Connection, repo: &Repository, version: i64, path: &str) ->
             "The document path changed. Reopen Save to repository."
         );
     }
-    let markdown = render(
+    let markdown = render_for_repo(
+        &tx,
+        repo,
+        Some(path),
         &fields,
         bound.as_ref().and_then(|bound| bound.format.as_ref()),
     )?;
@@ -425,7 +451,7 @@ pub fn reconcile(
     let bound = binding(&tx)?.context("This document has no repository path.")?;
     let disk = repo.read(&bound.path)?;
     let current = current_hash(disk.as_ref());
-    let previous = render(&fields, bound.format.as_ref())?;
+    let previous = render_for_repo(&tx, repo, Some(&bound.path), &fields, bound.format.as_ref())?;
     if version != head || observed != current || current == bound.expected.as_deref() {
         let mut result = state(head, Some(&bound), disk.as_ref(), &previous);
         result["changed"] = json!(true);
@@ -503,5 +529,125 @@ mod tests {
             "# Heading only\nMore details"
         );
         Ok(())
+    }
+
+    #[test]
+    fn saving_and_reopening_markdown_emits_portable_citations_and_preserves_round_trip(
+    ) -> Result<()> {
+        use std::{
+            fs,
+            path::Path,
+            process::Command,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "workspace-repo-markdown-citations-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("src"))?;
+        let root = root.canonicalize()?;
+        let result = (|| -> Result<()> {
+            let file = root.join("src/retry.js");
+            let original = "const LIMIT = 3;\nexport function retry() {\n  return LIMIT;\n}\n";
+            fs::write(&file, original)?;
+            for args in [
+                &["init", "--quiet"][..],
+                &["config", "user.name", "Test"],
+                &["config", "user.email", "test@example.invalid"],
+                &["remote", "add", "origin", "https://github.com/acme/service.git"],
+                &["add", "src/retry.js"],
+                &["commit", "--quiet", "-m", "Add retry"],
+            ] {
+                let status = Command::new("git")
+                    .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                    .args(args)
+                    .current_dir(&root)
+                    .status()?;
+                ensure!(status.success(), "git {args:?} failed");
+            }
+            let commit_out = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&root)
+                .output()?;
+            let commit = String::from_utf8(commit_out.stdout)?.trim().to_owned();
+
+            let mut db = crate::store::open(Path::new(":memory:"))?;
+            let committed = crate::code_evidence::capture_for_agent(
+                &db,
+                &root,
+                "src/retry.js",
+                Some(2),
+                Some(4),
+                Some("retry".into()),
+            )?;
+            fs::write(&file, original.replace("LIMIT = 3", "LIMIT = 5"))?;
+            let dirty = crate::code_evidence::capture_for_agent(
+                &db,
+                &root,
+                "src/retry.js",
+                Some(1),
+                Some(4),
+                None,
+            )?;
+            let body = format!(
+                "Committed: {}\n\nWorking copy: {}\n",
+                committed["citation"].as_str().unwrap(),
+                dirty["citation"].as_str().unwrap()
+            );
+            let created =
+                crate::store::create_document(&mut db, "codex", "create", "Retry design", &body)?;
+            let version = crate::store::apply(
+                &mut db,
+                1,
+                &[created["proposal_id"].as_i64().unwrap()],
+            )?;
+
+            let identity = crate::workspace::folder_identity(&root)?;
+            let repo = Repository::open(&root, &identity)?;
+            let saved = save(&mut db, &repo, version, "docs/retry.md")?;
+            assert_eq!(saved["saved"], true);
+            assert_eq!(status(&db, &repo)?["saved"], true);
+
+            let on_disk = fs::read_to_string(root.join("docs/retry.md"))?;
+            let expected_url = format!("https://github.com/acme/service/blob/{commit}/src/retry.js#L2-L4");
+            assert!(on_disk.contains(&format!("({expected_url})")));
+            assert!(on_disk.contains("(../src/retry.js#L1-L4)"));
+            assert!(!on_disk.contains("repo-evidence:"));
+
+            // Reopen in a brand-new DB and verify both citations open interactively.
+            let mut reopened_db = crate::store::open(Path::new(":memory:"))?;
+            open(&mut reopened_db, &repo, "docs/retry.md")?;
+            assert_eq!(status(&reopened_db, &repo)?["saved"], true);
+            let from_permalink = crate::code_evidence::open_citation(
+                &reopened_db,
+                Some(&root),
+                Some("docs/retry.md"),
+                &expected_url,
+                None,
+            )?;
+            assert_eq!(from_permalink["matched"], true);
+            assert_eq!(from_permalink["sourceAvailable"], true);
+            assert!(from_permalink["evidence"]["source"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("LIMIT = 3"));
+
+            let from_relative = crate::code_evidence::open_citation(
+                &reopened_db,
+                Some(&root),
+                Some("docs/retry.md"),
+                "../src/retry.js#L1-L4",
+                None,
+            )?;
+            assert_eq!(from_relative["matched"], true);
+            assert!(from_relative["evidence"]["source"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("LIMIT = 5"));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        result
     }
 }

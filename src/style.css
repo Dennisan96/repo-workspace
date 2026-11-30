@@ -284,6 +284,9 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 .document-copy-body {padding:15px 17px 16px}
 #document-copy-info {font-weight:590;overflow-wrap:anywhere}
 .document-copy-description {margin-top:4px;color:var(--muted);font-size:13px}
+.document-copy-option {display:flex;align-items:center;gap:8px;margin-top:11px;font-size:13px;color:var(--ink);cursor:pointer}
+.document-copy-option[hidden] {display:none}
+.document-copy-option input {margin:0;accent-color:#554368}
 .document-copy-actions {display:flex;align-items:center;gap:10px;margin-top:14px}
 #copy-committed-version {flex:none;background:#3b3740;border-color:#3b3740;color:#fff}
 #copy-committed-version:hover:enabled {background:#28252c}

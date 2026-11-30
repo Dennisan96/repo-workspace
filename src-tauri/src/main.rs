@@ -156,11 +156,11 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == "--artifact-mcp") {
         ensure!(
-            matches!(args.len(), 4 | 6),
-            "Expected database, harness and optional trace IDs"
+            matches!(args.len(), 4 | 6 | 7),
+            "Expected database, harness and optional trace IDs and folder"
         );
         let db = Path::new(&args[2]);
-        let trace = if args.len() == 6 {
+        let trace = if args.len() >= 6 {
             workspace::ensure_id(&args[5].to_string_lossy())?;
             Some(trace::Trace::new(
                 db.parent().unwrap(),
@@ -170,7 +170,8 @@ fn main() -> Result<()> {
         } else {
             None
         };
-        return mcp::serve(db, &args[3].to_string_lossy(), trace.as_ref());
+        let folder = args.get(6).map(Path::new);
+        return mcp::serve(db, &args[3].to_string_lossy(), trace.as_ref(), folder);
     }
     if args.get(1).is_some_and(|a| a == "--web-stdio") {
         return web::serve(Path::new(

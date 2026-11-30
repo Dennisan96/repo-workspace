@@ -51,7 +51,7 @@ function addPicture(target,src,width,caption) {
   target.before(paragraph)
 }
 
-export async function prepareDocumentCopy(snapshot,drawLegacy) {
+export async function prepareDocumentCopy(snapshot,drawLegacy,{includeEvidenceAppendix=true}={}) {
   const generic=snapshot.artifact_id==='document'
   const title=generic ? snapshot.fields.title || 'Untitled document' : 'Event delivery'
   const source='Repo Workspace · Version '+snapshot.version+' · '+snapshot.source_id
@@ -116,9 +116,36 @@ export async function prepareDocumentCopy(snapshot,drawLegacy) {
       }
       figure.replaceWith(label,description)
     }
-    // Keep portable links and the visible text of workspace-local citations.
+    // Keep portable links, upgrade commit-pinned code citations, and collect local captures for an optional appendix.
+    const citations=snapshot.code_evidence || {}
+    const localCaptures=[]
+    const seenLocal=new Set()
     for (const link of content.querySelectorAll('a')) {
-      if (!/^(https?:\/\/|mailto:)/i.test(link.getAttribute('href'))) link.replaceWith(...link.childNodes)
+      const href=link.getAttribute('href') || ''
+      const entry=citations[href]
+      if (entry?.remoteUrl) {
+        link.setAttribute('href',entry.remoteUrl)
+      } else if (entry) {
+        link.replaceWith(...link.childNodes)
+        if (!seenLocal.has(entry.key)) {
+          seenLocal.add(entry.key)
+          localCaptures.push(entry)
+        }
+      } else if (!/^(https?:\/\/|mailto:)/i.test(href)) {
+        link.replaceWith(...link.childNodes)
+      }
+    }
+    if (includeEvidenceAppendix && localCaptures.length) {
+      content.append(element('h2','Source evidence'))
+      for (const capture of localCaptures) {
+        content.append(
+          element('h3',capture.location),
+          element('p',capture.provenance,'font-size:10pt;color:#454545'),
+        )
+        const pre=element('pre')
+        pre.append(element('code',capture.excerpt))
+        content.append(pre)
+      }
     }
     for (const block of content.querySelectorAll('pre')) {
       block.style.cssText=CODE_FONT+';white-space:pre-wrap;padding:8px'
@@ -135,7 +162,7 @@ export async function prepareDocumentCopy(snapshot,drawLegacy) {
     }))
     const text=title+'\n'+source+'\n\n'+plain(content).replace(/\n{3,}/g,'\n\n').trim()
     content.prepend(element('h1',title),element('p',source,'font-size:10pt;color:#454545'))
-    return {title,source,html:content.innerHTML,text,images,missingImages}
+    return {title,source,html:content.innerHTML,text,images,missingImages,localEvidenceCount:localCaptures.length}
   } finally {
     host.remove()
   }

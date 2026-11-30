@@ -8,14 +8,17 @@ use std::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const LIMIT: u64 = 512_000;
 
-pub struct Repository(File);
+pub struct Repository {
+    root: File,
+    path: PathBuf,
+}
 
 pub struct Source {
     pub text: String,
@@ -168,11 +171,18 @@ impl Repository {
             identity == format!("{}:{}", metadata.dev(), metadata.ino()),
             "The session folder is unavailable or has changed."
         );
-        Ok(Self(root))
+        Ok(Self {
+            root,
+            path: path.to_owned(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn directory(&self, parts: &[&str], create: bool) -> Result<Option<File>> {
-        let mut directory = self.0.try_clone()?;
+        let mut directory = self.root.try_clone()?;
         for part in parts {
             let name = c_path(part);
             let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;

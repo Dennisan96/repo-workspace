@@ -111,7 +111,8 @@ impl Provider {
             db,
             self.context.kind.as_str(),
             session_id,
-            run_id
+            run_id,
+            self.context.cwd
         ]);
         self.adapter.launch(&mut cmd, &self.context, app, args);
         cmd

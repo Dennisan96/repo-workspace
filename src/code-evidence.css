@@ -3,6 +3,9 @@
 .code-evidence-dialog::backdrop {background:#22211c52}
 .code-evidence-dialog .existing-session-header {flex:none}
 #code-evidence-location {margin-top:3px;font-family:var(--mono);font-size:11px}
+.code-evidence-remote {display:inline-block;margin-top:4px;font-size:12px;color:#5d447c;text-underline-offset:3px}
+.code-evidence-remote[hidden] {display:none}
+.code-evidence-remote:hover {color:#453254}
 .code-evidence-form {display:grid;flex:none;gap:6px;padding:12px 18px;font-size:12px}
 .code-evidence-fields {display:flex;align-items:end;gap:8px;min-width:0}
 .code-evidence-fields > input {flex:1}
