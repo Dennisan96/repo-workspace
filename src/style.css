@@ -350,6 +350,9 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 }
 #document-unsent {padding:4px 6px;border-radius:5px;background:#f2edf6;color:#685575;font-size:11px;white-space:nowrap}
 #document-unsent:hover {background:#e9dff0}
+#diagram-move-preview {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 16px;border-bottom:1px solid var(--line);color:#5d447c;background:#faf8fc;font-size:12px}
+#diagram-move-preview p {margin:0}
+#diagram-move-undo {flex:none}
 #document-update-status:not(:empty) {padding:5px 16px;border-bottom:1px solid var(--line);color:#5d447c;background:#faf8fc;font-size:12px}
 .document article {padding:20px}
 .document h1 {font-size:30px;letter-spacing:-.045em;font-weight:580}

@@ -583,9 +583,10 @@ pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Res
         return Ok(Value::Null);
     };
     let mut stmt = tx.prepare(
-        "SELECT id, author, base, edits FROM doc_proposals
-         WHERE doc_id = ? AND committed IS NULL AND id NOT IN (SELECT proposal_id FROM doc_dismissed)
-         ORDER BY id",
+        "SELECT p.id, p.author, p.base, p.edits, d.draft_id FROM doc_proposals p
+         LEFT JOIN doc_proposal_drafts d ON d.proposal_id = p.id
+         WHERE p.doc_id = ? AND p.committed IS NULL AND p.id NOT IN (SELECT proposal_id FROM doc_dismissed)
+         ORDER BY p.id",
     )?;
     let mut pending = vec![];
     for row in stmt.query_map([doc_id], |r| {
@@ -594,15 +595,20 @@ pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Res
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, Option<i64>>(4)?,
         ))
     })? {
-        let (id, author, base, edits) = row?;
-        pending.push(json!({
+        let (id, author, base, edits, draft_parent) = row?;
+        let mut proposal = json!({
             "id": id,
             "author": author,
             "base": base,
             "edits": serde_json::from_str::<Value>(&edits)?
-        }));
+        });
+        if let Some(parent) = draft_parent {
+            proposal["draft_parent"] = json!(parent);
+        }
+        pending.push(proposal);
     }
     let fields: Value = serde_json::from_str(&doc)?;
     let generic = fields.get("title").is_some();

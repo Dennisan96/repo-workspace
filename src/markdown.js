@@ -167,6 +167,12 @@ export function diagramEditSummary(source,proposed,delta,currentBase) {
       if (oldLabel!==newLabel) edits.push({
         diagramId:before.id,elementKind:kind,elementId:element.id,before:oldLabel,after:newLabel
       })
+      if (kind==='node' && String(element.position)!==String(candidate.position)) {
+        edits.push({diagramId:before.id,elementKind:kind,elementId:element.id,label:candidate.label,position:true,
+          before:element.position,after:candidate.position})
+        if (candidate.position) element.position=candidate.position
+        else delete element.position
+      }
       if (candidate.label==null) delete element.label
       else element.label=candidate.label
     }
@@ -183,8 +189,20 @@ export function replaceDiagramLabel(source,{diagramId,elementKind,elementId},lab
   if (!element) throw new Error('This diagram element is no longer available.')
   if (elementKind==='edge' && !label) delete element.label
   else element.label=label
+  return replaceDiagram(source,block,'Use a valid label of up to 160 characters.')
+}
+
+export function replaceDiagramPosition(source,{diagramId,elementId},position) {
+  const block=documentDiagram(source,diagramId)
+  const node=diagramElement(block?.diagram,'node',elementId)
+  if (!node) throw new Error('This diagram node is no longer available.')
+  node.position=position
+  return replaceDiagram(source,block,'This position is outside the diagram coordinate range.')
+}
+
+function replaceDiagram(source,block,error) {
   const json=JSON.stringify(block.diagram)
-  if (!parseDiagram(json)) throw new Error('Use a valid label of up to 160 characters.')
+  if (!parseDiagram(json)) throw new Error(error)
   const lines=source.match(/[^\n]*\n|[^\n]+$/g) || []
   const row=block.start+1
   lines[row]=json+(lines[row].endsWith('\r\n')?'\r\n':'\n')

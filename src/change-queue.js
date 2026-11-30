@@ -21,8 +21,10 @@ const selectionFormat=2
 const selectable=item=>item.status==='ready' || item.status==='replace'
 function overlap(a,b) {
   if (a.target!==b.target || keyFor(a)===keyFor(b)) return false
-  if (a.label_target && b.label_target) {
-    return ['diagram_id','kind','element_id'].every(key=>a.label_target[key]===b.label_target[key])
+  const aElement=a.label_target || a.position_target, bElement=b.label_target || b.position_target
+  if (aElement && bElement) {
+    return Boolean(a.position_target)===Boolean(b.position_target) &&
+      ['diagram_id','kind','element_id'].every(key=>aElement[key]===bElement[key])
   }
   if (!a.range || !b.range) return true
   const [start,end]=a.range, [otherStart,otherEnd]=b.range
@@ -203,7 +205,9 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
       const header=document.createElement('header')
       const title=document.createElement('h4')
       const label=item.label_target
-      title.textContent=label ? (label.kind==='node'?'Node':'Edge')+' label · '+label.element_id
+      const position=item.position_target
+      title.textContent=position ? 'Node position · '+position.element_id
+        : label ? (label.kind==='node'?'Node':'Edge')+' label · '+label.element_id
         : (labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
       header.append(title)
       if (selectable(item)) {
@@ -225,7 +229,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
         const conflict=document.createElement('p')
         conflict.className='change-conflict'
         conflict.textContent=item.status==='conflict'
-          ? label ? 'The diagram element changed or is missing. Revise this suggestion against the current version.'
+          ? label || position ? 'The diagram element changed or is missing. Revise this suggestion against the current version.'
             : 'The current version also changes nearby text. Ask the agent to update this suggestion against the latest version.'
           : 'Overlaps another suggestion. Choose which edit to commit.'
         card.append(conflict)

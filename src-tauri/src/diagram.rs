@@ -11,6 +11,9 @@ const MAX_ID: usize = 64;
 const MAX_LABEL: usize = 160;
 const MAX_NODES: usize = 24;
 const MAX_EDGES: usize = 48;
+pub(crate) const MAX_NODE_COORDINATE: i32 = 8192;
+
+type NodePosition = [i32; 2];
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +99,30 @@ impl LayoutHints {
 struct Node {
     id: String,
     label: String,
+    #[serde(
+        default,
+        deserialize_with = "node_position",
+        skip_serializing_if = "Option::is_none"
+    )]
+    position: Option<NodePosition>,
+}
+
+fn node_position<'de, D>(deserializer: D) -> std::result::Result<Option<NodePosition>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let coordinates = <[f64; 2]>::deserialize(deserializer)?;
+    let limit = f64::from(MAX_NODE_COORDINATE);
+    if coordinates
+        .iter()
+        .all(|coordinate| coordinate.fract() == 0.0 && coordinate.abs() <= limit)
+    {
+        Ok(Some(coordinates.map(|coordinate| coordinate as i32)))
+    } else {
+        Err(serde::de::Error::custom(
+            "Expected two bounded integer node coordinates",
+        ))
+    }
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -287,17 +314,23 @@ pub fn review_units(body: &str) -> Vec<(&str, Option<String>)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct LabelTarget {
+pub(crate) struct ElementTarget {
     pub diagram_id: String,
     pub kind: ElementKind,
     pub element_id: String,
 }
 
 #[derive(Clone)]
-pub(crate) struct LabelChange {
-    pub target: LabelTarget,
-    pub before: String,
-    pub after: String,
+pub(crate) struct ElementChange {
+    pub target: ElementTarget,
+    pub before: ElementValue,
+    pub after: ElementValue,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ElementValue {
+    Label(String),
+    Position(Option<NodePosition>),
 }
 
 fn diagram_in_fence(fence: &str) -> Option<Diagram> {
@@ -305,81 +338,72 @@ fn diagram_in_fence(fence: &str) -> Option<Diagram> {
     (block.bytes == (0..fence.len())).then_some(block.diagram)
 }
 
-impl LabelTarget {
-    pub fn read<'a>(&self, body: &'a str) -> Option<(Range<usize>, &'a str, String)> {
+impl ElementChange {
+    pub fn is_position(&self) -> bool {
+        matches!(self.after, ElementValue::Position(_))
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.target == other.target && self.is_position() == other.is_position()
+    }
+
+    pub fn read<'a>(&self, body: &'a str) -> Option<(Range<usize>, &'a str, ElementValue)> {
         if !body.contains(OPEN) {
             return None;
         }
+        let target = &self.target;
         let block = blocks(body)
             .ok()?
             .into_iter()
-            .find(|block| block.diagram.id == self.diagram_id)?;
-        let label = match self.kind {
+            .find(|block| block.diagram.id == target.diagram_id)?;
+        let value = match target.kind {
             ElementKind::Node => {
-                block
+                let node = block
                     .diagram
                     .nodes
                     .into_iter()
-                    .find(|node| node.id == self.element_id)?
-                    .label
+                    .find(|node| node.id == target.element_id)?;
+                if self.is_position() {
+                    ElementValue::Position(node.position)
+                } else {
+                    ElementValue::Label(node.label)
+                }
             }
-            ElementKind::Edge => block
-                .diagram
-                .edges
-                .into_iter()
-                .find(|edge| edge.id == self.element_id)?
-                .label
-                .unwrap_or_default(),
+            ElementKind::Edge => {
+                let edge = block
+                    .diagram
+                    .edges
+                    .into_iter()
+                    .find(|edge| edge.id == target.element_id)?;
+                ElementValue::Label(edge.label.unwrap_or_default())
+            }
         };
         let start = body[..block.bytes.start].split_inclusive('\n').count();
         let fence = &body[block.bytes];
         Some((
             start..start + fence.split_inclusive('\n').count(),
             fence,
-            label,
+            value,
         ))
     }
-}
 
-pub(crate) fn label_changes(before: &str, after: &str) -> Option<Vec<LabelChange>> {
-    let mut before = diagram_in_fence(before)?;
-    let after = diagram_in_fence(after)?;
-    let mut edits = Vec::new();
-    for (node, other) in before.nodes.iter_mut().zip(&after.nodes) {
-        if node.label != other.label {
-            edits.push(LabelChange {
-                target: LabelTarget {
-                    diagram_id: before.id.clone(),
-                    kind: ElementKind::Node,
-                    element_id: node.id.clone(),
-                },
-                before: std::mem::replace(&mut node.label, other.label.clone()),
-                after: other.label.clone(),
-            });
-        }
-    }
-    for (edge, other) in before.edges.iter_mut().zip(&after.edges) {
-        if edge.label.as_deref().unwrap_or_default() != other.label.as_deref().unwrap_or_default() {
-            edits.push(LabelChange {
-                target: LabelTarget {
-                    diagram_id: before.id.clone(),
-                    kind: ElementKind::Edge,
-                    element_id: edge.id.clone(),
-                },
-                before: edge.label.clone().unwrap_or_default(),
-                after: other.label.clone().unwrap_or_default(),
-            });
-        }
-        edge.label.clone_from(&other.label);
-    }
-    (before == after && !edits.is_empty()).then_some(edits)
-}
-
-impl LabelChange {
     pub fn apply(&self, fence: &str) -> Result<String> {
         let mut diagram = diagram_in_fence(fence).context("The diagram is no longer editable.")?;
         ensure!(diagram.id == self.target.diagram_id, "The diagram changed.");
-        diagram.set_label(self.target.kind, &self.target.element_id, &self.after)?;
+        match &self.after {
+            ElementValue::Label(label) => {
+                diagram.set_label(self.target.kind, &self.target.element_id, label)?;
+            }
+            ElementValue::Position(position) => {
+                let node = diagram
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.id == self.target.element_id)
+                    .context("The diagram node changed.")?;
+                node.position = *position;
+            }
+        }
+
         let mut lines = fence.split_inclusive('\n');
         let opening = lines.next().unwrap();
         let payload = lines.next().unwrap();
@@ -394,6 +418,49 @@ impl LabelChange {
             serde_json::to_string(&diagram)?
         ))
     }
+}
+
+pub(crate) fn element_changes(before: &str, after: &str) -> Option<Vec<ElementChange>> {
+    let mut before = diagram_in_fence(before)?;
+    let after = diagram_in_fence(after)?;
+    let mut edits = Vec::new();
+    let mut record = |kind, element_id: &str, before_value, after_value| {
+        if before_value != after_value {
+            edits.push(ElementChange {
+                target: ElementTarget {
+                    diagram_id: before.id.clone(),
+                    kind,
+                    element_id: element_id.to_owned(),
+                },
+                before: before_value,
+                after: after_value,
+            });
+        }
+    };
+    for (node, other) in before.nodes.iter_mut().zip(&after.nodes) {
+        record(
+            ElementKind::Node,
+            &node.id,
+            ElementValue::Label(std::mem::replace(&mut node.label, other.label.clone())),
+            ElementValue::Label(other.label.clone()),
+        );
+        record(
+            ElementKind::Node,
+            &node.id,
+            ElementValue::Position(std::mem::replace(&mut node.position, other.position)),
+            ElementValue::Position(other.position),
+        );
+    }
+    for (edge, other) in before.edges.iter_mut().zip(&after.edges) {
+        record(
+            ElementKind::Edge,
+            &edge.id,
+            ElementValue::Label(edge.label.clone().unwrap_or_default()),
+            ElementValue::Label(other.label.clone().unwrap_or_default()),
+        );
+        edge.label.clone_from(&other.label);
+    }
+    (before == after && !edits.is_empty()).then_some(edits)
 }
 
 pub(crate) fn review_anchors(
@@ -571,6 +638,30 @@ mod tests {
         let diagram = blocks(&updated)?.remove(0).diagram;
         assert_eq!(diagram.layout.main_path, ["first"]);
         assert_eq!(diagram.layout.return_edges, ["back", "loop"]);
+        Ok(())
+    }
+
+    #[test]
+    fn authored_positions_are_bounded_integer_pairs_and_survive_agent_labels() -> Result<()> {
+        let mut graph: Value = serde_json::from_str(EXAMPLE)?;
+        for position in [
+            json!(null),
+            json!([0]),
+            json!([0, 1, 2]),
+            json!([0, 1.25]),
+            json!([0, "2"]),
+            json!([0, -MAX_NODE_COORDINATE - 1]),
+            json!({"x":0,"y":1}),
+        ] {
+            graph["nodes"][0]["position"] = position;
+            assert!(validate_body(&format!("{OPEN}\n{graph}\n{CLOSE}")).is_err());
+        }
+        graph["nodes"][0]["position"] = json!([-110, 72.0]);
+        let before = upsert("", serde_json::from_value(graph)?)?;
+        let after = relabel(&before, "delivery", ElementKind::Node, "router", "Dispatch")?;
+        let diagram = blocks(&after)?.remove(0).diagram;
+        assert_eq!(diagram.nodes[0].position, Some([-110, 72]));
+        assert_eq!(diagram.nodes[1].position, None);
         Ok(())
     }
 
