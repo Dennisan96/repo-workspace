@@ -582,6 +582,13 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(await review.getByRole('img',{name:'Delivery flow'}).count(),1)
       await review.getByText('Events API → Delivery worker ('+expectedLabel+')',{exact:true}).waitFor()
       const {text,html}=await receiver.evaluate(()=>window.pasted)
+      const columnWidths=await receiver.evaluate(markup=>{
+        const exported=new DOMParser().parseFromString(markup,'text/html')
+        return [...exported.querySelectorAll('table col')].map(col=>Number(col.getAttribute('width')))
+      },html)
+      assert.equal(columnWidths.length,2)
+      assert.ok(columnWidths[0]>=90 && columnWidths[1]>columnWidths[0])
+      assert.ok(Math.abs(columnWidths[0]+columnWidths[1]-600)<=2)
       const revision=text.match(new RegExp('Repo Workspace · Version '+version+' · ([0-9a-f]{16})'))?.[1]
       assert.ok(revision)
       assert.match(text,/1\. Record a delivery attempt\./)
