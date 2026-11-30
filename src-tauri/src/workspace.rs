@@ -2,7 +2,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 
 use crate::{
-    code_evidence, diagram_preview,
+    citation_upkeep, code_evidence, diagram_preview,
     provider::{Provider, ProviderKind},
     repo_markdown, session_followup,
     session_runtime::{self, Control},
@@ -726,6 +726,10 @@ pub enum Command {
         label: Option<String>,
         doc_id: Option<String>,
     },
+    ReadCitationUpkeep {},
+    SetCitationUpkeep {
+        mode: citation_upkeep::Mode,
+    },
     CheckCitations {
         doc_id: String,
         version: i64,
@@ -1429,6 +1433,15 @@ pub fn dispatch(
     request: Command,
 ) -> Result<Value, String> {
     let request = match request {
+        Command::ReadCitationUpkeep {} | Command::SetCitationUpkeep { .. } => {
+            let setting = match request {
+                Command::SetCitationUpkeep { mode } => Some(mode),
+                _ => None,
+            };
+            return citation_upkeep::workspace_mode(root, session_id, setting)
+                .map(|mode| json!({"mode":mode}))
+                .map_err(|error| error.to_string());
+        }
         Command::CheckCitations {
             doc_id,
             version,
@@ -1753,6 +1766,8 @@ fn dispatch_workspace(
         }
         Command::TurnSnapshot { .. }
         | Command::CheckCitations { .. }
+        | Command::ReadCitationUpkeep {}
+        | Command::SetCitationUpkeep { .. }
         | Command::TurnAnswer { .. }
         | Command::TurnStop { .. }
         | Command::TurnAcknowledgeUncertain { .. } => {
