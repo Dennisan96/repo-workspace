@@ -316,6 +316,7 @@ fn citation_audit_checks_frozen_revisions_through_workspace_and_mcp_stdio() -> R
         "{}\n\n[permalink]({permalink}) [related](../same.rs#L2-L3) [bad](repo-evidence:invalid)\n\n\
          [website](https://example.com/help#L23) [branch](https://github.com/acme/delivery/blob/main/readme.md#L23) \
          [foreign](https://github.com/acme/other/blob/{commit}/service/moved.rs#L2-L3) [section](./readme.md#License)\n\n\
+         [Verified current behavior · moved.rs:2–3](https://github.com/acme/former-origin/blob/{commit}/service/moved.rs#L2-L3)\n\n\
          `{moved}`\n\n    {moved}\n\n> ```md\n> {moved}\n> ```\n",
         citations.join("\n\n"),
     );
@@ -388,6 +389,7 @@ fn citation_audit_checks_frozen_revisions_through_workspace_and_mcp_stdio() -> R
             "changed",
             "moved",
             "unavailable",
+            "unavailable",
             "unavailable"
         ]
     );
@@ -406,6 +408,7 @@ fn citation_audit_checks_frozen_revisions_through_workspace_and_mcp_stdio() -> R
     assert!(items[3]["current"].is_null());
     assert_eq!(items[5]["original"]["text"], "retry()\nretry()");
     assert!(items[8]["original"].is_null());
+    assert!(items[10]["reason"].as_str().unwrap().contains("remote"));
     assert_eq!(
         payload(call("check_citations", json!({"version":2}))?)?,
         checked

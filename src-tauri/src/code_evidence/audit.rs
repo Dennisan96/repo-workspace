@@ -374,7 +374,11 @@ impl Resolver<'_> {
                 }
             };
             if !scope.remotes.contains(&link.remote) {
-                return None;
+                return generated.then(|| {
+                    Err(anyhow::anyhow!(
+                        "The citation points to a repository outside the configured Git remotes."
+                    ))
+                });
             }
             let Some(permalink) = link.permalink() else {
                 return Some(Err(anyhow::anyhow!(
