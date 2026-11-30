@@ -142,7 +142,7 @@ function makeView(record) {
   paintIcons(root)
   const el=id=>root.querySelector('#'+id)
   let binding, folderStale=false
-  const providerReads=['list_harness_commands','list_external_sessions','read_external_session']
+  const providerReads=['list_harness_commands','list_harness_settings','list_external_sessions','read_external_session']
   const call=async(name,args={})=>{
     const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
     const scoped=providerReads.includes(name) || name==='open_repo_document'
@@ -297,7 +297,10 @@ function makeView(record) {
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
-    chat.renderState(artifact.agentReviewReady,bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent))
+    chat.renderState(artifact.agentReviewReady,{
+      binding,canChooseAgent:!el('harness').disabled,
+      enabled:bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent),
+    })
     const folderName=workspaceName(record.folder)
     el('repo').textContent=folderName || 'Select workspace'
     folderTrigger.toggleAttribute('data-unbound',!folderName)
@@ -499,7 +502,7 @@ function makeView(record) {
   return {root,artifactButton,subagentButton:chat.subagentButton,repositoryButton:repository.button,trace,pollDiagramPreview,pollChat(){if(!initializing)void chat.poll()},get running(){return chat.busy},get attention(){return chat.attention},poll(){if(!initializing && !folderStale)artifact.poll()},show(){
     trace('ui.session_selected')
     if (chat.parentAttention) exposeRequest()
-    folderPicker.close();controls()
+    folderPicker.close();chat.closeAgentSettings();controls()
     prompt.focus()
     openPendingFeedback()
   }}

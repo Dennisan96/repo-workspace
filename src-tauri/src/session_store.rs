@@ -521,7 +521,10 @@ pub fn set_document_harness(
     ensure!(current.revision == expected_revision, "The chat changed. Refresh before choosing an agent.");
     ensure!(!current.active() && current.chat["documentOnly"] == true && current.chat["remote"].is_null(),
         "This document already has an agent conversation.");
-    tx.execute("UPDATE chats SET data=json_set(data, '$.harness', ?) WHERE session=?", (harness,session))?;
+    tx.execute(
+        "UPDATE chats SET data=json_remove(json_set(data, '$.harness', ?), '$.settings') WHERE session=?",
+        (harness, session),
+    )?;
     tx.execute(
         "INSERT INTO chat_heads(session, revision) VALUES (?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision",
         (session, current.revision + 1),

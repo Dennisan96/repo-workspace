@@ -9,6 +9,22 @@ use std::{
 };
 
 pub fn list(exe: &Path, folder: &Path) -> Result<Value> {
+    let catalog = initialize(exe, folder)?;
+    let commands = catalog["commands"]
+        .as_array()
+        .context("Claude Code did not return a command catalog")?;
+    let names: Vec<_> = commands
+        .iter()
+        .filter_map(|command| {
+            let name = command["name"].as_str()?;
+            (!name.is_empty() && !name.chars().any(char::is_whitespace))
+                .then(|| json!({"name":name}))
+        })
+        .collect();
+    Ok(json!(names))
+}
+
+pub fn initialize(exe: &Path, folder: &Path) -> Result<Value> {
     const REQUEST_ID: &str = "workspace-commands";
     const MAX_LINE: u64 = 8 * 1024 * 1024;
     // Claude's SDK initialize response carries the local command catalog. Send
@@ -33,7 +49,7 @@ pub fn list(exe: &Path, folder: &Path) -> Result<Value> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Could not start Claude Code to load commands")?;
+        .context("Could not start Claude Code to load its options")?;
     let result = (|| {
         let mut input = child.stdin.take().expect("piped stdin");
         let output = child.stdout.take().expect("piped stdout");
@@ -51,28 +67,29 @@ pub fn list(exe: &Path, folder: &Path) -> Result<Value> {
                         .read_until(b'\n', &mut line)?;
                     ensure!(
                         size > 0,
-                        "Claude Code closed the command discovery connection"
+                        "Claude Code closed the options discovery connection"
                     );
                     ensure!(
                         size as u64 <= MAX_LINE,
-                        "Claude Code returned too much command metadata"
+                        "Claude Code returned too much metadata"
                     );
                     let message: Value = serde_json::from_slice(&line)?;
                     let response = &message["response"];
                     if message["type"] == "control_response" && response["request_id"] == REQUEST_ID
                     {
-                        let commands = response["response"]["commands"]
-                            .as_array()
-                            .context("Claude Code did not return a command catalog")?;
-                        let names: Vec<_> = commands
-                            .iter()
-                            .filter_map(|command| {
-                                let name = command["name"].as_str()?;
-                                (!name.is_empty() && !name.chars().any(char::is_whitespace))
-                                    .then(|| json!({"name":name}))
-                            })
-                            .collect();
-                        return Ok(json!(names));
+                        if response["subtype"] == "error" {
+                            anyhow::bail!(
+                                "{}",
+                                response["error"]
+                                    .as_str()
+                                    .unwrap_or("Claude Code rejected options discovery.")
+                            );
+                        }
+                        return response
+                            .get("response")
+                            .filter(|value| value.is_object())
+                            .cloned()
+                            .context("Claude Code did not return options metadata");
                     }
                 }
             })();
@@ -81,7 +98,7 @@ pub fn list(exe: &Path, folder: &Path) -> Result<Value> {
         // Keep stdin open until Claude returns the initialize response.
         receive
             .recv_timeout(Duration::from_secs(5))
-            .context("Claude Code did not respond to command discovery")?
+            .context("Claude Code did not respond to options discovery")?
     })();
     let _ = child.kill();
     let _ = child.wait();

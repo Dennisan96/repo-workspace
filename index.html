@@ -52,15 +52,30 @@
                   <button id="browse" type="button"><span data-icon="folder-open"></span>Open folder…</button>
                 </div>
               </div>
-              <label class="harness-choice"><select id="harness" aria-label="Coding agent"></select><span data-icon="down"></span></label>
+              <button id="agent-settings-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agent-settings" title="Agent settings"><span id="agent-settings-label"></span><span id="agent-settings-provider"></span><span data-icon="down"></span></button>
+              <div id="agent-settings" class="agent-settings" role="dialog" aria-labelledby="agent-settings-heading" tabindex="-1" hidden>
+                <h2 id="agent-settings-heading">Agent settings</h2>
+                <label class="agent-settings-agent"><span>Coding agent</span><select id="harness"></select></label>
+                <fieldset class="agent-settings-next">
+                  <legend>Next turn</legend>
+                  <label class="agent-setting">
+                    <span class="agent-setting-label">Model <small id="effective-model" hidden></small></span>
+                    <select id="model-choice" aria-label="Model for next turn"></select>
+                  </label>
+                  <label class="agent-setting">
+                    <span class="agent-setting-label">Permissions <small id="effective-permission" hidden></small></span>
+                    <select id="permission-mode" aria-label="Permission mode for next turn"></select>
+                  </label>
+                </fieldset>
+                <div class="agent-settings-feedback">
+                  <p id="agent-settings-status" role="status" hidden></p>
+                  <button id="retry-agent-settings" type="button" class="quiet" hidden>Reload options</button>
+                </div>
+              </div>
               <button id="open-existing-session" type="button" class="quiet existing-session-trigger" aria-label="Open existing session" title="Open existing session" aria-haspopup="dialog" hidden><span data-icon="history"></span><span>Open existing session</span></button>
               <button id="attach-code" type="button" class="quiet icon-button" aria-label="Attach code evidence" title="Attach code evidence" aria-haspopup="dialog" hidden><span data-icon="code"></span></button>
               <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
               <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
-            </div>
-            <div id="session-settings" class="session-settings" hidden>
-              <span id="active-model"></span><span id="active-permission"></span>
-              <select id="permission-mode" aria-label="Permission mode for next turn" hidden></select>
             </div>
           </form>
           <div id="status" role="status"></div>

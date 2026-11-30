@@ -7,6 +7,122 @@ import { homedir, tmpdir } from 'node:os'
 import { createServer } from 'vite'
 import { chromium } from 'playwright-core'
 import { chooseWorkspacePath, openWorkspaceChooser } from './fixtures/workspace-picker.mjs'
+import { setHarness } from './fixtures/agent-settings.mjs'
+
+test('native composer settings send defaults and apply isolated next-turn selections over the browser bridge', {timeout:90_000}, async () => {
+  const dir=await mkdtemp(join(tmpdir(),'workspace-agent-settings-'))
+  const repo=join(dir,'delivery-service')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const screenshots=process.env.AGENT_SETTINGS_SCREENSHOT_DIR
+  let browser,server
+  try {
+    await mkdir(join(repo,'docs'),{recursive:true})
+    await writeFile(join(repo,'docs','delivery.md'),'# Delivery service\n\nRetry once.\n')
+    execFileSync('git',['init','--quiet',repo])
+    execFileSync('git',['-C',repo,'add','docs/delivery.md'])
+    execFileSync('git',['-C',repo,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Fixture'])
+    const fixture=await readFile(new URL('./fixtures/native-settings.cjs',import.meta.url))
+    await Promise.all(['claude','codex'].map(agent=>writeFile(join(dir,agent),fixture,{mode:0o700})))
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5284,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:840}})
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    const trigger=page.getByRole('button',{name:/Agent settings/})
+    const panel=page.getByRole('dialog',{name:'Agent settings'})
+    const model=panel.getByRole('combobox',{name:'Model for next turn'})
+    const permission=panel.getByRole('combobox',{name:'Permission mode for next turn'})
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+    const send=async message=>{await prompt.fill(message);await prompt.press('Enter')}
+    const done=()=>page.getByText('Response complete',{exact:true}).waitFor()
+    const audit=async()=> (await readFile(join(dir,'settings-audit'),'utf8')).trim().split('\n').map(JSON.parse)
+    await chooseWorkspacePath(page,repo)
+    assert.equal(await trigger.innerText(),'Codex')
+    assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
+    if (screenshots) await page.screenshot({path:join(screenshots,'01-fresh-desktop.png')})
+    await send('Fresh Codex message')
+    await page.getByText('Codex received the message.',{exact:true}).waitFor()
+    assert.deepEqual(await audit(),[{provider:'codex',method:'thread/start'}])
+    await trigger.press('Enter')
+    await panel.getByText('Effective · codex-native',{exact:true}).waitFor()
+    await model.locator('option[value="codex-extra"]').waitFor({state:'attached'})
+    assert.equal(await model.locator('option[value="codex-hidden"]').count(),0)
+    assert.equal(await permission.locator('option[value="on-request"]').count(),0)
+    await page.keyboard.press('Tab')
+    assert.equal(await model.evaluate(select=>document.activeElement===select),true)
+    await model.selectOption('codex-selected')
+    assert.equal(await model.inputValue(),'codex-selected')
+    await permission.selectOption('untrusted')
+    await writeFile(join(dir,'release-codex'),'done')
+    await panel.getByText('Effective · codex-rerouted',{exact:true}).waitFor()
+    assert.equal(await model.inputValue(),'codex-selected')
+    if (screenshots) await page.screenshot({path:join(screenshots,'02-codex-rerouted-desktop.png')})
+    await page.keyboard.press('Escape')
+    assert.equal(await trigger.evaluate(button=>button===document.activeElement),true)
+    await done()
+    await page.reload()
+    await trigger.getByText('codex-rerouted',{exact:true}).waitFor()
+    await send('Resume Codex with overrides')
+    await page.getByText('Codex received the message.',{exact:true}).nth(1).waitFor()
+    await done()
+    assert.deepEqual((await audit()).filter(entry=>entry.method==='thread/resume'),[
+      {provider:'codex',method:'thread/resume',model:'codex-selected',approvalPolicy:'untrusted',threadId:'70ee0edc-dcc9-4262-a1db-0698dbb0d727'},
+    ])
+
+    await page.getByRole('button',{name:'New agent session',exact:true}).click()
+    await chooseWorkspacePath(page,repo)
+    await setHarness(page,'claude')
+    await page.getByRole('button',{name:'Repository documents',exact:true}).click()
+    await page.getByRole('button',{name:/docs\/delivery\.md/}).click()
+    await page.getByRole('heading',{name:'Delivery service',exact:true}).waitFor()
+    assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
+    await send('Fresh Claude document message')
+    await page.getByText('Claude received the message.',{exact:true}).waitFor()
+    await done()
+    assert.deepEqual((await audit()).filter(entry=>entry.provider==='claude'),[{provider:'claude'}])
+
+    await page.setViewportSize({width:390,height:844})
+    await page.getByRole('button',{name:'Close document',exact:true}).click()
+    await trigger.click()
+    await model.locator('option[value="fixture-alias"]').waitFor({state:'attached'})
+    await model.selectOption('blocked')
+    await permission.selectOption('plan')
+    await page.keyboard.press('Escape')
+    await send('Resume Claude with overrides')
+    await page.getByText(/Choose Use native setting under Model/).waitFor()
+    assert.equal(await prompt.inputValue(),'Resume Claude with overrides')
+    await trigger.click()
+    await model.selectOption('fixture-alias')
+    const bounds=await panel.boundingBox()
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390 && bounds.y>=0,JSON.stringify(bounds))
+    if (screenshots) await page.screenshot({path:join(screenshots,'03-claude-mobile-before-send.png')})
+    await page.keyboard.press('Escape')
+    await prompt.press('Enter')
+    await page.getByText('Claude received the message.',{exact:true}).nth(1).waitFor()
+    await done()
+    await trigger.click()
+    await panel.getByText('Effective · claude-resolved',{exact:true}).waitFor()
+    await panel.getByText('Effective · Plan mode',{exact:true}).waitFor()
+    assert.equal(await trigger.innerText(),'Claude Code')
+    assert.match(await trigger.getAttribute('aria-label'),/Selected Claude/)
+    assert.equal(await model.inputValue(),'fixture-alias')
+    if (screenshots) await page.screenshot({path:join(screenshots,'04-claude-mobile-effective.png')})
+    assert.deepEqual((await audit()).filter(entry=>entry.provider==='claude'),[
+      {provider:'claude'},
+      {provider:'claude',model:'blocked',permission:'plan',resume:'b660dc5f-cc7b-4b59-b856-79c0aeb4b3df'},
+      {provider:'claude',model:'fixture-alias',permission:'plan',resume:'b660dc5f-cc7b-4b59-b856-79c0aeb4b3df'},
+    ])
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
 
 test('the browser workspace picker browses by keyboard and recovers from a stale recent', {timeout:90_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-picker-'))
@@ -580,7 +696,7 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     const page = await browser.newPage()
     await page.goto('http://127.0.0.1:'+port)
     await chooseWorkspacePath(page,repo)
-    await page.locator('#harness').selectOption('claude')
+    await setHarness(page,'claude')
     await page.locator('#prompt').fill('Prepare the delivery decision.')
     await page.getByRole('button',{name:'Send message',exact:true}).click()
     const decline = page.getByRole('button',{name:'Decline',exact:true})
