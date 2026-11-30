@@ -1,5 +1,23 @@
 use super::*;
 
+pub(super) static REGISTRATION: Registration = Registration {
+    id: "codex",
+    label: "Codex",
+    different_session:
+        "Codex opened a different thread. The original session could not be confirmed.",
+    valid_resume_id,
+    permission_modes: &[
+        ("untrusted", "Ask for untrusted actions"),
+        ("on-request", "Ask when requested"),
+    ],
+    adapter: || Box::new(Codex::default()),
+    discover_commands: None,
+    sessions: Some(SessionDiscovery::Native {
+        list: crate::codex_sessions::list,
+        read: crate::codex_sessions::read,
+    }),
+};
+
 const INIT: i64 = 1;
 const THREAD: i64 = 2;
 const TURN: i64 = 3;
@@ -21,19 +39,19 @@ pub(super) struct Codex {
     early_events: Vec<Value>,
 }
 
-pub(super) fn launch(cmd: &mut Command, app: &Path, args: Value) {
-    cmd.arg("app-server")
-        .arg("-c")
-        .arg(format!(
-            "mcp_servers.workspace_artifacts.command={}",
-            json!(app)
-        ))
-        .arg("-c")
-        .arg(format!("mcp_servers.workspace_artifacts.args={args}"));
-}
+impl Adapter for Codex {
+    fn launch(&self, cmd: &mut Command, _: &Context, app: &Path, args: Value) {
+        cmd.arg("app-server")
+            .arg("-c")
+            .arg(format!(
+                "mcp_servers.workspace_artifacts.command={}",
+                json!(app)
+            ))
+            .arg("-c")
+            .arg(format!("mcp_servers.workspace_artifacts.args={args}"));
+    }
 
-impl Codex {
-    pub(super) fn start(&mut self, prompt: &str, out: &mut Vec<Action>) {
+    fn start(&mut self, _: &mut Context, prompt: &str, out: &mut Vec<Action>) {
         self.prompt = prompt.into();
         out.push(rpc(INIT, "initialize", json!({
             "clientInfo":{"name":"repo_workspace", "title":"Repo Workspace", "version":env!("CARGO_PKG_VERSION")},
@@ -41,7 +59,7 @@ impl Codex {
         })));
     }
 
-    pub(super) fn receive(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
+    fn receive(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
         if m.get("method").is_none() {
             self.response(cx, m, out);
             return;
@@ -61,6 +79,18 @@ impl Codex {
         }
     }
 
+    fn interrupt(&mut self, cx: &Context, out: &mut Vec<Action>) {
+        if let (Some(thread), Some(turn)) = (&cx.identity, &self.turn_id) {
+            out.push(rpc(
+                INTERRUPT,
+                "turn/interrupt",
+                json!({"threadId":thread,"turnId":turn}),
+            ));
+        }
+    }
+}
+
+impl Codex {
     fn response(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
         let id = m["id"].as_i64();
         let result = &m["result"];
@@ -82,7 +112,8 @@ impl Codex {
             Some(REQUIREMENTS) if self.initialized => {
                 if let Some(requirements) = result.get("requirements") {
                     let allowed = &requirements["allowedApprovalPolicies"];
-                    cx.settings.options = permission_modes(ProviderKind::Codex)
+                    cx.settings.options = cx
+                        .permission_modes()
                         .iter()
                         .copied()
                         .filter(|(value, _)| {
@@ -224,16 +255,6 @@ impl Codex {
         );
     }
 
-    pub(super) fn interrupt(&self, cx: &Context, out: &mut Vec<Action>) {
-        if let (Some(thread), Some(turn)) = (&cx.identity, &self.turn_id) {
-            out.push(rpc(
-                INTERRUPT,
-                "turn/interrupt",
-                json!({"threadId":thread,"turnId":turn}),
-            ));
-        }
-    }
-
     fn event(&mut self, cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
         let method = str_or_empty(&m["method"]);
         let p = &m["params"];
@@ -321,8 +342,7 @@ fn request(cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
     let method = str_or_empty(&m["method"]);
     let p = &m["params"];
     let id = &m["id"];
-    let detail;
-    let (title, response) = match method {
+    match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
             let decisions = &p["availableDecisions"];
             let allows = |decision: &str| {
@@ -334,7 +354,7 @@ fn request(cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
             } else {
                 "Run command"
             };
-            detail = join_details([
+            let detail = join_details([
                 str_or_empty(&p["command"]),
                 str_or_empty(&p["reason"]),
                 str_or_empty(&p["grantRoot"]),
@@ -344,38 +364,64 @@ fn request(cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
             if (!allows("decline") && !allows("cancel"))
                 || (approval_kind == "stdin" && string(&p["command"]).is_none())
             {
-                unsupported(cx, id, method, out);
-                return;
+                return unsupported(cx, id, method, out);
             }
-            (
-                title,
-                Response::CodexDecision {
+            let reject = if allows("decline") {
+                "decline"
+            } else {
+                "cancel"
+            };
+            cx.approve(
+                id,
+                Approval {
+                    title,
+                    detail: &detail,
                     allow: allows("accept"),
-                    reject: if allows("decline") {
-                        "decline"
-                    } else {
-                        "cancel"
-                    },
                 },
-            )
+                move |id, allow| {
+                    let decision = if allow { "accept" } else { reject };
+                    json!({"id":id,"result":{"decision":decision}})
+                },
+                out,
+            );
         }
         "item/permissions/requestApproval" if p["permissions"].is_object() => {
-            detail = join_details([str_or_empty(&p["reason"]), &pretty(&p["permissions"])]);
-            (
-                "Grant permissions",
-                Response::CodexPermissions(p["permissions"].clone()),
-            )
+            let permissions = p["permissions"].clone();
+            let detail = join_details([str_or_empty(&p["reason"]), &pretty(&permissions)]);
+            cx.approve(
+                id,
+                Approval {
+                    title: "Grant permissions",
+                    detail: &detail,
+                    allow: true,
+                },
+                move |id, allow| {
+                    let grant = if allow {
+                        permissions.clone()
+                    } else {
+                        json!({})
+                    };
+                    json!({"id":id,"result":{"permissions":grant,"scope":"turn"}})
+                },
+                out,
+            );
         }
         "item/tool/requestUserInput" => {
-            if let Some(questions) =
-                questions(&p["questions"], ProviderKind::Codex).filter(|_| !cx.stopping)
-            {
-                detail = String::new();
-                ("Agent question", Response::CodexQuestion(questions))
-            } else {
-                unsupported(cx, id, method, out);
-                return;
-            }
+            let Some(questions) = questions(&p["questions"]).filter(|_| !cx.stopping) else {
+                return unsupported(cx, id, method, out);
+            };
+            cx.ask(
+                id,
+                questions,
+                |id, questions, answer| {
+                    let answers = questions
+                        .iter()
+                        .map(|q| Ok((q.id.clone(), json!({"answers":[q.answer(answer)?]}))))
+                        .collect::<Result<serde_json::Map<_, _>, String>>()?;
+                    Ok(json!({"id":id,"result":{"answers":answers}}))
+                },
+                out,
+            );
         }
         "mcpServer/elicitation/request" => {
             cx.items.activity(
@@ -388,22 +434,35 @@ fn request(cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
             out.push(Action::Write(
                 json!({"id":id,"result":{"action":"decline","content":null,"_meta":null}}),
             ));
-            return;
         }
-        _ => {
-            unsupported(cx, id, method, out);
-            return;
-        }
-    };
-    cx.request(
-        PendingRequest {
-            native_id: id.clone(),
-            response,
-        },
-        title,
-        &detail,
-        out,
-    );
+        _ => unsupported(cx, id, method, out),
+    }
+}
+
+fn questions(raw: &Value) -> Option<Vec<Question>> {
+    let mut seen = HashSet::new();
+    let questions = raw.as_array()?;
+    if questions.is_empty() {
+        return None;
+    }
+    questions
+        .iter()
+        .map(|question| {
+            let id = string(&question["id"])?;
+            if !seen.insert(id) {
+                return None;
+            }
+            Some(Question {
+                id: id.into(),
+                question: string(&question["question"])?.into(),
+                header: str_or_empty(&question["header"]).into(),
+                options: choices(&question["options"]),
+                is_other: question["isOther"] == true,
+                is_secret: question["isSecret"] == true,
+                multi_select: false,
+            })
+        })
+        .collect()
 }
 
 fn unsupported(cx: &mut Context, id: &Value, method: &str, out: &mut Vec<Action>) {

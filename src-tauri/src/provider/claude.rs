@@ -1,5 +1,20 @@
 use super::*;
 
+pub(super) static REGISTRATION: Registration = Registration {
+    id: "claude",
+    label: "Claude Code",
+    different_session:
+        "Claude Code opened a different session. The original session could not be confirmed.",
+    valid_resume_id,
+    permission_modes: &[("default", "Default"), ("plan", "Plan mode")],
+    adapter: || Box::new(Claude::default()),
+    discover_commands: Some(crate::claude_commands::list),
+    sessions: Some(SessionDiscovery::Local {
+        list: crate::claude_sessions::list,
+        read: crate::claude_sessions::read,
+    }),
+};
+
 const INTERRUPT: &str = "repo-workspace-interrupt";
 const SIGN_IN: &str =
     "Run claude auth login in a terminal to sign in to Claude Code, then send your message again.";
@@ -14,40 +29,40 @@ pub(super) struct Claude {
     task_tools: HashMap<String, String>,
 }
 
-pub(super) fn launch(cmd: &mut Command, cx: &Context, app: &Path, args: Value) {
-    cmd.args([
-        "--append-system-prompt",
-        ARTIFACT_INSTRUCTIONS,
-        "-p",
-        "--verbose",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--include-partial-messages",
-        "--permission-prompt-tool",
-        "stdio",
-        "--mcp-config",
-    ])
-    .arg(json!({"mcpServers":{"workspace_artifacts":{"command":app,"args":args}}}).to_string());
-    if let Some(id) = &cx.expected_id {
-        cmd.arg("--resume").arg(id);
+impl Adapter for Claude {
+    fn launch(&self, cmd: &mut Command, cx: &Context, app: &Path, args: Value) {
+        cmd.args([
+            "--append-system-prompt",
+            ARTIFACT_INSTRUCTIONS,
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+            "--mcp-config",
+        ])
+        .arg(json!({"mcpServers":{"workspace_artifacts":{"command":app,"args":args}}}).to_string());
+        if let Some(id) = &cx.expected_id {
+            cmd.arg("--resume").arg(id);
+        }
+        if let Some(mode) = &cx.requested_mode {
+            cmd.arg("--permission-mode").arg(mode);
+        }
     }
-    if let Some(mode) = &cx.requested_mode {
-        cmd.arg("--permission-mode").arg(mode);
-    }
-}
 
-impl Claude {
-    pub(super) fn start(&mut self, cx: &mut Context, prompt: &str, out: &mut Vec<Action>) {
+    fn start(&mut self, cx: &mut Context, prompt: &str, out: &mut Vec<Action>) {
         cx.deliver(json!({"type":"user","message":{"role":"user","content":prompt},"parent_tool_use_id":null}), out);
     }
 
-    pub(super) fn interrupt(&mut self, out: &mut Vec<Action>) {
+    fn interrupt(&mut self, _: &Context, out: &mut Vec<Action>) {
         out.push(Action::Write(json!({"type":"control_request","request_id":INTERRUPT,"request":{"subtype":"interrupt"}})));
     }
 
-    pub(super) fn receive(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
+    fn receive(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
         let message_type = str_or_empty(&m["type"]);
         let subtype = str_or_empty(&m["subtype"]);
         let parent = string(&m["parent_tool_use_id"]);
@@ -127,7 +142,9 @@ impl Claude {
         }
         self.event(cx, &m, out);
     }
+}
 
+impl Claude {
     fn accept(cx: &mut Context, out: &mut Vec<Action>) -> bool {
         if cx.phase != Phase::Accepted
             && cx.requested_mode.is_some()
@@ -207,7 +224,7 @@ impl Claude {
                 mode,
                 "default" | "plan" | "acceptEdits" | "dontAsk" | "bypassPermissions" | "auto"
             ) {
-                cx.settings.options = permission_modes(ProviderKind::Claude).to_vec();
+                cx.settings.options = cx.permission_modes().to_vec();
             }
             cx.settings(out);
         }
@@ -397,45 +414,89 @@ fn request(cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
         ));
         return;
     }
-    let (title, detail, response) = if tool == "AskUserQuestion" {
-        let Some(questions) =
-            questions(&input["questions"], ProviderKind::Claude).filter(|_| !cx.stopping)
-        else {
+    if tool == "AskUserQuestion" {
+        let Some(questions) = questions(&input["questions"]).filter(|_| !cx.stopping) else {
             out.push(control_error(
                 id,
                 "The user question is invalid or the turn is stopping.",
             ));
             return;
         };
-        (
-            "Agent question".into(),
-            String::new(),
-            Response::ClaudeQuestion {
-                input: input.clone(),
-                questions,
+        let input = input.clone();
+        cx.ask(
+            id,
+            questions,
+            move |id, questions, answer| {
+                let mut updated_input = input.clone();
+                let answers = questions
+                    .iter()
+                    .map(|q| Ok((q.question.clone(), q.answer(answer)?)))
+                    .collect::<Result<HashMap<_, _>, String>>()?;
+                updated_input["answers"] = json!(answers);
+                Ok(control_reply(
+                    id,
+                    json!({"behavior":"allow","updatedInput":updated_input}),
+                ))
             },
-        )
+            out,
+        );
     } else {
         let detail = join_details([
             str_or_empty(&request["decision_reason"]),
             str_or_empty(&request["blocked_path"]),
             &pretty(input),
         ]);
-        (
-            format!("Allow {tool}"),
-            detail,
-            Response::ClaudeTool(input.clone()),
-        )
-    };
-    cx.request(
-        PendingRequest {
-            native_id: id.clone(),
-            response,
-        },
-        &title,
-        &detail,
-        out,
-    );
+        let title = format!("Allow {tool}");
+        let input = input.clone();
+        cx.approve(
+            id,
+            Approval {
+                title: &title,
+                detail: &detail,
+                allow: true,
+            },
+            move |id, allow| {
+                let response = if allow {
+                    json!({"behavior":"allow","updatedInput":input})
+                } else {
+                    json!({"behavior":"deny","message":"Declined by user"})
+                };
+                control_reply(id, response)
+            },
+            out,
+        );
+    }
+}
+
+fn questions(raw: &Value) -> Option<Vec<Question>> {
+    let mut seen = HashSet::new();
+    let questions = raw.as_array()?;
+    if questions.is_empty() {
+        return None;
+    }
+    questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let text = string(&question["question"])?;
+            if !seen.insert(text) {
+                return None;
+            }
+            Some(Question {
+                id: (index + 1).to_string(),
+                question: text.into(),
+                header: str_or_empty(&question["header"]).into(),
+                options: choices(&question["options"]),
+                is_other: true,
+                is_secret: question["isSecret"] == true,
+                multi_select: question["multiSelect"] == true,
+            })
+        })
+        .collect()
+}
+
+fn control_reply(id: &Value, response: Value) -> Value {
+    json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})
 }
 
 fn control_error(id: &Value, error: &str) -> Action {

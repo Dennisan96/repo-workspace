@@ -1,5 +1,7 @@
 mod claude;
 mod codex;
+#[cfg(test)]
+mod fixture_adapter;
 mod registry;
 
 pub use registry::{catalog, ProviderKind};
@@ -8,7 +10,9 @@ pub use registry::{catalog, ProviderKind};
 #[path = "tests/replay.rs"]
 mod tests;
 
-use serde_json::{json, Map, Value};
+use registry::{Registration, SessionDiscovery};
+use serde::Serialize;
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -35,13 +39,16 @@ pub enum Action {
     Finished { error: Option<String> },
 }
 
-enum Adapter {
-    Codex(codex::Codex),
-    Claude(claude::Claude),
+// Adapters own native messages. Context tracks the shared turn and request lifecycle.
+trait Adapter: Send {
+    fn launch(&self, cmd: &mut Command, context: &Context, app: &Path, artifact_args: Value);
+    fn start(&mut self, context: &mut Context, prompt: &str, out: &mut Vec<Action>);
+    fn receive(&mut self, context: &mut Context, message: Value, out: &mut Vec<Action>);
+    fn interrupt(&mut self, context: &Context, out: &mut Vec<Action>);
 }
 
 pub struct Provider {
-    adapter: Adapter,
+    adapter: Box<dyn Adapter>,
     context: Context,
 }
 
@@ -58,19 +65,21 @@ impl Provider {
         if let Some(id) = thread_id.as_deref() {
             kind.validate_resume(id)?;
         }
+        let registration = kind.registration();
         let mode = match &settings["permissionMode"] {
             Value::Null => None,
-            Value::String(mode) if permission_modes(kind).iter().any(|(id, _)| id == mode) => {
+            Value::String(mode)
+                if registration
+                    .permission_modes
+                    .iter()
+                    .any(|(id, _)| id == mode) =>
+            {
                 Some(mode.clone())
             }
             _ => return Err("This harness does not support the requested permission mode.".into()),
         };
-        let adapter = match kind {
-            ProviderKind::Codex => Adapter::Codex(codex::Codex::default()),
-            ProviderKind::Claude => Adapter::Claude(claude::Claude::default()),
-        };
         Ok(Self {
-            adapter,
+            adapter: (registration.adapter)(),
             context: Context {
                 kind,
                 cwd,
@@ -104,10 +113,7 @@ impl Provider {
             session_id,
             run_id
         ]);
-        match &self.adapter {
-            Adapter::Codex(_) => codex::launch(&mut cmd, app, args),
-            Adapter::Claude(_) => claude::launch(&mut cmd, &self.context, app, args),
-        }
+        self.adapter.launch(&mut cmd, &self.context, app, args);
         cmd
     }
 
@@ -117,10 +123,7 @@ impl Provider {
         }
         self.context.phase = Phase::Starting;
         let mut out = Vec::new();
-        match &mut self.adapter {
-            Adapter::Codex(codex) => codex.start(prompt, &mut out),
-            Adapter::Claude(claude) => claude.start(&mut self.context, prompt, &mut out),
-        }
+        self.adapter.start(&mut self.context, prompt, &mut out);
         Ok(out)
     }
 
@@ -129,10 +132,7 @@ impl Provider {
         if matches!(self.context.phase, Phase::Idle | Phase::Finished) {
             return out;
         }
-        match &mut self.adapter {
-            Adapter::Codex(codex) => codex.receive(&mut self.context, message, &mut out),
-            Adapter::Claude(claude) => claude.receive(&mut self.context, message, &mut out),
-        }
+        self.adapter.receive(&mut self.context, message, &mut out);
         out
     }
 
@@ -143,7 +143,7 @@ impl Provider {
             .get(request_id)
             .filter(|_| !self.context.stopping)
             .ok_or("This harness request has already closed.")?;
-        let reply = pending.reply(answer)?;
+        let reply = pending(answer)?;
         self.context.requests.remove(request_id);
         Ok(vec![
             Action::Write(reply),
@@ -162,10 +162,7 @@ impl Provider {
         if context.phase == Phase::Starting {
             context.finish(Some("Turn stopped.".into()), &mut out);
         } else {
-            match &mut self.adapter {
-                Adapter::Codex(codex) => codex.interrupt(context, &mut out),
-                Adapter::Claude(claude) => claude.interrupt(&mut out),
-            }
+            self.adapter.interrupt(context, &mut out);
         }
         Ok(out)
     }
@@ -189,7 +186,7 @@ struct Context {
     stopping: bool,
     identity: Option<String>,
     settings: Settings,
-    requests: HashMap<String, PendingRequest>,
+    requests: HashMap<String, Reply>,
     seen_requests: HashSet<String>,
     items: Items,
 }
@@ -206,10 +203,7 @@ impl Context {
         self.kind.validate_resume(id)?;
         if let Some(expected) = self.expected_id.as_ref().or(self.identity.as_ref()) {
             if id != expected {
-                return Err(match self.kind {
-                    ProviderKind::Codex => "Codex opened a different thread. The original session could not be confirmed.",
-                    ProviderKind::Claude => "Claude Code opened a different session. The original session could not be confirmed.",
-                }.into());
+                return Err(self.kind.registration().different_session.into());
             }
         }
         Ok(())
@@ -262,35 +256,76 @@ impl Context {
         }
     }
 
-    fn request(
+    fn approve(
         &mut self,
-        pending: PendingRequest,
-        title: &str,
-        detail: &str,
+        native_id: &Value,
+        approval: Approval<'_>,
+        encode: impl Fn(&Value, bool) -> Value + Send + 'static,
         out: &mut Vec<Action>,
     ) {
-        let id = request_id(&pending.native_id);
+        let Approval {
+            title,
+            detail,
+            allow,
+        } = approval;
+        let id = native_id.clone();
+        let reply = Box::new(move |answer: Value| {
+            let allowed = answer
+                .as_bool()
+                .ok_or("Choose whether to allow or decline the request.")?;
+            if allowed && !allow {
+                return Err("The harness only allows declining this request here.".into());
+            }
+            Ok(encode(&id, allowed))
+        });
+        self.request(
+            native_id,
+            json!({"kind":"approval","title":title,"detail":detail,"allow":allow}),
+            reply,
+            out,
+        );
+    }
+
+    fn ask(
+        &mut self,
+        native_id: &Value,
+        questions: Vec<Question>,
+        encode: impl Fn(&Value, &[Question], &Value) -> Result<Value, String> + Send + 'static,
+        out: &mut Vec<Action>,
+    ) {
+        let display = json!({"kind":"question","title":"Agent question","detail":"",
+            "allow":true,"questions":questions});
+        let id = native_id.clone();
+        let reply = Box::new(move |answer| encode(&id, &questions, &answer));
+        self.request(native_id, display, reply, out);
+    }
+
+    fn request(
+        &mut self,
+        native_id: &Value,
+        mut display: Value,
+        reply: Reply,
+        out: &mut Vec<Action>,
+    ) {
+        let id = request_id(native_id);
         if !self.seen_requests.insert(id.clone()) {
             return;
         }
-        let request = match &pending.response {
-            Response::CodexQuestion(questions) | Response::ClaudeQuestion { questions, .. } => {
-                json!({"id": id, "kind": "question", "title": title, "detail": detail,
-                    "allow": true, "questions": questions.iter().map(|q| &q.display).collect::<Vec<_>>()})
-            }
-            _ if self.stopping => {
-                if let Ok(reply) = pending.reply(Value::Bool(false)) {
+        if self.stopping {
+            if display["kind"] == "approval" {
+                if let Ok(reply) = reply(Value::Bool(false)) {
                     out.push(Action::Write(reply));
                 }
-                return;
             }
-            _ => json!({"id": id, "kind":"approval", "title":title, "detail":detail,
-                "allow": !matches!(pending.response, Response::CodexDecision { allow: false, .. })}),
-        };
-        if !self.stopping {
-            self.requests.insert(id, pending);
-            out.push(Action::Request(request));
+            return;
         }
+        display["id"] = json!(id);
+        self.requests.insert(id, reply);
+        out.push(Action::Request(display));
+    }
+
+    fn permission_modes(&self) -> &'static [(&'static str, &'static str)] {
+        self.kind.registration().permission_modes
     }
 
     fn settings(&self, out: &mut Vec<Action>) {
@@ -316,156 +351,66 @@ struct Settings {
     reviewer: Option<String>,
 }
 
-fn permission_modes(kind: ProviderKind) -> &'static [(&'static str, &'static str)] {
-    match kind {
-        ProviderKind::Codex => &[
-            ("untrusted", "Ask for untrusted actions"),
-            ("on-request", "Ask when requested"),
-        ],
-        ProviderKind::Claude => &[("default", "Default"), ("plan", "Plan mode")],
-    }
-}
-
 fn request_id(native_id: &Value) -> String {
     format!("request-{native_id}")
 }
 
-struct PendingRequest {
-    native_id: Value,
-    response: Response,
+type Reply = Box<dyn Fn(Value) -> Result<Value, String> + Send>;
+
+struct Approval<'a> {
+    title: &'a str,
+    detail: &'a str,
+    allow: bool,
 }
 
-enum Response {
-    CodexDecision {
-        allow: bool,
-        reject: &'static str,
-    },
-    CodexPermissions(Value),
-    CodexQuestion(Vec<Question>),
-    ClaudeTool(Value),
-    ClaudeQuestion {
-        input: Value,
-        questions: Vec<Question>,
-    },
-}
-
-impl PendingRequest {
-    fn reply(&self, answer: Value) -> Result<Value, String> {
-        let id = &self.native_id;
-        match &self.response {
-            Response::CodexDecision { allow, reject } => {
-                let decision = match approval(&answer)? {
-                    true if *allow => "accept",
-                    true => {
-                        return Err("The harness only allows declining this request here.".into())
-                    }
-                    false => reject,
-                };
-                Ok(json!({"id":id,"result":{"decision":decision}}))
-            }
-            Response::CodexPermissions(permissions) => {
-                let grant = if approval(&answer)? {
-                    permissions.clone()
-                } else {
-                    json!({})
-                };
-                Ok(json!({"id":id,"result":{"permissions":grant,"scope":"turn"}}))
-            }
-            Response::CodexQuestion(questions) => {
-                let responses: Map<_, _> = answers(questions, &answer)?
-                    .into_iter()
-                    .map(|(key, value)| (key, json!({"answers":[value]})))
-                    .collect();
-                Ok(json!({"id":id,"result":{"answers":responses}}))
-            }
-            Response::ClaudeTool(input) => Ok(claude_reply(
-                id,
-                if approval(&answer)? {
-                    json!({"behavior":"allow","updatedInput":input})
-                } else {
-                    json!({"behavior":"deny","message":"Declined by user"})
-                },
-            )),
-            Response::ClaudeQuestion { input, questions } => {
-                let mut updated_input = input.clone();
-                updated_input["answers"] = json!(answers(questions, &answer)?);
-                Ok(claude_reply(
-                    id,
-                    json!({"behavior":"allow","updatedInput":updated_input}),
-                ))
-            }
-        }
-    }
-}
-
-fn claude_reply(id: &Value, response: Value) -> Value {
-    json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})
-}
-
-fn approval(answer: &Value) -> Result<bool, String> {
-    answer
-        .as_bool()
-        .ok_or_else(|| "Choose whether to allow or decline the request.".into())
-}
-
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Question {
     id: String,
-    native_key: String,
-    display: Value,
+    question: String,
+    header: String,
+    options: Vec<Choice>,
+    is_other: bool,
+    is_secret: bool,
+    multi_select: bool,
 }
 
-fn questions(raw: &Value, kind: ProviderKind) -> Option<Vec<Question>> {
-    let mut seen = HashSet::new();
-    let questions = raw.as_array()?;
-    if questions.is_empty() {
-        return None;
-    }
-    questions.iter().enumerate().map(|(index, question)| {
-        let text = string(&question["question"])?;
-        let (id, native_key) = match kind {
-            ProviderKind::Codex => {
-                let id = string(&question["id"])?;
-                (id.to_owned(), id.to_owned())
+#[derive(Serialize)]
+struct Choice {
+    label: String,
+    description: String,
+}
+
+impl Question {
+    fn answer(&self, answer: &Value) -> Result<String, String> {
+        let value = &answer[&self.id];
+        let parts = match value {
+            Value::Array(values) if self.multi_select => {
+                values.iter().map(string).collect::<Option<Vec<_>>>()
             }
-            ProviderKind::Claude => ((index + 1).to_string(), text.to_owned()),
-        };
-        if !seen.insert(native_key.clone()) {
-            return None;
+            _ => string(value).map(|text| vec![text]),
         }
-        let options: Vec<_> = elements(&question["options"]).filter_map(|option| {
-            Some(json!({"label":string(&option["label"])?, "description":str_or_empty(&option["description"])}))
-        }).collect();
-        let display = json!({"id":id, "question":text, "header":str_or_empty(&question["header"]),
-            "options":options, "isOther":kind == ProviderKind::Claude || question["isOther"] == true,
-            "isSecret":question["isSecret"] == true,
-            "multiSelect":kind == ProviderKind::Claude && question["multiSelect"] == true});
-        Some(Question { id, native_key, display })
-    }).collect()
+        .filter(|parts| !parts.is_empty())
+        .ok_or("Answer every question before sending.")?;
+        if !self.is_other
+            && !self.options.is_empty()
+            && parts
+                .iter()
+                .any(|part| !self.options.iter().any(|option| option.label == *part))
+        {
+            return Err("Choose one of the listed answers.".into());
+        }
+        Ok(parts.join(", "))
+    }
 }
 
-fn answers(questions: &[Question], answer: &Value) -> Result<HashMap<String, String>, String> {
-    questions
-        .iter()
-        .map(|question| {
-            let value = &answer[&question.id];
-            let parts = match value {
-                Value::Array(values) if question.display["multiSelect"] == true => {
-                    values.iter().map(string).collect::<Option<Vec<_>>>()
-                }
-                _ => string(value).map(|text| vec![text]),
-            }
-            .filter(|parts| !parts.is_empty())
-            .ok_or("Answer every question before sending.")?;
-            let options = &question.display["options"];
-            if question.display["isOther"] == false
-                && elements(options).next().is_some()
-                && parts
-                    .iter()
-                    .any(|part| !elements(options).any(|option| option["label"] == *part))
-            {
-                return Err("Choose one of the listed answers.".into());
-            }
-            Ok((question.native_key.clone(), parts.join(", ")))
+fn choices(raw: &Value) -> Vec<Choice> {
+    elements(raw)
+        .filter_map(|option| {
+            Some(Choice {
+                label: string(&option["label"])?.into(),
+                description: str_or_empty(&option["description"]).into(),
+            })
         })
         .collect()
 }

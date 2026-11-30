@@ -44,6 +44,7 @@ fn launcher_scopes_artifact_tools_to_the_session_and_run() {
                     .windows(2)
                     .any(|args| args == ["--resume", CLAUDE_SESSION]));
             }
+            _ => unreachable!("only the built-in adapters are covered here"),
         }
     }
 }
@@ -481,14 +482,15 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
         catalog(),
         json!([
             {"id":"codex","label":"Codex","canDiscoverCommands":false,"canListSessions":true},
-            {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true}
+            {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true},
+            {"id":"fixture-stream","label":"Fixture Stream","canDiscoverCommands":false,"canListSessions":false}
         ])
     );
     assert_eq!(
         ProviderKind::all()
             .map(ProviderKind::as_str)
             .collect::<Vec<_>>(),
-        vec!["codex", "claude"]
+        vec!["codex", "claude", "fixture-stream"]
     );
     assert!(ProviderKind::Codex.valid_resume_id(&"a".repeat(256)));
     assert!(!ProviderKind::Codex.valid_resume_id(&"a".repeat(257)));
