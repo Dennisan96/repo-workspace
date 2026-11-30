@@ -636,7 +636,8 @@ function makeView(record) {
     },
     editFeedback,
   })
-  const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder,documentId:()=>artifact?.docId})
+  const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder,
+    documentId:()=>artifact?.docId,viewedCitation:()=>artifact?.viewedCitation})
   let previewWidthKey,previewWidthFrame,previewWidthDoc
   let previewWidthWrite=Promise.resolve()
   function recordPreviewWidth(force=false) {

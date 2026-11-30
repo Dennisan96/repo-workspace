@@ -3,13 +3,13 @@ import { hydrateDocumentDiagrams, renderDocumentMarkdown } from './markdown.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { legacyArtifactTitle } from './legacy-artifact.js'
 import { part } from './dom.js'
-import { markDocumentCitations } from './document-citations.js'
+import { citationStructure, markDocumentCitations, updateCitationLinks } from './document-citations.js'
 
 export function mountArtifactRenderer(root,{
   sessionId,onNewChatForDocument,onSwitchChat,hideToolbar,beforeBodyRender,drawLegacy,scheduleReferenceHighlights,
 }) {
   const $=id=>root.querySelector('#'+id)
-  let renderedMarkdown, renderedInteractive, renderedEnvironment, citations
+  let renderedMarkdown, renderedInteractive, renderedEnvironment, renderedStructure, citations
 
   function draw(snapshot,fields,{doc,historical,annotation,anchorKey}) {
     const general=snapshot.artifact_id==='document'
@@ -37,16 +37,24 @@ export function mountArtifactRenderer(root,{
     if (general) {
       const interactive=!historical
       if (renderedMarkdown!==fields.body || renderedInteractive!==interactive) {
+        const body=$('body'), next=document.createElement('div')
+        renderedEnvironment={}
+        next.innerHTML=renderDocumentMarkdown(fields.body,renderedEnvironment)
+        citations=markDocumentCitations(next)
+        const structure=citations.canCheck ? citationStructure(next) : undefined
+        const refreshedSources=renderedMarkdown!==undefined && renderedInteractive===interactive &&
+          structure!==undefined && renderedStructure===structure && updateCitationLinks(body,next)
+        if (!refreshedSources) {
+          beforeBodyRender()
+          if (anchorKey==='body') hideToolbar()
+          body.replaceChildren(...next.childNodes)
+          hydrateDocumentDiagrams(body,{interactive})
+          fitDocumentDiagrams(body)
+        }
         contentChanged=true
-        beforeBodyRender()
-        if (anchorKey==='body') hideToolbar()
         renderedMarkdown=fields.body
         renderedInteractive=interactive
-        renderedEnvironment={}
-        $('body').innerHTML=renderDocumentMarkdown(fields.body,renderedEnvironment)
-        citations=markDocumentCitations($('body'))
-        hydrateDocumentDiagrams($('body'),{interactive:renderedInteractive})
-        fitDocumentDiagrams($('body'))
+        renderedStructure=structure
       }
       if (!historical && (citations?.numbers.size || $('body').querySelector('.workspace-diagram'))) {
         $('body').setAttribute('role','group')

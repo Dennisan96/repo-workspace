@@ -1,5 +1,6 @@
 import {graphIcon} from './icons.js'
 import {mountRepoGit} from './repo-git.js'
+import {mountCitationUpkeepSettings} from './citation-upkeep-settings.js'
 import './repo-markdown.css'
 
 export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocumentId,opened,reconciled}) {
@@ -15,6 +16,7 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
   buttonLabel.textContent='Repository documents'
   button.append(graphIcon('book'),buttonLabel)
   const picker=$('repository-documents'), search=$('repository-search')
+  mountCitationUpkeepSettings(picker,call)
   const results=$('repository-document-results'), pickerStatus=$('repository-documents-status')
   const saveButton=$('save-repository-document'), saveDialog=$('repository-save')
   const write=$('repository-write'), pathInput=$('repository-save-path')

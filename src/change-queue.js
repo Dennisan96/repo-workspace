@@ -192,7 +192,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
         const groupHeader=document.createElement('div')
         groupHeader.className='change-group-heading'
         const source=document.createElement('h3')
-        const author=labelForHarness(item.author)
+        const author=item.author==='citation-upkeep' ? 'Citation upkeep' : labelForHarness(item.author)
         source.textContent=author+' · Suggestion '+item.proposal+(item.draft_parent?' · Revised draft':'')
         const dismiss=action('Dismiss suggestion')
         dismiss.disabled=busy
