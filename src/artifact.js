@@ -40,7 +40,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   const report=e=>{ $('feedback').textContent=String(e);trace('artifact.error',{error:String(e)}) }
   function controls() {
     $('suggest').disabled=savingText || !!historical
-    $('apply').disabled=applying || !selected.size || !!historical
+    $('apply').disabled=applying || editingRequests>0 || !selected.size || !!historical
     historyButton.disabled=editingRequests>0 || changeQueue.busy
     documentCopy.button.hidden=!(historical || doc?.version>1)
     documentCopy.button.disabled=changeQueue.busy
@@ -54,7 +54,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const previewed=Number(localStorage.getItem(previewKey()))
     $('apply-preview').hidden=!!historical || changeQueue.open || selected.size!==1 || !selected.has(previewed)
     $('apply-preview').disabled=$('apply').disabled
-    $('apply-preview').title=doc ? 'Apply as version '+(doc.version+1) : ''
+    const inChanges=reviewPreviewsInChanges()
+    $('apply').lastChild.textContent=inChanges?'Review selected':'Apply selected'
+    $('apply-preview').textContent=inChanges?'Review update':'Apply update'
+    $('apply-preview').title=inChanges?'Review the selected update':doc?'Apply as version '+(doc.version+1):''
     changed()
   }
   function draftKey(key=target) { return JSON.stringify([sessionId,repo,key]) }
@@ -76,7 +79,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     while (oldEnd>start && newEnd>start && previous[oldEnd-1]===next[newEnd-1]) {oldEnd--;newEnd--}
     return {start,before:previous.slice(start,oldEnd).join('\n'),after:next.slice(start,newEnd).join('\n')}
   }
-  function openChanges() {
+  function openChanges({proposals}={}) {
     if (editingRequests || drag || !doc) return
     closeCommentPeek()
     closeComments(false)
@@ -85,7 +88,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     hideToolbar()
     review.hidden=true
     root.classList.add('reviewing-changes')
-    changeQueue.show()
+    changeQueue.show(proposals)
     controls()
     trace('artifact.changes_opened',{version:doc.version})
   }
@@ -430,10 +433,20 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   root.addEventListener('pointerdown',event=>{
     if (!historyMenu.hidden && !event.target.closest('.history-control')) closeHistoryMenu()
   })
+  function reviewPreviewsInChanges() {
+    return doc?.artifact_id==='document' && (selected.size>1 ||
+      doc.pending.some(proposal=>selected.has(proposal.id) && proposal.base!==doc.version))
+  }
+  function displayedPreviews() {
+    if (!reviewPreviewsInChanges()) return selected
+    const initial=draftProposalId()
+    return new Set(initial?[initial]:[])
+  }
   function previewValue(key) {
     let value = doc.fields[key]
+    const previews=displayedPreviews()
     for (const proposal of doc.pending) {
-      if (!selected.has(proposal.id)) continue
+      if (!previews.has(proposal.id)) continue
       for (const edit of proposal.edits) {
         if (edit.target === key) value = edit.value
       }
@@ -567,7 +580,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const kind=doc.artifact_id==='document' ? 'Document' : 'Event delivery diagram'
     const draft=draftProposalId()
-    const preview=draft ? ', preview proposal '+draft : selected.size ? ', previewing suggestions '+[...selected].join(', ') : ''
+    const previews=displayedPreviews()
+    const preview=draft ? ', preview proposal '+draft : previews.size ? ', previewing suggestions '+[...previews].join(', ') : ''
     const excerpt=diagram?.label || (visual ? visual.alt : quote || (key==='body' ? '' : previewValue(key)))
     return {label:kind+' ('+location+', version '+doc.version+preview+')',excerpt,anchor,version:doc.version,
       ...(draft?{baseProposalId:draft}:{})}
@@ -827,7 +841,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function feedbackTarget(reference) {
     const anchor=referenceAnchor(reference)
     const edit=reference.suggestion?.editable
-    if (anchor && edit?.mode==='suggest' && selected.has(reference.suggestion.id)) {
+    if (anchor && edit?.mode==='suggest' && displayedPreviews().has(reference.suggestion.id)) {
       return edit.replacement ? referenceTarget({...anchor,text:edit.replacement}) : null
     }
     const original=referenceTarget(anchor)
@@ -1243,7 +1257,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
   }
   async function applySelected(fromHeader) {
-    if (historical || applying) return
+    if (historical || applying || editingRequests) return
+    if (reviewPreviewsInChanges()) {
+      openChanges({proposals:[...selected]})
+      return
+    }
     applying = true
     editingRequests++
     $('document-update-status').textContent=''
@@ -1394,6 +1412,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function render() {
     const fields = {...doc.fields}
+    const previews=displayedPreviews()
     $('pending').replaceChildren()
     $('suggestion-count').textContent=String(doc.pending.length)
     for (const [index,p] of doc.pending.entries()) {
@@ -1447,7 +1466,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       actions.append(discard,queue)
       item.append(actions)
       $('pending').append(item)
-      if (check.checked) for (const e of p.edits) fields[e.target] = e.value
+      if (previews.has(p.id)) for (const e of p.edits) fields[e.target] = e.value
     }
     if (!doc.pending.length) $('pending').textContent = 'No pending changes.'
     if (!localStorage.getItem(draftKey())) $('value').value = fields[target]
@@ -1507,7 +1526,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       renderedMarkdown=undefined
       $('body').textContent=fields.body
     }
-    $('version').textContent = 'Version '+snapshot.version+(!historical && selected.size ? ' · Preview' : '')
+    const annotation=historical || !selected.size ? '' : reviewPreviewsInChanges() ? ' · Review selected changes' : ' · Preview'
+    $('version').textContent='Version '+snapshot.version+annotation
     if(!general)draw(fields)
     scheduleReferenceHighlights()
   }

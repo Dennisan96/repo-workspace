@@ -116,7 +116,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   const savedKey='workspace.change-review.'+sessionId
   const olderBodies=new Map()
   const parsed=new Map()
-  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null
+  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals
   let showSource=false
 
   function bulkChanges() {
@@ -310,6 +310,18 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       const available=new Set(latest.changes.filter(selectable).map(keyFor))
       accepted=new Set([...accepted].filter(key=>available.has(key)))
       state=latest
+      if (reviewProposals) {
+        const candidates=state.changes.filter(item=>reviewProposals.has(item.proposal) && item.status==='ready')
+        const previous=state.changes.filter(item=>accepted.has(keyFor(item)))
+        for (const item of candidates) {
+          if (!candidates.some(other=>overlap(item,other)) && !previous.some(other=>overlap(item,other))) {
+            accepted.add(keyFor(item))
+          }
+        }
+        reviewProposals=null
+        attempt=null
+        remember()
+      }
       parsed.clear()
       render()
       if (!feedback.textContent || feedback.textContent==='Loading changes…' || feedback.textContent==='No incoming changes.') {
@@ -387,18 +399,20 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   return {
     get open(){return !panel.hidden},
     get busy(){return busy},
-    show(){
+    show(proposals){
       if (panel.hidden) feedback.textContent='Loading changes…'
+      reviewProposals=proposals?.length ? new Set(proposals) : null
       panel.hidden=false
       heading.focus({preventScroll:true})
       void load()
     },
-    hide(){panel.hidden=true;loading++},
+    hide(){panel.hidden=true;loading++;reviewProposals=null},
     reset(){
       panel.hidden=true
       loading++
       accepted.clear()
       attempt=null
+      reviewProposals=null
       state=null
       showSource=false
       olderBodies.clear()
