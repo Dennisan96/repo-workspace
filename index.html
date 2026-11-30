@@ -23,6 +23,9 @@
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
           <div id="turn-state" role="status" hidden></div>
           <div id="turn-message" role="status" hidden></div>
+          <div class="turn-recovery" hidden>
+            <button id="review-uncertain-delivery" type="button" class="secondary" aria-haspopup="dialog">Review delivery</button>
+          </div>
           <div id="requests" aria-live="polite"></div>
           <form class="composer">
             <div id="commands" class="command-menu" aria-label="Agent commands" hidden></div>
@@ -94,6 +97,7 @@
           <div class="existing-session-heading-group">
             <h2 id="existing-session-heading" tabindex="-1">Open existing session</h2>
             <p id="existing-session-scope"></p>
+            <p id="external-session-recovery-note" hidden>The agent may have received the message. Check the transcript if available. You can edit or clear your draft before sending again.</p>
           </div>
           <button id="close-existing-session" type="button" class="icon-button" aria-label="Close session picker"><span data-icon="close"></span></button>
         </header>

@@ -124,6 +124,9 @@ h1,h2,h3,p,figure {margin:0}
 .existing-session-footer {display:flex;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--line)}
 .existing-session-footer > p {flex:1;min-width:0;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .existing-session-footer > button {flex:none}
+.existing-session-dialog[data-recovery] .existing-session-footer {flex-wrap:wrap;justify-content:flex-end}
+.existing-session-dialog[data-recovery] .existing-session-footer > p {flex-basis:100%}
+#external-session-recovery-note {margin-top:8px}
 .send {width:30px;height:30px;margin-left:auto;border-radius:100%;color:#fff;background:#2e2e2b}
 .send:hover {background:#111}
 .send svg {width:18px;height:18px}
@@ -187,6 +190,7 @@ h1,h2,h3,p,figure {margin:0}
 #turn-state[data-state=completed] {color:#456451}
 #turn-state[data-state=failed] {color:#983f38}
 #turn-message {overflow-wrap:anywhere}
+.turn-recovery {width:min(100%,730px);padding:0 8px 8px;flex:none}
 .session-settings {display:flex;flex-wrap:wrap;align-items:center;gap:3px 12px;margin:7px 4px 0;padding-top:6px;border-top:1px solid var(--line);color:var(--muted);font-size:11px;overflow-wrap:anywhere}
 #permission-mode {max-width:100%;min-height:24px;border:1px solid var(--line);border-radius:5px;background:white;color:var(--ink);font:inherit}
 #requests {max-height:38%;overflow:auto}

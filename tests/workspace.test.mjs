@@ -114,6 +114,7 @@ async function workspace(t, withArtifact=true, pageOptions) {
       if (current.turn?.runId===data.runId) return current
       if (current.revision!==data.expectedRevision) throw new Error('The chat changed. Refresh it before sending.')
       if (['starting','running','awaiting_input'].includes(current.turn?.state)) throw new Error('A turn is already active.')
+      if (current.turn?.state==='uncertain' && !current.turn.uncertainAcknowledged) throw new Error('Review the uncertain delivery before sending another message.')
       assert.ok(state.bindings.get(sessionId))
       assert.equal(data.userItem.id,data.runId)
       const chat={...current.chat,harness:data.harness,external:data.external}
@@ -139,6 +140,13 @@ async function workspace(t, withArtifact=true, pageOptions) {
       const current=snapshot(sessionId)
       assert.equal(current.turn?.runId,data.runId)
       return storeSnapshot(sessionId,current.chat,{...current.turn,requests:[],state:'interrupted',error:'Turn stopped.'})
+    }
+    if(cmd==='turn_acknowledge_uncertain') {
+      const current=snapshot(sessionId)
+      if (current.turn?.runId!==data.runId || current.turn.state!=='uncertain') {
+        throw new Error('This uncertain delivery is no longer current. Refresh the chat.')
+      }
+      return storeSnapshot(sessionId,current.chat,{...current.turn,uncertainAcknowledged:true})
     }
     if(cmd==='list_harnesses') return state.getHarnesses ? state.getHarnesses() : state.harnesses
     if(cmd==='list_harness_commands') return state.discoverCommands?.(state.bindings.get(sessionId),data.harness) || []
@@ -2519,4 +2527,77 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   await part('send').locator('tspan').getByText('Send receipt',{exact:true}).waitFor()
   await part('send').locator('[data-diagram-anchor]').dblclick()
   assert.equal(await editor.isVisible(),false)
+})
+
+test('uncertain delivery shows the pinned transcript and explicitly enables a later send',async t=>{
+  const {page,state}=await workspace(t,false)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const send=page.getByRole('button',{name:'Send message',exact:true})
+  const review=page.getByRole('button',{name:'Review delivery',exact:true})
+  const pinned='original-native-thread'
+  const requested=[]
+  state.readExternal=args=>{
+    requested.push(args)
+    return {session:{id:pinned,title:'Delivery design',folder:state.folder},
+      messages:[{id:'recent-user',kind:'user',text:'Review the delivery timeout.'},
+        {id:'recent-assistant',kind:'assistant',text:'The timeout is documented as two seconds.'}]}
+  }
+  await prompt.fill('Check the delivery plan.')
+  await send.click()
+  await state.waitForTurn(0)
+  state.update(0,{state:'uncertain',remote:pinned,error:'The workspace closed before the agent finished.'})
+  await review.waitFor()
+  assert.equal(await send.isDisabled(),true)
+  await prompt.press('Enter')
+  assert.equal(state.submissions.length,1)
+  assert.equal(await prompt.inputValue(),'Check the delivery plan.')
+
+  await review.click()
+  const dialog=page.getByRole('dialog',{name:'Review uncertain delivery'})
+  await dialog.getByText('The timeout is documented as two seconds.',{exact:true}).waitFor()
+  assert.equal(await dialog.getByRole('button',{name:'Continue session',exact:true}).count(),0)
+  assert.deepEqual(requested,[{harness:'codex',upstreamId:pinned,cursor:null}])
+  if (process.env.HARNESS_SCREENSHOT_DIR) await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'delivery-transcript-review.png')})
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(await send.isDisabled(),true)
+
+  await prompt.fill('Check the fallback instead.')
+  await review.click()
+  await dialog.getByText('The timeout is documented as two seconds.',{exact:true}).waitFor()
+  await dialog.getByRole('button',{name:'Acknowledge and enable sending',exact:true}).click()
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(state.submissions.length,1)
+  await page.reload()
+  await page.getByText('Ready to continue',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),'Check the fallback instead.')
+  assert.equal(await send.isEnabled(),true)
+  await prompt.press('Enter')
+  const next=await state.waitForTurn(1)
+  assert.equal(next.resume,pinned)
+  assert.equal(next.prompt,'Check the fallback instead.')
+})
+
+test('unavailable uncertain history still permits an explicit acknowledgement after discarding the draft',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:390,height:740}})
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const send=page.getByRole('button',{name:'Send message',exact:true})
+  state.readExternal=()=>{throw new Error('The original conversation could not be opened.')}
+  await prompt.fill('Check the delivery plan.')
+  await send.click()
+  await state.waitForTurn(0)
+  state.update(0,{state:'uncertain',remote:'original-native-thread',error:'The agent disconnected.'})
+  const review=page.getByRole('button',{name:'Review delivery',exact:true})
+  await review.waitFor()
+  await prompt.fill('')
+  await review.click()
+  const dialog=page.getByRole('dialog',{name:'Review uncertain delivery'})
+  await dialog.getByText('Native transcript unavailable. The original conversation could not be opened.',{exact:true}).waitFor()
+  if (process.env.HARNESS_SCREENSHOT_DIR) await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'delivery-transcript-unavailable.png')})
+  await dialog.getByRole('button',{name:'Acknowledge and enable sending',exact:true}).click()
+  await dialog.waitFor({state:'hidden'})
+  await page.getByText('Ready to continue',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),'')
+  await prompt.press('Enter')
+  assert.equal(state.submissions.length,1)
 })

@@ -68,6 +68,8 @@ pub struct Turn {
     pub run_id: String,
     pub state: Status,
     pub accepted: bool,
+    #[serde(default)]
+    pub uncertain_acknowledged: bool,
     pub requests: Vec<Value>,
     pub user_item: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -391,6 +393,19 @@ pub fn recover_locked(db: &mut Connection, session: &str) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
+pub fn acknowledge_uncertain(db: &mut Connection, session: &str, run: &str) -> Result<Snapshot> {
+    let previous = read(db, session)?;
+    let mut snapshot = previous.clone();
+    let turn = snapshot
+        .turn
+        .as_mut()
+        .filter(|turn| turn.run_id == run && turn.state == Status::Uncertain)
+        .context("This uncertain delivery is no longer current. Refresh the chat.")?;
+    turn.uncertain_acknowledged = true;
+    update(db, session, &previous, &mut snapshot)?;
+    Ok(snapshot)
+}
+
 pub fn import(
     db: &mut Connection,
     session: &str,
@@ -463,6 +478,12 @@ pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<
     let mut current = read(&tx, session)?;
     ensure!(!current.active(), "Another turn is active in this chat.");
     ensure!(
+        current.turn.as_ref().is_none_or(|turn| {
+            turn.state != Status::Uncertain || turn.uncertain_acknowledged
+        }),
+        "Review the uncertain delivery before sending another message."
+    );
+    ensure!(
         current.revision == intent.submission.expected_revision,
         "The chat changed. Refresh it before sending."
     );
@@ -502,6 +523,7 @@ pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<
         run_id: run.clone(),
         state: Status::Starting,
         accepted: false,
+        uncertain_acknowledged: false,
         requests: Vec::new(),
         user_item: intent.submission.user_item.clone(),
         error: None,

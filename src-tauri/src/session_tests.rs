@@ -453,7 +453,8 @@ fn ambiguous_delivery_keeps_its_identity_through_a_subsequent_rejection() -> Res
     assert_eq!(uncertain["turn"]["accepted"], false);
     assert_eq!(uncertain["chat"]["items"], json!([]));
 
-    let mut retry = submission(NEXT_RUN, uncertain["revision"].as_i64().unwrap());
+    let acknowledged = fixture.call("turn_acknowledge_uncertain", json!({"runId":RUN}))?;
+    let mut retry = submission(NEXT_RUN, acknowledged["revision"].as_i64().unwrap());
     retry.resume = uncertain["chat"]["remote"].as_str().map(str::to_owned);
     start_identity_fixture(&fixture, &retry, "reject")?;
     let failed = fixture.wait(|shot| shot["turn"]["state"] == "failed")?;
@@ -521,5 +522,65 @@ fn stopping_before_acceptance_distinguishes_unknown_delivery_from_explicit_rejec
             }
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_current_uncertain_turn_needs_acknowledgement_before_any_new_host_claim() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let original = submission(RUN, 0);
+    let (mut db, claim, starting) = fixture.claim(&original)?;
+    let mut delivered = starting.clone();
+    delivered.delivery = true;
+    delivered.identify("original-thread".into(), "codex", false);
+    session_store::update(&mut db, CHAT, &starting, &mut delivered)?;
+    drop(claim);
+
+    let lost = fixture.snapshot()?;
+    assert_eq!(lost["turn"]["state"], "uncertain");
+    assert_eq!(lost["chat"]["remote"], "original-thread");
+    let mut retry = submission(NEXT_RUN, lost["revision"].as_i64().unwrap());
+    let denied = fixture
+        .call("turn_submit", serde_json::to_value(&retry)?)
+        .unwrap_err();
+    assert!(denied.to_string().contains("Review the uncertain delivery"));
+    assert!(fixture
+        .call("turn_acknowledge_uncertain", json!({"runId":NEXT_RUN}))
+        .is_err());
+    assert_eq!(fixture.snapshot()?, lost);
+
+    let acknowledged = fixture.call("turn_acknowledge_uncertain", json!({"runId":RUN}))?;
+    assert_eq!(acknowledged["turn"]["uncertainAcknowledged"], true);
+    assert_eq!(acknowledged["turn"]["userItem"], original.user_item);
+    assert_eq!(acknowledged["chat"], lost["chat"]);
+    let reopened = Shared::default();
+    assert_eq!(
+        fixture.call_from(&reopened, "turn_snapshot", json!({}))?,
+        acknowledged
+    );
+    assert_eq!(
+        fixture.call_from(
+            &reopened,
+            "turn_acknowledge_uncertain",
+            json!({"runId":RUN})
+        )?,
+        acknowledged
+    );
+
+    retry.expected_revision = acknowledged["revision"].as_i64().unwrap();
+    retry.resume = Some("original-thread".into());
+    let (mut db, claim, starting) = fixture.claim(&retry)?;
+    assert_eq!(starting.turn.as_ref().unwrap().run_id, NEXT_RUN);
+    let mut delivered = starting.clone();
+    delivered.delivery = true;
+    session_store::update(&mut db, CHAT, &starting, &mut delivered)?;
+    drop(claim);
+    let newer = fixture.call_from(&reopened, "turn_snapshot", json!({}))?;
+    assert_eq!(newer["turn"]["state"], "uncertain");
+    assert_eq!(newer["turn"]["uncertainAcknowledged"], false);
+    assert!(fixture
+        .call("turn_acknowledge_uncertain", json!({"runId":RUN}))
+        .is_err());
+    assert_eq!(fixture.snapshot()?, newer);
     Ok(())
 }
