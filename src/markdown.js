@@ -44,6 +44,83 @@ documentMarkdown.renderer.rules.fence=(tokens,index,options,env,renderer)=>{
     +documentMarkdown.utils.escapeHtml(token.content)+'</pre>\n'
 }
 
+export function renderDocumentMarkdown(source,env={}) {
+  const tokens=documentMarkdown.parse(source,env)
+  for (const token of tokens) {
+    if (token.map && token.tag && token.nesting>=0) {
+      token.attrSet('data-source-line',String(token.map[0]))
+      token.attrSet('data-source-end',String(token.map[1]))
+    }
+  }
+  return documentMarkdown.renderer.render(tokens,documentMarkdown.options,env)
+}
+
+// Probe only the selected block. The marker must appear at the same displayed
+// offset, so repeated text and link destinations cannot redirect the edit.
+export function markdownTextSelection(source,range,quote,references) {
+  const container=range.commonAncestorContainer
+  const scope=(container.nodeType===Node.ELEMENT_NODE ? container : container.parentElement)
+    .closest('[data-source-line][data-source-end]')
+  if (!scope || scope.closest('pre,.workspace-diagram') || container.parentElement?.closest('code') ||
+    range.toString()!==quote || !quote.trim()) return null
+  const lines=source.match(/[^\n]*\n|[^\n]+$/g) || []
+  const first=Number(scope.dataset.sourceLine), last=Number(scope.dataset.sourceEnd)
+  const start=lines.slice(0,first).join('').length
+  const section=lines.slice(first,last).join('')
+  const before=range.cloneRange()
+  before.setStart(scope,0)
+  before.setEnd(range.startContainer,range.startOffset)
+  const offset=before.toString().length
+  const marker='workspaceInlineTextProbe'
+  if (scope.textContent.includes(marker)) return null
+  const expected=scope.textContent.slice(0,offset)+marker+scope.textContent.slice(offset+quote.length)
+
+  const fragment=document.createTreeWalker(range.cloneContents(),NodeFilter.SHOW_TEXT)
+  const pieces=[]
+  for (let node=fragment.nextNode();node;node=fragment.nextNode()) {
+    if (node.length) pieces.push(node.data)
+  }
+  if (!pieces.length) return null
+  const leading=pieces[0], trailing=pieces.at(-1)
+  const starts=[]
+  for (let i=section.indexOf(leading);i!==-1;i=section.indexOf(leading,i+1)) starts.push(i)
+  starts.sort((a,b)=>Math.abs(a-offset)-Math.abs(b-offset))
+  const template=document.createElement('template')
+  for (const from of starts.slice(0,20)) {
+    const firstEnd=from+leading.length
+    let tail=pieces.length===1 ? from : section.indexOf(trailing,firstEnd)
+    for (let attempts=0;tail!==-1 && attempts<12;attempts++) {
+      const to=tail+trailing.length
+      // When an endpoint is at the edge of a partially selected formatted
+      // run, try including its delimiter if the ordinary span leaves it open.
+      const opening=section.slice(0,from).match(/[\[*_~`]+$/)?.[0]?.length || 0
+      const closing=section.slice(to).match(/^(?:\]\([^\n]*?\)|\]\[[^\]\n]*\]|[*_~`]+)/)?.[0]?.length || 0
+      const candidates=[[from,to]]
+      if (pieces.length>1 && opening) candidates.push([from-opening,to])
+      if (pieces.length>1 && closing) candidates.push([from,to+closing])
+      if (pieces.length>1 && opening && closing) candidates.push([from-opening,to+closing])
+      for (const [left,right] of candidates) {
+        const env=references?{references:{...references}}:{}
+        template.innerHTML=documentMarkdown.render(section.slice(0,left)+marker+section.slice(right),env)
+        if ([...template.content.querySelectorAll(scope.tagName)].some(element=>element.textContent===expected)) {
+          return {start:start+left,length:right-left,section,sectionStart:start}
+        }
+      }
+      if (pieces.length===1) break
+      tail=section.indexOf(trailing,tail+trailing.length)
+    }
+  }
+  return null
+}
+
+export function inlineMarkdownText(text,prefix) {
+  const escaped=text.replace(/[\\`*_\[\]<>~|]|&(?=[a-z#])/gi,'\\$&').replace(/\s*\n\s*/g,' ')
+  const line=prefix.slice(prefix.lastIndexOf('\n')+1)
+  return /^(?: {0,3}(?:[#>*+-]+ +|\d+[.)] +)?|\s*\|\s*)$/.test(line)
+    ? escaped.replace(/^(?:[#=+-]|\d+[.)])/,match=>match.replace(/[\D]$/,'\\$&'))
+    : escaped
+}
+
 export function hydrateDocumentDiagrams(container,{interactive=true}={}) {
   for (const placeholder of container.querySelectorAll('pre[data-workspace-diagram-source]')) {
     const diagram=parseDiagram(placeholder.textContent)
@@ -64,11 +141,48 @@ export function diagramElement(diagram,kind,id) {
   return elements?.find(element=>element.id===id)
 }
 
+export function diagramEditSummary(source,proposed,delta,currentBase) {
+  const changedBlock=(markdown,excerpt)=>{
+    if (!excerpt || !markdown.includes('```workspace-diagram')) return null
+    const end=delta.start+excerpt.split('\n').length
+    return documentMarkdown.parse(markdown,{}).find(token=>token.meta?.workspaceDiagram &&
+      token.map[0]<end && delta.start<token.map[1])
+  }
+  const oldBlock=changedBlock(source,delta.before)
+  const newBlock=changedBlock(proposed,delta.after)
+  if (!oldBlock && !newBlock) return null
+  const fallback={diagramChanged:true}
+  if (!currentBase || !oldBlock || !newBlock ||
+    oldBlock.map[0]+1!==delta.start || newBlock.map[0]+1!==delta.start ||
+    delta.before.includes('\n') || delta.after.includes('\n')) return fallback
+  const before=oldBlock.meta.workspaceDiagram
+  const after=newBlock.meta.workspaceDiagram
+  if (before.id!==after.id) return fallback
+  const edits=[]
+  for (const [kind,list] of [['node','nodes'],['edge','edges']]) {
+    for (const element of before[list]) {
+      const candidate=after[list].find(item=>item.id===element.id)
+      if (!candidate) continue
+      const oldLabel=element.label || '', newLabel=candidate.label || ''
+      if (oldLabel!==newLabel) edits.push({
+        diagramId:before.id,elementKind:kind,elementId:element.id,before:oldLabel,after:newLabel
+      })
+      if (candidate.label==null) delete element.label
+      else element.label=candidate.label
+    }
+  }
+  // Field order and JSON whitespace can differ even in a label-only proposal.
+  const comparable=diagram=>JSON.stringify(diagram,(_,value)=>value && typeof value==='object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b))) : value)
+  return edits.length===1 && comparable(before)===comparable(after) ? edits[0] : fallback
+}
+
 export function replaceDiagramLabel(source,{diagramId,elementKind,elementId},label) {
   const block=documentDiagram(source,diagramId)
   const element=diagramElement(block?.diagram,elementKind,elementId)
   if (!element) throw new Error('This diagram element is no longer available.')
-  element.label=label
+  if (elementKind==='edge' && !label) delete element.label
+  else element.label=label
   const json=JSON.stringify(block.diagram)
   if (!parseDiagram(json)) throw new Error('Use a valid label of up to 160 characters.')
   const lines=source.match(/[^\n]*\n|[^\n]+$/g) || []

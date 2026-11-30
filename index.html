@@ -115,6 +115,73 @@
           <button id="continue-external-session" type="button" class="secondary" hidden>Continue session</button>
         </footer>
       </dialog>
+      <dialog id="repository-documents" class="existing-session-dialog repository-dialog" aria-labelledby="repository-documents-heading">
+        <header class="existing-session-header">
+          <div class="existing-session-heading-group">
+            <h2 id="repository-documents-heading">Repository documents</h2>
+            <p id="repository-documents-folder"></p>
+          </div>
+          <button type="button" class="icon-button" data-close-repository-dialog aria-label="Close repository documents"><span data-icon="close"></span></button>
+        </header>
+        <div class="repository-dialog-content">
+          <div class="repository-field">
+            <label for="repository-search">Find by title or path</label>
+            <input id="repository-search" type="search" placeholder="Search docs/" autocomplete="off" autofocus>
+          </div>
+          <ul id="repository-document-results" aria-label="Markdown documents"></ul>
+          <p id="repository-documents-status" class="repository-status" role="status"></p>
+        </div>
+      </dialog>
+      <dialog id="repository-save" class="existing-session-dialog repository-dialog" aria-labelledby="repository-save-heading">
+        <header class="existing-session-header">
+          <div class="existing-session-heading-group">
+            <h2 id="repository-save-heading">Save to repository</h2>
+            <p id="repository-save-location"></p>
+          </div>
+          <button type="button" class="icon-button" data-close-repository-dialog aria-label="Close repository save" autofocus><span data-icon="close"></span></button>
+        </header>
+        <div class="repository-dialog-content">
+          <div id="repository-save-ready" hidden>
+            <form id="repository-save-form">
+              <div class="repository-field" id="repository-path-field">
+                <label for="repository-save-path">New Markdown path</label>
+                <input id="repository-save-path" type="text" placeholder="docs/design.md" autocomplete="off" spellcheck="false" required>
+              </div>
+              <p id="repository-save-description"></p>
+              <div class="repository-dialog-actions">
+                <button type="submit" id="repository-write" class="secondary">Save Markdown</button>
+              </div>
+            </form>
+          </div>
+          <div id="repository-conflict" hidden>
+            <p id="repository-conflict-description"></p>
+            <div class="repository-compare">
+              <section>
+                <h3>Repository file</h3>
+                <pre id="repository-side" tabindex="0" aria-label="Repository Markdown"></pre>
+                <p id="repository-missing">This file is missing.</p>
+              </section>
+              <section>
+                <h3>Workspace version</h3>
+                <pre id="workspace-side" tabindex="0" aria-label="Workspace Markdown"></pre>
+              </section>
+            </div>
+            <div class="repository-dialog-actions">
+              <button type="button" id="repository-use-disk" class="secondary">Use repository version</button>
+              <button type="button" id="repository-keep-workspace" class="secondary">Keep workspace version</button>
+              <button type="button" id="repository-edit-merge" class="quiet">Merge manually</button>
+            </div>
+            <form id="repository-merge-form" hidden>
+              <label for="repository-merge">Merged Markdown</label>
+              <textarea id="repository-merge" spellcheck="false" rows="9"></textarea>
+              <div class="repository-dialog-actions">
+                <button type="submit" class="secondary">Commit merged version</button>
+              </div>
+            </form>
+          </div>
+          <p id="repository-save-status" class="repository-status" role="status"></p>
+        </div>
+      </dialog>
       <aside class="document" aria-label="Session document" hidden>
         <header class="doc-toolbar">
           <strong><span data-icon="file"></span>Document</strong>
@@ -126,6 +193,7 @@
           <div class="doc-view-actions">
             <button id="apply-preview" class="secondary" type="button" hidden>Apply update</button>
             <button id="expand-doc" class="quiet" type="button" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button>
+            <button type="button" class="quiet" id="save-repository-document" aria-haspopup="dialog" aria-label="Save to repository" title="Save to repository" hidden>Save</button>
             <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button>
             <div class="history-control">
               <button type="button" class="icon-button" id="document-history" aria-label="Version history" title="Version history" aria-expanded="false" aria-controls="history-menu"><span data-icon="history"></span></button>

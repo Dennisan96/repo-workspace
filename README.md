@@ -33,7 +33,7 @@ To pick up a saved local conversation, select its original folder and coding age
 ## Review diagrams in a document
 
 1. Ask your agent to create an inline diagram, for example “Create a delivery design doc with a diagram showing the email and webhook paths.” Open **Document**, then click a box or arrow. You can also focus it and press Enter or Space.
-2. Choose **Add to chat** to insert a reference at the cursor, **Comment** to queue feedback, or **Suggest edit** to propose a new label. Use **Changes** to preview and commit the edits you accept.
+2. Choose **Add to chat** to insert a reference at the cursor or **Comment** to queue feedback. Double-click a box or arrow label, press **F2** on a focused diagram part, or choose **Suggest edit** to rename it. Use **Changes** to review and commit the labels you accept.
 3. A reference includes the diagram ID, element kind, element ID, and document version. The reference still finds the element after a label change if its IDs stay the same. For full diagram edits, ask the agent to keep the IDs on surviving elements.
 
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
@@ -46,13 +46,19 @@ Use `layout.main_path` with an ordered list of connected arrow IDs to align a di
 
 New sessions start as chat only. An artifact proposal makes **Document** available in that chat. Dismissing the only proposal before applying any edits returns the workspace to chat only. Earlier edited documents stay available in their original sessions. SQLite holds accepted versions and proposals under the app's local data directory. Both harnesses get a session-specific artifact MCP server. A design document uses a title and Markdown body, and its first proposal opens the side panel. The delivery diagram also supports node labels, edge labels, and node positions. A conflicting Apply preserves the original drafts. Each chat has its own working folder and harness conversation ID. Follow-up turns resume the same conversation. SQLite stores the native messages. Older terminal sessions open as read-only text and the next message starts a fresh harness conversation. Quitting stops active processes.
 
-Select document text or click an image, diagram node, or edge to open its review toolbar. **Add to chat** inserts a reference at the cursor. **Comment** lets you write a note beside the selection and insert references to other comments, suggestions, or passages. **Suggest edit** opens an editor. Press Backspace on a plain-text selection to draft a deletion. Saving a comment or suggestion queues it for the next message. To edit unsent feedback, click its highlight, numbered marker, or entry in the composer. Type `@` in the composer to find an unsent or shared comment and insert its reference at the cursor. The composer shows what will go with your message, and **Send message** also works when you have feedback and no message text. Use **Apply selected** to commit the suggestions you choose.
+Select document text or click an image, diagram node, or edge to open its review toolbar. **Add to chat** inserts a reference at the cursor. **Comment** lets you write a note beside the selection and insert references to other comments, suggestions, or passages. Select a rendered passage and type to draft its replacement, or press Backspace to draft a deletion. **Suggest edit** also opens the editor and gives you Markdown source for selections that need a source edit. Use the editor’s undo shortcut to undo typing, or press Escape to cancel a direct edit. Saving a comment or suggestion queues it for the next message. To edit unsent feedback, click its highlight, numbered marker, or entry in the composer. Type `@` in the composer to find an unsent or shared comment and insert its reference at the cursor. The composer shows what will go with your message, and **Send message** also works when you have feedback and no message text. Open **Changes** and select **Commit version** to create a revision from the suggestions you accept. When you select several previews, **Review selected** opens those edits in **Changes**. Overlapping suggestions stay available for you to choose between.
 
 ## Cite repository code
 
 After selecting the session folder, choose **Attach code evidence** in the composer and inspect a file by its path relative to that folder. Leave the line fields empty to attach the whole file, enter a line range, or choose a matching line for a symbol. **Add to question** inserts an attachment at the cursor. Ask the agent to cite that evidence in the document.
 
 The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Open the citation in the chat's Document panel to see the captured lines. If the original file, Git revision, or session folder becomes unavailable, the citation shows the saved code.
+
+## Open and save repository Markdown
+
+Select the repository folder, then choose **Repository documents** in the header. Find a Markdown file below `docs/` by its title or path. Opening it records a local version in the chat. Suggest and commit edits through **Changes**, then use **Save to repository** and **Save Markdown** to write the latest committed version. A document drafted in the workspace can be saved to a new path below `docs/`.
+
+When the working-tree file changes, Save shows the repository Markdown and the workspace version. Use the repository version, keep the workspace version, or commit a manual merge. If the reconciled workspace differs from the file, choose **Save Markdown** to write it. Start a new chat and use **Repository documents** to reopen a file from the working tree.
 
 ## Copy a document to Google Docs
 

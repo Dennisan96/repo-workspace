@@ -132,6 +132,9 @@ impl Snapshot {
             Status::AwaitingInput
         };
         let item = turn.user_item.clone();
+        if self.chat["documentOnly"] == true {
+            self.chat["documentOnly"] = Value::Bool(false);
+        }
         if self.chat["title"].as_str().is_none_or(str::is_empty) {
             let title = item["displayText"]
                 .as_str()
@@ -358,6 +361,25 @@ pub fn import(
     tx.execute("INSERT INTO chats VALUES (?,?)", (session, data))?;
     tx.commit()?;
     read(db, session)
+}
+
+/// A repository document can select its provider up to the first native conversation.
+pub fn set_document_harness(
+    db: &mut Connection, session: &str, harness: &str, expected_revision: i64,
+) -> Result<Snapshot> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = read(&tx, session)?;
+    ensure!(current.revision == expected_revision, "The chat changed. Refresh before choosing an agent.");
+    ensure!(!current.active() && current.chat["documentOnly"] == true && current.chat["remote"].is_null(),
+        "This document already has an agent conversation.");
+    tx.execute("UPDATE chats SET data=json_set(data, '$.harness', ?) WHERE session=?", (harness,session))?;
+    tx.execute(
+        "INSERT INTO chat_heads(session, revision) VALUES (?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision",
+        (session, current.revision + 1),
+    )?;
+    let updated = read(&tx, session)?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 pub fn duplicate(db: &Connection, session: &str, submission: &Submission) -> Result<bool> {

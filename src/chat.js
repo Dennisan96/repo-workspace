@@ -744,6 +744,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       return reference
     },
     submit,refreshCommands,stop,poll,renderState,
+    async setDocumentHarness(harness) {
+      applySnapshot(await call('set_document_harness',{harness,expectedRevision:revision}))
+    },
     commandScopeChanged(){commands=[];settings={};requestedMode='';commandDiscovery=null;refreshCommands()},
     async restore() {
       const snapshot=await poll(true).catch(()=>null)

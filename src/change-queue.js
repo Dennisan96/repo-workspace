@@ -1,3 +1,4 @@
+import {labelForHarness} from './harness-catalog.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
@@ -16,9 +17,13 @@ const labels={
   router_pos:'Router position',email_pos:'Email worker position',webhook_pos:'Webhook worker position',
 }
 const keyFor=({proposal,index})=>proposal+':'+index
+const selectionFormat=2
 const selectable=item=>item.status==='ready' || item.status==='replace'
 function overlap(a,b) {
   if (a.target!==b.target || keyFor(a)===keyFor(b)) return false
+  if (a.label_target && b.label_target) {
+    return ['diagram_id','kind','element_id'].every(key=>a.label_target[key]===b.label_target[key])
+  }
   if (!a.range || !b.range) return true
   const [start,end]=a.range, [otherStart,otherEnd]=b.range
   if (start===end) return otherStart<=start && start<=otherEnd
@@ -112,7 +117,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   const savedKey='workspace.change-review.'+sessionId
   const olderBodies=new Map()
   const parsed=new Map()
-  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null
+  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals,scopedReview=false
   let showSource=false
 
   function bulkChanges() {
@@ -139,7 +144,8 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   }
 
   function remember() {
-    localStorage.setItem(savedKey,JSON.stringify({head:state?.head,accepted:[...accepted]}))
+    if (scopedReview) return
+    localStorage.setItem(savedKey,JSON.stringify({format:selectionFormat,head:state?.head,accepted:[...accepted]}))
   }
 
   function select(item,checked) {
@@ -177,7 +183,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         const groupHeader=document.createElement('div')
         groupHeader.className='change-group-heading'
         const source=document.createElement('h3')
-        const author=item.author==='codex'?'Codex':item.author==='claude'?'Claude Code':item.author
+        const author=labelForHarness(item.author)
         source.textContent=author+' · Suggestion '+item.proposal+(item.draft_parent?' · Revised draft':'')
         const dismiss=action('Dismiss suggestion')
         dismiss.disabled=busy
@@ -192,7 +198,9 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       card.dataset.changeCard=keyFor(item)
       const header=document.createElement('header')
       const title=document.createElement('h4')
-      title.textContent=(labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
+      const label=item.label_target
+      title.textContent=label ? (label.kind==='node'?'Node':'Edge')+' label · '+label.element_id
+        : (labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
       header.append(title)
       if (selectable(item)) {
         const selected=accepted.has(keyFor(item))
@@ -209,10 +217,13 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         header.append(status)
       }
       card.append(header)
-      if (item.status==='conflict') {
+      if (item.status==='conflict' || (selectable(item) && changes.some(other=>selectable(other) && overlap(item,other)))) {
         const conflict=document.createElement('p')
         conflict.className='change-conflict'
-        conflict.textContent='The current version also changes nearby text. Ask the agent to update this suggestion against the latest version.'
+        conflict.textContent=item.status==='conflict'
+          ? label ? 'The diagram element changed or is missing. Revise this suggestion against the current version.'
+            : 'The current version also changes nearby text. Ask the agent to update this suggestion against the latest version.'
+          : 'Overlaps another suggestion. Choose which edit to commit.'
         card.append(conflict)
       }
       const diff=document.createElement('div')
@@ -295,12 +306,24 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       }
       if (!state || state.head!==latest.head) {
         const saved=JSON.parse(localStorage.getItem(savedKey) || 'null')
-        accepted=new Set(saved?.head===latest.head?saved.accepted:[])
+        accepted=new Set((!scopedReview || reviewProposals) && saved?.format===selectionFormat && saved.head===latest.head?saved.accepted:[])
         attempt=null
       }
       const available=new Set(latest.changes.filter(selectable).map(keyFor))
       accepted=new Set([...accepted].filter(key=>available.has(key)))
       state=latest
+      if (reviewProposals) {
+        const candidates=state.changes.filter(item=>reviewProposals.has(item.proposal) && item.status==='ready')
+        const previous=state.changes.filter(item=>reviewProposals.has(item.proposal) && accepted.has(keyFor(item)))
+        accepted=new Set(previous.map(keyFor))
+        for (const item of candidates) {
+          if (!candidates.some(other=>overlap(item,other)) && !previous.some(other=>overlap(item,other))) {
+            accepted.add(keyFor(item))
+          }
+        }
+        reviewProposals=null
+        attempt=null
+      }
       parsed.clear()
       render()
       if (!feedback.textContent || feedback.textContent==='Loading changes…' || feedback.textContent==='No incoming changes.') {
@@ -378,18 +401,38 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   return {
     get open(){return !panel.hidden},
     get busy(){return busy},
-    show(){
+    show(proposals){
       if (panel.hidden) feedback.textContent='Loading changes…'
+      reviewProposals=proposals?.length ? new Set(proposals) : null
+      if (scopedReview || reviewProposals) {
+        state=null
+        accepted.clear()
+        attempt=null
+      }
+      scopedReview=Boolean(reviewProposals)
       panel.hidden=false
+      if (!state) render()
       heading.focus({preventScroll:true})
       void load()
     },
-    hide(){panel.hidden=true;loading++},
+    hide(){
+      panel.hidden=true
+      loading++
+      reviewProposals=null
+      if (scopedReview) {
+        state=null
+        accepted.clear()
+        attempt=null
+        scopedReview=false
+      }
+    },
     reset(){
       panel.hidden=true
       loading++
       accepted.clear()
       attempt=null
+      reviewProposals=null
+      scopedReview=false
       state=null
       showSource=false
       olderBodies.clear()

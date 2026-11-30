@@ -347,6 +347,8 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 .change del,.change ins {display:block;padding-left:10px;border-left:2px solid #ddd0ec;white-space:pre-wrap}
 .change del {color:#897c81;text-decoration-color:#b09aa4}
 .change ins {color:#35624e;text-decoration:none}
+.diagram-label-summary {display:flex;align-items:baseline;flex-wrap:wrap;gap:5px;color:var(--muted)}
+.diagram-label-summary del,.diagram-label-summary ins {display:inline;padding:0;border:0}
 .suggestion-actions {display:flex;justify-content:space-between;gap:8px}
 .suggestion-actions button {color:#77717a;font-size:11px;padding:3px 0}
 .suggestion-actions button:hover {text-decoration:underline}
@@ -393,6 +395,10 @@ figcaption svg,.board-hint,.board-hint svg {color:#807987}
 #selection-actions svg {width:14px;height:14px}
 #selection-review {position:fixed;z-index:5;width:min(308px,calc(95vw - 24px));max-height:calc(100dvh - 120px);overflow:auto;margin:0;padding:12px;border:1px solid var(--line);border-radius:9px;background:#fff;box-shadow:0 5px 20px #25251d1f}
 #selection-review textarea {min-height:72px;resize:none}
+#selection-review.inline-selection-review {width:min(420px,calc(100% - 16px));max-width:var(--inline-editor-width,420px);padding:5px 6px 6px;border-color:#c4bdcc;background:#faf8fc}
+#selection-review.inline-selection-review label {position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#selection-review.inline-selection-review .review-message {margin:0 0 6px}
+#selection-review.inline-selection-review textarea {min-height:32px;max-height:120px;field-sizing:content;resize:none;padding:4px 6px;font-size:inherit}
 #selection-review textarea:focus-visible {outline:2px solid #888681;outline-offset:1px}
 .review-message {margin:10px 0}
 .review-message .reference-backdrop {inset:1px;padding:8px 10px;font-size:13px;line-height:1.5}

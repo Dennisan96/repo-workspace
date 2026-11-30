@@ -8,6 +8,7 @@ mod diagram_preview;
 mod harness;
 mod mcp;
 mod provider;
+mod repo_markdown;
 mod review_queue;
 mod session_runtime;
 mod session_store;

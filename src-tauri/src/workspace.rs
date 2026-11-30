@@ -7,17 +7,18 @@ use crate::{
     provider::{Provider, ProviderKind},
     session_runtime::{self, Control},
     session_store::{self, Intent, Submission},
-    store, trace,
+    repo_markdown, store, trace,
 };
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    fs::File,
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default)]
@@ -55,7 +56,8 @@ fn saved_chats(root: &Path) -> Result<Value> {
                 coalesce(nullif(json_extract(c.data, '$.title'), ''),
                     (SELECT coalesce(json_extract(item.value, '$.displayText'), json_extract(item.value, '$.text'))
                      FROM json_each(c.data, '$.items') AS item
-                     WHERE json_extract(item.value, '$.kind') = 'user' ORDER BY item.key LIMIT 1))
+                     WHERE json_extract(item.value, '$.kind') = 'user' ORDER BY item.key LIMIT 1)),
+                json_extract(c.data, '$.documentOnly'), json_extract(c.data, '$.repositoryDocument')
          FROM chats AS c JOIN bindings AS b ON c.session = b.session
          WHERE json_valid(c.data) ORDER BY c.rowid DESC",
     )?;
@@ -76,6 +78,8 @@ fn saved_chats(root: &Path) -> Result<Value> {
         let folder: String = row.get(1)?;
         let upstream: Option<String> = row.get(3)?;
         let external: Option<bool> = row.get(4)?;
+        let document_only: Option<bool> = row.get(6)?;
+        let repo_document: Option<bool> = row.get(7)?;
         let title: String = title
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -84,7 +88,8 @@ fn saved_chats(root: &Path) -> Result<Value> {
             .take(70)
             .collect();
         chats.push(json!({"id":id,"title":title,"folder":folder,"harness":harness,
-            "upstreamId":upstream,"external":external.unwrap_or(false),"started":true,"nativeChat":true,"draft":""}));
+            "upstreamId":upstream,"external":external.unwrap_or(false),"started":!document_only.unwrap_or(false),
+            "repoDocument":repo_document.unwrap_or(false),"nativeChat":true,"draft":""}));
     }
     Ok(json!(chats))
 }
@@ -194,6 +199,20 @@ fn bind_folder(
             "Open the original folder for this conversation."
         );
     }
+    let previous: Option<String> = tx.query_row(
+        "SELECT a.db FROM bindings AS b JOIN artifact_paths AS a ON b.session=a.session AND b.folder=a.folder
+         WHERE b.session=? AND b.folder!=?",
+        [id, &path], |row| row.get(0),
+    ).optional()?;
+    if let Some(previous) = previous
+        .map(|name| root.join(name))
+        .filter(|path| path.is_file())
+    {
+        ensure!(
+            !repo_markdown::is_bound(&store::open(&previous)?)?,
+            "This chat has a repository document. Start a new chat to select a different folder."
+        );
+    }
     let filename = artifact_file(&tx, root, id, &path, &hash)?;
     let db = root.join(filename);
     diagram_preview::initialize(&store::open(&db)?)?;
@@ -241,6 +260,84 @@ fn artifact_file(
     )?;
     Ok(filename)
 }
+// An empty per-repository store from older releases can still be shared
+// by several legacy chats. Migrate only the chat importing a new document.
+fn open_repository_document(
+    root: &Path,
+    w: &mut Workspace,
+    session_id: &str,
+    path: &str,
+    harness: &str,
+) -> Result<Value> {
+    ensure!(
+        !w.running()?,
+        "Wait for the agent turn to finish before opening a document."
+    );
+    ProviderKind::try_from(harness).map_err(|e| anyhow!(e))?;
+    let repo = w.markdown_repo()?;
+    let mut registry = folders(root)?;
+    let tx = registry.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let folder: String = tx.query_row(
+        "SELECT folder FROM bindings WHERE session=?",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        w.folder()?.to_str() == Some(folder.as_str()),
+        "The selected folder changed. Reopen Repository documents."
+    );
+
+    let mut db = w.db()?;
+    let legacy_name = format!("{:x}.sqlite", Sha256::digest(folder.as_bytes()));
+    let legacy = db
+        .path()
+        .and_then(|path| Path::new(path).file_name())
+        .is_some_and(|name| name == legacy_name.as_str());
+    let destination = if legacy && store::can_create_artifact(&db)? {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let file = format!("{session_id}-repository-{nonce}.sqlite");
+        let copy = root.join(&file);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&copy)?;
+        Some((file, copy))
+    } else {
+        None
+    };
+    let import = (|| {
+        if let Some((file, copy)) = &destination {
+            db.execute(
+                "VACUUM INTO ?",
+                [copy.to_str().context("App data path is not UTF-8")?],
+            )?;
+            db = store::open(copy)?;
+            tx.execute(
+                "UPDATE artifact_paths SET db=? WHERE session=? AND folder=?",
+                [file, session_id, &folder],
+            )?;
+        }
+        let result = repo_markdown::open(&mut db, &repo, path)?;
+        let chat = json!({"documentOnly":true,"repositoryDocument":true,
+            "harness":harness,"title":result["title"],"items":[]});
+        tx.execute(
+            "INSERT OR IGNORE INTO chats VALUES (?,?)",
+            [session_id, &chat.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(result)
+    })();
+    drop(db);
+    if let Some((_, copy)) = destination {
+        if import.is_ok() {
+            w.db = Some(copy);
+        } else {
+            let _ = fs::remove_file(copy);
+        }
+    }
+    import
+}
+
 impl Workspace {
     fn folder(&self) -> Result<&Path> {
         let folder = self.repo.as_deref().context("Choose a folder first")?;
@@ -252,6 +349,10 @@ impl Workspace {
         Ok(folder)
     }
 
+    fn markdown_repo(&self) -> Result<repo_markdown::Repository> {
+        let folder = self.folder()?;
+        repo_markdown::Repository::open(folder, self.folder_identity.as_deref().unwrap())
+    }
     fn db(&self) -> Result<rusqlite::Connection> {
         store::connect(
             self.db
@@ -327,6 +428,25 @@ pub enum Command {
     },
     UseFolder {
         source_id: String,
+    },
+    ListRepoDocuments {},
+    SetDocumentHarness {
+        harness: String,
+        expected_revision: i64,
+    },
+    OpenRepoDocument {
+        path: String,
+        harness: String,
+    },
+    RepoDocumentStatus {},
+    SaveRepoDocument {
+        path: String,
+        version: i64,
+    },
+    ReconcileRepoDocument {
+        version: i64,
+        observed: Option<String>,
+        choice: repo_markdown::Resolution,
     },
     ListCodeFiles {},
     InspectCodeFile {
@@ -770,6 +890,31 @@ fn dispatch_workspace(
             w.folder_identity = None;
             Ok(json!({"folder":path,"available":false}))
         }
+        Command::ListRepoDocuments {} => Ok(json!(repo_markdown::list(&w.markdown_repo()?)?)),
+        Command::SetDocumentHarness { harness, expected_revision } => {
+            ProviderKind::try_from(harness.as_str()).map_err(|e| anyhow!(e))?;
+            Ok(serde_json::to_value(session_store::set_document_harness(
+                &mut folders(root)?, session_id, &harness, expected_revision,
+            )?)?)
+        }
+        Command::OpenRepoDocument { path, harness } => {
+            open_repository_document(root, w, session_id, &path, &harness)
+        }
+        Command::RepoDocumentStatus {} => repo_markdown::status(&w.db()?, &w.markdown_repo()?),
+        Command::SaveRepoDocument { path, version } => {
+            repo_markdown::save(&mut w.db()?, &w.markdown_repo()?, version, &path)
+        }
+        Command::ReconcileRepoDocument {
+            version,
+            observed,
+            choice,
+        } => repo_markdown::reconcile(
+            &mut w.db()?,
+            &w.markdown_repo()?,
+            version,
+            observed.as_deref(),
+            choice,
+        ),
         Command::ListCodeFiles {} => Ok(json!(code_evidence::list_files(w.folder()?)?)),
         Command::InspectCodeFile { path } => Ok(json!(code_evidence::inspect(w.folder()?, &path)?)),
         Command::CaptureCodeEvidence {
@@ -898,5 +1043,58 @@ fn dispatch_workspace(
             trace::Trace::new(root, session_id, run_id.as_deref())?.record(&event, detail)?;
             Ok(Value::Null)
         }
+    }
+}
+
+#[cfg(test)]
+mod repo_markdown_tests {
+    use super::*;
+
+    #[test]
+    fn a_repository_import_isolates_older_shared_artifact_stores() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let temporary = std::env::temp_dir().join(format!("workspace-legacy-markdown-{nonce}"));
+        fs::create_dir(&temporary)?;
+        let result = (|| {
+            let root = temporary.join("app-data");
+            let repo = temporary.join("repo");
+            fs::create_dir_all(repo.join("docs"))?;
+            fs::write(repo.join("docs/design.md"), "# Design\n\nDisk text.\n")?;
+            let repo = repo.canonicalize()?;
+            let repo_text = repo.to_str().unwrap();
+            let registry = folders(&root)?;
+            let first_id = "a0000000-0000-4000-8000-000000000000";
+            let second_id = "b0000000-0000-4000-8000-000000000000";
+            for id in [first_id, second_id] {
+                registry.execute("INSERT INTO bindings VALUES (?,?)", [id, repo_text])?;
+            }
+            let legacy = root.join(format!("{:x}.sqlite", Sha256::digest(repo_text.as_bytes())));
+            let mut db = store::open(&legacy)?;
+            let proposal =
+                store::create_document(&mut db, "codex", "discarded", "Old document", "Old text.")?;
+            store::dismiss(
+                &db,
+                proposal["proposal_id"]
+                    .as_i64()
+                    .context("Expected proposal ID")?,
+            )?;
+            let mut first = Workspace::default();
+            let mut second = Workspace::default();
+            bind_folder(&mut first, &root, first_id, &repo, None)?;
+            bind_folder(&mut second, &root, second_id, &repo, None)?;
+            assert_eq!(first.db.as_deref(), Some(legacy.as_path()));
+            assert_eq!(second.db.as_deref(), Some(legacy.as_path()));
+
+            open_repository_document(&root, &mut first, first_id, "docs/design.md", "codex")?;
+            assert_ne!(first.db.as_deref(), Some(legacy.as_path()));
+            assert_eq!(store::snapshot(&first.db()?)?["fields"]["title"], "Design");
+            assert!(store::snapshot(&second.db()?)?.is_null());
+            assert!(store::snapshot(&db)?.is_null());
+            assert_eq!(saved_chats(&root)?[0]["started"], false);
+            assert!(bind_folder(&mut first, &root, first_id, &temporary, None).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(&temporary)?;
+        result
     }
 }

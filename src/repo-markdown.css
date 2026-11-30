@@ -1,0 +1,35 @@
+.repository-open-button {min-height:32px;padding:5px 9px;color:#575653;font-size:12px;white-space:nowrap}
+.repository-open-button:hover:not(:disabled) {background:#ededeb}
+.repository-dialog-content {min-height:0;overflow:auto;overscroll-behavior:contain;padding:14px 18px 16px}
+.repository-dialog-content:has(#repository-document-results) {padding-bottom:12px}
+.repository-dialog .existing-session-heading-group {min-width:0}
+.repository-dialog .existing-session-heading-group p {font-family:var(--mono);font-size:11px;overflow-wrap:anywhere}
+.repository-field,#repository-merge-form {display:grid;gap:6px;color:var(--ink);font-size:12px}
+.repository-field input {min-width:0;width:100%;height:34px;border:1px solid #d9d9d5;border-radius:7px;padding:4px 9px;background:white;font:inherit;color:inherit}
+#repository-save-path {font-family:var(--mono)}
+#repository-document-results {list-style:none;margin:10px -4px 0;padding:0}
+#repository-document-results button {display:grid;grid-template-columns:18px minmax(0,1fr);gap:3px 8px;width:100%;min-height:46px;padding:8px;text-align:left;justify-content:stretch}
+#repository-document-results button:hover,#repository-document-results button:focus-visible {background:var(--wash)}
+#repository-document-results button > svg {grid-row:1 / span 2;align-self:center;color:#736985}
+#repository-document-results strong {font-size:13px;font-weight:560;overflow-wrap:anywhere}
+#repository-document-results span {color:var(--muted);font:11px var(--mono);overflow-wrap:anywhere}
+.repository-status,.repository-dialog-content p {color:#625e66;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.repository-status:not(:empty) {margin-top:9px}
+.repository-dialog-actions {display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.repository-dialog-actions button {min-height:32px}
+#repository-save:has(#repository-conflict:not([hidden])) {width:min(828px,calc(100vw - 24px))}
+#repository-save-description:not(:first-child) {margin-top:10px}
+#repository-save-form .repository-dialog-actions,#repository-merge-form .repository-dialog-actions {justify-content:flex-end}
+.repository-compare {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px}
+.repository-compare section {min-width:0;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.repository-compare h3 {padding:7px 10px;border-bottom:1px solid var(--line);font-size:12px;font-weight:570}
+.repository-compare pre,.repository-compare p {margin:0;padding:8px 10px;background:#f8f8f6}
+.repository-compare pre {max-height:230px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.55 var(--mono);user-select:text}
+.repository-compare pre:focus-visible {outline-offset:-3px}
+#repository-merge-form {border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
+#repository-merge-form textarea {margin:0;font:12px/1.55 var(--mono)}
+#repository-merge-form .repository-dialog-actions {margin-top:2px}
+@media (max-width:530px) {
+  .repository-compare {grid-template-columns:minmax(0,1fr)}
+  .repository-compare pre {max-height:145px}
+}
