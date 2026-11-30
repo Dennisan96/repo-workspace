@@ -180,18 +180,24 @@ createInterface({input:process.stdin}).on('line',line=>{
       await page.setViewportSize({width,height})
       await versionHistory.click()
       await page.getByRole('button',{name:/^Version 2/}).waitFor()
+      assert.ok(await page.getByRole('button',{name:'Save to repository',exact:true}).isVisible())
       const layout=await page.locator('.doc-toolbar').evaluate(toolbar=>{
         const measure=node=>{const {left,right,top,bottom}=node.getBoundingClientRect();return {left,right,top,bottom}}
+        const menu=toolbar.querySelector('#history-menu')
+        const version=menu.querySelector('button')
+        const {left,right,top,bottom}=measure(version)
         return {toolbar:measure(toolbar),buttons:[...toolbar.querySelectorAll('button')]
           .filter(button=>button.offsetWidth && !button.closest('#history-menu')).map(measure),
-          menu:measure(toolbar.querySelector('#history-menu'))}
+          menu:measure(menu),historyReachable:version.contains(document.elementFromPoint((left+right)/2,(top+bottom)/2))}
       })
       assert.ok(layout.buttons.length>=5)
       assert.ok(layout.buttons.every((button,index,buttons)=>
         button.left>=layout.toolbar.left && button.right<=layout.toolbar.right &&
         button.top>=layout.toolbar.top && button.bottom<=layout.toolbar.bottom &&
-        (index===0 || button.left>=buttons[index-1].right)))
+        buttons.slice(0,index).every(previous=>button.top>=previous.bottom || button.left>=previous.right)))
       assert.ok(layout.menu.left>=layout.toolbar.left && layout.menu.right<=layout.toolbar.right)
+      assert.ok(layout.menu.top>=layout.toolbar.bottom && layout.menu.bottom<=height)
+      assert.ok(layout.historyReachable)
       if (process.env.DOC01_SCREENSHOT_DIR) {
         await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'export-toolbar-'+size+'.png')})
       }

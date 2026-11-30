@@ -54,17 +54,22 @@ The central agent maintains the assignment log in the primary checkout of `main`
 - 2026-11-29 · Submitted `9cfdd81`. Reviewed the Git snapshot and working-copy behavior, including the requested fix for a moved session folder. The branch passed all 72 tests and an authenticated Codex citation check.
 - 2026-11-29 · Integrated as `38e0a9e`. Independent Chrome QA reopened the inspected Git lines and working-copy capture after two subsequent commits and after moving the repository. The exported design kept the source path, symbol, line range, and revision readable. All 74 combined tests passed.
 
-### DOC-02 · In progress
+### DOC-02 · Done
 
 - Owner: `repo_markdown`. Reviewer: primary agent.
 - Branch: `codex/doc-02-repo-markdown` in `/private/tmp/repo-workspace-doc-02`. Base: `181772c`.
 - 2026-11-29 · Approved and assigned repository Markdown discovery, open, explicit save, external-edit reconciliation, and fresh-chat reopen.
+- 2026-11-29 · Primary reviewer exercised import and conflict resolution in Chrome. A second disk edit during manual reconciliation refreshed the comparison, retained the draft, and required an explicit save.
+- 2026-11-29 · Reviewed `3d6e295` and merged as `d209206`. In Chrome, opened an existing file by title, committed an agent prose edit and a human arrow rename together, confirmed the original file stayed untouched until Save, then reopened it by filename in a fresh chat. The arrow retained its ID and supported comments. A sibling file stayed byte-for-byte identical.
+- 2026-11-29 · Reviewed toolbar regression check `792bd1d` and merged as `6d1cf12`. Inspected the 390 px layout with version history open. The combined `npm test` run passed 44 UI, 4 browser bridge, and 31 Rust tests.
 
-### DOC-04 · In progress
+### DOC-04 · Done
 
 - Owner: `inline_edit`. Reviewer: primary agent.
 - Branch: `codex/doc-04-inline-edit` in `/private/tmp/repo-workspace-doc-04`. Base: `181772c`.
 - 2026-11-29 · Approved and assigned direct prose and diagram label editing, undo, and overlapping suggestion review.
+- 2026-11-29 · Reviewed `833f251`. Requested a readable label summary for the pending suggestion beneath the live diagram. Checked selection mapping for formatted prose and the upgrade behavior of previously accepted change indexes.
+- 2026-11-29 · Reviewed `10a8f47` and merged as `e2c3e5f`. Chrome checks covered typing and undo on formatted prose, renaming a box or arrow, preserving competing drafts for the same label, and excluding unrelated accepted changes from an explicitly scoped commit. On merged main, a simulated Codex turn held the document open while the reviewer renamed an arrow. The agent staged its prose change through the real artifact MCP server and both changes survived save and reopen.
 
 ### AGENT-01 and AGENT-02 · Harness foundation in progress
 
