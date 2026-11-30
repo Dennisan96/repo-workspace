@@ -427,6 +427,128 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   return figure
 }
 
+function selectionBox(start,end) {
+  const left=Math.min(start.x,end.x), top=Math.min(start.y,end.y)
+  return new DOMRect(left,top,Math.abs(end.x-start.x),Math.abs(end.y-start.y))
+}
+
+function intersects(a,b) {
+  return a.left<=b.right && a.right>=b.left && a.top<=b.bottom && a.bottom>=b.top
+}
+
+function segmentIntersects(start,end,box) {
+  let enter=0, leave=1
+  for (const [axis,min,max] of [['x',box.left,box.right],['y',box.top,box.bottom]]) {
+    const delta=end[axis]-start[axis]
+    if (!delta) {
+      if (start[axis]<min || start[axis]>max) return false
+      continue
+    }
+    const a=(min-start[axis])/delta, b=(max-start[axis])/delta
+    enter=Math.max(enter,Math.min(a,b))
+    leave=Math.min(leave,Math.max(a,b))
+  }
+  return enter<=leave
+}
+
+export function mountDiagramMarquee(container,{allowed,preview,commit}) {
+  let drag
+  function point(event,stage,svg) {
+    const bounds=stage.getBoundingClientRect()
+    const x=Math.max(bounds.left,Math.min(event.clientX,bounds.left+stage.clientWidth))
+    const y=Math.max(bounds.top,Math.min(event.clientY,bounds.top+stage.clientHeight))
+    return new DOMPoint(x,y).matrixTransform(svg.getScreenCTM().inverse())
+  }
+  function visibleBox(box,stage,svg) {
+    if (!svg.isConnected) return null
+    const matrix=svg.getScreenCTM()
+    if (!matrix) return null
+    const start=new DOMPoint(box.left,box.top).matrixTransform(matrix)
+    const end=new DOMPoint(box.right,box.bottom).matrixTransform(matrix)
+    const viewport=stage.getBoundingClientRect()
+    const left=Math.max(start.x,viewport.left), top=Math.max(start.y,viewport.top)
+    const right=Math.min(end.x,viewport.left+stage.clientWidth), bottom=Math.min(end.y,viewport.top+stage.clientHeight)
+    return right>left && bottom>top ? new DOMRect(left,top,right-left,bottom-top) : null
+  }
+  function cancel() {
+    if (!drag) return
+    const {stage,id,frame}=drag
+    drag=null
+    frame.remove()
+    if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id)
+    document.removeEventListener('keydown',escape,true)
+    document.removeEventListener('lostpointercapture',cancelPointer,true)
+    window.removeEventListener('blur',cancel)
+    preview(null)
+  }
+  function cancelPointer(event) {
+    if (event.pointerId===drag?.id) cancel()
+  }
+  function escape(event) {
+    if (event.key!=='Escape') return
+    event.preventDefault()
+    event.stopPropagation()
+    cancel()
+  }
+  function update(event) {
+    if (event.pointerId!==drag?.id) return
+    const {start,stage,svg,frame,parts}=drag
+    if (!frame.isConnected) {
+      if (Math.hypot(event.clientX-drag.x,event.clientY-drag.y)<5) return
+      svg.append(frame)
+    }
+    const box=selectionBox(start,point(event,stage,svg))
+    drag.box=box
+    for (const [name,value] of Object.entries({x:box.x,y:box.y,width:box.width,height:box.height})) {
+      frame.setAttribute(name,value)
+    }
+    const selected=box.width && box.height ? parts.filter(part=>{
+      if (intersects(box,part.box)) return true
+      if (!part.wire || !intersects(box,part.bounds)) return false
+      if (!part.points) {
+        // Cache a polyline for each crossed wire for the rest of the gesture.
+        const length=part.wire.getTotalLength()
+        const steps=Math.max(1,Math.ceil(length/8))
+        part.points=Array.from({length:steps+1},(_,index)=>part.wire.getPointAtLength(length*index/steps))
+      }
+      return part.points.some((end,index)=>index>0 && segmentIntersects(part.points[index-1],end,box))
+    }).map(part=>part.element) : []
+    preview(selected)
+    return selected
+  }
+  container.addEventListener('pointerdown',event=>{
+    if (drag || !allowed() || event.pointerType!=='mouse' || !event.isPrimary || event.button!==0 ||
+        event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return
+    const stage=event.target.closest('.workspace-diagram-stage')
+    const svg=stage?.querySelector('.workspace-diagram-svg[role="group"]')
+    if (!svg || (event.target!==stage && event.target!==svg)) return
+    const bounds=stage.getBoundingClientRect()
+    if (event.clientX>=bounds.left+stage.clientWidth || event.clientY>=bounds.top+stage.clientHeight) return
+    event.preventDefault()
+    const parts=[...svg.querySelectorAll('[data-diagram-element]')].map(element=>{
+      const wire=element.querySelector('.workspace-diagram-wire')
+      return {element,box:DOMRect.fromRect(element.querySelector('[data-diagram-anchor]').getBBox()),
+        wire,bounds:wire && DOMRect.fromRect(wire.getBBox())}
+    })
+    drag={stage,svg,parts,id:event.pointerId,x:event.clientX,y:event.clientY,start:point(event,stage,svg),
+      frame:svgElement('rect',{class:'workspace-diagram-marquee','aria-hidden':'true'})}
+    stage.setPointerCapture(event.pointerId)
+    document.addEventListener('keydown',escape,true)
+    document.addEventListener('lostpointercapture',cancelPointer,true)
+    window.addEventListener('blur',cancel)
+  })
+  container.addEventListener('pointermove',update)
+  container.addEventListener('pointerup',event=>{
+    if (event.pointerId!==drag?.id) return
+    const parts=update(event)
+    const {box,stage,svg}=drag
+    cancel()
+    if (parts?.length) commit(parts,()=>visibleBox(box,stage,svg))
+  })
+  container.addEventListener('pointercancel',cancelPointer)
+  return cancel
+}
+
 export function fitDocumentDiagrams(container) {
   for (const figure of container.querySelectorAll('.workspace-diagram')) {
     const stage=figure.querySelector('.workspace-diagram-stage')

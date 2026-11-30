@@ -13,13 +13,17 @@ const messageFor=error=>String(error?.message || error)
 
 export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
 
-function formatReference({id,number,label,excerpt,comment,suggestion,baseProposalId,codeEvidenceId}, includeId=false) {
+function formatReference({id,number,label,excerpt,comment,suggestion,anchor,baseProposalId,codeEvidenceId}, includeId=false) {
   const quote=excerpt ? '\n'+excerpt.split('\n').map(line=>'> '+line).join('\n') : ''
   const kind=codeEvidenceId ? 'Code evidence for ' : comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
   const ids=includeId?(comment?' · Comment ID: '+id:'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
     (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:''):''
-  return tokenFor(number)+' '+kind+label+ids+quote+(detail ? '\n\n'+detail : '')
+  const group=includeId && anchor?.members ? '\n\nSelected diagram group members:\n'+anchor.members.map(member=>
+    '- '+member.kind+' '+member.id+' '+JSON.stringify(member.label)+
+    (member.from && member.to?' (from '+member.from+' to '+member.to+')':'')
+  ).join('\n') : ''
+  return tokenFor(number)+' '+kind+label+ids+quote+group+(detail ? '\n\n'+detail : '')
 }
 
 export function mountChat({record,root,call,changed,saveRecord,trace,referencesChanged,locateReference,editFeedback}) {
