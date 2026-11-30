@@ -77,6 +77,7 @@ test('pasted teammate notes reach agent replies and preserve passage choices acr
 
     await page.setViewportSize({width:390,height:844})
     await location(2).selectOption('1')
+    await dialog.locator('.review-import-match').filter({visible:true}).getByText(/^… the preflight check\./).waitFor()
     if (screens) await page.screenshot({path:join(screens,'02-compact-triage.png')})
     const box=await dialog.boundingBox()
     assert.ok(box.x>=0 && box.x+box.width<=390 && box.y>=0 && box.y+box.height<=844)

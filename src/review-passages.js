@@ -49,10 +49,12 @@ export function matchReviewPassages(index,quote,limit=Infinity) {
     const end=at+phrase.length
     const start=index.offsets[at]
     const heading=index.headings.findLast(item=>item.start<=start)?.element.textContent
+    const before=index.text.slice(Math.max(0,at-contextWidth),at).split('\0').at(-1)
+    const after=index.text.slice(end,end+contextWidth).split('\0')[0]
     matches.push({
       start,heading,text:index.raw.slice(start,index.offsets[end-1]+1),
-      before:index.text.slice(Math.max(0,at-contextWidth),at).split('\0').at(-1),
-      after:index.text.slice(end,end+contextWidth).split('\0')[0],
+      before,after,beforeTruncated:at>contextWidth && before.length===contextWidth,
+      afterTruncated:end+contextWidth<index.text.length && after.length===contextWidth,
     })
     if (matches.length===limit) break
   }
