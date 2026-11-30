@@ -133,9 +133,14 @@ impl Snapshot {
         };
         let item = turn.user_item.clone();
         if self.chat["title"].as_str().is_none_or(str::is_empty) {
-            let title = item["displayText"]
+            let title = item["title"]
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    item["displayText"]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                })
                 .or_else(|| item["references"][0]["label"].as_str())
                 .or_else(|| item["text"].as_str())
                 .unwrap_or_default();
@@ -183,30 +188,41 @@ impl Snapshot {
             .filter(|_| turn.accepted)
             .map(|text| json!({"id":format!("{prefix}error"),"kind":"notice","text":text}));
         for item in self.chat["items"].as_array_mut().expect("chat items") {
-            if item["kind"] == "activity"
-                && item["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(&prefix))
-                && matches!(
-                    item["state"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "working" | "running" | "in_progress" | "pending" | "started" | "queued"
-                )
+            if item["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&prefix))
             {
-                item["state"] = json!(if status == Status::Completed {
-                    "Ended"
-                } else {
-                    "Interrupted"
-                });
+                close_activity(
+                    item,
+                    if status == Status::Completed {
+                        "Ended"
+                    } else {
+                        "Interrupted"
+                    },
+                );
             }
         }
         if let Some(item) = notice {
             self.publish(item, false);
         }
     }
+}
+
+fn close_activity(item: &mut Value, state: &str) -> bool {
+    if item["kind"] != "activity"
+        || !matches!(
+            item["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "working" | "running" | "in_progress" | "pending" | "started" | "queued"
+        )
+    {
+        return false;
+    }
+    item["state"] = json!(state);
+    true
 }
 
 pub fn open(root: &Path) -> Result<Connection> {
@@ -405,6 +421,19 @@ pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<
         }),
         "The session folder changed. Open the original folder before sending."
     );
+    if current.turn.is_none() {
+        // Earlier app versions could save live activity without a durable turn to recover.
+        let mut changed = false;
+        for item in current.chat["items"].as_array_mut().expect("chat items") {
+            changed |= close_activity(item, "Interrupted");
+        }
+        if changed {
+            tx.execute(
+                "UPDATE chats SET data=? WHERE session=?",
+                params![serde_json::to_string(&current.chat)?, session],
+            )?;
+        }
+    }
     let run = &intent.submission.run_id;
     let turn = Turn {
         run_id: run.clone(),

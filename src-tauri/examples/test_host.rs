@@ -1,10 +1,7 @@
 // Browser integration tests use the production store in a temporary database.
-// Its --harness mode exercises the production stdio transport with a test project.
 #[allow(dead_code)]
 #[path = "../src/diagram.rs"]
 mod diagram;
-#[path = "../src/harness.rs"]
-mod harness;
 #[path = "../src/review_queue.rs"]
 mod review_queue;
 #[path = "../src/store.rs"]
@@ -13,10 +10,7 @@ mod store;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    io::{self, BufRead, Write},
-    path::Path,
-};
+use std::{io, path::Path};
 
 #[derive(Deserialize)]
 #[serde(tag = "cmd", content = "args", rename_all = "snake_case")]
@@ -74,33 +68,6 @@ enum Request {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--harness") {
-        anyhow::ensure!(
-            args.len() == 8 || args.len() == 9,
-            "Expected executable, folder, app, database, harness and run id"
-        );
-        let mut session = harness::launch(
-            Path::new(&args[2]),
-            Path::new(&args[3]),
-            Path::new(&args[4]),
-            Path::new(&args[5]),
-            &args[6],
-            args.get(8).cloned(),
-            &args[7],
-            &args[7],
-            |event| {
-                writeln!(io::stdout().lock(), "{event}")?;
-                Ok(())
-            },
-        )?;
-        anyhow::ensure!(session.run_id == args[7]);
-        for line in io::stdin().lock().lines() {
-            writeln!(session.writer, "{}", line?)?;
-            session.writer.flush()?;
-        }
-        return Ok(());
-    }
     let db_path = std::env::args_os()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("Missing test database"))?;
