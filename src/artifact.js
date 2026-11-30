@@ -483,7 +483,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     documentSource.open({docId:doc.doc_id,currentVersion:doc.version,initial,title,body})
   }
 
-  async function stageDocumentRevision(fields,{docId,base,initial},operation=crypto.randomUUID()) {
+  async function stageDocumentRevision(fields,{docId,base,initial=null},operation=crypto.randomUUID()) {
     if (!doc || doc.doc_id!==docId || !repo) throw new Error('Return to the document before saving changes.')
     if (!fields.length) throw new Error('The document already matches this version.')
     editingRequests++

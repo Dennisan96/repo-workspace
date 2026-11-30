@@ -8,8 +8,9 @@ function searchableText(container) {
   const walker=document.createTreeWalker(container,NodeFilter.SHOW_TEXT)
   let node
   while ((node=walker.nextNode())) {
+    if (!(node instanceof Text)) continue
     const parent=node.parentElement
-    if (!node.data || parent.closest('button,[hidden],title,defs,style,script')) continue
+    if (!node.data || !parent || parent.closest('button,[hidden],title,defs,style,script')) continue
     const block=parent.closest(blocks) || container
     let group=groups.get(block)
     if (!group) {
