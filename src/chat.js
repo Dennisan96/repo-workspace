@@ -453,8 +453,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         try {
           applySnapshot(await call('turn_answer',{runId,requestId:id,answer:questions?answers:decision}))
         } catch (error) {
-          await poll(true).catch(()=>{})
-          if (requests.get(id)===view) operationError='Could not confirm the answer. '+messageFor(error)
+          const latest=await poll(true).catch(()=>null)
+          const closed=latest && (latest.turn?.runId!==runId ||
+            !latest.turn.requests.some(pending=>pending.id===id))
+          operationError=closed ? 'This request was already answered or closed.' :
+            'Could not confirm the answer. '+messageFor(error)
         } finally {
           for (const input of inputs.values()) input.clear?.()
           view.answering=false
@@ -637,7 +640,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     saveDraft()
     changed()
   }
-  async function submit() {
+  async function submit(binding) {
     const latestDraft=storedDraft()
     if (latestDraft && latestDraft.version!==draft.version) {
       applyDraft(latestDraft)
@@ -648,7 +651,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const raw=prompt.value
     const draftText=raw.trim()
     const references=[...draftReferences()]
-    if (submission || activeTurn(turn) || (!draftText && !references.length) || revision===undefined) return
+    if (!binding || submission || activeTurn(turn) || (!draftText && !references.length) || revision===undefined) return
     mentions.dismiss()
     const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : '')
     const ids=new Map(references.map(item=>[item.number,item.id]))
@@ -675,7 +678,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     changed()
     try {
       const snapshot=await call('turn_submit',{runId:id,harness:record.harness,resume:remote,
-        external:record.external===true,prompt:value,userItem,commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
+        external:record.external===true,prompt:value,userItem,binding,commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
         ...(requestedMode ? {settings:{permissionMode:requestedMode}} : {})})
       applySnapshot(snapshot)
     } catch (error) {
@@ -684,7 +687,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         const latest=await poll(true)
         if (latest?.turn?.runId!==id && !latest?.chat?.items?.some(item=>item.id===id)) {
           localStorage.removeItem(pendingKey(id))
-          operationError=messageFor(error)
+          operationError=error.staleFolder ? '' : messageFor(error)
         }
       } catch {
         submission.uncertain=true
@@ -747,8 +750,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       return reference
     },
     submit,refreshCommands,stop,poll,renderState,
-    async setDocumentHarness(harness) {
-      applySnapshot(await call('set_document_harness',{harness,expectedRevision:revision}))
+    async setDocumentHarness(harness,binding) {
+      applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
     },
     commandScopeChanged(){commands=[];settings={};requestedMode='';commandDiscovery=null;refreshCommands()},
     async restore() {

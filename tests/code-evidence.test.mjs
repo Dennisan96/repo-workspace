@@ -199,23 +199,28 @@ test('a question and document keep captured code when Git advances or the source
     await page.keyboard.press('Escape')
     await modal.waitFor({state:'hidden'})
 
+    const binding=await page.evaluate(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      const sessionId=JSON.parse(localStorage.getItem('workspace.sessions.v1')).find(record=>record.started).id
+      return invoke('use_folder',{sessionId,sourceId:sessionId})
+    })
     const moved=join(dir,'relocated')
     await rename(repo,moved)
     await symlink(moved,repo)
     // The already-open chat must also reject live operations after its bound
     // path changes, independent of the restored UI's disabled controls.
-    const failures=await page.evaluate(async()=>{
+    const failures=await page.evaluate(async binding=>{
       const {invoke}=await import('/src/transport.js')
       const sessionId=JSON.parse(localStorage.getItem('workspace.sessions.v1')).find(record=>record.started).id
       const {revision,chat}=await invoke('turn_snapshot',{sessionId})
       const runId=crypto.randomUUID()
       const errors=await Promise.allSettled([
-        invoke('list_external_sessions',{sessionId,harness:'codex'}),
+        invoke('list_external_sessions',{sessionId,harness:'codex',binding}),
         invoke('turn_submit',{sessionId,runId,harness:'codex',resume:chat.remote,
-          expectedRevision:revision,prompt:'Continue',userItem:{id:runId,kind:'user',text:'Continue'}}),
+          expectedRevision:revision,binding,prompt:'Continue',userItem:{id:runId,kind:'user',text:'Continue'}}),
       ])
       return errors.map(result=>result.reason?.message)
-    })
+    },binding)
     assert.deepEqual(failures,Array(2).fill('The session folder is unavailable or has changed.'))
     const fresh=await browser.newPage({viewport:{width:1200,height:820}})
     fresh.setDefaultTimeout(30000)

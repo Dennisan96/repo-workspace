@@ -8,6 +8,26 @@ use std::{
     time::Duration,
 };
 
+pub const CHANGED_FOLDER: &str =
+    "The session folder changed in another window. Refresh the folder before sending.";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FolderBinding {
+    pub folder: String,
+    pub identity: String,
+}
+
+pub fn require_binding(db: &Connection, session: &str, binding: &FolderBinding) -> Result<()> {
+    let matches = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bindings b JOIN folder_identities f USING(session)
+                        WHERE b.session=? AND b.folder=? AND f.identity=?)",
+        params![session, binding.folder, binding.identity],
+        |row| row.get::<_, bool>(0),
+    )?;
+    ensure!(matches, "{CHANGED_FOLDER}");
+    Ok(())
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Submission {
@@ -23,6 +43,7 @@ pub struct Submission {
     #[serde(default = "empty_object")]
     pub settings: Value,
     pub expected_revision: i64,
+    pub binding: FolderBinding,
 }
 
 fn empty_list() -> Value {
@@ -464,9 +485,14 @@ pub fn import(
 
 /// A repository document can select its provider up to the first native conversation.
 pub fn set_document_harness(
-    db: &mut Connection, session: &str, harness: &str, expected_revision: i64,
+    db: &mut Connection,
+    session: &str,
+    harness: &str,
+    expected_revision: i64,
+    binding: &FolderBinding,
 ) -> Result<Snapshot> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_binding(&tx, session, binding)?;
     let current = read(&tx, session)?;
     ensure!(current.revision == expected_revision, "The chat changed. Refresh before choosing an agent.");
     ensure!(!current.active() && current.chat["documentOnly"] == true && current.chat["remote"].is_null(),
@@ -520,11 +546,13 @@ pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<
         .optional()?;
     ensure!(
         registered.is_some_and(|(path, identity, db)| {
-            Path::new(&path) == intent.folder
+            path == intent.submission.binding.folder
+                && Path::new(&path) == intent.folder
+                && identity.as_deref() == Some(intent.submission.binding.identity.as_str())
                 && identity.as_deref() == Some(intent.folder_identity)
                 && db.map(PathBuf::from).as_deref() == intent.artifact_db.file_name().map(Path::new)
         }),
-        "The session folder changed. Open the original folder before sending."
+        "{CHANGED_FOLDER}"
     );
     if current.turn.is_none() {
         // Earlier app versions could save live activity without a durable turn to recover.

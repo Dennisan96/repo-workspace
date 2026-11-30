@@ -21,6 +21,7 @@ test('the browser bridge resumes a chat, previews an unsaved diagram, and recove
     await writeFile(join(dir, 'codex'), `#!/usr/bin/env node
 const {createInterface}=require('node:readline')
 const {spawnSync}=require('node:child_process')
+const {existsSync}=require('node:fs')
 const thread='11111111-1111-1111-1111-111111111111'
 let resumed=false
 const send=msg=>console.log(JSON.stringify(msg))
@@ -57,7 +58,11 @@ createInterface({input:process.stdin}).on('line',line=>{
   const {id,method,params,result}=JSON.parse(line)
   if(id===751 && !method){
     audit('approval '+result.decision)
-    send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
+    const timer=setInterval(()=>{
+      if (!existsSync(${JSON.stringify(join(dir,'finish-approval'))})) return
+      clearInterval(timer)
+      send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
+    },25)
   }
   if(method==='initialize')send({id,result:{}})
   if(method==='skills/list')send({id,result:{data:[]}})
@@ -124,6 +129,17 @@ createInterface({input:process.stdin}).on('line',line=>{
     const page = await browserContext.newPage()
     page.setDefaultTimeout(30000)
     page.on('dialog', dialog => dialog.accept())
+    let pausePolls=false
+    const blockedPolls=[]
+    await page.routeWebSocket('**/api/workspace', socket=>{
+      const upstream=socket.connectToServer()
+      socket.onMessage(message=>{
+        const {request}=JSON.parse(message)
+        if (pausePolls && request.command==='turn_snapshot' && request.args.since!==undefined) {
+          blockedPolls.push(()=>upstream.send(message))
+        } else upstream.send(message)
+      })
+    })
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await page.locator('#open').click()
     await page.getByRole('button',{name:'Browse folders…'}).click()
@@ -138,9 +154,32 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#folder-path').fill(join(dir,'missing'))
     await page.getByRole('button',{name:'Open folder',exact:true}).click()
     await page.getByText('Could not open folder',{exact:false}).waitFor()
+    const staleFolderTab=await browserContext.newPage()
+    await staleFolderTab.goto(page.url())
+    await staleFolderTab.locator('#repo').getByText(basename(checkout),{exact:true}).waitFor()
     await page.locator('#folder-path').fill(repo)
     await page.locator('#folder-path').press('Enter')
     await page.getByText(basename(repo),{exact:true}).waitFor()
+    const staleDraft=staleFolderTab.getByRole('textbox',{name:'Message',exact:true})
+    await staleDraft.fill('Draft for the old folder')
+    await staleFolderTab.getByRole('button',{name:'Send message'}).click()
+    await staleFolderTab.getByText('The session folder changed in another window.',{exact:false}).waitFor()
+    assert.equal(await staleDraft.inputValue(),'Draft for the old folder')
+    assert.equal(await staleFolderTab.locator('#repo').innerText(),basename(checkout))
+    assert.equal(await staleFolderTab.getByRole('button',{name:'Send message'}).isDisabled(),true)
+    await assert.rejects(readFile(join(dir,'provider-actions')), {code:'ENOENT'})
+    if (process.env.CROSS_CLIENT_SCREENSHOT_DIR) {
+      await staleFolderTab.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'stale-folder-refused.png')})
+    }
+    await staleFolderTab.getByRole('button',{name:'Refresh folder',exact:true}).click()
+    await staleFolderTab.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+    await staleFolderTab.getByText('Folder refreshed. Review your draft before sending.',{exact:true}).waitFor()
+    assert.equal(await staleDraft.inputValue(),'Draft for the old folder')
+    await assert.rejects(readFile(join(dir,'provider-actions')), {code:'ENOENT'})
+    await staleFolderTab.reload()
+    await staleFolderTab.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
+    assert.equal(await staleDraft.inputValue(),'Draft for the old folder')
+    await staleFolderTab.close()
     await page.locator('#prompt').fill('Review delivery retries.')
     await page.locator('#start').click()
     await page.getByText('Streaming the first turn.').waitFor()
@@ -152,8 +191,22 @@ createInterface({input:process.stdin}).on('line',line=>{
     await secondTab.goto(page.url())
     const secondAllow=secondTab.getByRole('button',{name:'Allow once',exact:true})
     await secondAllow.waitFor()
-    await secondAllow.click()
-    await allow.waitFor({state:'hidden'})
+    pausePolls=true
+    try {
+      await secondAllow.click()
+      await secondAllow.waitFor({state:'hidden'})
+      await page.getByRole('button',{name:'Decline',exact:true}).click()
+      await page.getByText('This request was already answered or closed.',{exact:true}).waitFor()
+      await allow.waitFor({state:'hidden'})
+      assert.equal(await page.getByText('Working…',{exact:true}).isVisible(),true)
+      if (process.env.CROSS_CLIENT_SCREENSHOT_DIR) {
+        await page.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'stale-approval-closed.png')})
+      }
+    } finally {
+      pausePolls=false
+      for (const forward of blockedPolls.splice(0)) forward()
+      await writeFile(join(dir,'finish-approval'),'')
+    }
     await page.locator('#stop').waitFor({state:'hidden'})
     await secondTab.close()
     assert.deepEqual((await readFile(join(dir,'provider-actions'),'utf8')).trim().split('\n'),[
