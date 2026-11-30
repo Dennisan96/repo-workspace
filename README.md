@@ -86,9 +86,13 @@ Select document text or click an image, diagram node, or edge to open its review
 
 After selecting the session folder, choose **Attach code evidence** in the composer and inspect a file by its path relative to that folder. Leave the line fields empty to attach the whole file, enter a line range, or choose a matching line for a symbol. **Add to question** inserts an attachment at the cursor. Ask the agent to cite that evidence in the document.
 
-The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Select a source number to see the captured lines. In a committed document, the preview also says whether those lines still match the working tree and where a moved passage is now. Choose **Open code evidence** for the full passage and its provenance. The saved capture stays available if the original file, Git revision, or session folder becomes unavailable.
+The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Select a source number to see the captured lines, then choose **Check source** to compare them with the working tree. Choose **Open code evidence** for the full passage and its provenance. The saved capture stays available if the original file, Git revision, or session folder becomes unavailable.
 
 Choose the source count beside the version to compare that committed version’s citations with the working tree. Older documents with portable citation links may show **Check sources**. Expand the results for individual statuses and excerpts. Exact matches at new locations are marked **Moved**. Review the surrounding code to validate a claim, and choose **Check again** after editing the source.
+
+Open **Repository documents → Citation upkeep** to choose **Automatic** or **Manual** for the workspace. Automatic is the default. It refreshes evidence that still supports the document’s wording and stages proposed wording changes in **Changes**. Manual pauses automatic upkeep. Single-source and whole-document checks are available in both modes.
+
+Expand **Source activity** in a citation preview or in **Code evidence** to see why a captured source was updated or retained. **Version history** records automatic source updates. Open an earlier version to inspect its captured evidence, then choose **Restore as suggestion** and commit the restore through **Changes** if you want to revert the update.
 
 ## Open and save repository Markdown
 

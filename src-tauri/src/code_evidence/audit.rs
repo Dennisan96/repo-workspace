@@ -1,7 +1,8 @@
 use super::{
-    commit_id, committed_file, evidence_from_bytes, git_line, git_prefix, lookup, parse_forge_link,
-    parse_label_hints, read_remotes, read_working, relative_line_link, resolve_relative_href,
-    source_text, valid_path, Evidence, EvidenceRepo, Remote, Revision, MAX_SNAPSHOT_BYTES,
+    commit_id, committed_file, digest, evidence_from_bytes, git_line, git_prefix, lookup,
+    parse_forge_link, parse_label_hints, read_remotes, read_working, relative_line_link,
+    resolve_relative_href, source_text, valid_path, Evidence, EvidenceRepo, Remote, Revision,
+    MAX_SNAPSHOT_BYTES,
 };
 use crate::store;
 use anyhow::{ensure, Context, Result};
@@ -9,15 +10,16 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, ops::Range, path::Path};
 
 const MAX_CITATIONS: usize = 128;
 const MAX_LINK_BYTES: usize = 64 * 1024;
 const MAX_PORTABLE_CAPTURES: usize = 512;
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Status {
+pub(crate) enum Status {
     Current,
     Moved,
     Changed,
@@ -28,10 +30,12 @@ enum Status {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Passage {
-    start_line: usize,
-    end_line: usize,
-    text: String,
+pub(crate) struct Passage {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub text: String,
+    #[serde(skip)]
+    pub fingerprint: String,
 }
 
 impl Passage {
@@ -47,23 +51,30 @@ impl Passage {
             start_line: start + 1,
             end_line: start + lines.len(),
             text,
+            fingerprint: digest(lines.join("\n").as_bytes()),
         }
     }
 }
 
 #[derive(Serialize)]
-struct Citation {
-    href: String,
-    label: String,
-    path: Option<String>,
-    status: Status,
-    original: Option<Passage>,
-    current: Option<Passage>,
-    reason: Option<String>,
+pub(crate) struct Citation {
+    pub href: String,
+    pub label: String,
+    pub path: Option<String>,
+    pub status: Status,
+    pub original: Option<Passage>,
+    pub current: Option<Passage>,
+    pub reason: Option<String>,
+    #[serde(skip)]
+    pub symbol: Option<String>,
+    #[serde(skip)]
+    pub link: Range<usize>,
+    #[serde(skip)]
+    pub block: Range<usize>,
 }
 
 impl Citation {
-    fn unavailable(href: String, label: String) -> Self {
+    fn unavailable(href: String, label: String, link: Range<usize>, block: Range<usize>) -> Self {
         Self {
             href,
             label,
@@ -72,6 +83,9 @@ impl Citation {
             original: None,
             current: None,
             reason: None,
+            symbol: None,
+            link,
+            block,
         }
     }
 
@@ -89,6 +103,7 @@ impl Citation {
         ensure!(valid_path(&path), "The captured path is invalid.");
         self.original = Some(Passage::new(start, captured));
         self.path = Some(path.clone());
+        self.symbol = evidence.symbol;
         let Some(bytes) = read_working(repo, &path)? else {
             self.status = Status::Missing;
             self.reason = Some("The cited file is missing from the working tree.".into());
@@ -133,7 +148,7 @@ impl Citation {
 
 // Track the longest matching prefix so repeated and overlapping matches are
 // counted in a single pass, even for captures full of identical lines.
-fn match_offsets<'a>(
+pub(super) fn match_offsets<'a>(
     captured: &'a [&'a str],
     lines: &'a [&'a str],
 ) -> impl Iterator<Item = usize> + 'a {
@@ -443,6 +458,131 @@ fn line_fragment_like(fragment: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
 }
 
+fn collect_links(
+    body: &str,
+    resolver: &mut Resolver<'_>,
+    source_label: Option<&str>,
+) -> Result<Vec<(Citation, Result<Target>)>> {
+    ensure!(
+        body.len() <= 512_000,
+        "This document exceeds the citation check size limit."
+    );
+    let mut links = Vec::new();
+    let mut link = None;
+    let mut link_bytes = 0;
+    let mut image_depth = 0;
+    let mut block = None;
+    for (event, range) in
+        Parser::new_ext(body, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH)
+            .into_offset_iter()
+    {
+        match event {
+            Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::TableCell) => {
+                block = Some(range)
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell) => block = None,
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                link = Some((dest_url, String::new(), range))
+            }
+            Event::Start(Tag::Image { .. }) => image_depth += 1,
+            Event::End(TagEnd::Image) => image_depth -= 1,
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, label, _)) = &mut link {
+                    label.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, label, _)) = &mut link {
+                    label.push(' ');
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                let Some((href, label, range)) = link.take().filter(|_| image_depth == 0) else {
+                    continue;
+                };
+                if source_label.is_some_and(|wanted| wanted != label) {
+                    continue;
+                }
+                if let Some(target) = resolver.target(&href, &label) {
+                    link_bytes += href.len() + label.len();
+                    ensure!(links.len() < MAX_CITATIONS && link_bytes <= MAX_LINK_BYTES,
+                        "This version exceeds the citation check limit of {MAX_CITATIONS} links or {MAX_LINK_BYTES} bytes of link text.");
+                    links.push((
+                        Citation::unavailable(
+                            href.into_string(),
+                            label,
+                            range.clone(),
+                            block.clone().unwrap_or(range),
+                        ),
+                        target,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(links)
+}
+
+pub fn source_fingerprint(
+    db: &Connection,
+    repo: EvidenceRepo<'_>,
+    doc_path: Option<&str>,
+    body: &str,
+) -> Result<Option<String>> {
+    let folder = repo
+        .source_folder()
+        .context("The session folder is unavailable or has changed.")?;
+    let mut resolver = Resolver {
+        db,
+        repo,
+        doc_path,
+        git_scope: None,
+        captures: None,
+    };
+    let links = collect_links(body, &mut resolver, None)?;
+    if links.is_empty() {
+        return Ok(None);
+    }
+
+    let mut paths = BTreeSet::new();
+    for (_, target) in links {
+        match target {
+            Ok(Target::Git(path, ..) | Target::Relative(path, ..)) => {
+                paths.insert(path);
+            }
+            Ok(Target::Capture(id)) => {
+                if let Ok(evidence) = lookup(db, repo.path, &id) {
+                    paths.insert(evidence.source.path);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    let checkout = git_line(folder, &["rev-parse", "--absolute-git-dir"]).ok();
+    let git_dir = checkout
+        .as_deref()
+        .and_then(|path| Path::new(path).canonicalize().ok())
+        .and_then(|path| crate::workspace::folder_identity(&path).ok());
+    let head = git_line(folder, &["rev-parse", "--verify", "HEAD^{commit}"]).ok();
+    let branch = git_line(folder, &["symbolic-ref", "--quiet", "HEAD"]).ok();
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(checkout, git_dir, head, branch))?);
+    for path in paths {
+        // Hash the complete bounded working-copy file. The audit shows only
+        // clipped excerpts, which can coincide across distinct source states.
+        let state = match read_working(repo, &path) {
+            Ok(Some(bytes)) => format!("{:x}", Sha256::digest(bytes)),
+            Ok(None) => "missing".into(),
+            Err(_) => "unavailable".into(),
+        };
+        hash.update(serde_json::to_vec(&(path, state))?);
+    }
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
 pub fn check(
     db: &Connection,
     repo: EvidenceRepo<'_>,
@@ -459,55 +599,26 @@ pub fn check(
     let body = fields["body"]
         .as_str()
         .context("This version has no Markdown body.")?;
-    ensure!(
-        body.len() <= 512_000,
-        "This document exceeds the citation check size limit."
-    );
+    let citations = collect(db, repo, body, doc.file_path.as_deref(), source_label)?;
+    Ok(json!({"docId":doc_id, "version":version, "citations":citations}))
+}
+
+pub(crate) fn collect(
+    db: &Connection,
+    repo: EvidenceRepo<'_>,
+    body: &str,
+    doc_path: Option<&str>,
+    source_label: Option<&str>,
+) -> Result<Vec<Citation>> {
     let mut resolver = Resolver {
         db,
         repo,
-        doc_path: doc.file_path.as_deref(),
+        doc_path,
         git_scope: None,
         captures: None,
     };
 
-    let mut links = Vec::new();
-    let mut link = None;
-    let mut link_bytes = 0;
-    let mut image_depth = 0;
-    for event in Parser::new_ext(body, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH) {
-        match event {
-            Event::Start(Tag::Link { dest_url, .. }) => link = Some((dest_url, String::new())),
-            Event::Start(Tag::Image { .. }) => image_depth += 1,
-            Event::End(TagEnd::Image) => image_depth -= 1,
-            Event::Text(text) | Event::Code(text) => {
-                if let Some((_, label)) = &mut link {
-                    label.push_str(&text);
-                }
-            }
-            Event::SoftBreak | Event::HardBreak => {
-                if let Some((_, label)) = &mut link {
-                    label.push(' ');
-                }
-            }
-            Event::End(TagEnd::Link) => {
-                let Some((href, label)) = link.take().filter(|_| image_depth == 0) else {
-                    continue;
-                };
-                if source_label.is_some_and(|wanted| wanted != label) {
-                    continue;
-                }
-                if let Some(target) = resolver.target(&href, &label) {
-                    link_bytes += href.len() + label.len();
-                    ensure!(links.len() < MAX_CITATIONS && link_bytes <= MAX_LINK_BYTES,
-                        "This version exceeds the citation check limit of {MAX_CITATIONS} links or {MAX_LINK_BYTES} bytes of link text.");
-                    links.push((Citation::unavailable(href.into_string(), label), target));
-                }
-            }
-            _ => {}
-        }
-    }
-
+    let links = collect_links(body, &mut resolver, source_label)?;
     let mut citations = Vec::new();
     for (mut citation, target) in links {
         let result = target
@@ -518,5 +629,5 @@ pub fn check(
         }
         citations.push(citation);
     }
-    Ok(json!({"docId":doc_id, "version":version, "citations":citations}))
+    Ok(citations)
 }

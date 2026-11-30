@@ -1462,7 +1462,10 @@ pub fn validate_document(current: &Value) -> Result<()> {
 
 pub fn apply_in(db: &mut Connection, doc_id: &str, head: i64, ids: &[i64]) -> Result<i64> {
     ensure!(!ids.is_empty(), "Select a suggestion");
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    proposal_transaction(db, |tx| apply_tx(tx, doc_id, head, ids))
+}
+
+pub(crate) fn apply_tx(tx: &Transaction, doc_id: &str, head: i64, ids: &[i64]) -> Result<i64> {
     let current: i64 = tx.query_row(
         "SELECT max(version) FROM doc_versions WHERE doc_id = ?",
         [doc_id],
@@ -1485,7 +1488,7 @@ pub fn apply_in(db: &mut Connection, doc_id: &str, head: i64, ids: &[i64]) -> Re
         }
         bail!("Version changed. Review the latest preview.");
     }
-    let mut doc = version_in(&tx, doc_id, head)?;
+    let mut doc = version_in(tx, doc_id, head)?;
     let mut seen = HashSet::new();
     for id in ids {
         let (base, edits): (i64, String) = tx
@@ -1497,7 +1500,7 @@ pub fn apply_in(db: &mut Connection, doc_id: &str, head: i64, ids: &[i64]) -> Re
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("Suggestion no longer pending"))?;
-        let original = version_in(&tx, doc_id, base)?;
+        let original = version_in(tx, doc_id, base)?;
         for e in serde_json::from_str::<Vec<Edit>>(&edits)? {
             ensure!(
                 seen.insert(e.target.clone()) && doc[&e.target] == original[&e.target],
@@ -1510,16 +1513,15 @@ pub fn apply_in(db: &mut Connection, doc_id: &str, head: i64, ids: &[i64]) -> Re
             "UPDATE doc_proposals SET committed = ? WHERE id = ?",
             params![head + 1, id],
         )?;
-        publish_replies(&tx, *id, head + 1)?;
-        retire_draft_parents(&tx, *id)?;
+        publish_replies(tx, *id, head + 1)?;
+        retire_draft_parents(tx, *id)?;
     }
     validate_document(&doc)?;
     tx.execute(
         "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 0)",
         params![doc_id, head + 1, doc.to_string()],
     )?;
-    touch_document(&tx, doc_id, doc["title"].as_str())?;
-    tx.commit()?;
+    touch_document(tx, doc_id, doc["title"].as_str())?;
     Ok(head + 1)
 }
 

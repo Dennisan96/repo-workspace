@@ -2,7 +2,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 
 use crate::{
-    code_evidence, diagram_preview,
+    citation_upkeep, code_evidence, diagram_preview,
     provider::{Provider, ProviderKind},
     repo_markdown, session_followup,
     session_runtime::{self, Control},
@@ -726,6 +726,17 @@ pub enum Command {
         label: Option<String>,
         doc_id: Option<String>,
     },
+    ReadCitationUpkeep {
+        binding: Option<FolderBinding>,
+    },
+    SetCitationUpkeep {
+        binding: Option<FolderBinding>,
+        mode: citation_upkeep::Mode,
+    },
+    ReadCitationUpkeepHistory {
+        doc_id: String,
+        version: i64,
+    },
     CheckCitations {
         doc_id: String,
         version: i64,
@@ -1429,6 +1440,16 @@ pub fn dispatch(
     request: Command,
 ) -> Result<Value, String> {
     let request = match request {
+        Command::ReadCitationUpkeep { ref binding }
+        | Command::SetCitationUpkeep { ref binding, .. } => {
+            let setting = match request {
+                Command::SetCitationUpkeep { mode, .. } => Some(mode),
+                _ => None,
+            };
+            return citation_upkeep::workspace_mode(root, session_id, binding.as_ref(), setting)
+                .map(|mode| json!({"mode":mode}))
+                .map_err(|error| error.to_string());
+        }
         Command::CheckCitations {
             doc_id,
             version,
@@ -1713,6 +1734,17 @@ fn dispatch_workspace(
             end_line,
             symbol,
         ),
+        Command::ReadCitationUpkeepHistory { doc_id, version } => {
+            let db = w.db()?;
+            let repo = w.evidence_repo()?;
+            let doc =
+                store::document_meta(&db, &doc_id)?.context("This document is unavailable.")?;
+            ensure!(
+                repo.path.to_str() == Some(doc.repo_path.as_str()),
+                "This document belongs to a different repository."
+            );
+            code_evidence::upkeep::history(&db, &doc_id, version)
+        }
         Command::OpenCodeEvidence { id } => code_evidence::open(&w.db()?, w.evidence_repo()?, &id),
         Command::OpenCodeCitation {
             href,
@@ -1753,6 +1785,8 @@ fn dispatch_workspace(
         }
         Command::TurnSnapshot { .. }
         | Command::CheckCitations { .. }
+        | Command::ReadCitationUpkeep { .. }
+        | Command::SetCitationUpkeep { .. }
         | Command::TurnAnswer { .. }
         | Command::TurnStop { .. }
         | Command::TurnAcknowledgeUncertain { .. } => {

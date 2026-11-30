@@ -10,13 +10,13 @@ pub enum Output {
     Exited(String),
 }
 
-pub struct Process(Child);
+pub struct Process(Child, bool);
 
 impl Process {
     pub fn spawn(mut command: Command) -> std::io::Result<Self> {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command.spawn().map(Self)
+        command.spawn().map(|child| Self(child, true))
     }
 
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -29,8 +29,8 @@ impl Drop for Process {
         // The harness owns tool and MCP children. Stop the group before releasing the
         // chat claim, including when the harness has exited with tools still running.
         #[cfg(unix)]
-        unsafe {
-            libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL);
+        if self.1 {
+            unsafe { libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL) };
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -38,13 +38,33 @@ impl Drop for Process {
 }
 
 pub fn spawn(
+    cmd: Command,
+    emit: impl Fn(Output) -> Result<()> + Send + 'static,
+) -> Result<(Process, ChildStdin)> {
+    spawn_transport(cmd, emit, false)
+}
+
+pub fn spawn_attached(
+    cmd: Command,
+    emit: impl Fn(Output) -> Result<()> + Send + 'static,
+) -> Result<(Process, ChildStdin)> {
+    // Let the scheduler cancel the worker and its private provider together.
+    spawn_transport(cmd, emit, true)
+}
+
+fn spawn_transport(
     mut cmd: Command,
     emit: impl Fn(Output) -> Result<()> + Send + 'static,
+    attached: bool,
 ) -> Result<(Process, ChildStdin)> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut process = Process::spawn(cmd)?;
+    let mut process = if attached {
+        Process(cmd.spawn()?, false)
+    } else {
+        Process::spawn(cmd)?
+    };
     let child = &mut process.0;
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");

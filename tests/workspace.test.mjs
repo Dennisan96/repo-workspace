@@ -1,6 +1,6 @@
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -133,6 +133,18 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }
     if(cmd==='copy_review') return state.copyReview?.(data.content)
     if(cmd==='check_citations') return state.checkCitations(data)
+    if(cmd==='read_citation_upkeep_history') return state.citationActivity?.(data) || {entries:[]}
+    if(cmd==='read_citation_upkeep' || cmd==='set_citation_upkeep') {
+      const folder=state.bindings.get(sessionId)
+      assert.ok(folder)
+      assert.deepEqual(data.binding,binding(folder))
+      state.citationModes ||= new Map()
+      if (cmd==='set_citation_upkeep') {
+        if (state.failUpkeepSave) throw new Error('Fixture storage failure')
+        state.citationModes.set(folder,data.mode)
+      }
+      return {mode:state.citationModes.get(folder) || 'automatic'}
+    }
     if(cmd==='open_code_evidence' && state.openCodeEvidence) return state.openCodeEvidence(data)
     if(cmd==='use_folder') {
       await state.beforeUseFolder?.()
@@ -2326,6 +2338,7 @@ test('Document sources preview captured lines, check committed versions on deman
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-reading-desktop.png')})
   await sources.first().press('Space')
   await preview.getByText('Admit the next task',{exact:false}).waitFor()
+  await preview.getByRole('button',{name:'Check source',exact:true}).click()
   await preview.getByText('The code at this location has changed.',{exact:true}).waitFor()
   assert.equal(await preview.getAttribute('aria-modal'),null)
   assert.equal(await preview.locator('pre').isVisible(),true)
@@ -2486,6 +2499,226 @@ test('Document sources preview captured lines, check committed versions on deman
   assert.equal(await button('Check sources').isVisible(),false)
   assert.equal(store('snapshot').version,3)
   assert.equal(store('snapshot').fields.body,markdown+'\n\n## Follow-up\n\nConfirm how a cancelled queue is drained.')
+})
+
+test('Citation upkeep stays quiet and keeps workspace settings and evidence version-scoped',async t=>{
+  const {page,state,store}=await workspace(t,false,{viewport:{width:1440,height:900}})
+  const other=await page.context().newPage()
+  other.setDefaultTimeout(3500)
+  const screenshots=process.env.CITATION_UPKEEP_SCREENSHOT_DIR
+  if (screenshots) await mkdir(screenshots,{recursive:true})
+  const capture=async (tab,name)=>{if (screenshots) await tab.screenshot({path:join(screenshots,name+'.png')})}
+  const button=(tab,name)=>tab.getByRole('button',{name,exact:true})
+
+  async function settings(tab,expected) {
+    await button(tab,'Repository documents').click()
+    const picker=tab.getByRole('dialog',{name:'Repository documents'})
+    await picker.getByText('Citation upkeep',{exact:true}).click()
+    const mode=picker.getByLabel('Source updates in this workspace')
+    await mode.locator('option:checked').filter({hasText:expected}).waitFor({state:'attached'})
+    return mode
+  }
+
+  await other.goto('https://workspace.test')
+  await other.locator('#repo').getByText(state.folder.split('/').pop(),{exact:true}).waitFor()
+  const originalMode=await settings(page,'Automatic')
+  await capture(page,'01-automatic-default-desktop')
+  state.failUpkeepSave=true
+  await originalMode.selectOption('manual')
+  await page.getByText('Could not save citation upkeep. Fixture storage failure').waitFor()
+  state.failUpkeepSave=false
+  await button(page,'Reload setting').click()
+  await originalMode.selectOption('manual')
+  await page.getByText('Saved for this workspace.').waitFor()
+  await button(page,'Close repository documents').click()
+
+  await other.setViewportSize({width:390,height:740})
+  await settings(other,'Manual')
+  await capture(other,'02-manual-second-window-390')
+  await other.reload()
+  await settings(other,'Manual')
+  await button(other,'Close repository documents').click()
+  await button(page,'New agent session').click()
+  const originalFolder=state.folder
+  state.folder=join(originalFolder,'independent-checkout')
+  await page.locator('#open').click()
+  await button(page,'Open folder…').click()
+  await page.locator('#repo').getByText('independent-checkout').waitFor()
+  await settings(page,'Automatic')
+  await button(page,'Close repository documents').click()
+  await page.locator('#open').click()
+  await page.locator('#recent-folders button').getByText(originalFolder.split('/').pop(),{exact:true}).click()
+  const sameWorkspaceMode=await settings(page,'Manual')
+  await sameWorkspaceMode.selectOption('automatic')
+  await page.getByText('Saved for this workspace.').waitFor()
+  await button(page,'Close repository documents').click()
+
+  const old={href:'repo-evidence:'+'1'.repeat(64),label:'Verified current behavior · src/transport.js:24–25 (111111111111)',start:24}
+  const repaired={href:'repo-evidence:'+'2'.repeat(64),label:'Verified current behavior · src/transport.js:117–118 (222222222222)',start:117}
+  const unresolved={href:'repo-evidence:'+'3'.repeat(64),label:'Verified current behavior · src/transport.js:41–42 (333333333333)',start:41}
+  const link=({href,label})=>'['+label+']('+href+')'
+  const checkNotes=[]
+  const sections=[
+    ['Connection setup','The browser obtains a local credential before opening the socket. The server must reject invalid credentials during the handshake.'],
+    ['Concurrent commands','Commands share the connection attempt. Each request has its own identifier, so a reply resolves only its matching promise.'],
+    ['Successful replies','A response removes the request from the pending map before resolving the promise. This keeps pending state bounded.'],
+    ['Errors from the host','A server error rejects the promise for that command. Other requests on the same connection can still complete.'],
+    ['Document notifications','Document revision events invalidate the visible snapshot. Keep receipt handling separate from command replies so an update cannot resolve a request.'],
+    ['Lost connection','Closing the socket clears the cached connection, rejects outstanding promises, and releases the pending map. Record the close reason when available.'],
+    ['Reconnect after closure','The next command opens a new connection. Confirm the client requests another credential after a failed handshake.'],
+    ['Desktop dispatch','Desktop requests call the workspace bridge. Native folder and link operations have their own entry points.'],
+    ['Verification','Open two sessions against one folder. Send commands from both, trigger a shared document update, then close and reopen one connection.'],
+  ].map(([heading,body])=>'## '+heading+'\n\n'+body)
+  const markdown=source=>[
+    '## Request delivery',
+    'Each command carries its session ID. '+link(source)+' Browser and desktop transports use the same request shape.',
+    'Pending requests reject after a disconnect. '+link(unresolved)+' Read the error before trying again.',
+    ...sections,
+  ].join('\n\n')
+  const note='Citation upkeep refreshed 1 source. Document wording is unchanged.'
+  const original=store('create_document',{title:'Workspace transport review',markdown:markdown(old),op:'upkeep-note'})
+  store('apply',{head:1,ids:[original.proposal_id]})
+  const {doc_id:docId}=store('snapshot')
+  function publishRepair(head,value) {
+    const repair=store('suggest',{base:head,op:'upkeep-renew-link-'+head,author:'citation-upkeep',edits:[{target:'body',value}]})
+    const picks=store('list_changes').changes.filter(item=>item.proposal===repair.proposal_id)
+      .map(item=>({proposal:item.proposal,index:item.index}))
+    store('commit_changes',{head,operation:'upkeep-publish-'+head,picks,revisionNote:note})
+  }
+  const when=Date.UTC(2026,10,30,20)
+  const sourceText='return desktopInvoke(\'workspace_request\', {sessionId, request:{command, args}})'
+  state.openCodeEvidence=({id})=>{
+    const source=[old,repaired,unresolved].find(item=>item.href.endsWith(id))
+    const lines=source===unresolved ? ['for (const request of pending.values()) request.reject(error)','pending.clear()'] : [sourceText,'}']
+    return {sourceAvailable:true,evidence:{startLine:source.start,endLine:source.start+1,
+      source:{path:'src/transport.js',text:Array(source.start-1).fill('// Connection setup').concat(lines).join('\n'),
+        revision:{committed:true,commit:id.slice(0,40)}}}}
+  }
+  state.checkCitations=data=>{
+    assert.equal(data.docId,docId)
+    checkNotes.push(data)
+    const source=data.version===2 ? old : repaired
+    return {...data,citations:[source,unresolved].filter(item=>!data.sourceLabel || item.label===data.sourceLabel)
+      .map(item=>({...item,path:'src/transport.js',status:'current'}))}
+  }
+  state.citationActivity=({docId:requested,version})=>{
+    assert.equal(requested,docId)
+    return {entries:version===3 ? [
+      {...repaired,status:'repaired',checkedAt:when,previousHref:old.href,reason:'The same request passage moved to a new line range.'},
+      {...unresolved,status:'unresolved',checkedAt:when,reason:'Two passages match the original capture.'},
+    ] : []}
+  }
+  for (const tab of [page,other]) await tab.getByRole('heading',{name:'Workspace transport review'}).waitFor()
+  await capture(page,'03-reading-before-repair-desktop')
+  const caseHeading=page.getByRole('heading',{name:'Reconnect after closure',exact:true})
+  await caseHeading.click()
+  await button(page,'Comment').click()
+  const draft=page.getByRole('textbox',{name:'Comment for the agent'})
+  await draft.fill('Check whether reconnecting retries the pending operation.')
+  const scroll=page.locator('.document .scroll')
+  const readingPosition=await scroll.evaluate(element=>element.scrollTop)
+  assert.ok(readingPosition>0)
+  const selected=await other.getByText(/Each command carries its session ID/).evaluate(paragraph=>{
+    const range=document.createRange()
+    range.selectNodeContents(paragraph.firstChild)
+    const selection=document.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    window.citationSelectionNode=range.startContainer
+    return selection.toString()
+  })
+  publishRepair(2,markdown(repaired))
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  await other.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  assert.deepEqual(await other.evaluate(()=>[document.getSelection().toString(),
+    document.getSelection().anchorNode===window.citationSelectionNode]),[selected,true])
+  await other.evaluate(()=>document.getSelection().removeAllRanges())
+  assert.equal(await scroll.evaluate(element=>element.scrollTop),readingPosition)
+  assert.equal(await draft.inputValue(),'Check whether reconnecting retries the pending operation.')
+  assert.ok(await draft.evaluate(element=>document.activeElement===element))
+  assert.equal(await button(page,'Changes').isVisible(),false)
+  assert.equal(state.submissions.length,0)
+  await capture(page,'04-open-comment-after-repair-desktop')
+  await page.locator('#selection-cancel').click()
+
+  const sourceOne=tab=>tab.getByRole('button',{name:/^Source 1, src\/transport\.js:/})
+  const popover=tab=>tab.locator('#citation-preview')
+  await sourceOne(page).click()
+  await popover(page).getByText(sourceText,{exact:false}).waitFor()
+  assert.deepEqual(checkNotes,[])
+  await button(page,'Check source').click()
+  await popover(page).getByText('Matches the working tree.').waitFor()
+  assert.deepEqual(checkNotes[0],{docId,version:3,sourceLabel:repaired.label})
+  await popover(page).getByText('Source activity',{exact:true}).click()
+  await popover(page).getByText('Source updated automatically',{exact:true}).waitFor()
+  await capture(page,'05-repaired-source-activity-desktop')
+  await button(page,'Open code evidence').click()
+  const evidence=page.getByRole('dialog',{name:'Code evidence',exact:true})
+  await evidence.getByText('Source activity',{exact:true}).click()
+  await evidence.getByText('Source updated automatically',{exact:true}).waitFor()
+  await button(page,'Close code evidence').click()
+
+  await (await settings(page,'Automatic')).selectOption('manual')
+  await page.getByText('Saved for this workspace.').waitFor()
+  await button(page,'Close repository documents').click()
+
+  await other.reload()
+  await other.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  assert.equal(await sourceOne(other).getAttribute('href'),repaired.href)
+  await other.getByRole('button',{name:/^Source 2,/}).click()
+  await popover(other).getByText('Source activity',{exact:true}).click()
+  await popover(other).getByText('Two passages match the original capture.').waitFor()
+  await capture(other,'06-unresolved-source-390')
+  await button(other,'Close source preview').click()
+  await button(other,'2 sources').click()
+  await other.locator('#citation-check-status').getByText('All 2 sources match.').waitFor()
+  assert.deepEqual(checkNotes[1],{docId,version:3})
+  await capture(other,'07-whole-document-check-390')
+  await button(other,'Close citation check').click()
+
+  await button(other,'Version history').click()
+  await other.locator('#history-menu').getByText(note,{exact:true}).waitFor()
+  await capture(other,'08-repair-in-history-390')
+  await button(other,'Version 2').click()
+  await sourceOne(other).click()
+  await popover(other).getByRole('heading',{name:'src/transport.js:24–25',exact:true}).waitFor()
+  await popover(other).getByText('Source activity',{exact:true}).click()
+  await popover(other).getByText('No automatic updates recorded for this source in version 2.').waitFor()
+  await capture(other,'09-pinned-original-source-390')
+  await button(other,'Close source preview').click()
+
+  const proposedSource={href:'repo-evidence:'+'5'.repeat(64),label:'Verified current behavior · src/transport.js:79–83 (555555555555)'}
+  const proposal=store('suggest',{base:3,op:'meaning-change',author:'citation-upkeep',
+    edits:[{target:'body',value:markdown(proposedSource).replace('the same request shape','different request shapes')}]})
+  await page.getByRole('button',{name:'Document'}).getByText('Changes').waitFor()
+  assert.equal(await other.locator('#version').textContent(),'Version 2')
+  assert.equal(await sourceOne(other).getAttribute('href'),old.href)
+  const changes=await openChanges(page)
+  await changes.getByText(/different request shapes/).waitFor()
+  await changes.getByRole('heading',{name:/^Citation upkeep · Suggestion/}).waitFor()
+  await capture(page,'10-meaning-change-staged-desktop')
+  await viewDocument(changes)
+  store('dismiss',{id:proposal.proposal_id})
+  const automatic=await settings(page,'Manual')
+  await automatic.selectOption('automatic')
+  await page.getByText('Saved for this workspace.').waitFor()
+  await button(page,'Close repository documents').click()
+  const relocated={href:'repo-evidence:'+'4'.repeat(64),label:'Verified current behavior · src/transport.js:63–64 (444444444444)'}
+  publishRepair(3,markdown(repaired).replace(link(unresolved),link(relocated)))
+  await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+  await button(other,'Version history').click()
+  await button(other,'Version 4 Latest').waitFor()
+  assert.equal(await other.locator('#version').textContent(),'Version 2')
+  assert.equal(await sourceOne(other).getAttribute('href'),old.href)
+  await button(other,'Version history').click()
+  await button(other,'Restore as suggestion').click()
+  await other.getByRole('region',{name:'Review changes'}).waitFor()
+  await capture(other,'11-restore-in-changes-390')
+  await acceptAllChanges(other)
+  await other.locator('#version').getByText('Version 5',{exact:true}).waitFor()
+  assert.equal(await sourceOne(other).getAttribute('href'),old.href)
+  assert.equal(store('snapshot').fields.body,markdown(old))
+  await capture(other,'12-original-restored-390')
 })
 
 test('version history keeps drafts and pending previews separate from committed document views',async t=>{

@@ -1,4 +1,5 @@
 mod artifact_updates;
+mod citation_upkeep;
 mod claude_commands;
 mod claude_sessions;
 mod clipboard;
@@ -166,6 +167,11 @@ fn desktop_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "--citation-upkeep-worker") {
+        ensure!(args.len() == 2, "Expected a citation upkeep job on stdin.");
+        return code_evidence::upkeep::worker();
+    }
+    citation_upkeep::enable_worker();
     if args.get(1).is_some_and(|a| a == "--diagram-preview-worker") {
         ensure!(
             args.len() == 5,
@@ -231,6 +237,12 @@ fn main() -> Result<()> {
                     app.manage(watcher);
                 }
                 Err(error) => eprintln!("Could not watch workspace documents: {error}"),
+            }
+            match citation_upkeep::start(&app.path().app_data_dir()?) {
+                Ok(scheduler) => {
+                    app.manage(scheduler);
+                }
+                Err(error) => eprintln!("Could not start citation upkeep: {error}"),
             }
             workspace::recover_followups(&app.path().app_data_dir()?, &app.state::<Shared>());
             Ok(())

@@ -1,5 +1,7 @@
 mod claude;
 mod codex;
+mod investigation;
+pub(crate) use investigation::investigate;
 #[cfg(test)]
 mod fixture_adapter;
 mod registry;
@@ -93,6 +95,7 @@ impl Provider {
             adapter: (registration.adapter)(),
             context: Context {
                 kind,
+                private: false,
                 cwd,
                 expected_id: thread_id,
                 requested_model: model,
@@ -198,6 +201,7 @@ enum Phase {
 
 struct Context {
     kind: ProviderKind,
+    private: bool,
     cwd: PathBuf,
     expected_id: Option<String>,
     requested_model: Option<String>,

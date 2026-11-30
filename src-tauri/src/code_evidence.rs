@@ -12,6 +12,7 @@ use std::{
 };
 
 pub mod audit;
+pub mod upkeep;
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_SOURCE_LINES: usize = 5000;
@@ -266,15 +267,18 @@ impl Evidence {
         )
     }
 
-    fn citation(&self, id: &str, kind: &str) -> String {
+    fn citation_label(&self, kind: &str) -> String {
         let revision = &self.source.revision;
         let identity = if revision.committed {
             revision.commit.as_deref().unwrap_or(&revision.digest)
         } else {
             &revision.digest
         };
-        let label = format!("{kind} · {} ({})", self.location(), &identity[..12]);
-        let escaped: String = label
+        format!("{kind} · {} ({})", self.location(), &identity[..12])
+    }
+
+    fn escaped_citation_label(&self, kind: &str) -> String {
+        self.citation_label(kind)
             .chars()
             .flat_map(|c| {
                 let escape = matches!(
@@ -283,7 +287,11 @@ impl Evidence {
                 );
                 escape.then_some('\\').into_iter().chain(std::iter::once(c))
             })
-            .collect();
+            .collect()
+    }
+
+    fn citation(&self, id: &str, kind: &str) -> String {
+        let escaped = self.escaped_citation_label(kind);
         format!("[{escaped}](repo-evidence:{id})")
     }
 
@@ -392,22 +400,27 @@ fn validate_and_store(
         end_line,
         symbol,
     };
-    let snapshot = serde_json::to_string(&evidence)?;
-    let id = digest(snapshot.as_bytes());
     let tx = db.unchecked_transaction()?;
-    tx.execute(
+    let id = store_evidence(&tx, folder, &evidence)?;
+    tx.commit()?;
+    Ok((id, evidence))
+}
+
+fn store_evidence(db: &Connection, folder: &Path, evidence: &Evidence) -> Result<String> {
+    let snapshot = serde_json::to_string(evidence)?;
+    let id = digest(snapshot.as_bytes());
+    db.execute(
         "INSERT OR IGNORE INTO code_evidence(id, snapshot) VALUES (?,?)",
         [&id, &snapshot],
     )?;
-    tx.execute(
+    db.execute(
         "INSERT OR IGNORE INTO repo_code_evidence(repo_path, evidence_id) VALUES (?,?)",
         [
             folder.to_str().context("Folder name is not valid UTF-8")?,
             &id,
         ],
     )?;
-    tx.commit()?;
-    Ok((id, evidence))
+    Ok(id)
 }
 
 pub fn capture(
@@ -996,6 +1009,7 @@ fn parse_forge_permalink(href: &str) -> Option<ParsedPermalink> {
 }
 
 struct MarkdownLink {
+    label_end: usize,
     dest_start: usize,
     dest_end: usize,
     label: String,
@@ -1168,6 +1182,7 @@ fn scan_markdown_links(markdown: &str) -> Vec<MarkdownLink> {
                     if let Some(close) = close {
                         if href_end > href_start {
                             links.push(MarkdownLink {
+                                label_end,
                                 dest_start: href_start,
                                 dest_end: href_end,
                                 label: unescape_markdown_label(&markdown[label_start..label_end]),

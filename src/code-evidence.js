@@ -1,6 +1,7 @@
 import './code-evidence.css'
 import { browserMode } from './transport.js'
 import { citationId, isPortableCodeLink } from './document-citations.js'
+import { mountCitationSourceActivity } from './citation-source-activity.js'
 
 function sourceLines(text) {
   const lines=text.split(/\r?\n/)
@@ -13,11 +14,12 @@ function provenance({commit,digest,committed}) {
     +(commit ? ' · Base '+commit.slice(0,12) : '')
 }
 
-export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
+export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCitation}) {
   const el=id=>root.querySelector('#'+id)
   const dialog=el('code-evidence-dialog'), trigger=el('attach-code')
   const heading=el('code-evidence-heading'), location=el('code-evidence-location'), status=el('code-evidence-status')
   const remoteLink=el('code-evidence-remote')
+  const sourceActivity=mountCitationSourceActivity(dialog.querySelector('.code-evidence-activity'),call)
   const inspectForm=el('inspect-code-form'), captureForm=el('capture-code-form'), preview=el('code-evidence-preview')
   const path=el('code-path'), first=el('code-start'), last=el('code-end'), symbol=el('code-symbol')
   const options=el('code-path-options'), matchLabel=el('code-symbol-matches'), matches=el('code-symbol-line')
@@ -56,6 +58,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
   function reset(title,metadata,picking) {
     ++sequence
     afterClose=undefined
+    sourceActivity(null)
     source=undefined
     busy=false
     heading.textContent=title
@@ -98,6 +101,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
   }
   el('close-code-evidence').onclick=()=>dialog.close()
   dialog.addEventListener('close',()=>{
+    sourceActivity(null)
     const restore=afterClose
     afterClose=undefined
     restore?.()
@@ -236,8 +240,9 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
     report(notice || (sourceAvailable ? '' : 'The original source is unavailable or has changed. Showing the code captured for this citation.'))
   }
 
-  async function open(id,label) {
+  async function open(id,label,viewed=null) {
     reset('Code evidence',label,false)
+    sourceActivity(viewed,'repo-evidence:'+id,label)
     const current=sequence
     report('Opening the captured source…')
     try {
@@ -249,14 +254,15 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
     }
   }
 
-  async function openCitation(href,label) {
+  async function openCitation(href,label,viewed) {
     const external=/^https?:\/\//i.test(href)
     if (!external) {
       reset('Code evidence',label,false)
+      sourceActivity(viewed,href,label)
       const current=sequence
       report('Opening the cited source…')
       try {
-        const result=await call('open_code_citation',{href,label,docId:documentId()})
+        const result=await call('open_code_citation',{href,label,docId:viewed?.docId || documentId()})
         if (!dialog.open || current!==sequence) return
         if (result.matched) displayEvidence(result)
         else report('This code citation could not be resolved.')
@@ -266,18 +272,24 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
       return
     }
     const request=++sequence
+    const current=()=>{
+      const displayed=viewedCitation()
+      return request===sequence && (!viewed || (displayed?.docId===viewed.docId && displayed.version===viewed.version))
+    }
     try {
-      const result=await call('open_code_citation',{href,label,docId:documentId()})
-      if (request!==sequence) return
+      const result=await call('open_code_citation',{href,label,docId:viewed?.docId || documentId()})
+      if (!current()) return
       if (!result.matched) {
         await call('open_link',{url:href})
         return
       }
       reset('Code evidence',label,false)
+      sourceActivity(viewed,href,label)
       displayEvidence(result)
     } catch(error) {
-      if (request!==sequence) return
+      if (!current()) return
       reset('Code evidence',label,false)
+      sourceActivity(viewed,href,label)
       showRemote(href)
       report(error.message || String(error))
     }
@@ -289,23 +301,25 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
     if (window.getSelection && !window.getSelection().isCollapsed) return
     const href=link.getAttribute('href')
     const id=citationId(href)
+    const viewed=link.closest('#body') ? viewedCitation() : null
     if (id) {
       event.preventDefault()
       event.stopPropagation()
-      void open(id,link.textContent)
+      void open(id,link.textContent,viewed)
       return
     }
     if (isPortableCodeLink(href) && link.closest('.document,#change-queue,.message-body')) {
       event.preventDefault()
       event.stopPropagation()
-      void openCitation(href,link.textContent)
+      void openCitation(href,link.textContent,viewed)
     }
   },{capture:true})
 
   return {
     open,
-    showCitation(result,label,restore) {
+    showCitation(result,label,restore,viewed,href) {
       reset('Code evidence',label,false)
+      sourceActivity(viewed,href,label)
       afterClose=restore
       displayEvidence(result)
     },

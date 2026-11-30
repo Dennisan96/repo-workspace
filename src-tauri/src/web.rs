@@ -1,7 +1,7 @@
 // One development server owns this host. Tabs share its workspace sessions.
 // EOF shuts down the host when the development server exits.
 use crate::{
-    artifact_updates,
+    artifact_updates, citation_upkeep,
     workspace::{self, Command, ProviderRequest, Shared},
 };
 use anyhow::Result;
@@ -163,6 +163,13 @@ pub fn serve(root: &Path) -> Result<()> {
             None
         }
     };
+    let upkeep = match citation_upkeep::start(root) {
+        Ok(scheduler) => Some(scheduler),
+        Err(error) => {
+            eprintln!("Could not start citation upkeep: {error}");
+            None
+        }
+    };
     workspace::recover_followups(root, &state);
     // Discovery and repository reads run after capturing their inputs in session
     // order, leaving chat controls available during those read-only jobs.
@@ -202,6 +209,7 @@ pub fn serve(root: &Path) -> Result<()> {
     }
     drop(in_flight);
     let _ = drained.recv();
+    drop(upkeep);
     state.shutdown();
     Ok(())
 }

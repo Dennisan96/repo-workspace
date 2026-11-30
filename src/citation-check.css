@@ -79,6 +79,13 @@
 }
 #citation-preview-code { max-height: 12em; white-space: pre-wrap; }
 .citation-popover summary { cursor: pointer; padding-block: 4px; }
+.citation-preview-actions { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+#citation-preview-version,.citation-activity-list time { color: var(--muted); }
+#citation-source-activity { margin-top: 5px; border-top: 1px solid var(--line); }
+.citation-activity-list { list-style: none; margin: 0 0 4px; padding: 0; }
+.citation-activity-list li + li { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+#code-evidence-dialog .code-evidence-activity { margin: 0 14px; font-size: 12px; overflow: auto; }
+.code-evidence-activity summary { cursor: pointer; padding-block: 4px; }
 #citation-check-disclosure { color: #624d76; }
 #citation-check-results { list-style: none; margin: 1px 0; padding: 0; }
 #citation-check-results li + li { border-top: 1px solid var(--line); }
