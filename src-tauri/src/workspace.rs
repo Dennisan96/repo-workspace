@@ -270,7 +270,7 @@ fn open_repository_document(
     harness: &str,
 ) -> Result<Value> {
     ensure!(
-        !w.running()?,
+        !w.running(),
         "Wait for the agent turn to finish before opening a document."
     );
     ProviderKind::try_from(harness).map_err(|e| anyhow!(e))?;
