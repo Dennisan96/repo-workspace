@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions, TryLockError},
     io::{BufRead, BufReader},
@@ -399,6 +400,14 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS migrated_sources(
             source TEXT PRIMARY KEY,
             migrated_at INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS legacy_artifact_migrations(
+            source TEXT PRIMARY KEY,
+            artifact_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS legacy_session_artifacts(
+            session_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL REFERENCES legacy_artifact_migrations(source)
          );",
     )?;
     Ok(())
@@ -619,54 +628,60 @@ fn migrate_legacy_files(root: &Path, db: &mut Connection) -> Result<()> {
     }
 
     if !candidates.is_empty() {
-        // Migrate richer legacy DBs first so the most up-to-date copy of a repo Markdown file seeds its canonical document.
-        candidates.sort_by(|a, b| {
-            legacy_version_count(&root.join(&b.2)).cmp(&legacy_version_count(&root.join(&a.2)))
+        // Prefer the history with the highest revision, breaking ties by source filename.
+        candidates.sort_by_cached_key(|(session, folder, file)| {
+            (
+                Reverse(legacy_version_count(&root.join(file))),
+                file.clone(),
+                session.clone(),
+                folder.clone(),
+            )
         });
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut migrated_files: HashMap<String, Option<String>> = HashMap::new();
         for (session, folder, file) in candidates {
             let session_key = format!("legacy-session-db:{session}:{file}");
             if source_migrated(&tx, &session_key)? {
                 continue;
             }
-            let doc_id = if let Some(cached) = migrated_files.get(&file) {
-                cached.clone()
-            } else {
-                let file_key = format!("legacy-artifact:{file}");
+            let file_key = format!("legacy-artifact:{file}");
+            let artifact = if !source_migrated(&tx, &file_key)? {
                 let fallback_id = format!(
                     "legacy-{:x}",
                     Sha256::digest(format!("{folder}:{file}").as_bytes())
                 );
-                let result = if !source_migrated(&tx, &file_key)? {
-                    let migrated = store::migrate_legacy_artifact_db(
-                        &tx,
-                        &root.join(&file),
-                        &folder,
-                        &fallback_id,
+                let migrated = store::migrate_legacy_artifact_db(
+                    &tx,
+                    &root.join(&file),
+                    &folder,
+                    &fallback_id,
+                )?;
+                if let Some(artifact) = &migrated {
+                    tx.execute(
+                        "INSERT INTO legacy_artifact_migrations(source, artifact_json) VALUES (?, ?)",
+                        params![file, serde_json::to_string(artifact)?],
                     )?;
-                    mark_migrated(&tx, &file_key)?;
-                    migrated
-                } else if store::document_meta(&tx, &fallback_id)?.is_some() {
-                    Some(fallback_id)
-                } else {
-                    None
-                };
-                migrated_files.insert(file.clone(), result.clone());
-                result
+                }
+                mark_migrated(&tx, &file_key)?;
+                migrated
+            } else {
+                tx.query_row(
+                    "SELECT artifact_json FROM legacy_artifact_migrations WHERE source = ?",
+                    [&file],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?
             };
-            if let Some(doc_id) = doc_id {
-                set_active_doc_if_unset(&tx, &session, &doc_id)?;
-                if let Some(chat_json) = tx
-                    .query_row(
-                        "SELECT data FROM chats WHERE session = ?",
-                        [&session],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                {
-                    if let Ok(chat) = serde_json::from_str::<Value>(&chat_json) {
-                        sync_chat_comments(&tx, &session, &chat)?;
+            if let Some(artifact) = artifact {
+                set_active_doc_if_unset(&tx, &session, &artifact.doc_id)?;
+                if session_folder(&tx, &session)?.is_none_or(|bound| bound == folder) {
+                    let linked = tx.execute(
+                        "INSERT OR IGNORE INTO legacy_session_artifacts(session_id, source) VALUES (?, ?)",
+                        params![session, file],
+                    )?;
+                    if linked == 1 {
+                        migrate_legacy_chat_references(&tx, &session, &artifact)?;
                     }
                 }
             }
@@ -676,6 +691,131 @@ fn migrate_legacy_files(root: &Path, db: &mut Connection) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn migrate_legacy_chat_references(
+    tx: &Transaction,
+    session: &str,
+    artifact: &store::LegacyArtifact,
+) -> Result<()> {
+    let chat_json = tx
+        .query_row(
+            "SELECT data FROM chats WHERE session = ?",
+            [&session],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(mut chat) = chat_json.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+        return Ok(());
+    };
+    if let Some(items) = chat.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(references) = item.get_mut("references") {
+                remap_legacy_references(references, artifact);
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE chats SET data = ? WHERE session = ?",
+        params![chat.to_string(), session],
+    )?;
+    sync_chat_comments(tx, session, &chat)?;
+    Ok(())
+}
+
+fn legacy_session_artifact(
+    db: &Connection,
+    session: &str,
+) -> Result<Option<store::LegacyArtifact>> {
+    let raw: Option<String> = db.query_row(
+        "SELECT artifact_json FROM legacy_session_artifacts JOIN legacy_artifact_migrations USING(source)
+         WHERE session_id = ?",
+        [session],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+fn remap_legacy_references(references: &mut Value, artifact: &store::LegacyArtifact) {
+    let Some(references) = references.as_array_mut() else {
+        return;
+    };
+    for reference in references {
+        if !reference.is_object()
+            || reference["docId"].as_str().is_some_and(|id| !id.is_empty())
+            || reference["codeEvidenceId"].is_string()
+        {
+            continue;
+        }
+        if reference["version"].is_number()
+            || reference["anchor"].is_object()
+            || reference["comment"].is_string()
+            || reference["suggestion"].is_object()
+            || reference["baseProposalId"].is_number()
+        {
+            reference["docId"] = json!(artifact.doc_id);
+        }
+        if let Some(id) = reference["baseProposalId"]
+            .as_i64()
+            .and_then(|id| artifact.proposal_ids.get(&id))
+        {
+            reference["baseProposalId"] = json!(id);
+        }
+        if let Some(old_id) = reference["suggestion"]["id"].as_i64() {
+            if let Some(id) = artifact.proposal_ids.get(&old_id) {
+                reference["suggestion"]["id"] = json!(id);
+                let prefix = format!("Suggestion {old_id} · ");
+                if let Some(detail) = reference["suggestion"]["label"]
+                    .as_str()
+                    .and_then(|label| label.strip_prefix(&prefix))
+                {
+                    reference["suggestion"]["label"] = json!(format!("Suggestion {id} · {detail}"));
+                }
+                if let Some(label) = reference["label"].as_str() {
+                    reference["label"] = json!(label.replacen(
+                        &format!("suggestion {old_id}, base version "),
+                        &format!("suggestion {id}, base version "),
+                        1,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn legacy_client_references(db: &Connection, session: &str, refs: Option<&Value>) -> Result<Value> {
+    let mut refs = refs
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    if let Some(artifact) = legacy_session_artifact(db, session)? {
+        remap_legacy_references(&mut refs, &artifact);
+    }
+    Ok(refs)
+}
+
+fn remap_legacy_review_proposals(review: &mut Value, ids: &HashMap<i64, i64>) {
+    review["previewedProposal"] = json!(review["previewedProposal"]
+        .as_i64()
+        .and_then(|id| ids.get(&id)));
+    let feedback: Vec<_> = review["feedbackPreviews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| ids.get(&id.as_i64()?))
+        .collect();
+    review["feedbackPreviews"] = json!(feedback);
+    let accepted: Vec<_> = review["reviewAccepted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|key| {
+            let (proposal, index) = key.as_str()?.split_once(':')?;
+            let id = ids.get(&proposal.parse::<i64>().ok()?)?;
+            Some(format!("{id}:{}", index.parse::<usize>().ok()?))
+        })
+        .collect();
+    review["reviewAccepted"] = json!(accepted);
 }
 
 pub fn active_doc_id(db: &Connection, session: &str) -> Result<Option<String>> {
@@ -1499,11 +1639,7 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
             order += 1;
             // Legacy catalog entries could carry an inline draft string without a separate draft key.
             if let Some(text) = entry["draft"].as_str().filter(|t| !t.is_empty()) {
-                let refs = entry
-                    .get("references")
-                    .filter(|v| v.is_array())
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
+                let refs = legacy_client_references(&tx, id, entry.get("references"))?;
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO session_drafts(session_id, text, text_id, references_json, version, updated_at)
                      VALUES (?, ?, 'legacy', ?, 'migrated-catalog', ?)",
@@ -1520,11 +1656,7 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
         for (session_id, draft) in drafts {
             let text = draft["text"].as_str().unwrap_or("");
             let text_id = draft["textId"].as_str().unwrap_or("legacy");
-            let refs = draft
-                .get("references")
-                .filter(|v| v.is_array())
-                .cloned()
-                .unwrap_or_else(|| json!([]));
+            let refs = legacy_client_references(&tx, session_id, draft.get("references"))?;
             let version = draft["version"].as_str().unwrap_or("migrated");
             let changed = tx.execute(
                 "INSERT OR IGNORE INTO session_drafts(session_id, text, text_id, references_json, version, updated_at)
@@ -1553,11 +1685,7 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
             };
             let text = sub["text"].as_str().unwrap_or("");
             let text_id = sub["textId"].as_str().unwrap_or("");
-            let refs = sub
-                .get("references")
-                .filter(|v| v.is_array())
-                .cloned()
-                .unwrap_or_else(|| json!([]));
+            let refs = legacy_client_references(&tx, session_id, sub.get("references"))?;
             tx.execute(
                 "INSERT OR IGNORE INTO pending_submissions(run_id, session_id, text, text_id, references_json)
                  VALUES (?, ?, ?, ?, ?)",
@@ -1571,11 +1699,17 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
             let Some(session_id) = item["sessionId"].as_str() else {
                 continue;
             };
+            let legacy_artifact = legacy_session_artifact(&tx, session_id)?;
             let doc_id = item["docId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .or_else(|| active_doc_id(&tx, session_id).ok().flatten())
+                .or_else(|| {
+                    legacy_artifact
+                        .as_ref()
+                        .map(|artifact| artifact.doc_id.clone())
+                })
+                .or(active_doc_id(&tx, session_id)?)
                 .unwrap_or_else(|| store::DEFAULT_DOC.to_owned());
             let mut current = read_doc_review_state(&tx, session_id, &doc_id)?;
             let exists: bool = tx.query_row(
@@ -1604,6 +1738,10 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
             }
             if let Some(panel) = item["panelState"].as_str() {
                 current["panelState"] = json!(panel);
+            }
+            if let Some(artifact) = legacy_artifact.filter(|artifact| artifact.doc_id == doc_id) {
+                // Version numbers remain local to each recovered document.
+                remap_legacy_review_proposals(&mut current, &artifact.proposal_ids);
             }
             tx.execute(
                 "INSERT OR IGNORE INTO doc_review_state(

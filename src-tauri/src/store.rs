@@ -1306,15 +1306,19 @@ fn legacy_table_exists(db: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
-/// Migrate a legacy per-session or per-repo artifact SQLite database into the unified schema.
-/// Returns `Ok(Some(doc_id))` if the legacy DB contained a document (or matched an already migrated
-/// repo file), or `Ok(None)` if it had no active artifact.
+#[derive(Deserialize, Serialize)]
+pub struct LegacyArtifact {
+    pub doc_id: String,
+    pub proposal_ids: HashMap<i64, i64>,
+}
+
+/// Migrate an active legacy artifact and keep its version numbers local to its document.
 pub fn migrate_legacy_artifact_db(
     tx: &Transaction,
     legacy_path: &Path,
     repo_path: &str,
     fallback_doc_id: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<LegacyArtifact>> {
     if !legacy_path.is_file() {
         return Ok(None);
     }
@@ -1426,9 +1430,51 @@ pub fn migrate_legacy_artifact_db(
         return Ok(None);
     }
 
-    if let Some((ref file_path, _, _)) = binding {
+    let mut recovered_from = None;
+    if let Some((file_path, _, _)) = &binding {
         if let Some(existing) = find_document_by_file(tx, repo_path, file_path)? {
-            return Ok(Some(existing));
+            let mut matching_history = !versions.is_empty();
+            for (version, doc) in &versions {
+                let stored: Option<(String, bool)> = tx.query_row(
+                    "SELECT doc, is_repo_revision FROM doc_versions WHERE doc_id = ? AND version = ?",
+                    params![existing, version],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?;
+                let Some((stored_doc, is_repo_revision)) = stored else {
+                    matching_history = false;
+                    break;
+                };
+                if is_repo_revision != repo_revs.contains(version)
+                    || serde_json::from_str::<Value>(&stored_doc)?
+                        != serde_json::from_str::<Value>(doc)?
+                {
+                    matching_history = false;
+                    break;
+                }
+            }
+            let mut has_review_history = !proposals.is_empty();
+            for table in ["review_commits", "resolved_comments", "reopened_comments"] {
+                if legacy_table_exists(&legacy, table)?
+                    && legacy.query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                        [],
+                        |row| row.get(0),
+                    )?
+                {
+                    has_review_history = true;
+                    break;
+                }
+            }
+            if matching_history && !has_review_history {
+                return Ok(Some(LegacyArtifact {
+                    doc_id: existing,
+                    proposal_ids: HashMap::new(),
+                }));
+            }
+
+            // Distinct histories need their own head so the original proposals and drafts
+            // remain reviewable. Only the canonical document can write to the original path.
+            recovered_from = Some(file_path.clone());
         }
     }
 
@@ -1452,9 +1498,13 @@ pub fn migrate_legacy_artifact_db(
         .unwrap_or_default();
 
     let now = now_ms();
-    let (file_path, expected_hash, format) = match binding {
+    let (file_path, expected_hash, format) = match binding.filter(|_| recovered_from.is_none()) {
         Some((p, e, f)) => (Some(p), e, f),
         None => (None, None, None),
+    };
+    let title = match recovered_from {
+        Some(path) => format!("{latest_title} (recovered from {path})"),
+        None => latest_title,
     };
     tx.execute(
         "INSERT OR IGNORE INTO documents(id, repo_path, file_path, title, expected_hash, format, created_at, updated_at)
@@ -1463,7 +1513,7 @@ pub fn migrate_legacy_artifact_db(
             fallback_doc_id,
             repo_path,
             file_path,
-            latest_title,
+            title,
             expected_hash,
             format,
             now,
@@ -1564,7 +1614,11 @@ pub fn migrate_legacy_artifact_db(
                         }
                     }
                 }
-                serde_json::to_string(&picks)?
+                // Match the commit path's encoding so a retry finds the migrated result.
+                match serde_json::from_value::<Vec<crate::review_queue::Pick>>(json!(picks)) {
+                    Ok(picks) => serde_json::to_string(&picks)?,
+                    Err(_) => picks_raw,
+                }
             } else {
                 picks_raw
             };
@@ -1597,7 +1651,10 @@ pub fn migrate_legacy_artifact_db(
         }
     }
 
-    Ok(Some(fallback_doc_id.to_owned()))
+    Ok(Some(LegacyArtifact {
+        doc_id: fallback_doc_id.to_owned(),
+        proposal_ids: id_map,
+    }))
 }
 
 #[cfg(test)]
