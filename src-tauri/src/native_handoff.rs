@@ -1,7 +1,7 @@
 use crate::{
     provider::ProviderKind,
     session_store::{self, FolderBinding, Snapshot, Status},
-    workspace::{binary, ensure_id, recorded_harness, require_folder},
+    workspace::{binary, ensure_id, require_folder},
 };
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -37,20 +37,25 @@ struct Handoff {
 }
 
 fn identity<'a>(
-    root: &Path,
+    db: &Connection,
     session: &str,
     snapshot: &'a Snapshot,
 ) -> Result<(ProviderKind, &'a str)> {
     let id = snapshot.chat["remote"].as_str().context(
         "Send a message and wait for a saved conversation before continuing in terminal.",
     )?;
-    let kind = match snapshot.chat["harness"].as_str() {
-        Some(harness) => ProviderKind::try_from(harness),
-        None => recorded_harness(root, session)
-            .ok_or("The saved conversation's provider is unavailable.".to_owned())
-            .and_then(|harness| ProviderKind::try_from(harness.as_str())),
-    }
-    .map_err(anyhow::Error::msg)?;
+    let harness = if let Some(harness) = snapshot.chat["harness"].as_str() {
+        harness.to_owned()
+    } else {
+        db.query_row(
+            "SELECT harness FROM session_catalog WHERE session=?",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("The saved conversation's provider is unavailable.")?
+    };
+    let kind = ProviderKind::try_from(harness.as_str()).map_err(anyhow::Error::msg)?;
     kind.terminal_resume()?;
     kind.validate_resume(id).map_err(anyhow::Error::msg)?;
     Ok((kind, id))
@@ -137,6 +142,19 @@ fn check_idle(kind: ProviderKind, page: &Value) -> Result<()> {
     Ok(())
 }
 
+fn check_resume(kind: ProviderKind, folder: &Path, id: &str) -> Result<()> {
+    kind.confirm_resume(folder, id, binary).map_err(|error| {
+        if error.to_string().contains("active writer") {
+            anyhow::anyhow!(
+                "This conversation is in use in {}. Close it in the client that owns it, then try again.",
+                kind.label()
+            )
+        } else {
+            anyhow::anyhow!("{} could not resume the original conversation. {error}", kind.label())
+        }
+    })
+}
+
 fn messages(page: &Value) -> Result<&[Value]> {
     page["messages"]
         .as_array()
@@ -195,7 +213,7 @@ pub fn request(
     let mut db = session_store::open(root)?;
     let folder = Path::new(&binding.folder);
     let snapshot = session_store::read(&db, session)?;
-    let (kind, id) = identity(root, session, &snapshot)?;
+    let (kind, id) = identity(&db, session, &snapshot)?;
     session_store::require_binding(&db, session, binding)?;
     let existing = handoff(&db, kind, id)?;
     let describe = |active: Option<&Handoff>| -> Result<Value> {
@@ -221,7 +239,7 @@ pub fn request(
     )?;
     let mut current = session_store::recover_locked(&mut db, root, session)?;
     ensure!(
-        identity(root, session, &current)? == (kind, id),
+        identity(&db, session, &current)? == (kind, id),
         "The conversation changed. Reopen the handoff."
     );
     ensure!(
@@ -262,6 +280,7 @@ pub fn request(
                 page = checked_page(kind, folder, id, Some(cursor))?;
                 scanned += 1;
             };
+            check_resume(kind, folder, id)?;
             let token: String =
                 db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
             let active = Handoff {
@@ -300,6 +319,7 @@ pub fn request(
                 Ok(page) => {
                     check_idle(kind, &page)?;
                     if matches!(action, Action::Return) {
+                        check_resume(kind, folder, id)?;
                         history_after(kind, folder, id, page, active.anchor.as_deref())?
                     } else {
                         Vec::new()
@@ -347,7 +367,7 @@ pub fn launch(root: &Path, session: &str, token: &str) -> Result<()> {
     ensure_id(session)?;
     let db = session_store::open(root)?;
     let snapshot = session_store::read(&db, session)?;
-    let (kind, id) = identity(root, session, &snapshot)?;
+    let (kind, id) = identity(&db, session, &snapshot)?;
     let _session = session_store::lock(root, session)?.context(TERMINAL_ACTIVE)?;
     let _native = lease(root, kind, id)?.context(TERMINAL_ACTIVE)?;
     let active =
@@ -364,6 +384,7 @@ pub fn launch(root: &Path, session: &str, token: &str) -> Result<()> {
     require_folder(&folder, &identity)?;
     let page = checked_page(kind, &folder, id, None)?;
     check_idle(kind, &page)?;
+    check_resume(kind, &folder, id)?;
     require_folder(&folder, &identity)?;
     let mut command = Command::new(binary(kind)?);
     command

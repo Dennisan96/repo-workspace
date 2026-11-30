@@ -36,7 +36,7 @@ function persist(question,reply) {
 
 const terminal=provider==='codex' ? args[0]==='resume' : args.length===2 && args[0]==='--resume'
 if(terminal) {
-  assert.deepEqual(args,provider==='codex' ? ['resume','--',thread] : ['--resume',thread])
+  assert.deepEqual(args,provider==='codex' ? ['resume','--no-daemon','--',thread] : ['--resume',thread])
   const doc=readFileSync(join(cwd,"docs/Owner's "+provider+".md"),'utf8')
   assert.match(doc,/\\?Retry from the delivery queue/)
   audit({mode:'terminal',args,cwd})
@@ -87,7 +87,12 @@ if(terminal) {
     }
     if(method==='thread/start' || method==='thread/resume') {
       if(method==='thread/resume') assert.equal(params.threadId,thread)
-      audit({mode:'workspace',resume:params.threadId || null,cwd})
+      const probe=method==='thread/resume' && !params.developerInstructions
+      if (probe && existsSync(marker('active-writer'))) {
+        send({id,error:{code:-32600,message:'The thread already has an active writer'}})
+        return
+      }
+      if (!probe) audit({mode:'workspace',resume:params.threadId || null,cwd})
       send({id,result:{thread:{id:thread}}})
     }
     if(method==='turn/start') {

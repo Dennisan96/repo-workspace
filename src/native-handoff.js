@@ -1,6 +1,6 @@
 import { labelForHarness } from './harness-catalog.js'
 
-export function mountNativeHandoff(root,{call,chat,record,hasDocument,saveDocument}) {
+export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocument}) {
   const $=id=>root.querySelector('#'+id)
   const trigger=$('open-native-handoff'), dialog=$('native-handoff'), close=$('close-native-handoff')
   const heading=$('native-handoff-heading'), action=$('native-handoff-action'), end=$('native-end-handoff')
@@ -39,12 +39,13 @@ export function mountNativeHandoff(root,{call,chat,record,hasDocument,saveDocume
   }
 
   async function loadDocument(request) {
-    if (!hasDocument()) return
+    const docId=getDocumentId()
+    if (!docId) return
     const section=$('native-handoff-document'), note=$('native-handoff-document-note')
     section.hidden=false
     note.textContent='Checking the repository file…'
     try {
-      const result=await call('repo_document_status')
+      const result=await call('repo_document_status',{docId})
       if (request!==generation) return
       const saved=Boolean(result.saved && result.path && !result.conflict)
       note.textContent=saved ? 'Give the agent this path from the selected folder.'

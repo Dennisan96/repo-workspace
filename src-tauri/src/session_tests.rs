@@ -1,6 +1,7 @@
 use super::*;
 use std::{
-    fs, process, thread,
+    fs::{self, File},
+    process, thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -121,7 +122,10 @@ fn chat_import_and_turn_claims_are_revision_checked_and_idempotent() -> Result<(
         .call("save_chat", json!({"data":"{\"items\":[]}"}))
         .is_err());
     assert!(fixture
-        .call("turn_submit", serde_json::to_value(submission(&fixture, RUN, 0))?)
+        .call(
+            "turn_submit",
+            serde_json::to_value(submission(&fixture, RUN, 0))?
+        )
         .unwrap_err()
         .to_string()
         .contains("The chat changed"));
@@ -334,13 +338,19 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
     assert_eq!(stopped["turn"]["accepted"], true);
     assert_eq!(fixture.call("turn_stop", json!({"runId":RUN}))?, stopped);
     for file in [
-        fixture.data.join("session-folders.sqlite"),
+        fixture.data.join(session_store::UNIFIED_DB_NAME),
         fixture
             .data
             .join("session-events")
             .join(format!("{CHAT}.jsonl")),
     ] {
         assert!(!String::from_utf8_lossy(&fs::read(file)?).contains("workspace-secret-answer"));
+    }
+    let wal = fixture
+        .data
+        .join(format!("{}-wal", session_store::UNIFIED_DB_NAME));
+    if wal.is_file() {
+        assert!(!String::from_utf8_lossy(&fs::read(wal)?).contains("workspace-secret-answer"));
     }
     Ok(())
 }
@@ -466,7 +476,11 @@ fn ambiguous_delivery_keeps_its_identity_through_a_subsequent_rejection() -> Res
     assert_eq!(uncertain["chat"]["items"], json!([]));
 
     let acknowledged = fixture.call("turn_acknowledge_uncertain", json!({"runId":RUN}))?;
-    let mut retry = submission(&fixture, NEXT_RUN, acknowledged["revision"].as_i64().unwrap());
+    let mut retry = submission(
+        &fixture,
+        NEXT_RUN,
+        acknowledged["revision"].as_i64().unwrap(),
+    );
     retry.resume = uncertain["chat"]["remote"].as_str().map(str::to_owned);
     start_identity_fixture(&fixture, &retry, "reject")?;
     let failed = fixture.wait(|shot| shot["turn"]["state"] == "failed")?;
@@ -554,9 +568,15 @@ fn a_stale_folder_cannot_claim_a_turn_or_choose_a_document_provider() -> Result<
             .call_from(state, "turn_submit", serde_json::to_value(&stale)?)
             .unwrap_err();
         assert_eq!(rejected.to_string(), session_store::CHANGED_FOLDER);
-        let rejected = fixture.call_from(state, "set_document_harness", json!({
-            "harness":"claude","expectedRevision":0,"binding":stale.binding
-        })).unwrap_err();
+        let rejected = fixture
+            .call_from(
+                state,
+                "set_document_harness",
+                json!({
+                    "harness":"claude","expectedRevision":0,"binding":stale.binding
+                }),
+            )
+            .unwrap_err();
         assert_eq!(rejected.to_string(), session_store::CHANGED_FOLDER);
     }
     assert!(fixture.snapshot()?["turn"].is_null());
@@ -622,5 +642,605 @@ fn a_current_uncertain_turn_needs_acknowledgement_before_any_new_host_claim() ->
         .call("turn_acknowledge_uncertain", json!({"runId":RUN}))
         .is_err());
     assert_eq!(fixture.snapshot()?, newer);
+    Ok(())
+}
+
+#[test]
+fn unified_wal_store_migrates_legacy_per_session_dbs_and_client_state() -> Result<()> {
+    let home = std::env::temp_dir().canonicalize()?.join(format!(
+        "repo-workspace-migration-{}-{}",
+        process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    let repo = home.join("repo");
+    let data = home.join("data");
+    fs::create_dir_all(repo.join("docs"))?;
+    fs::create_dir_all(&data)?;
+    let result = (|| -> Result<()> {
+        fs::write(repo.join("docs/spec.md"), "# Spec\n\nOriginal spec.\n")?;
+        let repo_str = repo.to_str().unwrap();
+        let chat_a = "10000000-0000-4000-8000-000000000001";
+        let chat_b = "10000000-0000-4000-8000-000000000002";
+        let chat_c = "10000000-0000-4000-8000-000000000003";
+        let legacy_a_name = format!("{chat_a}-legacy.sqlite");
+        let legacy_b_name = format!("{chat_b}-legacy.sqlite");
+        let legacy_c_name = format!("{chat_c}-legacy.sqlite");
+
+        // Build legacy session-folders.sqlite.
+        let legacy_sessions = rusqlite::Connection::open(data.join("session-folders.sqlite"))?;
+        legacy_sessions.execute_batch(
+            "CREATE TABLE chats(session TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE bindings(session TEXT PRIMARY KEY, folder TEXT NOT NULL);
+             CREATE TABLE artifact_paths(session TEXT, folder TEXT, db TEXT NOT NULL, PRIMARY KEY(session, folder));",
+        )?;
+        let chat_a_data = json!({
+            "harness": "codex",
+            "title": "Legacy Spec Review",
+            "items": [{
+                "id": "turn-1",
+                "kind": "user",
+                "text": "Review spec",
+                "hasCommentIds": true,
+                "references": [{
+                    "id": "comment-1",
+                    "number": 1,
+                    "label": "Document (body, version 1)",
+                    "excerpt": "Original spec.",
+                    "comment": "Clarify timeout handling."
+                }]
+            }]
+        });
+        let chat_b_data = json!({
+            "harness": "claude", "title": "Second Spec Review",
+            "items": [{
+                "id": "turn-2", "kind": "user", "text": "Review the other copy",
+                "hasCommentIds": true,
+                "references": [{
+                    "id":"comment-2", "number":1, "label":"Document (body, version 2)",
+                    "version":2, "baseProposalId":8, "comment":"Check retry handling."
+                }, {
+                    "id":"suggestion-2", "number":2, "label":"Document (suggestion 8, base version 2)",
+                    "suggestion":{"id":8,"label":"Suggestion 8 · Document body","detail":"Add backoff."}
+                }]
+            }]
+        });
+        legacy_sessions.execute(
+            "INSERT INTO chats VALUES (?,?)",
+            [chat_a, &chat_a_data.to_string()],
+        )?;
+        legacy_sessions.execute(
+            "INSERT INTO chats VALUES (?,?)",
+            [chat_b, &chat_b_data.to_string()],
+        )?;
+        legacy_sessions.execute("INSERT INTO bindings VALUES (?,?)", [chat_a, repo_str])?;
+        legacy_sessions.execute("INSERT INTO bindings VALUES (?,?)", [chat_b, repo_str])?;
+        legacy_sessions.execute("INSERT INTO bindings VALUES (?,?)", [chat_c, repo_str])?;
+        legacy_sessions.execute(
+            "INSERT INTO artifact_paths VALUES (?,?,?)",
+            [chat_a, repo_str, &legacy_a_name],
+        )?;
+        legacy_sessions.execute(
+            "INSERT INTO artifact_paths VALUES (?,?,?)",
+            [chat_b, repo_str, &legacy_b_name],
+        )?;
+        legacy_sessions.execute(
+            "INSERT INTO artifact_paths VALUES (?,?,?)",
+            [chat_c, repo_str, &legacy_c_name],
+        )?;
+        drop(legacy_sessions);
+
+        // Build legacy per-session artifact DB for chat_a with versions, replies, resolved comment, binding, and code evidence.
+        let ev_id_a = "a".repeat(64);
+        let ev_snapshot = json!({
+            "source": {"path": "src/lib.rs", "revision": {"commit": null, "digest": "b".repeat(64), "committed": false}, "text": "fn main() {}\n"},
+            "startLine": 1, "endLine": 1, "symbol": null
+        })
+        .to_string();
+        let legacy_a = rusqlite::Connection::open(data.join(&legacy_a_name))?;
+        legacy_a.execute_batch(
+            "CREATE TABLE versions(id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
+             CREATE TABLE proposals(id INTEGER PRIMARY KEY, author TEXT, op TEXT, base INTEGER, edits TEXT, committed INTEGER, UNIQUE(author,op));
+             CREATE TABLE dismissed(proposal_id INTEGER PRIMARY KEY);
+             CREATE TABLE proposal_drafts(proposal_id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL);
+             CREATE TABLE proposal_replacements(proposal_id INTEGER PRIMARY KEY, previous_id INTEGER NOT NULL UNIQUE);
+             CREATE TABLE review_commits(operation TEXT PRIMARY KEY, base INTEGER NOT NULL, picks TEXT NOT NULL, version INTEGER NOT NULL);
+             CREATE TABLE proposal_replies(proposal_id INTEGER NOT NULL, comment_id TEXT NOT NULL, reply TEXT NOT NULL, version INTEGER, PRIMARY KEY(proposal_id,comment_id));
+             CREATE TABLE code_evidence(id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
+             CREATE TABLE resolved_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
+             CREATE TABLE reopened_comments(comment_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
+             CREATE TABLE repo_markdown_binding(slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL, expected TEXT, format TEXT);
+             CREATE TABLE repo_markdown_revisions(version INTEGER PRIMARY KEY);",
+        )?;
+        legacy_a.execute(
+            "INSERT INTO versions(id, doc) VALUES (1, ?), (2, ?)",
+            [
+                json!({"title":"Spec","body":"Original spec.\n","repo_markdown":true}).to_string(),
+                json!({"title":"Spec","body":"Updated spec with timeouts.\n","repo_markdown":true})
+                    .to_string(),
+            ],
+        )?;
+        legacy_a.execute("INSERT INTO repo_markdown_revisions VALUES (1)", [])?;
+        legacy_a.execute(
+            "INSERT INTO proposals(id, author, op, base, edits, committed) VALUES (7, 'codex', 'add-timeouts', 1, ?, 2)",
+            [json!([{"target":"body","value":"Updated spec with timeouts.\n"}]).to_string()],
+        )?;
+        legacy_a.execute_batch(
+            "INSERT INTO proposals VALUES (8, 'You', 'follow-up', 2, '[{\"target\":\"title\",\"value\":\"Spec with timeouts\"}]', NULL);
+             INSERT INTO review_commits VALUES ('apply-update', 1, '[{\"proposal\":7,\"index\":0}]', 2);",
+        )?;
+        legacy_a.execute(
+            "INSERT INTO proposal_replies(proposal_id, comment_id, reply, version) VALUES (7, 'comment-1', 'Added timeout rules.', 2)",
+            [],
+        )?;
+        legacy_a.execute("INSERT INTO resolved_comments VALUES ('comment-1', 2)", [])?;
+        legacy_a.execute(
+            "INSERT INTO repo_markdown_binding VALUES (1, 'docs/spec.md', 'hash-1', NULL)",
+            [],
+        )?;
+        legacy_a.execute(
+            "INSERT INTO code_evidence VALUES (?, ?)",
+            [&ev_id_a, &ev_snapshot],
+        )?;
+        drop(legacy_a);
+
+        // A second chat starts from the same file and records independent work at the same IDs.
+        fs::copy(data.join(&legacy_a_name), data.join(&legacy_b_name))?;
+        let legacy_b = rusqlite::Connection::open(data.join(&legacy_b_name))?;
+        legacy_b.execute(
+            "UPDATE versions SET doc = ? WHERE id = 2",
+            [
+                json!({"title":"Spec","body":"Updated spec with retries.\n","repo_markdown":true})
+                    .to_string(),
+            ],
+        )?;
+        legacy_b.execute(
+            "UPDATE proposals SET edits = ? WHERE id = 7",
+            [json!([{"target":"body","value":"Updated spec with retries.\n"}]).to_string()],
+        )?;
+        legacy_b.execute_batch(
+            "UPDATE proposals SET edits = '[{\"target\":\"body\",\"value\":\"Add exponential backoff.\"}]' WHERE id = 8;
+             INSERT INTO proposals VALUES (9, 'You', 'previous', 2, '[{\"target\":\"body\",\"value\":\"Add backoff.\"}]', NULL);
+             INSERT INTO dismissed VALUES (9);
+             INSERT INTO proposal_replacements VALUES (8, 9);
+             INSERT INTO proposal_drafts VALUES (8, 7);
+             UPDATE proposal_replies SET comment_id = 'comment-2', reply = 'Added retry rules.';
+             UPDATE resolved_comments SET comment_id = 'comment-2';
+             INSERT INTO reopened_comments VALUES ('comment-2', 2);",
+        )?;
+        drop(legacy_b);
+
+        // A third chat contains only the first revision, which is already in the bound history.
+        let legacy_c = rusqlite::Connection::open(data.join(&legacy_c_name))?;
+        legacy_c.execute_batch(
+            "CREATE TABLE versions(id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
+             CREATE TABLE repo_markdown_binding(slot INTEGER PRIMARY KEY CHECK(slot=1), path TEXT NOT NULL, expected TEXT, format TEXT);
+             CREATE TABLE repo_markdown_revisions(version INTEGER PRIMARY KEY);",
+        )?;
+        legacy_c.execute(
+            "INSERT INTO versions(id, doc) VALUES (1, ?)",
+            [json!({"title":"Spec","body":"Original spec.\n","repo_markdown":true}).to_string()],
+        )?;
+        legacy_c.execute("INSERT INTO repo_markdown_revisions VALUES (1)", [])?;
+        legacy_c.execute(
+            "INSERT INTO repo_markdown_binding VALUES (1, 'docs/spec.md', 'hash-1', NULL)",
+            [],
+        )?;
+        drop(legacy_c);
+
+        // Opening via unified store triggers automatic migration + WAL mode.
+        let host = Shared::default();
+        let call = |session: &str, cmd: &str, args: Value| -> Result<Value> {
+            let req = serde_json::from_value(json!({"command":cmd,"args":args}))?;
+            dispatch(&data, &host, session, req).map_err(|e| anyhow!(e))
+        };
+        let db = folders(&data)?;
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        drop(db);
+
+        let snap_a = call(chat_a, "snapshot", json!({}))?;
+        let snap_b = call(chat_b, "snapshot", json!({}))?;
+        let doc_a = &snap_a["doc_id"];
+        let doc_b = &snap_b["doc_id"];
+        assert_ne!(doc_a, doc_b);
+        assert_eq!(call(chat_c, "snapshot", json!({}))?["doc_id"], *doc_a);
+        assert_eq!(snap_a["version"], 2);
+        assert_eq!(snap_a["fields"]["body"], "Updated spec with timeouts.\n");
+        assert_eq!(snap_a["file_path"], "docs/spec.md");
+        assert_eq!(snap_b["version"], 2);
+        assert_eq!(snap_b["fields"]["body"], "Updated spec with retries.\n");
+        assert!(snap_b["file_path"].is_null());
+        assert_eq!(snap_a["comments"].as_array().unwrap().len(), 1);
+        assert_eq!(snap_a["comments"][0]["reference"]["id"], "comment-1");
+        assert_eq!(snap_a["addressed_comments"].as_array().unwrap().len(), 2);
+        assert_eq!(snap_b["comments"].as_array().unwrap().len(), 1);
+        assert_eq!(snap_b["comments"][0]["reference"]["id"], "comment-2");
+        assert_eq!(snap_b["comments"][0]["reference"]["docId"], *doc_b);
+        assert_eq!(
+            snap_b["addressed_comments"][0]["reply"],
+            "Added retry rules."
+        );
+        assert_eq!(snap_b["reopened_comments"]["comment-2"], 2);
+        let proposal_a = snap_a["pending"][0]["id"].as_i64().unwrap();
+        let proposal_b = snap_b["pending"][0]["id"].as_i64().unwrap();
+        assert_ne!(proposal_a, proposal_b);
+        assert_eq!(snap_b["pending"].as_array().unwrap().len(), 1);
+        let db = folders(&data)?;
+        for (doc_id, proposal) in [(doc_a, proposal_a), (doc_b, proposal_b)] {
+            let doc_id = doc_id.as_str().unwrap();
+            let committed: i64 = db.query_row(
+                "SELECT id FROM doc_proposals WHERE doc_id = ? AND committed = 2",
+                [doc_id],
+                |row| row.get(0),
+            )?;
+            assert_ne!(proposal, committed);
+            // Retries must recognize the original operation and its remapped proposal ID.
+            assert_eq!(
+                call(
+                    chat_a,
+                    "commit_changes",
+                    json!({"docId":doc_id,"head":1,"operation":"apply-update","picks":[{"proposal":committed,"index":0}]})
+                )?,
+                2
+            );
+        }
+        let replaced: i64 = db.query_row(
+            "SELECT previous_id FROM doc_proposal_replacements WHERE proposal_id = ?",
+            [proposal_b],
+            |row| row.get(0),
+        )?;
+        assert!(db.query_row(
+            "SELECT exists(SELECT 1 FROM doc_dismissed d JOIN doc_proposals p ON p.id = d.proposal_id
+             WHERE p.id = ? AND p.doc_id = ?)",
+            rusqlite::params![replaced, doc_b.as_str()],
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert!(db.query_row(
+            "SELECT exists(SELECT 1 FROM doc_proposal_drafts d JOIN doc_proposals p ON p.id = d.draft_id
+             WHERE d.proposal_id = ? AND p.doc_id = ? AND p.committed = 2)",
+            rusqlite::params![proposal_b, doc_b.as_str()],
+            |row| row.get::<_, bool>(0),
+        )?);
+        drop(db);
+        // Evidence captured in chat_a is readable from chat_b in the unified DB!
+        let ev = call(chat_b, "open_code_evidence", json!({"id": ev_id_a}))?;
+        assert_eq!(ev["evidence"]["source"]["path"], "src/lib.rs");
+
+        let transcript = call(chat_b, "turn_snapshot", json!({}))?;
+        let refs = &transcript["chat"]["items"][0]["references"];
+        assert_eq!(refs[0]["docId"], *doc_b);
+        assert_eq!(refs[0]["baseProposalId"], proposal_b);
+        assert_eq!(refs[1]["suggestion"]["id"], proposal_b);
+        assert_eq!(
+            refs[1]["suggestion"]["label"],
+            format!("Suggestion {proposal_b} · Document body")
+        );
+
+        let binding = call(chat_b, "bind_folder", json!({"path":repo}))?;
+        let opened = call(
+            chat_b,
+            "open_repo_document",
+            json!({"path":"docs/spec.md","harness":"claude","binding":binding}),
+        )?;
+        assert_eq!(opened["docId"], *doc_a);
+
+        // Migrate legacy client localStorage state cleanly into SQLite.
+        let migrated = call(
+            chat_a,
+            "migrate_client_state",
+            json!({
+                "payload": {
+                    "sessions": [{"id": chat_c, "title": "Claude Reviewer", "folder": repo_str, "harness": "claude", "started": false},
+                        {"id":chat_a,"draft":"Older catalog preview"}],
+                    "drafts": {
+                        chat_a: {"text": "Follow up [@1]", "textId": "t1", "version": "v1", "references": [{"id":"r1","number":1,"label":"Spec"}]},
+                        chat_b: {"text": "Review [@1]", "references": [chat_b_data["items"][0]["references"][1]]}
+                    },
+                    "pendingSubmissions": [
+                        {"sessionId": chat_a, "runId": "00000000-0000-4000-8000-000000000099", "text": "Sent", "textId": "t0", "references": []}
+                    ],
+                    "docReviewStates": [
+                        {"sessionId": chat_a, "reviewFormat": 2, "reviewHead": 2, "reviewAccepted": ["8:0"], "panelState": "closed"},
+                        {"sessionId": chat_b, "reviewFormat": 2, "reviewHead": 2, "reviewAccepted": ["8:0", "99:0"],
+                         "previewedProposal":8, "feedbackPreviews":[8], "panelState":"open",
+                         "fieldDrafts":{"body":{"base":2,"text":"Unsent retry draft"}}}
+                    ],
+                    "prefs": {"activeSession": chat_a, "sidebarCollapsed": "true"}
+                }
+            }),
+        )?;
+        assert_eq!(migrated["importedSessions"], 2);
+        assert_eq!(migrated["importedDrafts"], 2);
+
+        let catalog = call(chat_a, "list_sessions", json!({}))?;
+        assert_eq!(catalog["activeSession"], chat_a);
+        assert_eq!(catalog["sidebarCollapsed"], true);
+        assert!(catalog["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == chat_c && s["harness"] == "claude"));
+        let draft = call(chat_a, "read_session_draft", json!({}))?;
+        assert_eq!(draft["text"], "Follow up [@1]");
+        assert_eq!(draft["references"][0]["id"], "r1");
+        let draft = call(chat_b, "read_session_draft", json!({}))?;
+        assert_eq!(draft["references"][0]["docId"], *doc_b);
+        assert_eq!(draft["references"][0]["suggestion"]["id"], proposal_b);
+        let consumed = call(
+            chat_a,
+            "consume_pending_submission",
+            json!({"runId": "00000000-0000-4000-8000-000000000099"}),
+        )?;
+        assert_eq!(consumed["text"], "Sent");
+        assert!(call(
+            chat_a,
+            "consume_pending_submission",
+            json!({"runId": "00000000-0000-4000-8000-000000000099"}),
+        )?
+        .is_null());
+        let review = call(chat_a, "read_doc_review_state", json!({}))?;
+        assert_eq!(review["reviewHead"], 2);
+        assert_eq!(review["reviewAccepted"], json!([format!("{proposal_a}:0")]));
+        assert_eq!(review["panelState"], "closed");
+
+        // A normal transcript write after switching documents keeps the legacy
+        // comment on the document where it was originally recorded.
+        let mut db = folders(&data)?;
+        let folder_binding: session_store::FolderBinding = serde_json::from_value(binding)?;
+        let submission: Submission = serde_json::from_value(json!({
+            "runId":RUN, "expectedRevision":transcript["revision"], "binding":folder_binding,
+            "harness":"claude", "prompt":"Follow up",
+            "userItem":{"id":RUN,"kind":"user","text":"Follow up"}
+        }))?;
+        let db_path = session_store::db_path(&data);
+        let previous = session_store::claim(
+            &mut db,
+            chat_b,
+            &Intent {
+                submission: &submission,
+                folder: &repo,
+                folder_identity: &folder_binding.identity,
+                artifact_db: &db_path,
+                resume: None,
+                external: false,
+            },
+        )?;
+        let mut next = previous.clone();
+        next.chat["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(submission.user_item.clone());
+        session_store::update(&mut db, chat_b, &previous, &mut next)?;
+        assert_eq!(
+            store::document_comments(&db, doc_a.as_str().unwrap())?.len(),
+            1
+        );
+        assert_eq!(
+            json!(store::document_comments(&db, doc_b.as_str().unwrap())?),
+            snap_b["comments"]
+        );
+        drop(db);
+
+        let opened = call(chat_b, "open_document", json!({"docId":doc_b}))?;
+        assert_eq!(opened["docId"], *doc_b);
+        assert!(opened["title"]
+            .as_str()
+            .unwrap()
+            .contains("recovered from docs/spec.md"));
+        assert_eq!(call(chat_b, "list_versions", json!({}))?, json!([2, 1]));
+        assert_eq!(
+            call(chat_b, "read_version", json!({"version":2}))?["fields"],
+            snap_b["fields"]
+        );
+        let queue = call(chat_b, "list_changes", json!({}))?;
+        assert_eq!(queue["head"], 2);
+        assert_eq!(queue["changes"][0]["proposal"], proposal_b);
+        assert_eq!(queue["changes"][0]["index"], 0);
+        assert_eq!(queue["changes"][0]["status"], "ready");
+        let review_b = call(chat_b, "read_doc_review_state", json!({}))?;
+        assert_eq!(review_b["reviewHead"], 2);
+        assert_eq!(
+            review_b["reviewAccepted"],
+            json!([format!("{proposal_b}:0")])
+        );
+        assert_eq!(review_b["previewedProposal"], proposal_b);
+        assert_eq!(review_b["feedbackPreviews"], json!([proposal_b]));
+        assert_eq!(
+            review_b["fieldDrafts"]["body"],
+            json!({"base":2,"text":"Unsent retry draft"})
+        );
+        assert_eq!(review_b["panelState"], "open");
+
+        let reopened = Shared::default();
+        for (session, snapshot) in [(chat_a, &snap_a), (chat_b, &snap_b)] {
+            let request = serde_json::from_value(json!({"command":"snapshot","args":{}}))?;
+            let actual =
+                dispatch(&data, &reopened, session, request).map_err(|error| anyhow!(error))?;
+            for key in [
+                "doc_id",
+                "version",
+                "fields",
+                "pending",
+                "comments",
+                "addressed_comments",
+                "reopened_comments",
+            ] {
+                assert_eq!(actual[key], snapshot[key], "{session} {key}");
+            }
+        }
+        let request = serde_json::from_value(json!({"command":"read_doc_review_state","args":{}}))?;
+        assert_eq!(
+            dispatch(&data, &reopened, chat_b, request).map_err(|error| anyhow!(error))?,
+            review_b
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&home);
+    result
+}
+
+#[test]
+fn multi_chat_cross_harness_attachment_and_multi_doc_switching_preserve_shared_state() -> Result<()>
+{
+    let fixture = WorkspaceFixture::new()?;
+    fs::create_dir_all(fixture.repo.join("docs"))?;
+    fs::write(
+        fixture.repo.join("docs/spec.md"),
+        "# Delivery Spec\n\nInitial version.\n",
+    )?;
+    fs::write(
+        fixture.repo.join("docs/rollout.md"),
+        "# Rollout Plan\n\nPhase 1.\n",
+    )?;
+    fs::write(fixture.repo.join("worker.rs"), "pub fn retry() {}\n")?;
+
+    let chat_codex = CHAT;
+    let chat_claude = "00000000-0000-4000-8000-000000000010";
+    let call_for = |session: &str, cmd: &str, args: Value| -> Result<Value> {
+        let req = serde_json::from_value(json!({"command":cmd,"args":args}))?;
+        dispatch(&fixture.data, &fixture.host, session, req).map_err(|e| anyhow!(e))
+    };
+
+    let codex_binding = fixture.binding();
+    let claude_binding = call_for(chat_claude, "bind_folder", json!({"path": fixture.repo}))?;
+
+    // Chat 1 (Codex) opens docs/spec.md and captures code evidence + commits v2 + comments.
+    let spec_open = call_for(
+        chat_codex,
+        "open_repo_document",
+        json!({"path": "docs/spec.md", "harness": "codex", "binding": codex_binding}),
+    )?;
+    let spec_doc_id = spec_open["docId"].as_str().unwrap().to_owned();
+
+    let inspected = call_for(
+        chat_codex,
+        "inspect_code_file",
+        json!({"path": "worker.rs"}),
+    )?;
+    let captured = call_for(
+        chat_codex,
+        "capture_code_evidence",
+        json!({"path": "worker.rs", "revision": inspected["revision"]}),
+    )?;
+    let evidence_id = captured["id"].as_str().unwrap().to_owned();
+
+    let suggestion = call_for(
+        chat_codex,
+        "suggest",
+        json!({"base": 1, "op": "v2-edit", "edits": [{"target": "body", "value": "\nSecond version.\n"}]}),
+    )?;
+    assert_eq!(
+        call_for(
+            chat_codex,
+            "apply",
+            json!({"head": 1, "ids": [suggestion["proposal_id"]]})
+        )?,
+        2
+    );
+    // Record a comment thread in Chat 1's transcript.
+    let db = folders(&fixture.data)?;
+    store::record_comment(
+        &db,
+        &spec_doc_id,
+        "shared-comment-1",
+        chat_codex,
+        "turn-codex-1",
+        &json!({"id":"shared-comment-1","number":1,"docId":spec_doc_id,"label":"Document (body, version 2)","excerpt":"Second version.","comment":"Check backoff jitter."}),
+        None,
+    )?;
+    drop(db);
+
+    // Chat 2 (Claude Code) opens the SAME docs/spec.md -> shares docId, v2 history, comments, and evidence!
+    let claude_open = call_for(
+        chat_claude,
+        "open_repo_document",
+        json!({"path": "docs/spec.md", "harness": "claude", "binding": claude_binding}),
+    )?;
+    assert_eq!(claude_open["docId"], spec_doc_id);
+    assert_eq!(claude_open["existing"], true);
+    let claude_snap = call_for(chat_claude, "snapshot", json!({}))?;
+    assert_eq!(claude_snap["version"], 2);
+    assert_eq!(claude_snap["fields"]["body"], "\nSecond version.\n");
+    assert_eq!(
+        claude_snap["comments"][0]["reference"]["id"],
+        "shared-comment-1"
+    );
+    assert_eq!(
+        claude_snap["attached_sessions"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        call_for(chat_claude, "list_versions", json!({}))?,
+        json!([2, 1])
+    );
+    // Chat 2 can open the code evidence captured in Chat 1.
+    let opened_ev = call_for(
+        chat_claude,
+        "open_code_evidence",
+        json!({"id": evidence_id}),
+    )?;
+    assert_eq!(opened_ev["evidence"]["source"]["path"], "worker.rs");
+
+    // Chat 2 resolves Chat 1's comment -> visible immediately in Chat 1.
+    call_for(
+        chat_claude,
+        "resolve_comment",
+        json!({"commentId": "shared-comment-1", "version": 2}),
+    )?;
+    let codex_snap = call_for(chat_codex, "snapshot", json!({}))?;
+    assert_eq!(
+        codex_snap["addressed_comments"][0]["comment_id"],
+        "shared-comment-1"
+    );
+
+    // Chat 1 opens a SECOND document docs/rollout.md in the SAME chat (no error!).
+    let rollout_open = call_for(
+        chat_codex,
+        "open_repo_document",
+        json!({"path": "docs/rollout.md", "harness": "codex", "binding": codex_binding}),
+    )?;
+    let rollout_doc_id = rollout_open["docId"].as_str().unwrap().to_owned();
+    assert_ne!(rollout_doc_id, spec_doc_id);
+    let rollout_snap = call_for(chat_codex, "snapshot", json!({}))?;
+    assert_eq!(rollout_snap["fields"]["title"], "Rollout Plan");
+    assert_eq!(rollout_snap["version"], 1);
+
+    // Per-document review state stays isolated between docs in the same chat.
+    call_for(
+        chat_codex,
+        "save_doc_review_state",
+        json!({"docId": spec_doc_id, "patch": {"panelState": "closed"}}),
+    )?;
+    call_for(
+        chat_codex,
+        "save_doc_review_state",
+        json!({"docId": rollout_doc_id, "patch": {"panelState": "open"}}),
+    )?;
+    assert_eq!(
+        call_for(
+            chat_codex,
+            "read_doc_review_state",
+            json!({"docId": spec_doc_id})
+        )?["panelState"],
+        "closed"
+    );
+    assert_eq!(
+        call_for(
+            chat_codex,
+            "read_doc_review_state",
+            json!({"docId": rollout_doc_id})
+        )?["panelState"],
+        "open"
+    );
+
+    // Workspace document list reports both docs and Chat 1 can switch back to docs/spec.md.
+    let listed = call_for(chat_codex, "list_workspace_documents", json!({}))?;
+    assert_eq!(listed["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["activeDocId"], rollout_doc_id);
+    call_for(chat_codex, "open_document", json!({"docId": spec_doc_id}))?;
+    assert_eq!(
+        call_for(chat_codex, "snapshot", json!({}))?["fields"]["title"],
+        "Delivery Spec"
+    );
     Ok(())
 }

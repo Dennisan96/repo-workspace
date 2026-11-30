@@ -12,23 +12,142 @@ import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
 
 const $ = id => document.getElementById(id)
 const catalogKey = 'workspace.sessions.v1'
-const activeSessionKey='workspace.activeSession'
-const storedRecords=()=>JSON.parse(localStorage.getItem(catalogKey) || '[]')
-const records=storedRecords().map(record=>{
-  const draft=JSON.parse(localStorage.getItem(chatDraftKey(record.id)) || 'null')
-  return {...record,draft:draft?.text ?? record.draft}
-})
+const activeSessionKey = 'workspace.activeSession'
+const legacyDraftFields = new Set(['body','title','router','email','webhook','email_path','webhook_path'])
+const syncChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('repo-workspace-sync') : null
+const startupId = crypto.randomUUID()
+const records = []
 const views = new Map()
+const saveChains = new Map()
 let current
 paintIcons(document)
 
-function save(record,fields=record) {
-  const catalog=storedRecords()
-  const previous=catalog.find(entry=>entry.id===record.id)
-  if (previous) Object.assign(previous,fields)
-  else catalog.unshift(record)
-  localStorage.setItem(catalogKey,JSON.stringify(catalog))
+function safeJson(raw, fallback=null) {
+  if (raw == null) return fallback
+  try { return JSON.parse(raw) } catch { return fallback }
 }
+
+function collectLegacyLocalStorage() {
+  const keys = []
+  const payload = { sessions: [], drafts: {}, pendingSubmissions: [], docReviewStates: [], prefs: {} }
+  const reviewBySession = new Map()
+  const ensureReview = sessionId => {
+    let entry = reviewBySession.get(sessionId)
+    if (!entry) {
+      entry = { sessionId, fieldDrafts: {} }
+      reviewBySession.set(sessionId, entry)
+    }
+    return entry
+  }
+
+  const rawCatalog = localStorage.getItem(catalogKey)
+  if (rawCatalog !== null) {
+    keys.push(catalogKey)
+    const parsed = safeJson(rawCatalog, [])
+    if (Array.isArray(parsed)) payload.sessions = parsed
+  }
+  const rawActive = localStorage.getItem(activeSessionKey)
+  if (rawActive !== null) {
+    keys.push(activeSessionKey)
+    if (rawActive) payload.prefs.activeSession = rawActive
+  }
+  const rawCollapsed = localStorage.getItem('workspace.collapsed')
+  if (rawCollapsed !== null) {
+    keys.push('workspace.collapsed')
+    payload.prefs.sidebarCollapsed = rawCollapsed
+  }
+
+  const legacyRepoDrafts = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)
+    if (!key) continue
+    if (key.startsWith('workspace.draft.')) {
+      keys.push(key)
+      const sessionId = key.slice('workspace.draft.'.length)
+      const parsed = safeJson(localStorage.getItem(key))
+      if (sessionId && parsed && typeof parsed === 'object') payload.drafts[sessionId] = parsed
+      continue
+    }
+    if (key.startsWith('workspace.submission.')) {
+      keys.push(key)
+      const rest = key.slice('workspace.submission.'.length)
+      const dot = rest.indexOf('.')
+      if (dot > 0) {
+        const sessionId = rest.slice(0, dot)
+        const runId = rest.slice(dot + 1)
+        const parsed = safeJson(localStorage.getItem(key))
+        if (parsed && typeof parsed === 'object') {
+          payload.pendingSubmissions.push({ sessionId, runId, ...parsed })
+        }
+      }
+      continue
+    }
+    if (key.startsWith('workspace.change-review.')) {
+      keys.push(key)
+      const sessionId = key.slice('workspace.change-review.'.length)
+      const parsed = safeJson(localStorage.getItem(key))
+      if (sessionId && parsed && typeof parsed === 'object') {
+        const entry = ensureReview(sessionId)
+        if (parsed.format === 2) {
+          entry.reviewFormat = 2
+          entry.reviewHead = parsed.head ?? null
+          entry.reviewAccepted = Array.isArray(parsed.accepted) ? parsed.accepted : []
+        }
+      }
+      continue
+    }
+    if (key.startsWith('[')) {
+      const tuple = safeJson(key)
+      if (!Array.isArray(tuple)) continue
+      if (tuple.length === 3 && tuple[0] === 'artifact-panel' && typeof tuple[1] === 'string') {
+        keys.push(key)
+        const val = localStorage.getItem(key)
+        if (val === 'open' || val === 'closed') ensureReview(tuple[1]).panelState = val
+      } else if (tuple.length === 3 && tuple[0] === 'previewed-document-update' && typeof tuple[1] === 'string') {
+        keys.push(key)
+        const num = Number(localStorage.getItem(key))
+        if (Number.isInteger(num) && num > 0) ensureReview(tuple[1]).previewedProposal = num
+      } else if (tuple.length === 3 && tuple[0] === 'previewed-feedback' && typeof tuple[1] === 'string') {
+        keys.push(key)
+        const list = safeJson(localStorage.getItem(key), [])
+        if (Array.isArray(list)) ensureReview(tuple[1]).feedbackPreviews = list
+      } else if (tuple.length === 3 && typeof tuple[0] === 'string' && legacyDraftFields.has(tuple[2])) {
+        keys.push(key)
+        const parsed = safeJson(localStorage.getItem(key))
+        if (parsed && typeof parsed === 'object') ensureReview(tuple[0]).fieldDrafts[tuple[2]] = parsed
+      } else if (tuple.length === 2 && typeof tuple[0] === 'string' && legacyDraftFields.has(tuple[1])) {
+        keys.push(key)
+        const parsed = safeJson(localStorage.getItem(key))
+        if (parsed && typeof parsed === 'object') legacyRepoDrafts.push({ folder: tuple[0], field: tuple[1], value: parsed })
+      }
+    }
+  }
+
+  for (const item of legacyRepoDrafts) {
+    const match = payload.sessions.find(s => s.folder === item.folder)
+    if (match?.id) {
+      const entry = ensureReview(match.id)
+      if (!(item.field in entry.fieldDrafts)) entry.fieldDrafts[item.field] = item.value
+    }
+  }
+  payload.docReviewStates = [...reviewBySession.values()]
+  return keys.length ? { payload, keys } : null
+}
+
+function save(record, fields=record) {
+  const payload = {}
+  for (const key of ['title','folder','harness','upstreamId','external','started','nativeChat','repoDocument']) {
+    if (key in fields) payload[key] = fields[key]
+  }
+  const previous = saveChains.get(record.id) || Promise.resolve()
+  const next = previous
+    .then(() => invoke('upsert_session', { sessionId: record.id, session: payload }))
+    .then(() => { syncChannel?.postMessage({ type: 'sessions' }) })
+    .catch(err => console.warn('Could not save session record', err))
+  saveChains.set(record.id, next)
+  return next
+}
+
 function documentPreviewSize(root) {
   const width=root.querySelector('#body').clientWidth
   if (width) return {width,source:'open_panel'}
@@ -65,7 +184,7 @@ function drawSidebar() {
     row.setAttribute('aria-current',String(record===current))
     row.append(graphIcon('chat'))
     const label=document.createElement('span')
-    label.textContent=(record.started || record.repoDocument) ? record.title : record.draft.trim().split('\n')[0] || 'New session'
+    label.textContent=(record.started || record.repoDocument) ? record.title : (record.draft || '').trim().split('\n')[0] || 'New session'
     row.append(label)
     row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
     if (views.get(record.id)?.running) {
@@ -82,7 +201,7 @@ function drawSidebar() {
 function activate(record) {
   current=record
   sessionStorage.setItem(activeSessionKey,record.id)
-  localStorage.setItem(activeSessionKey,record.id)
+  invoke('set_workspace_pref',{sessionId:record.id,key:'activeSession',value:record.id}).catch(()=>{})
   let view=views.get(record.id)
   if (!view) {view=makeView(record);views.set(record.id,view)}
   $('workspace').replaceChildren(view.root)
@@ -93,9 +212,63 @@ function activate(record) {
 function create() {
   const defaultAgent=harnesses()[0]
   if (!defaultAgent) return
-  const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:defaultAgent.id,draft:'',started:false}
-  records.unshift(record);save(record);activate(record)
+  const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:defaultAgent.id,draft:'',started:false,nativeChat:false,repoDocument:false,activeDocId:null}
+  records.unshift(record);void save(record);activate(record)
 }
+async function createChatForDocument(sourceRecord, docId) {
+  const defaultAgent=harnesses()[0]
+  if (!defaultAgent || !sourceRecord.folder || !docId) return
+  const id=crypto.randomUUID()
+  await invoke('use_folder',{sessionId:id,sourceId:sourceRecord.id,expectedFolder:sourceRecord.folder})
+  const opened=await invoke('open_document',{sessionId:id,docId,harness:defaultAgent.id})
+  const record={
+    id,
+    title:opened.title || 'New session',
+    folder:sourceRecord.folder,
+    harness:defaultAgent.id,
+    draft:'',
+    started:false,
+    nativeChat:true,
+    repoDocument:Boolean(opened.path),
+    activeDocId:opened.docId,
+  }
+  records.unshift(record)
+  await save(record)
+  activate(record)
+}
+async function refreshCatalog() {
+  try {
+    const data=await invoke('list_sessions',{sessionId:current?.id || startupId})
+    const known=new Map(records.map(r=>[r.id,r]))
+    let changed=false
+    for (const remote of data?.sessions || []) {
+      const existing=known.get(remote.id)
+      if (!existing) {
+        records.push(remote)
+        known.set(remote.id,remote)
+        changed=true
+      } else if (!views.has(remote.id)) {
+        Object.assign(existing,remote)
+        changed=true
+      }
+    }
+    if (changed) drawSidebar()
+  } catch {}
+}
+async function switchToSession(sessionId, turnId=null) {
+  let target=records.find(r=>r.id===sessionId)
+  if (!target) {
+    await refreshCatalog()
+    target=records.find(r=>r.id===sessionId)
+  }
+  if (!target) return
+  activate(target)
+  if (turnId) views.get(target.id)?.locateTurn(turnId)
+}
+syncChannel?.addEventListener('message',event=>{
+  if (event.data?.type==='sessions') void refreshCatalog()
+})
+
 async function attachExistingSession(scope,session,messages) {
   if (session.folder!==scope.folder) throw new Error('The session belongs to a different folder. Select its original folder to continue.')
   const candidates=records.filter(record=>record.started && record.harness===scope.harness && record.folder===scope.folder)
@@ -109,7 +282,7 @@ async function attachExistingSession(scope,session,messages) {
     }))
     known=candidates.find(record=>record.upstreamId===session.id)
   }
-  if (known) return ()=>{ known.external=true;save(known,{external:true});activate(known) }
+  if (known) return ()=>{ known.external=true;void save(known,{external:true});activate(known) }
   const id=crypto.randomUUID()
   const {folder,identity}=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId,expectedFolder:scope.folder})
   if (folder!==session.folder || identity!==scope.binding.identity) {
@@ -120,9 +293,10 @@ async function attachExistingSession(scope,session,messages) {
     started:true,nativeChat:true,external:true,upstreamId:session.id}
   await invoke('save_chat',{sessionId:id,expectedRevision:0,data:JSON.stringify({remote:session.id,commands:[],items,
     title:record.title,harness:record.harness,external:true})})
-  return ()=>{ records.unshift(record);save(record);activate(record) }
+  await save(record)
+  return ()=>{ records.unshift(record);activate(record) }
 }
-function collapse(value) {
+function collapse(value, persist=true) {
   if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
   document.body.classList.toggle('collapsed',value)
   $('sidebar').hidden=value
@@ -131,12 +305,14 @@ function collapse(value) {
   toggle.setAttribute('aria-expanded',String(!value))
   toggle.title=value?'Show sessions':'Hide sessions'
   toggle.setAttribute('aria-label',toggle.title)
-  localStorage.setItem('workspace.collapsed',String(value))
+  if (persist) {
+    invoke('set_workspace_pref',{sessionId:current?.id || startupId,key:'sidebarCollapsed',value:String(value)}).catch(()=>{})
+  }
 }
-$('sidebar-toggle').onclick=()=>collapse(!$('sidebar').hidden)
+$('sidebar-toggle').onclick=()=>collapse(!$('sidebar').hidden,true)
 $('new-session').onclick=create
 $('compact-new').onclick=create
-collapse(localStorage.getItem('workspace.collapsed')==='true')
+collapse(false,false)
 
 function makeView(record) {
   const root=$('session-template').content.firstElementChild.cloneNode(true)
@@ -188,19 +364,19 @@ function makeView(record) {
   const openingFeedback='Opening the document…'
   const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
   let hadArtifact=false
-  const panelKey=()=>JSON.stringify(['artifact-panel',record.id,record.folder])
   function panel(open,reason){
     docPane.hidden=!open
-    if(reason==='user')localStorage.setItem(panelKey(),open?'open':'closed')
+    if(reason==='user') artifact.setPanelState(open?'open':'closed')
     trace('ui.artifact_panel',{open,reason})
   }
-  function editFeedback(reference) {
+  async function editFeedback(reference) {
     if (folderStale) return
     if (initializing) {
       pendingFeedbackId=reference.id
       status.textContent=openingFeedback
       return
     }
+    if (!(await showReferenceDocument(reference))) return
     if (!artifact.exists) {
       status.textContent='The document for this feedback is unavailable.'
       return
@@ -213,32 +389,59 @@ function makeView(record) {
     const reference=chat.pendingFeedback().find(item=>item.id===pendingFeedbackId)
     pendingFeedbackId=null
     if (status.textContent===openingFeedback) status.textContent=''
-    if (reference && (artifact.exists || !status.textContent)) editFeedback(reference)
+    if (reference && (artifact.exists || !status.textContent)) void editFeedback(reference)
   }
   let hadAttention=false
   function exposeRequest() {
     root.classList.remove('review-focus')
     if (!docPane.hidden && matchMedia('(max-width: 800px)').matches) panel(false,'agent_input')
   }
-  const chat=mountChat({record,root,call,trace,saveRecord:fields=>save(record,fields),changed(){
-    if (chat.parentAttention && !hadAttention && root.isConnected) exposeRequest()
-    hadAttention=chat.parentAttention
-    controls()
-    drawSidebar()
-  },
-    referencesChanged(numbers){artifact.updateReferences(numbers)},
-    locateReference(reference){
+  async function showReferenceDocument(reference) {
+    const {docId}=reference
+    if (!docId || docId===artifact.docId) return true
+    if (chat.busy) {
+      status.textContent='Wait for the agent turn to finish before switching documents.'
+      return false
+    }
+    if (artifact.feedbackEditDirty) {
+      if (docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
+      artifact.focusFeedbackEdit()
+      return false
+    }
+    try {
+      await call('open_document',{docId})
+      record.activeDocId=docId
+      await artifact.refresh(true)
+      status.textContent=''
+      return artifact.docId===docId
+    } catch (error) {
+      status.textContent=error.message || String(error)
+      return false
+    }
+  }
+  let artifact
+  const chat=mountChat({record,root,call,trace,syncChannel,saveRecord:fields=>{void save(record,fields)},
+    getDocumentComments:()=>artifact?.documentComments || [],
+    changed(){
+      if (chat.parentAttention && !hadAttention && root.isConnected) exposeRequest()
+      hadAttention=chat.parentAttention
+      controls()
+      drawSidebar()
+    },
+    referencesChanged(numbers){artifact?.updateReferences(numbers)},
+    async locateReference(reference){
       if (folderStale) return
       if (reference.codeEvidenceId) {
         void codeEvidence.open(reference.codeEvidenceId,reference.label)
         return
       }
+      if (!(await showReferenceDocument(reference))) return
       if (docPane.hidden && artifact.exists) {panel(true,'locate_reference');controls()}
       if (!artifact.locateReference(reference)) status.textContent='This reference points to content that has changed.'
     },
     editFeedback,
   })
-  const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder})
+  const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder,documentId:()=>artifact?.docId})
   let renderingPreview=false
   async function pollDiagramPreview() {
     const runId=chat.runId
@@ -264,31 +467,46 @@ function makeView(record) {
       if (chat.runId===runId) console.warn('Diagram preview request failed',error)
     } finally {renderingPreview=false}
   }
-  const artifact=mountArtifact(docPane,call,record.id,attachReference,chat,controls,trace,turnId=>{
+  artifact=mountArtifact(docPane,call,record.id,attachReference,chat,controls,trace,(turnId,originSessionId)=>{
+    if (originSessionId && originSessionId!==record.id) {
+      void switchToSession(originSessionId,turnId)
+      return
+    }
     root.classList.remove('review-focus')
     if (matchMedia('(max-width: 800px)').matches) panel(false,'comment_chat')
     controls()
     chat.locateTurn(turnId)
+  },{
+    onNewChatForDocument:docId=>{
+      if (bound && !archived && !folderStale && !chat.busy) {
+        void createChatForDocument(record,docId).catch(error=>{status.textContent=error.message || String(error)})
+      }
+    },
+    onSwitchChat:sessionId=>{ void switchToSession(sessionId) },
   })
   const repository=mountRepoMarkdown(root,{
-    call,folder:()=>record.folder,harness:()=>record.harness,getTitle:()=>artifact.markdownTitle,
+    call,folder:()=>record.folder,harness:()=>record.harness,getTitle:()=>artifact.markdownTitle,getDocumentId:()=>artifact.docId,
     async opened(result) {
+      const updates={}
       if (!record.started) {
-        record.repoDocument=true
+        record.repoDocument=Boolean(result.path)
         record.title=result.title
-        save(record,{repoDocument:true,title:record.title})
-        drawSidebar()
+        updates.repoDocument=record.repoDocument
+        updates.title=record.title
       }
+      record.activeDocId=result.docId
+      await save(record,updates)
+      drawSidebar()
       await chat.poll(true)
       panel(true,'user')
-      await artifact.refresh()
+      await artifact.refresh(true)
       controls()
       artifactButton.focus({preventScroll:true})
     },
     reconciled:()=>artifact.refresh(),
   })
   const handoff=mountNativeHandoff(root,{
-    call,chat,record,hasDocument:()=>Boolean(artifact.markdownTitle),
+    call,chat,record,getDocumentId:()=>artifact.markdownTitle ? artifact.docId : null,
     saveDocument:()=>{
       if (docPane.hidden) {panel(true,'user');controls()}
       const save=el('save-repository-document')
@@ -336,7 +554,7 @@ function makeView(record) {
     folderTrigger.title=record.folder || 'Select workspace'
     repository.setAvailability({
       context:bound && !archived && !folderStale && !choosing && !initializing,
-      open:bound && !archived && !folderStale && artifact.loaded && !artifact.exists,
+      open:bound && !archived && !folderStale && artifact.loaded,
       save:bound && !archived && !folderStale && !!artifact.markdownTitle,
       disabled:initializing || choosing || artifact.busy,
       openingDisabled:chat.busy,
@@ -349,8 +567,8 @@ function makeView(record) {
     artifactButton.title=description
     if (!artifact.exists) {
       if(!docPane.hidden)panel(false,'artifact_unavailable')
-      if(artifact.loaded)localStorage.removeItem(panelKey())
-    } else if(!folderStale && !hadArtifact && localStorage.getItem(panelKey())!=='closed') {
+      if(artifact.loaded && artifact.panelState) artifact.setPanelState(null)
+    } else if(!folderStale && !hadArtifact && artifact.panelState!=='closed') {
       panel(true,'artifact_available')
     }
     hadArtifact=artifact.exists
@@ -372,7 +590,7 @@ function makeView(record) {
     bound=true
     if (record.folder!==current.folder) {
       record.folder=current.folder
-      save(record,{folder:current.folder})
+      await save(record,{folder:current.folder})
     }
     await artifact.bind(current.folder)
     drawSidebar()
@@ -464,7 +682,7 @@ function makeView(record) {
     }
     record.harness=next
     harnessPicker.querySelector('[data-unavailable]')?.remove()
-    save(record,{harness:record.harness})
+    void save(record,{harness:record.harness})
     status.textContent=''
     chat.commandScopeChanged()
     controls()
@@ -509,7 +727,7 @@ function makeView(record) {
       if (!record.started && !record.repoDocument && artifact.importedTitle) {
         record.repoDocument=true
         record.title=artifact.importedTitle
-        save(record,{repoDocument:true,title:record.title})
+        void save(record,{repoDocument:true,title:record.title})
         drawSidebar()
       }
       if (archived) status.textContent='The session folder is unavailable or has changed. The saved conversation and document are available.'
@@ -530,6 +748,7 @@ function makeView(record) {
     repositoryButton:repository.button,
     trace,
     pollDiagramPreview,
+    locateTurn:turnId=>chat.locateTurn(turnId),
     pollChat() {
       if (!initializing) void chat.poll()
     },
@@ -551,8 +770,6 @@ function makeView(record) {
     },
   }
 }
-const activeId=sessionStorage.getItem(activeSessionKey) || localStorage.getItem(activeSessionKey)
-const active=records.find(record=>record.id===activeId) || records[0]
 
 const startupStatus=$('startup-status'), retryStartup=$('retry-startup')
 const newSession=$('new-session'), compactNew=$('compact-new')
@@ -561,27 +778,27 @@ async function openWorkspace() {
   retryStartup.hidden=true
   startupStatus.textContent='Connecting to the workspace…'
   try {
-    const catalog=await loadHarnessCatalog(active?.id || crypto.randomUUID())
+    const catalog=await loadHarnessCatalog(startupId)
     if (!catalog.length) throw new Error('No coding agents are registered with the workspace.')
+    const legacy=collectLegacyLocalStorage()
+    if (legacy) {
+      await invoke('migrate_client_state',{sessionId:startupId,payload:legacy.payload})
+      for (const key of legacy.keys) localStorage.removeItem(key)
+    }
+    const stored=await invoke('list_sessions',{sessionId:startupId})
+    records.length=0
+    for (const item of stored?.sessions || []) records.push(item)
+    collapse(Boolean(stored?.sidebarCollapsed),false)
+    newSession.disabled=compactNew.disabled=false
+    const preferredId=sessionStorage.getItem(activeSessionKey) || stored?.activeSession
+    const active=records.find(record=>record.id===preferredId) || records[0]
+    if (active) activate(active)
+    else create()
   } catch (error) {
     startupStatus.textContent=error.message || String(error)
     retryStartup.hidden=false
     return
   }
-  newSession.disabled=compactNew.disabled=false
-  if (active) activate(active)
-  if (browserMode) {
-    try {
-      const saved=await invoke('list_saved_chats',{sessionId:active?.id || crypto.randomUUID()})
-      const known=new Set(records.map(record=>record.id))
-      const recovered=saved.filter(record=>!known.has(record.id))
-      records.push(...recovered)
-      for (const record of recovered) save(record)
-    } catch (error) {console.warn('Could not recover saved chats',error)}
-  }
-  if (current) drawSidebar()
-  else if (records.length) activate(records[0])
-  else create()
 }
 retryStartup.onclick=openWorkspace
 void openWorkspace()

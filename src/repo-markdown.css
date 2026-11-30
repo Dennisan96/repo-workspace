@@ -1,5 +1,9 @@
 .repository-open-button {min-height:32px;padding:5px 9px;color:#575653;font-size:12px;white-space:nowrap}
 .repository-open-button:hover:not(:disabled) {background:#ededeb}
+@media (max-width:640px) {
+  #header-actions:has(.document-button:not([hidden])) .repository-open-button {width:26px;min-height:30px;padding:0;justify-content:center}
+  #header-actions:has(.document-button:not([hidden])) .repository-open-button span {display:none}
+}
 .repository-dialog-content {min-height:0;overflow:auto;overscroll-behavior:contain;padding:14px 18px 16px}
 .repository-dialog-content:has(#repository-document-results) {padding-bottom:12px}
 .repository-dialog .existing-session-heading-group {min-width:0}
@@ -8,11 +12,14 @@
 .repository-field input {min-width:0;width:100%;height:34px;border:1px solid #d9d9d5;border-radius:7px;padding:4px 9px;background:white;font:inherit;color:inherit}
 #repository-save-path {font-family:var(--mono)}
 #repository-document-results {list-style:none;margin:10px -4px 0;padding:0}
-#repository-document-results button {display:grid;grid-template-columns:18px minmax(0,1fr);gap:3px 8px;width:100%;min-height:46px;padding:8px;text-align:left;justify-content:stretch}
+#repository-document-results button {display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:3px 8px;width:100%;min-height:46px;padding:8px;text-align:left;justify-content:stretch;align-items:center}
 #repository-document-results button:hover,#repository-document-results button:focus-visible {background:var(--wash)}
 #repository-document-results button > svg {grid-row:1 / span 2;align-self:center;color:#736985}
-#repository-document-results strong {font-size:13px;font-weight:560;overflow-wrap:anywhere}
-#repository-document-results span {color:var(--muted);font:11px var(--mono);overflow-wrap:anywhere}
+#repository-document-results strong {grid-column:2;font-size:13px;font-weight:560;overflow-wrap:anywhere}
+#repository-document-results span.repository-doc-path {grid-column:2;color:var(--muted);font:11px var(--mono);overflow-wrap:anywhere}
+#repository-document-results span.repository-doc-meta {grid-column:3;grid-row:1 / span 2;color:#625e66;font-size:11px;white-space:nowrap;padding:2px 7px;border-radius:999px;background:var(--wash)}
+#repository-document-results button[aria-current="true"] {background:#f2f0f7}
+#repository-document-results button[aria-current="true"] span.repository-doc-meta {background:#e5e0f0;color:#483c63;font-weight:550}
 .repository-status,.repository-dialog-content p {color:#625e66;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .repository-status:not(:empty) {margin-top:9px}
 .repository-dialog-actions {display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:12px}

@@ -11,7 +11,9 @@ pub(super) static REGISTRATION: Registration = Registration {
         ("on-request", "Ask when requested"),
     ],
     adapter: || Box::new(Codex::default()),
-    terminal_resume: Some(&["resume", "--"]),
+    // A shared daemon can retain the thread writer after the TUI exits.
+    terminal_resume: Some(&["resume", "--no-daemon", "--"]),
+    confirm_resume: Some(crate::codex_sessions::confirm_resume),
     discover_commands: None,
     discover_settings: Some(discover_settings),
     sessions: Some(SessionDiscovery::Native {

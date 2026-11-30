@@ -11,6 +11,7 @@ type NativeList = fn(&Path, &Path, Option<&str>) -> Result<Value>;
 type NativeRead = fn(&Path, &Path, &str, Option<&str>) -> Result<Value>;
 type LocalList = fn(&Path, Option<&str>) -> Result<Value>;
 type LocalRead = fn(&Path, &str, Option<&str>) -> Result<Value>;
+type ConfirmResume = fn(&Path, &Path, &str) -> Result<()>;
 
 pub(super) enum SessionDiscovery {
     Native { list: NativeList, read: NativeRead },
@@ -25,6 +26,7 @@ pub(super) struct Registration {
     pub(super) permission_modes: &'static [(&'static str, &'static str)],
     pub(super) adapter: fn() -> Box<dyn Adapter>,
     pub(super) terminal_resume: Option<&'static [&'static str]>,
+    pub(super) confirm_resume: Option<ConfirmResume>,
     pub(super) discover_commands: Option<Discover>,
     pub(super) discover_settings: Option<Discover>,
     pub(super) sessions: Option<SessionDiscovery>,
@@ -74,6 +76,18 @@ impl ProviderKind {
         self.registration()
             .terminal_resume
             .ok_or_else(|| anyhow::anyhow!("Terminal handoff is unavailable for {}.", self.label()))
+    }
+
+    pub fn confirm_resume(
+        self,
+        folder: &Path,
+        id: &str,
+        binary: impl FnOnce(Self) -> Result<PathBuf>,
+    ) -> Result<()> {
+        if let Some(confirm) = self.registration().confirm_resume {
+            confirm(&binary(self)?, folder, id)?;
+        }
+        Ok(())
     }
 
     pub(super) fn registration(self) -> &'static Registration {
