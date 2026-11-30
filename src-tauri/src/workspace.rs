@@ -71,7 +71,7 @@ fn saved_chats(root: &Path) -> Result<Value> {
         };
         let harness: Option<String> = row.get(2)?;
         let harness = harness.or_else(|| recorded_harness(root, &id));
-        let Some(harness) = harness.filter(|name| matches!(name.as_str(), "codex" | "claude"))
+        let Some(harness) = harness.filter(|name| ProviderKind::try_from(name.as_str()).is_ok())
         else {
             continue;
         };
@@ -397,8 +397,8 @@ impl Workspace {
         Ok(())
     }
 }
-fn binary(name: &str) -> Result<PathBuf> {
-    ensure!(matches!(name, "claude" | "codex"), "Unknown harness");
+fn binary(kind: ProviderKind) -> Result<PathBuf> {
+    let name = kind.as_str();
     let mut dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .collect();
@@ -481,7 +481,10 @@ pub enum Command {
     ListSavedChats {},
     ReadChat {},
     ReadScreen {},
-    ListClaudeCommands {},
+    ListHarnesses {},
+    ListHarnessCommands {
+        harness: String,
+    },
     ListExternalSessions {
         harness: String,
         cursor: Option<String>,
@@ -552,7 +555,7 @@ pub struct ProviderRequest {
 }
 
 enum ProviderQuery {
-    ClaudeCommands,
+    Commands(String),
     ExternalSessions {
         harness: String,
         upstream_id: Option<String>,
@@ -565,26 +568,19 @@ impl ProviderRequest {
         let folder = &self.folder;
         require_folder(folder, &self.identity).map_err(|err| err.to_string())?;
         let result = (|| match self.kind {
-            ProviderQuery::ClaudeCommands => {
-                crate::claude_commands::list(&binary("claude")?, folder)
+            ProviderQuery::Commands(harness) => {
+                let kind =
+                    ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
+                kind.discover_commands(folder, binary)
             }
             ProviderQuery::ExternalSessions {
                 harness,
                 upstream_id,
                 cursor,
             } => {
-                let cursor = cursor.as_deref();
-                match (harness.as_str(), upstream_id.as_deref()) {
-                    ("codex", None) => {
-                        crate::codex_sessions::list(&binary("codex")?, folder, cursor)
-                    }
-                    ("codex", Some(id)) => {
-                        crate::codex_sessions::read(&binary("codex")?, folder, id, cursor)
-                    }
-                    ("claude", None) => crate::claude_sessions::list(folder, cursor),
-                    ("claude", Some(id)) => crate::claude_sessions::read(folder, id, cursor),
-                    _ => Err(anyhow!("Unknown harness")),
-                }
+                let kind =
+                    ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
+                kind.discover_sessions(folder, upstream_id.as_deref(), cursor.as_deref(), binary)
             }
         })();
         result.map_err(|err| err.to_string())
@@ -598,7 +594,7 @@ pub fn bound_provider_request(
     command: &Command,
 ) -> Option<Result<ProviderRequest, String>> {
     let kind = match command {
-        Command::ListClaudeCommands {} => ProviderQuery::ClaudeCommands,
+        Command::ListHarnessCommands { harness } => ProviderQuery::Commands(harness.clone()),
         Command::ListExternalSessions { harness, cursor } => ProviderQuery::ExternalSessions {
             harness: harness.clone(),
             upstream_id: None,
@@ -675,13 +671,7 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
         "The original conversation ID is required."
     );
     if let Some(id) = resume {
-        match kind {
-            ProviderKind::Codex => ensure!(
-                !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control),
-                "Invalid Codex session ID"
-            ),
-            ProviderKind::Claude => ensure_id(id)?,
-        }
+        kind.validate_resume(id).map_err(|error| anyhow!(error))?;
     }
     let folder = w.folder()?.to_owned();
     let artifact_db = w.db.clone().context("Choose a folder first")?;
@@ -708,7 +698,7 @@ fn submit(root: &Path, w: &mut Workspace, session: &str, submission: Submission)
             external,
         },
     )?;
-    let command = binary(&submission.harness).and_then(|binary| {
+    let command = binary(kind).and_then(|binary| {
         let app = std::env::current_exe()?;
         Ok(provider.launch(&binary, &app, &artifact_db, session, &submission.run_id))
     });
@@ -825,7 +815,10 @@ pub fn dispatch(
     with(state, session_id, |w| {
         if !matches!(
             request,
-            Command::ListFolders { .. } | Command::ListSavedChats {} | Command::TraceUi { .. }
+            Command::ListFolders { .. }
+                | Command::ListSavedChats {}
+                | Command::ListHarnesses {}
+                | Command::TraceUi { .. }
         ) {
             w.restore_binding(root, session_id)?;
         }
@@ -842,9 +835,10 @@ fn dispatch_workspace(
     match request {
         Command::ListExternalSessions { .. }
         | Command::ReadExternalSession { .. }
-        | Command::ListClaudeCommands {} => {
+        | Command::ListHarnessCommands { .. } => {
             Err(anyhow!("Provider discovery requires a provider reader"))
         }
+        Command::ListHarnesses {} => Ok(crate::provider::catalog()),
         Command::ListFolders { path } => list_folders(&path),
         Command::BindFolder { path } => Ok(json!(bind_folder(w, root, session_id, &path, None)?)),
         Command::UseFolder { source_id } => {
@@ -1098,3 +1092,7 @@ mod repo_markdown_tests {
         result
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

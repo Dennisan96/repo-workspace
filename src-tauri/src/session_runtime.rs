@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const STREAM_FLUSH: Duration = Duration::from_millis(80);
 const STOP_GRACE: Duration = Duration::from_millis(800);
 const CONTROL_WAIT: Duration = Duration::from_secs(5);
 
@@ -159,7 +160,9 @@ fn run(
         harness,
         external,
         provider,
+        saved: snapshot.clone(),
         snapshot,
+        text_flush: None,
         process: None,
         writer: None,
         stopping: None,
@@ -181,7 +184,9 @@ struct Worker {
     harness: String,
     external: bool,
     provider: Provider,
+    saved: Snapshot,
     snapshot: Snapshot,
+    text_flush: Option<Instant>,
     process: Option<harness::Process>,
     writer: Option<SyncSender<Value>>,
     stopping: Option<Instant>,
@@ -209,9 +214,9 @@ impl Worker {
         let output = events.clone();
         let process = command.and_then(|command| {
             harness::spawn(command, move |event| {
-                let event = match event.get("message") {
-                    Some(message) => Event::Message(message.clone()),
-                    None => Event::Exited(event["error"].as_str().unwrap_or_default().into()),
+                let event = match event {
+                    harness::Output::Message(message) => Event::Message(message),
+                    harness::Output::Exited(error) => Event::Exited(error),
                 };
                 output.send(event).context("The agent turn has closed")
             })
@@ -227,31 +232,35 @@ impl Worker {
         match actions {
             Ok(actions) => self.apply(actions)?,
             Err(error) => {
-                let previous = self.snapshot.clone();
                 self.snapshot
                     .finish(Status::Failed, Some(error.to_string()));
-                return self.commit(&previous);
+                return self.commit();
             }
         }
         while self.snapshot.active() {
             if shutdown.load(Ordering::Acquire) {
                 return self.lost("The workspace quit before the agent finished.".into());
             }
-            let event = if let Some(deadline) = self.stopping {
-                // Check the deadline even if a busy child keeps the receive queue full.
-                if Instant::now() >= deadline {
-                    return self.lost("Turn stopped.".into());
+            let now = Instant::now();
+            if self.stopping.is_some_and(|deadline| now >= deadline) {
+                return self.lost("Turn stopped.".into());
+            }
+            if self.text_flush.is_some_and(|deadline| now >= deadline) {
+                self.commit()?;
+            }
+            let deadline = self.stopping.into_iter().chain(self.text_flush).min();
+            let event = match deadline {
+                Some(deadline) => {
+                    match receiver.recv_timeout(deadline.saturating_duration_since(now)) {
+                        Ok(event) => event,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
                 }
-                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(event) => event,
-                    Err(RecvTimeoutError::Timeout) => return self.lost("Turn stopped.".into()),
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match receiver.recv() {
+                None => match receiver.recv() {
                     Ok(event) => event,
                     Err(_) => break,
-                }
+                },
             };
             match event {
                 Event::Message(message) => {
@@ -270,6 +279,9 @@ impl Worker {
                     return self.lost(error);
                 }
                 Event::Control(control, response) => {
+                    if self.text_flush.is_some() {
+                        self.commit()?;
+                    }
                     let actions = match control {
                         Control::Answer { id, answer } => self.provider.answer(&id, answer),
                         Control::Stop => {
@@ -300,7 +312,12 @@ impl Worker {
         if actions.is_empty() {
             return Ok(());
         }
-        let previous = self.snapshot.clone();
+        let text_only = actions.iter().all(|action| {
+            matches!(
+                action,
+                Action::Item { item, append: true } if item["kind"] == "assistant"
+            )
+        });
         let mut writes = Vec::new();
         for action in actions {
             match action {
@@ -357,9 +374,15 @@ impl Worker {
                 }
             }
         }
+        if text_only {
+            // The first delta sets a fixed deadline even while tokens keep arriving.
+            self.text_flush
+                .get_or_insert_with(|| Instant::now() + STREAM_FLUSH);
+            return Ok(());
+        }
         // Journal intent before provider writes. Persist a closed request before its
         // reply can reach the harness, so a duplicate answer cannot be delivered.
-        self.commit(&previous)?;
+        self.commit()?;
         if self.snapshot.active() {
             for message in writes {
                 let writer = self.writer.as_ref().expect("active agent writer");
@@ -373,12 +396,12 @@ impl Worker {
     }
 
     fn lost(&mut self, error: String) -> Result<()> {
-        let previous = self.snapshot.clone();
         self.snapshot.lost(error);
-        self.commit(&previous)
+        self.commit()
     }
 
-    fn commit(&mut self, previous: &Snapshot) -> Result<()> {
+    fn commit(&mut self) -> Result<()> {
+        self.text_flush = None;
         if !self.snapshot.active() {
             self.writer.take();
             self.process.take();
@@ -392,7 +415,9 @@ impl Worker {
                 );
             }
         }
-        session_store::update(&mut self.db, &self.session, previous, &mut self.snapshot)
+        session_store::update(&mut self.db, &self.session, &self.saved, &mut self.snapshot)?;
+        self.saved.clone_from(&self.snapshot);
+        Ok(())
     }
 }
 
