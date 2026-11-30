@@ -104,7 +104,7 @@ function appendDiff(panel,value,kind,label,html) {
   panel.append(row)
 }
 
-export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onClose,onCommit,changed}) {
+export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCommit,changed}) {
   const heading=panel.querySelector('h2')
   const list=panel.querySelector('.change-queue-items')
   new ResizeObserver(()=>fitDocumentDiagrams(list)).observe(list)
@@ -114,11 +114,11 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   const commit=panel.querySelector('.change-commit')
   const back=panel.querySelector('.change-back')
   const sourceButton=panel.querySelector('.change-source')
-  const savedKey='workspace.change-review.'+sessionId
   const olderBodies=new Map()
   const parsed=new Map()
-  let state=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals,scopedReview=false
+  let state=null,stateDocId=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals,scopedReview=false
   let showSource=false
+  const currentDocId=()=>getDocument()?.doc_id || null
 
   function bulkChanges() {
     const ready=state?.changes.filter(item=>item.status==='ready') || []
@@ -145,7 +145,11 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
 
   function remember() {
     if (scopedReview) return
-    localStorage.setItem(savedKey,JSON.stringify({format:selectionFormat,head:state?.head,accepted:[...accepted]}))
+    const docId=currentDocId()
+    invoke('save_doc_review_state',{
+      ...(docId ? {docId} : {}),
+      patch:{reviewFormat:selectionFormat,reviewHead:state?.head ?? null,reviewAccepted:[...accepted]},
+    }).catch(()=>{})
   }
 
   function select(item,checked) {
@@ -290,9 +294,10 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
   async function load() {
     const sequence=++loading
     try {
+      const doc=getDocument()
+      const docId=doc?.doc_id || null
       const latest=await invoke('list_changes')
       if (sequence!==loading || panel.hidden) return
-      const doc=getDocument()
       if (doc?.artifact_id==='document') {
         const missing=new Set(latest.changes.filter(item=>item.target==='body' && item.status==='conflict'
           && item.base_version && item.base_version!==doc.version && !olderBodies.has(item.base_version))
@@ -304,10 +309,12 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
         if (sequence!==loading || panel.hidden) return
         for (const [version,body] of previous) olderBodies.set(version,body)
       }
-      if (!state || state.head!==latest.head) {
-        const saved=JSON.parse(localStorage.getItem(savedKey) || 'null')
-        accepted=new Set((!scopedReview || reviewProposals) && saved?.format===selectionFormat && saved.head===latest.head?saved.accepted:[])
+      if (!state || state.head!==latest.head || stateDocId!==docId) {
+        const saved=await invoke('read_doc_review_state',docId ? {docId} : {}).catch(()=>null)
+        if (sequence!==loading || panel.hidden) return
+        accepted=new Set((!scopedReview || reviewProposals) && saved?.reviewFormat===selectionFormat && saved.reviewHead===latest.head ? (saved.reviewAccepted || []) : [])
         attempt=null
+        stateDocId=docId
       }
       const available=new Set(latest.changes.filter(selectable).map(keyFor))
       accepted=new Set([...accepted].filter(key=>available.has(key)))
@@ -381,10 +388,14 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
     changed()
     let version
     try {
+      const docId=currentDocId()
       version=await invoke('commit_changes',attempt)
       accepted.clear()
       attempt=null
-      localStorage.removeItem(savedKey)
+      await invoke('save_doc_review_state',{
+        ...(docId ? {docId} : {}),
+        patch:{reviewHead:null,reviewAccepted:[]},
+      }).catch(()=>{})
       await onCommit(version)
     } catch(error) {
       const message=error.message || String(error)
@@ -434,6 +445,7 @@ export function mountChangeQueue(panel,{invoke,sessionId,refresh,getDocument,onC
       reviewProposals=null
       scopedReview=false
       state=null
+      stateDocId=null
       showSource=false
       olderBodies.clear()
       parsed.clear()

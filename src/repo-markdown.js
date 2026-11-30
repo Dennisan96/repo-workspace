@@ -8,7 +8,11 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,opened,reco
   button.className='repository-open-button'
   button.hidden=true
   button.setAttribute('aria-haspopup','dialog')
-  button.append(graphIcon('book'),document.createTextNode('Repository documents'))
+  button.setAttribute('aria-label','Repository documents')
+  button.title='Repository documents'
+  const buttonLabel=document.createElement('span')
+  buttonLabel.textContent='Repository documents'
+  button.append(graphIcon('book'),buttonLabel)
   const picker=$('repository-documents'), search=$('repository-search')
   const results=$('repository-document-results'), pickerStatus=$('repository-documents-status')
   const saveButton=$('save-repository-document'), saveDialog=$('repository-save')
@@ -37,34 +41,49 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,opened,reco
     button.focus({preventScroll:true})
   })
   function drawResults() {
-    const query=search.value.trim().toLocaleLowerCase().split(/\s+/)
+    const query=search.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
     const matching=entries.filter(({title,path})=>query.every(word=>
-      title.toLocaleLowerCase().includes(word) || path.toLocaleLowerCase().includes(word)))
+      title.toLocaleLowerCase().includes(word) || (path || 'workspace draft').toLocaleLowerCase().includes(word)))
     results.replaceChildren(...matching.map(entry=>{
       const item=document.createElement('li')
       const row=document.createElement('button')
-      const name=document.createElement('strong'), path=document.createElement('span')
+      const name=document.createElement('strong')
+      const path=document.createElement('span')
       row.type='button'
+      if (entry.active) row.setAttribute('aria-current','true')
       name.textContent=entry.title
-      path.textContent=entry.path
+      path.className='repository-doc-path'
+      path.textContent=entry.path || 'Workspace draft'
       row.append(graphIcon('file'),name,path)
-      row.onclick=()=>void openFile(entry.path)
+      const metaParts=[]
+      if (entry.active) metaParts.push('Open')
+      else if (entry.version) metaParts.push('v'+entry.version)
+      if (entry.chatCount>1) metaParts.push(entry.chatCount+' chats')
+      if (metaParts.length) {
+        const meta=document.createElement('span')
+        meta.className='repository-doc-meta'
+        meta.textContent=metaParts.join(' · ')
+        row.append(meta)
+      }
+      row.onclick=()=>void openEntry(entry)
       item.append(row)
       return item
     }))
     pickerStatus.textContent=matching.length ? '' : entries.length ?
       'No titles or paths match your search.' : 'No Markdown files found below docs/.'
   }
-  async function openFile(path) {
+  async function openEntry(entry) {
     if (pickerBusy || availability.disabled || availability.openingDisabled) return
     pickerBusy=true
-    pickerStatus.textContent='Opening '+path+'…'
+    pickerStatus.textContent='Opening '+(entry.path || entry.title)+'…'
     results.inert=true
     search.disabled=true
     const closer=picker.querySelector('[data-close-repository-dialog]')
     closer.disabled=true
     try {
-      const result=await call('open_repo_document',{path,harness:harness()})
+      const result=entry.path
+        ? await call('open_repo_document',{path:entry.path,harness:harness()})
+        : await call('open_document',{docId:entry.docId,harness:harness()})
       picker.close()
       await opened(result)
     } catch(error) {
@@ -91,9 +110,40 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,opened,reco
     pickerStatus.textContent='Finding Markdown files…'
     picker.showModal()
     try {
-      const files=await call('list_repo_documents')
+      const [files,workspace]=await Promise.all([
+        call('list_repo_documents'),
+        call('list_workspace_documents').catch(()=>({documents:[]})),
+      ])
       if (request!==pickerRequest || !picker.open || scope!==folder()) return
-      entries=files
+      const trackedByPath=new Map()
+      const drafts=[]
+      for (const doc of workspace?.documents || []) {
+        const record={
+          docId:doc.id,
+          path:doc.filePath || null,
+          title:doc.title || 'Untitled document',
+          version:doc.version,
+          active:Boolean(doc.active),
+          attached:Boolean(doc.attached),
+          chatCount:doc.sessions?.length || 0,
+        }
+        if (doc.filePath) trackedByPath.set(doc.filePath,record)
+        else drafts.push(record)
+      }
+      const seenPaths=new Set()
+      const merged=[]
+      for (const file of files) {
+        seenPaths.add(file.path)
+        const tracked=trackedByPath.get(file.path)
+        merged.push(tracked ? {...tracked,title:tracked.title || file.title} : {
+          docId:null,path:file.path,title:file.title,version:null,active:false,attached:false,chatCount:0,
+        })
+      }
+      for (const [path,tracked] of trackedByPath) {
+        if (!seenPaths.has(path)) merged.push(tracked)
+      }
+      merged.push(...drafts)
+      entries=merged
       search.disabled=false
       drawResults()
       if (document.activeElement===picker || document.activeElement===picker.querySelector('[data-close-repository-dialog]')) search.focus()
@@ -179,6 +229,7 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,opened,reco
     try {
       const result=await call('save_repo_document',{version,path})
       display(result)
+      if (result.saved) await reconciled()
       saveStatus.textContent=result.changed ? 'The file changed while you were saving. Review the latest state.'
         : 'Saved version '+version+' to '+path+'.'
     } catch(error) {

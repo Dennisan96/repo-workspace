@@ -1,15 +1,38 @@
+use crate::{provider::ProviderKind, store};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions, TryLockError},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 pub const CHANGED_FOLDER: &str =
     "The session folder changed in another window. Refresh the folder before sending.";
+
+pub const UNIFIED_DB_NAME: &str = "workspace.sqlite";
+
+pub fn db_path(root: &Path) -> PathBuf {
+    root.join(UNIFIED_DB_NAME)
+}
+
+pub fn new_id(db: &Connection) -> Result<String> {
+    let bytes: Vec<u8> = db.query_row("SELECT randomblob(16)", [], |r| r.get(0))?;
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&bytes);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct FolderBinding {
@@ -292,23 +315,1258 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-pub fn open(root: &Path) -> Result<Connection> {
-    std::fs::create_dir_all(root)?;
-    let db = Connection::open(root.join("session-folders.sqlite"))?;
-    db.busy_timeout(Duration::from_secs(3))?;
+pub fn ensure_schema(db: &Connection) -> Result<()> {
+    store::ensure_schema(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS chats(session TEXT PRIMARY KEY, data TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS bindings(session TEXT PRIMARY KEY, folder TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS transcripts(session TEXT PRIMARY KEY, screen TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS artifact_paths(session TEXT,folder TEXT,db TEXT NOT NULL,PRIMARY KEY(session,folder));
+         CREATE TABLE IF NOT EXISTS artifact_paths(session TEXT, folder TEXT, db TEXT NOT NULL, PRIMARY KEY(session, folder));
          CREATE TABLE IF NOT EXISTS folder_identities(session TEXT PRIMARY KEY, identity TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS chat_heads(session TEXT PRIMARY KEY, revision INTEGER NOT NULL, run TEXT);
          CREATE TABLE IF NOT EXISTS turn_runs(
             run TEXT PRIMARY KEY, session TEXT NOT NULL, intent TEXT NOT NULL,
             progress TEXT NOT NULL, delivery INTEGER NOT NULL
-         );"
+         );
+         CREATE TABLE IF NOT EXISTS session_catalog(
+            session TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT 'New session',
+            folder TEXT,
+            harness TEXT NOT NULL DEFAULT 'codex',
+            upstream_id TEXT,
+            external INTEGER NOT NULL DEFAULT 0,
+            started INTEGER NOT NULL DEFAULT 0,
+            native_chat INTEGER NOT NULL DEFAULT 0,
+            repo_document INTEGER NOT NULL DEFAULT 0,
+            active_doc_id TEXT,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS session_documents(
+            session_id TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            attached_at INTEGER NOT NULL DEFAULT 0,
+            last_opened_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(session_id, doc_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_documents_doc ON session_documents(doc_id);
+         CREATE TABLE IF NOT EXISTS session_drafts(
+            session_id TEXT PRIMARY KEY,
+            text TEXT NOT NULL DEFAULT '',
+            text_id TEXT NOT NULL DEFAULT 'initial',
+            references_json TEXT NOT NULL DEFAULT '[]',
+            version TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS pending_submissions(
+            run_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            text TEXT NOT NULL DEFAULT '',
+            text_id TEXT NOT NULL DEFAULT '',
+            references_json TEXT NOT NULL DEFAULT '[]'
+         );
+         CREATE INDEX IF NOT EXISTS idx_pending_submissions_session ON pending_submissions(session_id);
+         CREATE TABLE IF NOT EXISTS doc_review_state(
+            session_id TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            review_format INTEGER NOT NULL DEFAULT 2,
+            review_head INTEGER,
+            review_accepted_json TEXT NOT NULL DEFAULT '[]',
+            previewed_proposal INTEGER,
+            feedback_previews_json TEXT NOT NULL DEFAULT '[]',
+            field_drafts_json TEXT NOT NULL DEFAULT '{}',
+            panel_state TEXT,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(session_id, doc_id)
+         );
+         CREATE TABLE IF NOT EXISTS workspace_prefs(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS migrated_sources(
+            source TEXT PRIMARY KEY,
+            migrated_at INTEGER NOT NULL DEFAULT 0
+         );",
     )?;
+    Ok(())
+}
+
+pub fn open(root: &Path) -> Result<Connection> {
+    std::fs::create_dir_all(root)?;
+    let mut db = store::open(&db_path(root))?;
+    ensure_schema(&db)?;
+    migrate_legacy_files(root, &mut db)?;
     Ok(db)
+}
+
+fn source_migrated(db: &Connection, source: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM migrated_sources WHERE source = ?)",
+        [source],
+        |row| row.get(0),
+    )?)
+}
+
+fn mark_migrated(tx: &Transaction, source: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO migrated_sources(source, migrated_at) VALUES (?, ?)",
+        params![source, store::now_ms()],
+    )?;
+    Ok(())
+}
+
+fn legacy_table_exists(db: &Connection, table: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+fn legacy_version_count(path: &Path) -> i64 {
+    let Ok(db) = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return 0;
+    };
+    db.query_row("SELECT coalesce(max(id), 0) FROM versions", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+
+fn migrate_legacy_files(root: &Path, db: &mut Connection) -> Result<()> {
+    let legacy_sessions = root.join("session-folders.sqlite");
+    let need_sessions =
+        legacy_sessions.is_file() && !source_migrated(db, "legacy:session-folders.sqlite")?;
+    if need_sessions {
+        let legacy = Connection::open_with_flags(
+            &legacy_sessions,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        legacy.busy_timeout(Duration::from_secs(3))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !source_migrated(&tx, "legacy:session-folders.sqlite")? {
+            if legacy_table_exists(&legacy, "chats")? {
+                let mut stmt = legacy.prepare("SELECT session, data FROM chats")?;
+                for row in
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                {
+                    let (session, data) = row?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO chats(session, data) VALUES (?, ?)",
+                        params![session, data],
+                    )?;
+                }
+            }
+            if legacy_table_exists(&legacy, "bindings")? {
+                let mut stmt = legacy.prepare("SELECT session, folder FROM bindings")?;
+                for row in
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                {
+                    let (session, folder) = row?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO bindings(session, folder) VALUES (?, ?)",
+                        params![session, folder],
+                    )?;
+                }
+            }
+            if legacy_table_exists(&legacy, "transcripts")? {
+                let mut stmt = legacy.prepare("SELECT session, screen FROM transcripts")?;
+                for row in
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                {
+                    let (session, screen) = row?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO transcripts(session, screen) VALUES (?, ?)",
+                        params![session, screen],
+                    )?;
+                }
+            }
+            if legacy_table_exists(&legacy, "artifact_paths")? {
+                let mut stmt = legacy.prepare("SELECT session, folder, db FROM artifact_paths")?;
+                for row in stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })? {
+                    let (session, folder, file) = row?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO artifact_paths(session, folder, db) VALUES (?, ?, ?)",
+                        params![session, folder, file],
+                    )?;
+                }
+            }
+            if legacy_table_exists(&legacy, "folder_identities")? {
+                let mut stmt = legacy.prepare("SELECT session, identity FROM folder_identities")?;
+                for row in
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                {
+                    let (session, identity) = row?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO folder_identities(session, identity) VALUES (?, ?)",
+                        params![session, identity],
+                    )?;
+                }
+            }
+            if legacy_table_exists(&legacy, "chat_heads")? {
+                let mut stmt = legacy.prepare("SELECT session, revision, run FROM chat_heads")?;
+                for row in stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })? {
+                    let (session, revision, run) = row?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO chat_heads(session, revision, run) VALUES (?, ?, ?)",
+                        params![session, revision, run],
+                    )?;
+                }
+            }
+            if legacy_table_exists(&legacy, "turn_runs")? {
+                let mut stmt = legacy.prepare(
+                    "SELECT run, session, intent, progress, delivery FROM turn_runs",
+                )?;
+                for row in stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })? {
+                    let (run, session, intent, progress, delivery) = row?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO turn_runs(run, session, intent, progress, delivery) VALUES (?, ?, ?, ?, ?)",
+                        params![run, session, intent, progress, delivery],
+                    )?;
+                }
+            }
+            mark_migrated(&tx, "legacy:session-folders.sqlite")?;
+        }
+        tx.commit()?;
+    }
+
+    // Collect any unmigrated legacy per-session or per-repo artifact SQLite files.
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT session, folder, db FROM artifact_paths WHERE db <> ?",
+        )?;
+        for row in stmt.query_map([UNIFIED_DB_NAME], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (session, folder, file) = row?;
+            let key = format!("legacy-session-db:{session}:{file}");
+            if !source_migrated(db, &key)? && root.join(&file).is_file() {
+                candidates.push((session, folder, file));
+            }
+        }
+    }
+    // Also detect oldest per-repo <sha256(folder)>.sqlite referenced only by bindings.
+    {
+        let mut stmt = db.prepare(
+            "SELECT b.session, b.folder FROM bindings b
+             WHERE NOT EXISTS (SELECT 1 FROM artifact_paths a WHERE a.session = b.session AND a.folder = b.folder)",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (session, folder) = row?;
+            let legacy_name = format!("{:x}.sqlite", Sha256::digest(folder.as_bytes()));
+            let key = format!("legacy-session-db:{session}:{legacy_name}");
+            if !source_migrated(db, &key)? && root.join(&legacy_name).is_file() {
+                candidates.push((session, folder, legacy_name));
+            }
+        }
+    }
+
+    if !candidates.is_empty() {
+        // Migrate richer legacy DBs first so the most up-to-date copy of a repo Markdown file seeds its canonical document.
+        candidates.sort_by(|a, b| {
+            legacy_version_count(&root.join(&b.2)).cmp(&legacy_version_count(&root.join(&a.2)))
+        });
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut migrated_files: HashMap<String, Option<String>> = HashMap::new();
+        for (session, folder, file) in candidates {
+            let session_key = format!("legacy-session-db:{session}:{file}");
+            if source_migrated(&tx, &session_key)? {
+                continue;
+            }
+            let doc_id = if let Some(cached) = migrated_files.get(&file) {
+                cached.clone()
+            } else {
+                let file_key = format!("legacy-artifact:{file}");
+                let fallback_id = format!(
+                    "legacy-{:x}",
+                    Sha256::digest(format!("{folder}:{file}").as_bytes())
+                );
+                let result = if !source_migrated(&tx, &file_key)? {
+                    let migrated = store::migrate_legacy_artifact_db(
+                        &tx,
+                        &root.join(&file),
+                        &folder,
+                        &fallback_id,
+                    )?;
+                    mark_migrated(&tx, &file_key)?;
+                    migrated
+                } else if store::document_meta(&tx, &fallback_id)?.is_some() {
+                    Some(fallback_id)
+                } else {
+                    None
+                };
+                migrated_files.insert(file.clone(), result.clone());
+                result
+            };
+            if let Some(doc_id) = doc_id {
+                set_active_doc_if_unset(&tx, &session, &doc_id)?;
+                if let Some(chat_json) = tx
+                    .query_row("SELECT data FROM chats WHERE session = ?", [&session], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                {
+                    if let Ok(chat) = serde_json::from_str::<Value>(&chat_json) {
+                        sync_chat_comments(&tx, &session, &chat)?;
+                    }
+                }
+            }
+            mark_migrated(&tx, &session_key)?;
+        }
+        tx.commit()?;
+    }
+
+    Ok(())
+}
+
+pub fn active_doc_id(db: &Connection, session: &str) -> Result<Option<String>> {
+    let active: Option<String> = db
+        .query_row(
+            "SELECT active_doc_id FROM session_catalog WHERE session = ?",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if active.is_some() {
+        return Ok(active);
+    }
+    Ok(db
+        .query_row(
+            "SELECT doc_id FROM session_documents WHERE session_id = ? ORDER BY last_opened_at DESC, rowid DESC LIMIT 1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn session_doc_ids(db: &Connection, session: &str) -> Result<Vec<String>> {
+    let active = active_doc_id(db, session)?;
+    let mut stmt = db.prepare(
+        "SELECT doc_id FROM session_documents WHERE session_id = ? ORDER BY last_opened_at DESC, rowid DESC",
+    )?;
+    let mut ids: Vec<String> = stmt
+        .query_map([session], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(active) = active {
+        if let Some(pos) = ids.iter().position(|id| id == &active) {
+            if pos > 0 {
+                let id = ids.remove(pos);
+                ids.insert(0, id);
+            }
+        } else {
+            ids.insert(0, active);
+        }
+    }
+    Ok(ids)
+}
+
+pub fn session_folder(db: &Connection, session: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT folder FROM bindings WHERE session = ?",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn set_active_doc(db: &Connection, session: &str, doc_id: &str) -> Result<()> {
+    let now = store::now_ms();
+    db.execute(
+        "INSERT INTO session_documents(session_id, doc_id, attached_at, last_opened_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(session_id, doc_id) DO UPDATE SET last_opened_at = excluded.last_opened_at",
+        params![session, doc_id, now, now],
+    )?;
+    let updated = db.execute(
+        "UPDATE session_catalog SET active_doc_id = ?, updated_at = ? WHERE session = ?",
+        params![doc_id, now, session],
+    )?;
+    if updated == 0 {
+        let folder = session_folder(db, session)?;
+        let sort_order: i64 = db.query_row(
+            "SELECT coalesce(min(sort_order), 0) - 1 FROM session_catalog",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO session_catalog(session, folder, active_doc_id, created_at, updated_at, sort_order)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            params![session, folder, doc_id, now, now, sort_order],
+        )?;
+    }
+    Ok(())
+}
+
+fn set_active_doc_if_unset(db: &Connection, session: &str, doc_id: &str) -> Result<()> {
+    let now = store::now_ms();
+    db.execute(
+        "INSERT OR IGNORE INTO session_documents(session_id, doc_id, attached_at, last_opened_at)
+         VALUES (?, ?, ?, ?)",
+        params![session, doc_id, now, now],
+    )?;
+    db.execute(
+        "UPDATE session_catalog SET active_doc_id = coalesce(active_doc_id, ?), updated_at = ? WHERE session = ?",
+        params![doc_id, now, session],
+    )?;
+    Ok(())
+}
+
+pub fn attached_sessions(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT sd.session_id,
+                coalesce(nullif(sc.title, ''), nullif(json_extract(c.data, '$.title'), ''), 'New session'),
+                coalesce(nullif(sc.harness, ''), nullif(json_extract(c.data, '$.harness'), ''), 'codex'),
+                coalesce(sc.started, CASE WHEN json_extract(c.data, '$.documentOnly') = 1 THEN 0 WHEN c.data IS NOT NULL THEN 1 ELSE 0 END)
+         FROM session_documents sd
+         LEFT JOIN session_catalog sc ON sc.session = sd.session_id
+         LEFT JOIN chats c ON c.session = sd.session_id
+         WHERE sd.doc_id = ?
+         ORDER BY sd.last_opened_at DESC, sd.rowid DESC",
+    )?;
+    let rows = stmt.query_map([doc_id], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "title": row.get::<_, String>(1)?,
+            "harness": row.get::<_, String>(2)?,
+            "started": row.get::<_, i64>(3)? != 0,
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn has_document_in_other_folder(db: &Connection, session: &str, folder: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM session_documents sd
+            JOIN documents d ON d.id = sd.doc_id
+            WHERE sd.session_id = ? AND d.repo_path <> '' AND d.repo_path <> ? AND d.file_path IS NOT NULL
+         )",
+        params![session, folder],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn sync_chat_comments(db: &Connection, session: &str, chat: &Value) -> Result<()> {
+    let Some(items) = chat["items"].as_array() else {
+        return Ok(());
+    };
+    let mut assistant_replies: HashMap<&str, &str> = HashMap::new();
+    for item in items {
+        if item["kind"] == "assistant" {
+            if let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str()) {
+                let run = id.split(':').next().unwrap_or(id);
+                assistant_replies.insert(run, text);
+            }
+        }
+    }
+    let active = active_doc_id(db, session)?;
+    for item in items {
+        if item["kind"] != "user" {
+            continue;
+        }
+        let Some(turn_id) = item["id"].as_str() else {
+            continue;
+        };
+        let Some(references) = item["references"].as_array() else {
+            continue;
+        };
+        let comment_refs: Vec<&Value> = references
+            .iter()
+            .filter(|r| r["comment"].as_str().is_some_and(|c| !c.trim().is_empty()))
+            .collect();
+        if comment_refs.is_empty() {
+            continue;
+        }
+        let has_comment_ids = item["hasCommentIds"].as_bool().unwrap_or(false);
+        let fallback = if comment_refs.len() == 1 && !has_comment_ids {
+            assistant_replies.get(turn_id).copied()
+        } else {
+            None
+        };
+        for reference in comment_refs {
+            let Some(comment_id) = reference["id"].as_str() else {
+                continue;
+            };
+            let doc_id = reference["docId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or(active.as_deref());
+            if let Some(doc_id) = doc_id {
+                store::record_comment(db, doc_id, comment_id, session, turn_id, reference, fallback)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recorded_harness(root: &Path, id: &str) -> Option<String> {
+    if !(id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
+        return None;
+    }
+    let path = root.join("session-events").join(format!("{id}.jsonl"));
+    let trace = BufReader::new(File::open(path).ok()?);
+    trace.lines().map_while(Result::ok).find_map(|line| {
+        let entry: Value = serde_json::from_str(&line).ok()?;
+        if matches!(
+            entry["event"].as_str(),
+            Some("harness.start" | "chat.submit")
+        ) {
+            return entry["detail"]["harness"].as_str().map(str::to_owned);
+        }
+        None
+    })
+}
+
+fn backfill_catalog_from_chats(db: &Connection, root: &Path) -> Result<()> {
+    let mut query = db.prepare(
+        "SELECT c.session, b.folder, json_extract(c.data, '$.harness'),
+                json_extract(c.data, '$.remote'), json_extract(c.data, '$.external'),
+                coalesce(nullif(json_extract(c.data, '$.title'), ''),
+                    (SELECT coalesce(json_extract(item.value, '$.displayText'), json_extract(item.value, '$.text'))
+                     FROM json_each(c.data, '$.items') AS item
+                     WHERE json_extract(item.value, '$.kind') = 'user' ORDER BY item.key LIMIT 1)),
+                json_extract(c.data, '$.documentOnly'), json_extract(c.data, '$.repositoryDocument'),
+                (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = c.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)
+         FROM chats AS c
+         JOIN bindings AS b ON c.session = b.session
+         WHERE json_valid(c.data)
+           AND NOT EXISTS (SELECT 1 FROM session_catalog sc WHERE sc.session = c.session)
+         ORDER BY c.rowid DESC",
+    )?;
+    let mut rows = query.query([])?;
+    let mut missing = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let title: Option<String> = row.get(5)?;
+        let Some(title) = title.filter(|t| !t.trim().is_empty()) else {
+            continue;
+        };
+        let harness: Option<String> = row.get(2)?;
+        let harness = harness.or_else(|| recorded_harness(root, &id));
+        let Some(harness) = harness.filter(|name| ProviderKind::try_from(name.as_str()).is_ok())
+        else {
+            continue;
+        };
+        let folder: String = row.get(1)?;
+        let upstream: Option<String> = row.get(3)?;
+        let external: Option<bool> = row.get(4)?;
+        let document_only: Option<bool> = row.get(6)?;
+        let repo_document: Option<bool> = row.get(7)?;
+        let active_doc: Option<String> = row.get(8)?;
+        let title: String = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(70)
+            .collect();
+        missing.push((
+            id,
+            title,
+            folder,
+            harness,
+            upstream,
+            external.unwrap_or(false),
+            !document_only.unwrap_or(false),
+            repo_document.unwrap_or(false),
+            active_doc,
+        ));
+    }
+    drop(rows);
+    drop(query);
+    if !missing.is_empty() {
+        let now = store::now_ms();
+        let mut next_order: i64 = db.query_row(
+            "SELECT coalesce(max(sort_order), 0) + 1 FROM session_catalog",
+            [],
+            |r| r.get(0),
+        )?;
+        for (id, title, folder, harness, upstream, external, started, repo_doc, active_doc) in
+            missing
+        {
+            db.execute(
+                "INSERT OR IGNORE INTO session_catalog(
+                    session, title, folder, harness, upstream_id, external, started, native_chat, repo_document, active_doc_id, created_at, updated_at, sort_order
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+                params![
+                    id,
+                    title,
+                    folder,
+                    harness,
+                    upstream,
+                    i64::from(external),
+                    i64::from(started),
+                    i64::from(repo_doc),
+                    active_doc,
+                    now,
+                    now,
+                    next_order,
+                ],
+            )?;
+            next_order += 1;
+        }
+    }
+    Ok(())
+}
+
+pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
+    backfill_catalog_from_chats(db, root)?;
+    let mut stmt = db.prepare(
+        "SELECT sc.session, sc.title, coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
+                sc.external, sc.started, sc.native_chat, sc.repo_document,
+                coalesce(sc.active_doc_id, (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = sc.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)),
+                coalesce(sd.text, '')
+         FROM session_catalog sc
+         LEFT JOIN bindings b ON b.session = sc.session
+         LEFT JOIN session_drafts sd ON sd.session_id = sc.session
+         ORDER BY sc.sort_order ASC, sc.created_at DESC, sc.rowid DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "title": row.get::<_, String>(1)?,
+            "folder": row.get::<_, Option<String>>(2)?,
+            "harness": row.get::<_, String>(3)?,
+            "upstreamId": row.get::<_, Option<String>>(4)?,
+            "external": row.get::<_, i64>(5)? != 0,
+            "started": row.get::<_, i64>(6)? != 0,
+            "nativeChat": row.get::<_, i64>(7)? != 0,
+            "repoDocument": row.get::<_, i64>(8)? != 0,
+            "activeDocId": row.get::<_, Option<String>>(9)?,
+            "draft": row.get::<_, String>(10)?,
+        }))
+    })?;
+    let sessions: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
+    let active_session: Option<String> = db
+        .query_row(
+            "SELECT value FROM workspace_prefs WHERE key = 'activeSession'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let sidebar_collapsed: bool = db
+        .query_row(
+            "SELECT value FROM workspace_prefs WHERE key = 'sidebarCollapsed'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|v| v == "true");
+    Ok(json!({
+        "sessions": sessions,
+        "activeSession": active_session,
+        "sidebarCollapsed": sidebar_collapsed,
+    }))
+}
+
+pub fn upsert_session(db: &Connection, session_id: &str, fields: &Value) -> Result<Value> {
+    let now = store::now_ms();
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE session = ?)",
+        [session_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        let sort_order: i64 = db.query_row(
+            "SELECT coalesce(min(sort_order), 0) - 1 FROM session_catalog",
+            [],
+            |r| r.get(0),
+        )?;
+        let title = fields["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New session");
+        let folder = fields["folder"].as_str();
+        let harness = fields["harness"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("codex");
+        let upstream = fields["upstreamId"].as_str();
+        let external = fields["external"].as_bool().unwrap_or(false);
+        let started = fields["started"].as_bool().unwrap_or(false);
+        let native_chat = fields["nativeChat"].as_bool().unwrap_or(false);
+        let repo_doc = fields["repoDocument"].as_bool().unwrap_or(false);
+        let active_doc = fields["activeDocId"].as_str();
+        db.execute(
+            "INSERT INTO session_catalog(
+                session, title, folder, harness, upstream_id, external, started, native_chat, repo_document, active_doc_id, created_at, updated_at, sort_order
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                session_id,
+                title,
+                folder,
+                harness,
+                upstream,
+                i64::from(external),
+                i64::from(started),
+                i64::from(native_chat),
+                i64::from(repo_doc),
+                active_doc,
+                now,
+                now,
+                sort_order,
+            ],
+        )?;
+    } else {
+        if let Some(title) = fields.get("title").and_then(Value::as_str) {
+            db.execute(
+                "UPDATE session_catalog SET title = ?, updated_at = ? WHERE session = ?",
+                params![title, now, session_id],
+            )?;
+        }
+        if let Some(folder) = fields.get("folder") {
+            db.execute(
+                "UPDATE session_catalog SET folder = ?, updated_at = ? WHERE session = ?",
+                params![folder.as_str(), now, session_id],
+            )?;
+        }
+        if let Some(harness) = fields.get("harness").and_then(Value::as_str) {
+            db.execute(
+                "UPDATE session_catalog SET harness = ?, updated_at = ? WHERE session = ?",
+                params![harness, now, session_id],
+            )?;
+        }
+        if let Some(upstream) = fields.get("upstreamId") {
+            db.execute(
+                "UPDATE session_catalog SET upstream_id = ?, updated_at = ? WHERE session = ?",
+                params![upstream.as_str(), now, session_id],
+            )?;
+        }
+        if let Some(external) = fields.get("external").and_then(Value::as_bool) {
+            db.execute(
+                "UPDATE session_catalog SET external = ?, updated_at = ? WHERE session = ?",
+                params![i64::from(external), now, session_id],
+            )?;
+        }
+        if let Some(started) = fields.get("started").and_then(Value::as_bool) {
+            db.execute(
+                "UPDATE session_catalog SET started = ?, updated_at = ? WHERE session = ?",
+                params![i64::from(started), now, session_id],
+            )?;
+        }
+        if let Some(native_chat) = fields.get("nativeChat").and_then(Value::as_bool) {
+            db.execute(
+                "UPDATE session_catalog SET native_chat = ?, updated_at = ? WHERE session = ?",
+                params![i64::from(native_chat), now, session_id],
+            )?;
+        }
+        if let Some(repo_doc) = fields.get("repoDocument").and_then(Value::as_bool) {
+            db.execute(
+                "UPDATE session_catalog SET repo_document = ?, updated_at = ? WHERE session = ?",
+                params![i64::from(repo_doc), now, session_id],
+            )?;
+        }
+        if let Some(active_doc) = fields.get("activeDocId") {
+            db.execute(
+                "UPDATE session_catalog SET active_doc_id = ?, updated_at = ? WHERE session = ?",
+                params![active_doc.as_str(), now, session_id],
+            )?;
+        }
+    }
+    db.query_row(
+        "SELECT sc.session, sc.title, coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
+                sc.external, sc.started, sc.native_chat, sc.repo_document, sc.active_doc_id,
+                coalesce(sd.text, '')
+         FROM session_catalog sc
+         LEFT JOIN bindings b ON b.session = sc.session
+         LEFT JOIN session_drafts sd ON sd.session_id = sc.session
+         WHERE sc.session = ?",
+        [session_id],
+        |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "title": row.get::<_, String>(1)?,
+                "folder": row.get::<_, Option<String>>(2)?,
+                "harness": row.get::<_, String>(3)?,
+                "upstreamId": row.get::<_, Option<String>>(4)?,
+                "external": row.get::<_, i64>(5)? != 0,
+                "started": row.get::<_, i64>(6)? != 0,
+                "nativeChat": row.get::<_, i64>(7)? != 0,
+                "repoDocument": row.get::<_, i64>(8)? != 0,
+                "activeDocId": row.get::<_, Option<String>>(9)?,
+                "draft": row.get::<_, String>(10)?,
+            }))
+        },
+    )
+    .map_err(Into::into)
+}
+
+pub fn set_workspace_pref(db: &Connection, key: &str, value: &str) -> Result<()> {
+    ensure!(
+        matches!(key, "activeSession" | "sidebarCollapsed"),
+        "Unsupported workspace preference"
+    );
+    db.execute(
+        "INSERT INTO workspace_prefs(key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn read_session_draft(
+    db: &Connection,
+    session_id: &str,
+    since_version: Option<&str>,
+) -> Result<Value> {
+    let stored: Option<(String, String, String, String)> = db
+        .query_row(
+            "SELECT text, text_id, references_json, version FROM session_drafts WHERE session_id = ?",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((text, text_id, refs_raw, version)) = stored else {
+        if since_version.is_some_and(|v| v.is_empty()) {
+            return Ok(Value::Null);
+        }
+        return Ok(json!({
+            "text": "",
+            "textId": "initial",
+            "references": [],
+            "version": ""
+        }));
+    };
+    if since_version.is_some_and(|v| v == version) {
+        return Ok(Value::Null);
+    }
+    let references: Value = serde_json::from_str(&refs_raw).unwrap_or_else(|_| json!([]));
+    Ok(json!({
+        "text": text,
+        "textId": text_id,
+        "references": references,
+        "version": version
+    }))
+}
+
+pub fn save_session_draft(
+    db: &Connection,
+    session_id: &str,
+    text: &str,
+    text_id: &str,
+    references: &Value,
+    version: &str,
+) -> Result<()> {
+    let now = store::now_ms();
+    db.execute(
+        "INSERT INTO session_drafts(session_id, text, text_id, references_json, version, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+            text = excluded.text,
+            text_id = excluded.text_id,
+            references_json = excluded.references_json,
+            version = excluded.version,
+            updated_at = excluded.updated_at",
+        params![
+            session_id,
+            text,
+            text_id,
+            serde_json::to_string(references)?,
+            version,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn save_pending_submission(
+    db: &Connection,
+    session_id: &str,
+    run_id: &str,
+    text: &str,
+    text_id: &str,
+    references: &Value,
+) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO pending_submissions(run_id, session_id, text, text_id, references_json)
+         VALUES (?, ?, ?, ?, ?)",
+        params![
+            run_id,
+            session_id,
+            text,
+            text_id,
+            serde_json::to_string(references)?,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn consume_pending_submission(
+    db: &mut Connection,
+    session_id: &str,
+    run_id: &str,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT text, text_id, references_json FROM pending_submissions WHERE run_id = ? AND session_id = ?",
+            params![run_id, session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let result = match row {
+        Some((text, text_id, refs_raw)) => {
+            tx.execute(
+                "DELETE FROM pending_submissions WHERE run_id = ? AND session_id = ?",
+                params![run_id, session_id],
+            )?;
+            let references: Value = serde_json::from_str(&refs_raw).unwrap_or_else(|_| json!([]));
+            json!({
+                "text": text,
+                "textId": text_id,
+                "references": references,
+            })
+        }
+        None => Value::Null,
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+pub fn delete_pending_submission(db: &Connection, session_id: &str, run_id: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM pending_submissions WHERE run_id = ? AND session_id = ?",
+        params![run_id, session_id],
+    )?;
+    Ok(())
+}
+
+pub fn read_doc_review_state(db: &Connection, session_id: &str, doc_id: &str) -> Result<Value> {
+    type Row = (
+        i64,
+        Option<i64>,
+        String,
+        Option<i64>,
+        String,
+        String,
+        Option<String>,
+    );
+    let stored: Option<Row> = db
+        .query_row(
+            "SELECT review_format, review_head, review_accepted_json, previewed_proposal,
+                    feedback_previews_json, field_drafts_json, panel_state
+             FROM doc_review_state WHERE session_id = ? AND doc_id = ?",
+            params![session_id, doc_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((format, head, accepted_raw, previewed, feedback_raw, drafts_raw, panel)) = stored
+    else {
+        return Ok(json!({
+            "docId": doc_id,
+            "reviewFormat": 2,
+            "reviewHead": null,
+            "reviewAccepted": [],
+            "previewedProposal": null,
+            "feedbackPreviews": [],
+            "fieldDrafts": {},
+            "panelState": null,
+        }));
+    };
+    Ok(json!({
+        "docId": doc_id,
+        "reviewFormat": format,
+        "reviewHead": head,
+        "reviewAccepted": serde_json::from_str::<Value>(&accepted_raw).unwrap_or_else(|_| json!([])),
+        "previewedProposal": previewed,
+        "feedbackPreviews": serde_json::from_str::<Value>(&feedback_raw).unwrap_or_else(|_| json!([])),
+        "fieldDrafts": serde_json::from_str::<Value>(&drafts_raw).unwrap_or_else(|_| json!({})),
+        "panelState": panel,
+    }))
+}
+
+pub fn save_doc_review_state(
+    db: &mut Connection,
+    session_id: &str,
+    doc_id: &str,
+    patch: &Value,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut current = read_doc_review_state(&tx, session_id, doc_id)?;
+    if let Some(obj) = patch.as_object() {
+        for (key, value) in obj {
+            match key.as_str() {
+                "reviewFormat" | "reviewHead" | "reviewAccepted" | "previewedProposal"
+                | "feedbackPreviews" | "fieldDrafts" | "panelState" => {
+                    current[key] = value.clone();
+                }
+                _ => {}
+            }
+        }
+    }
+    let now = store::now_ms();
+    tx.execute(
+        "INSERT INTO doc_review_state(
+            session_id, doc_id, review_format, review_head, review_accepted_json,
+            previewed_proposal, feedback_previews_json, field_drafts_json, panel_state, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, doc_id) DO UPDATE SET
+            review_format = excluded.review_format,
+            review_head = excluded.review_head,
+            review_accepted_json = excluded.review_accepted_json,
+            previewed_proposal = excluded.previewed_proposal,
+            feedback_previews_json = excluded.feedback_previews_json,
+            field_drafts_json = excluded.field_drafts_json,
+            panel_state = excluded.panel_state,
+            updated_at = excluded.updated_at",
+        params![
+            session_id,
+            doc_id,
+            current["reviewFormat"].as_i64().unwrap_or(2),
+            current["reviewHead"].as_i64(),
+            serde_json::to_string(&current["reviewAccepted"])?,
+            current["previewedProposal"].as_i64(),
+            serde_json::to_string(&current["feedbackPreviews"])?,
+            serde_json::to_string(&current["fieldDrafts"])?,
+            current["panelState"].as_str(),
+            now,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(current)
+}
+
+pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = store::now_ms();
+    let mut imported_sessions = 0usize;
+    let mut imported_drafts = 0usize;
+
+    if let Some(sessions) = payload["sessions"].as_array() {
+        let mut order: i64 = tx.query_row(
+            "SELECT coalesce(min(sort_order), 0) - ? FROM session_catalog",
+            [sessions.len() as i64 + 1],
+            |r| r.get(0),
+        )?;
+        for entry in sessions {
+            let Some(id) = entry["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let title = entry["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("New session");
+            let folder = entry["folder"].as_str();
+            let harness = entry["harness"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("codex");
+            let upstream = entry["upstreamId"].as_str();
+            let external = entry["external"].as_bool().unwrap_or(false);
+            let started = entry["started"].as_bool().unwrap_or(false);
+            let native_chat = entry["nativeChat"].as_bool().unwrap_or(false);
+            let repo_doc = entry["repoDocument"].as_bool().unwrap_or(false);
+            let active_doc = active_doc_id(&tx, id)?;
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO session_catalog(
+                    session, title, folder, harness, upstream_id, external, started, native_chat, repo_document, active_doc_id, created_at, updated_at, sort_order
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    id,
+                    title,
+                    folder,
+                    harness,
+                    upstream,
+                    i64::from(external),
+                    i64::from(started),
+                    i64::from(native_chat),
+                    i64::from(repo_doc),
+                    active_doc,
+                    now,
+                    now,
+                    order,
+                ],
+            )?;
+            if changed == 1 {
+                imported_sessions += 1;
+            }
+            order += 1;
+            // Legacy catalog entries could carry an inline draft string without a separate draft key.
+            if let Some(text) = entry["draft"].as_str().filter(|t| !t.is_empty()) {
+                let refs = entry
+                    .get("references")
+                    .filter(|v| v.is_array())
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO session_drafts(session_id, text, text_id, references_json, version, updated_at)
+                     VALUES (?, ?, 'legacy', ?, 'migrated-catalog', ?)",
+                    params![id, text, serde_json::to_string(&refs)?, now],
+                )?;
+                if changed == 1 {
+                    imported_drafts += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(drafts) = payload["drafts"].as_object() {
+        for (session_id, draft) in drafts {
+            let text = draft["text"].as_str().unwrap_or("");
+            let text_id = draft["textId"].as_str().unwrap_or("legacy");
+            let refs = draft
+                .get("references")
+                .filter(|v| v.is_array())
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let version = draft["version"].as_str().unwrap_or("migrated");
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO session_drafts(session_id, text, text_id, references_json, version, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                params![
+                    session_id,
+                    text,
+                    text_id,
+                    serde_json::to_string(&refs)?,
+                    version,
+                    now,
+                ],
+            )?;
+            if changed == 1 {
+                imported_drafts += 1;
+            }
+        }
+    }
+
+    if let Some(submissions) = payload["pendingSubmissions"].as_array() {
+        for sub in submissions {
+            let (Some(session_id), Some(run_id)) =
+                (sub["sessionId"].as_str(), sub["runId"].as_str())
+            else {
+                continue;
+            };
+            let text = sub["text"].as_str().unwrap_or("");
+            let text_id = sub["textId"].as_str().unwrap_or("");
+            let refs = sub
+                .get("references")
+                .filter(|v| v.is_array())
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_submissions(run_id, session_id, text, text_id, references_json)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![run_id, session_id, text, text_id, serde_json::to_string(&refs)?],
+            )?;
+        }
+    }
+
+    if let Some(reviews) = payload["docReviewStates"].as_array() {
+        for item in reviews {
+            let Some(session_id) = item["sessionId"].as_str() else {
+                continue;
+            };
+            let doc_id = item["docId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| active_doc_id(&tx, session_id).ok().flatten())
+                .unwrap_or_else(|| store::DEFAULT_DOC.to_owned());
+            let mut current = read_doc_review_state(&tx, session_id, &doc_id)?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM doc_review_state WHERE session_id = ? AND doc_id = ?)",
+                params![session_id, &doc_id],
+                |r| r.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            if item["reviewFormat"].as_i64() == Some(2) {
+                current["reviewFormat"] = json!(2);
+                current["reviewHead"] = item["reviewHead"].clone();
+                if item["reviewAccepted"].is_array() {
+                    current["reviewAccepted"] = item["reviewAccepted"].clone();
+                }
+            }
+            if item["previewedProposal"].is_i64() {
+                current["previewedProposal"] = item["previewedProposal"].clone();
+            }
+            if item["feedbackPreviews"].is_array() {
+                current["feedbackPreviews"] = item["feedbackPreviews"].clone();
+            }
+            if item["fieldDrafts"].is_object() {
+                current["fieldDrafts"] = item["fieldDrafts"].clone();
+            }
+            if let Some(panel) = item["panelState"].as_str() {
+                current["panelState"] = json!(panel);
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO doc_review_state(
+                    session_id, doc_id, review_format, review_head, review_accepted_json,
+                    previewed_proposal, feedback_previews_json, field_drafts_json, panel_state, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    session_id,
+                    &doc_id,
+                    current["reviewFormat"].as_i64().unwrap_or(2),
+                    current["reviewHead"].as_i64(),
+                    serde_json::to_string(&current["reviewAccepted"])?,
+                    current["previewedProposal"].as_i64(),
+                    serde_json::to_string(&current["feedbackPreviews"])?,
+                    serde_json::to_string(&current["fieldDrafts"])?,
+                    current["panelState"].as_str(),
+                    now,
+                ],
+            )?;
+        }
+    }
+
+    if let Some(prefs) = payload["prefs"].as_object() {
+        for (key, value) in prefs {
+            if matches!(key.as_str(), "activeSession" | "sidebarCollapsed") {
+                if let Some(val) = value.as_str() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO workspace_prefs(key, value) VALUES (?, ?)",
+                        params![key, val],
+                    )?;
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(json!({
+        "importedSessions": imported_sessions,
+        "importedDrafts": imported_drafts,
+    }))
 }
 
 pub fn lock(root: &Path, session: &str) -> Result<Option<File>> {
@@ -494,6 +1752,7 @@ pub fn import(
         "The chat changed. Refresh it before importing."
     );
     tx.execute("INSERT INTO chats VALUES (?,?)", (session, data))?;
+    sync_chat_comments(&tx, session, &chat)?;
     tx.commit()?;
     read(db, session)
 }
@@ -509,10 +1768,22 @@ pub fn set_document_harness(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_binding(&tx, session, binding)?;
     let current = read(&tx, session)?;
-    ensure!(current.revision == expected_revision, "The chat changed. Refresh before choosing an agent.");
-    ensure!(!current.active() && current.chat["documentOnly"] == true && current.chat["remote"].is_null(),
-        "This document already has an agent conversation.");
-    tx.execute("UPDATE chats SET data=json_set(data, '$.harness', ?) WHERE session=?", (harness,session))?;
+    ensure!(
+        current.revision == expected_revision,
+        "The chat changed. Refresh before choosing an agent."
+    );
+    ensure!(
+        !current.active() && current.chat["documentOnly"] == true && current.chat["remote"].is_null(),
+        "This document already has an agent conversation."
+    );
+    tx.execute(
+        "UPDATE chats SET data=json_set(data, '$.harness', ?) WHERE session=?",
+        (harness, session),
+    )?;
+    tx.execute(
+        "UPDATE session_catalog SET harness = ?, updated_at = ? WHERE session = ?",
+        params![harness, store::now_ms(), session],
+    )?;
     tx.execute(
         "INSERT INTO chat_heads(session, revision) VALUES (?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision",
         (session, current.revision + 1),
@@ -555,23 +1826,21 @@ pub fn claim(db: &mut Connection, session: &str, intent: &Intent<'_>) -> Result<
         current.revision == intent.submission.expected_revision,
         "The chat changed. Refresh it before sending."
     );
-    let registered: Option<(String, Option<String>, Option<String>)> = tx
+    let registered: Option<(String, Option<String>)> = tx
         .query_row(
-            "SELECT b.folder, f.identity, a.db FROM bindings b
-         LEFT JOIN folder_identities f USING (session)
-         LEFT JOIN artifact_paths a ON a.session = b.session AND a.folder = b.folder
-         WHERE b.session = ?",
+            "SELECT b.folder, f.identity FROM bindings b
+             LEFT JOIN folder_identities f USING (session)
+             WHERE b.session = ?",
             [session],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     ensure!(
-        registered.is_some_and(|(path, identity, db)| {
+        registered.is_some_and(|(path, identity)| {
             path == intent.submission.binding.folder
                 && Path::new(&path) == intent.folder
                 && identity.as_deref() == Some(intent.submission.binding.identity.as_str())
                 && identity.as_deref() == Some(intent.folder_identity)
-                && db.map(PathBuf::from).as_deref() == intent.artifact_db.file_name().map(Path::new)
         }),
         "{CHANGED_FOLDER}"
     );
@@ -658,8 +1927,127 @@ pub fn update(
             "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
             params![session, serde_json::to_string(&snapshot.chat)?],
         )?;
+        sync_chat_comments(&tx, session, &snapshot.chat)?;
+        let title = snapshot.chat["title"].as_str();
+        let harness = snapshot.chat["harness"].as_str();
+        let remote = snapshot.chat["remote"].as_str();
+        let external = snapshot.chat["external"].as_bool();
+        let started = turn.accepted
+            || snapshot.chat["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i["kind"] == "user"))
+            || external.unwrap_or(false);
+        let now = store::now_ms();
+        let mut fields = json!({ "updated": true });
+        if let Some(title) = title.filter(|t| !t.is_empty()) {
+            fields["title"] = json!(title);
+        }
+        if let Some(harness) = harness.filter(|h| !h.is_empty()) {
+            fields["harness"] = json!(harness);
+        }
+        if let Some(remote) = remote.filter(|r| !r.is_empty()) {
+            fields["upstreamId"] = json!(remote);
+        }
+        if let Some(external) = external {
+            fields["external"] = json!(external);
+        }
+        if started {
+            fields["started"] = json!(true);
+            fields["nativeChat"] = json!(true);
+        }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE session = ?)",
+            [session],
+            |r| r.get(0),
+        )?;
+        if exists {
+            if let Some(title) = fields.get("title").and_then(Value::as_str) {
+                tx.execute(
+                    "UPDATE session_catalog SET title = ?, updated_at = ? WHERE session = ?",
+                    params![title, now, session],
+                )?;
+            }
+            if let Some(harness) = fields.get("harness").and_then(Value::as_str) {
+                tx.execute(
+                    "UPDATE session_catalog SET harness = ?, updated_at = ? WHERE session = ?",
+                    params![harness, now, session],
+                )?;
+            }
+            if let Some(remote) = fields.get("upstreamId").and_then(Value::as_str) {
+                tx.execute(
+                    "UPDATE session_catalog SET upstream_id = ?, updated_at = ? WHERE session = ?",
+                    params![remote, now, session],
+                )?;
+            }
+            if let Some(external) = fields.get("external").and_then(Value::as_bool) {
+                tx.execute(
+                    "UPDATE session_catalog SET external = ?, updated_at = ? WHERE session = ?",
+                    params![i64::from(external), now, session],
+                )?;
+            }
+            if started {
+                tx.execute(
+                    "UPDATE session_catalog SET started = 1, native_chat = 1, updated_at = ? WHERE session = ?",
+                    params![now, session],
+                )?;
+            }
+        }
     }
     tx.commit()?;
     snapshot.revision = previous.revision + 1;
     Ok(())
+}
+
+/// List all non-empty workspace documents in a repository, along with attached sessions and active status.
+pub fn list_workspace_documents(
+    db: &Connection,
+    session_id: &str,
+    repo_path: &str,
+) -> Result<Value> {
+    let active = active_doc_id(db, session_id)?;
+    let attached_set: HashSet<String> = session_doc_ids(db, session_id)?.into_iter().collect();
+    let mut stmt = db.prepare(
+        "SELECT id, file_path, title, updated_at FROM documents
+         WHERE repo_path = ?
+         ORDER BY updated_at DESC, rowid DESC",
+    )?;
+    let rows = stmt.query_map([repo_path], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut documents = Vec::new();
+    for row in rows {
+        let (id, file_path, stored_title, updated_at) = row?;
+        let snap = store::snapshot_doc(db, &id, false)?;
+        if snap.is_null() {
+            continue;
+        }
+        let title = if !stored_title.trim().is_empty() {
+            stored_title
+        } else {
+            store::display_title_in(db, &id)?
+        };
+        let version = snap["version"].as_i64().unwrap_or(1);
+        let pending_count = snap["pending"].as_array().map_or(0, Vec::len);
+        let sessions = attached_sessions(db, &id)?;
+        documents.push(json!({
+            "id": id,
+            "filePath": file_path,
+            "title": title,
+            "version": version,
+            "pendingCount": pending_count,
+            "attached": attached_set.contains(&id),
+            "active": active.as_deref() == Some(id.as_str()),
+            "sessions": sessions,
+            "updatedAt": updated_at,
+        }));
+    }
+    Ok(json!({
+        "activeDocId": active,
+        "documents": documents,
+    }))
 }

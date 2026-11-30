@@ -1,5 +1,5 @@
 use crate::{
-    code_evidence, diagram, diagram_preview,
+    code_evidence, diagram, diagram_preview, session_store,
     store::{self, ARTIFACT},
 };
 use anyhow::{ensure, Result};
@@ -64,36 +64,79 @@ fn tools(workspace_available: bool) -> Value {
     }
     list
 }
-fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value> {
+fn call(
+    db: &mut rusqlite::Connection,
+    author: &str,
+    p: &Value,
+    session: Option<&str>,
+) -> Result<Value> {
     let a = &p["arguments"];
+    let resolve_active = |db: &rusqlite::Connection| -> Result<Option<String>> {
+        match session {
+            Some(sid) => session_store::active_doc_id(db, sid),
+            None => Ok(Some(store::DEFAULT_DOC.to_owned())),
+        }
+    };
     match p["name"].as_str() {
-        Some("create_document") => store::create_document(
-            db,
-            author,
-            a["operation_id"].as_str().unwrap_or(""),
-            a["title"].as_str().unwrap_or(""),
-            a["markdown"].as_str().unwrap_or(""),
-        ),
+        Some("create_document") => {
+            let op = a["operation_id"].as_str().unwrap_or("");
+            let title = a["title"].as_str().unwrap_or("");
+            let markdown = a["markdown"].as_str().unwrap_or("");
+            if let Some(sid) = session {
+                let doc_ids = session_store::session_doc_ids(db, sid)?;
+                if let Some(existing) = store::find_proposal_doc(db, author, op, &doc_ids)? {
+                    return store::create_document_in(db, &existing, "", author, op, title, markdown);
+                }
+                let repo_path = session_store::session_folder(db, sid)?.unwrap_or_default();
+                let target = match session_store::active_doc_id(db, sid)? {
+                    Some(active) if store::can_create_artifact_in(db, &active)? => active,
+                    _ => session_store::new_id(db)?,
+                };
+                let receipt =
+                    store::create_document_in(db, &target, &repo_path, author, op, title, markdown)?;
+                session_store::set_active_doc(db, sid, &target)?;
+                Ok(receipt)
+            } else {
+                store::create_document(db, author, op, title, markdown)
+            }
+        }
         // Older harness turns may still call these tools by name.
         Some("list_artifacts") => {
-            let s = store::snapshot(db)?;
-            if s.is_null() {
-                return Ok(json!([]));
+            let doc_ids = match session {
+                Some(sid) => session_store::session_doc_ids(db, sid)?,
+                None => vec![store::DEFAULT_DOC.to_owned()],
+            };
+            let mut items = Vec::new();
+            for doc_id in doc_ids {
+                let s = store::snapshot_doc(db, &doc_id, false)?;
+                if s.is_null() {
+                    continue;
+                }
+                let title = s["fields"]["title"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        s["pending"].as_array()?.first()?["edits"]
+                            .as_array()?
+                            .iter()
+                            .find(|e| e["target"] == "title")?["value"]
+                            .as_str()
+                    })
+                    .unwrap_or("Event delivery");
+                items.push(json!({
+                    "artifact_id": s["artifact_id"],
+                    "doc_id": doc_id,
+                    "file_path": s["file_path"],
+                    "title": title,
+                    "version": s["version"]
+                }));
             }
-            let title = s["fields"]["title"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .or_else(|| {
-                    s["pending"].as_array()?.first()?["edits"]
-                        .as_array()?
-                        .iter()
-                        .find(|e| e["target"] == "title")?["value"]
-                        .as_str()
-                })
-                .unwrap_or("Event delivery");
-            Ok(json!([{"artifact_id":s["artifact_id"],"title":title,"version":s["version"]}]))
+            Ok(json!(items))
         }
-        Some("read_artifact") => store::snapshot(db),
+        Some("read_artifact") => match resolve_active(db)? {
+            Some(doc_id) => store::snapshot_doc(db, &doc_id, false),
+            None => Ok(Value::Null),
+        },
         Some(name @ ("suggest_diagram" | "suggest_diagram_label")) => {
             let graph = a.get("diagram");
             let label = if name == "suggest_diagram_label" {
@@ -105,17 +148,26 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
                 graph.is_some() ^ label.is_some(),
                 "Pass exactly one of diagram or label_edit."
             );
+            let doc_id = resolve_active(db)?
+                .ok_or_else(|| anyhow::anyhow!("Create a document with create_document first."))?;
             let base = a["base_version_id"]
                 .as_i64()
                 .filter(|version| *version > 0)
                 .ok_or_else(|| anyhow::anyhow!("Expected a document version"))?;
             let op = a["operation_id"].as_str().unwrap_or("");
-            let draft = store::edit_draft(db, author, op, base, a["base_proposal_id"].as_i64())?;
+            let draft = store::edit_draft_in(
+                db,
+                &doc_id,
+                author,
+                op,
+                base,
+                a["base_proposal_id"].as_i64(),
+            )?;
             let accepted;
             let fields = if let Some((_, fields)) = &draft {
                 fields
             } else {
-                accepted = store::committed_version(db, base)?;
+                accepted = store::committed_version_in(db, &doc_id, base)?;
                 ensure!(
                     accepted["artifact_id"] == "document",
                     "Editable inline diagrams belong to a Markdown document."
@@ -146,13 +198,26 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             let replies = comment_replies(a)?;
             match draft {
                 Some((id, fields)) => {
-                    store::propose_draft(db, author, op, base, id, fields, edits, replies)
+                    store::propose_draft_in(db, &doc_id, author, op, base, id, fields, edits, replies)
                 }
-                None => store::propose_with_replies(db, author, op, base, edits, replies),
+                None => store::propose_with_replies_in(
+                    db,
+                    &doc_id,
+                    "",
+                    author,
+                    op,
+                    base,
+                    edits,
+                    replies,
+                ),
             }
         }
         Some("suggest_changes") => {
-            let snapshot = store::snapshot(db)?;
+            let active = resolve_active(db)?;
+            let snapshot = match &active {
+                Some(doc_id) => store::snapshot_doc(db, doc_id, false)?,
+                None => Value::Null,
+            };
             let expected = if a["base_proposal_id"].is_i64() {
                 json!("document")
             } else if snapshot.is_null() {
@@ -182,12 +247,36 @@ fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value>
             let op = a["operation_id"].as_str().unwrap_or("");
             let edits = serde_json::from_value(a["edits"].clone())?;
             let replies = comment_replies(a)?;
+            let doc_id = match active {
+                Some(id) => id,
+                None => {
+                    let id = session_store::new_id(db)?;
+                    if let Some(sid) = session {
+                        session_store::set_active_doc(db, sid, &id)?;
+                    }
+                    id
+                }
+            };
+            let repo_path = match session {
+                Some(sid) => session_store::session_folder(db, sid)?.unwrap_or_default(),
+                None => String::new(),
+            };
             if let Some(requested) = a["base_proposal_id"].as_i64() {
-                let (id, fields) = store::edit_draft(db, author, op, base, Some(requested))?
-                    .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
-                store::propose_draft(db, author, op, base, id, fields, edits, replies)
+                let (id, fields) =
+                    store::edit_draft_in(db, &doc_id, author, op, base, Some(requested))?
+                        .ok_or_else(|| anyhow::anyhow!("The draft is unavailable."))?;
+                store::propose_draft_in(db, &doc_id, author, op, base, id, fields, edits, replies)
             } else {
-                store::propose_with_replies(db, author, op, base, edits, replies)
+                store::propose_with_replies_in(
+                    db,
+                    &doc_id,
+                    &repo_path,
+                    author,
+                    op,
+                    base,
+                    edits,
+                    replies,
+                )
             }
         }
         _ => anyhow::bail!("Unknown tool"),
@@ -239,7 +328,7 @@ fn tool_result(
             {"type":"image","mimeType":"image/png","data":preview.png}
         ]}));
     }
-    let mut receipt = call(db, author, params)?;
+    let mut receipt = call(db, author, params, session_run.map(|(session, _)| session))?;
     if receipt["status"] == "pending" && receipt["proposal_id"].is_i64() {
         let location = if params["name"] == "create_document" {
             "Document"
@@ -253,6 +342,7 @@ fn tool_result(
 
 pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> Result<()> {
     let mut db = store::open(path)?;
+    session_store::ensure_schema(&db)?;
     let session_run = trace.and_then(crate::trace::Trace::session_run);
     if session_run.is_some() {
         diagram_preview::initialize(&db)?;
@@ -310,6 +400,10 @@ pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(db: &mut rusqlite::Connection, author: &str, p: &Value) -> Result<Value> {
+        super::call(db, author, p, None)
+    }
 
     #[test]
     fn preview_discovery_is_scoped_to_a_workspace_and_shares_the_diagram_schema() -> Result<()> {

@@ -27,7 +27,8 @@ async function workspace(t, withArtifact=true, pageOptions) {
     {id:'codex',label:'Codex',canDiscoverCommands:false,canListSessions:true},
     {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
   ], folder:dir, bindings:new Map(), screens:new Map(),
-    chats:new Map(), submissions:[], answers:[], events:[]}
+    chats:new Map(), submissions:[], answers:[], events:[],
+    sessions:[], prefs:{}, drafts:new Map(), pendingSubmissions:new Map(), docReviews:new Map()}
   const binding=folder=>({folder,identity:'fixture:'+folder})
   const snapshot=sessionId=>state.chats.get(sessionId) || {revision:0,chat:{remote:null,commands:[],items:[]},turn:null}
   const storeSnapshot=(sessionId,chat,turn)=> {
@@ -151,6 +152,95 @@ async function workspace(t, withArtifact=true, pageOptions) {
       }
       return storeSnapshot(sessionId,current.chat,{...current.turn,uncertainAcknowledged:true})
     }
+    if(cmd==='list_sessions') {
+      return {
+        sessions:state.sessions.map(s=>({...s,draft:state.drafts.get(s.id)?.text ?? s.draft ?? ''})),
+        activeSession:state.prefs.activeSession || null,
+        sidebarCollapsed:state.prefs.sidebarCollapsed==='true',
+      }
+    }
+    if(cmd==='upsert_session') {
+      const existing=state.sessions.find(s=>s.id===sessionId)
+      if (existing) Object.assign(existing,data.session)
+      else state.sessions.unshift({id:sessionId,title:'New session',folder:null,harness:'codex',started:false,nativeChat:false,repoDocument:false,activeDocId:null,...data.session})
+      return state.sessions.find(s=>s.id===sessionId)
+    }
+    if(cmd==='set_workspace_pref') { state.prefs[data.key]=data.value; return null }
+    if(cmd==='migrate_client_state') {
+      const p=data.payload || {}
+      for (const s of [...(p.sessions || [])].reverse()) {
+        if (!state.sessions.some(existing=>existing.id===s.id)) state.sessions.unshift({...s})
+      }
+      for (const [sid,d] of Object.entries(p.drafts || {})) {
+        if (!state.drafts.has(sid)) state.drafts.set(sid,d)
+      }
+      for (const sub of p.pendingSubmissions || []) {
+        const key=sub.sessionId+':'+sub.runId
+        if (!state.pendingSubmissions.has(key)) state.pendingSubmissions.set(key,sub)
+      }
+      for (const rev of p.docReviewStates || []) {
+        const key=rev.sessionId+':'+(rev.docId || 'default')
+        if (!state.docReviews.has(key)) {
+          state.docReviews.set(key,{
+            docId:rev.docId || 'default',
+            reviewFormat:rev.reviewFormat===2 ? 2 : 2,
+            reviewHead:rev.reviewFormat===2 ? (rev.reviewHead ?? null) : null,
+            reviewAccepted:rev.reviewFormat===2 ? (rev.reviewAccepted || []) : [],
+            previewedProposal:rev.previewedProposal ?? null,
+            feedbackPreviews:rev.feedbackPreviews || [],
+            fieldDrafts:rev.fieldDrafts || {},
+            panelState:rev.panelState ?? null,
+          })
+        }
+      }
+      for (const [k,v] of Object.entries(p.prefs || {})) {
+        if (!(k in state.prefs)) state.prefs[k]=v
+      }
+      return {ok:true}
+    }
+    if(cmd==='read_session_draft') {
+      const stored=state.drafts.get(sessionId) || {text:'',textId:'initial',references:[],version:''}
+      if (data.sinceVersion!==undefined && data.sinceVersion===stored.version) return null
+      return stored
+    }
+    if(cmd==='save_session_draft') {
+      state.drafts.set(sessionId,{text:data.text,textId:data.textId,references:data.references,version:data.version})
+      return null
+    }
+    if(cmd==='save_pending_submission') {
+      state.pendingSubmissions.set(sessionId+':'+data.runId,{text:data.text,textId:data.textId,references:data.references})
+      return null
+    }
+    if(cmd==='consume_pending_submission') {
+      const key=sessionId+':'+data.runId
+      const sub=state.pendingSubmissions.get(key) || null
+      state.pendingSubmissions.delete(key)
+      return sub
+    }
+    if(cmd==='delete_pending_submission') {
+      state.pendingSubmissions.delete(sessionId+':'+data.runId)
+      return null
+    }
+    if(cmd==='read_doc_review_state') {
+      const docId=data.docId || 'default'
+      return state.docReviews.get(sessionId+':'+docId) || {
+        docId,reviewFormat:2,reviewHead:null,reviewAccepted:[],
+        previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null,
+      }
+    }
+    if(cmd==='save_doc_review_state') {
+      const docId=data.docId || 'default'
+      const key=sessionId+':'+docId
+      const current=state.docReviews.get(key) || {
+        docId,reviewFormat:2,reviewHead:null,reviewAccepted:[],
+        previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null,
+      }
+      const next={...current,...data.patch}
+      state.docReviews.set(key,next)
+      return next
+    }
+    if(cmd==='list_repo_documents') return []
+    if(cmd==='list_workspace_documents') return {activeDocId:'default',documents:[]}
     if(cmd==='list_harnesses') return state.getHarnesses ? state.getHarnesses() : state.harnesses
     if(cmd==='list_harness_commands') return state.discoverCommands?.(state.bindings.get(sessionId),data.harness) || []
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
@@ -384,12 +474,12 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   }
   await button('Hide sessions').tap()
   await sidebar.waitFor({state:'hidden'})
-  assert.equal(await page.evaluate(()=>localStorage.getItem('workspace.collapsed')),'true')
+  assert.equal(state.prefs.sidebarCollapsed,'true')
   await button('New agent session').waitFor()
   await assertCompactNavigation()
   await button('Show sessions').tap()
   await sidebar.waitFor()
-  assert.equal(await page.evaluate(()=>localStorage.getItem('workspace.collapsed')),'false')
+  assert.equal(state.prefs.sidebarCollapsed,'false')
 
   await documentToggle.tap()
   await changes.getByRole('button',{name:'View document'}).tap()
@@ -1054,12 +1144,10 @@ test('a signed-out Claude Code turn gives one sign-in message and retries the or
 
 test('old screen snapshots reopen as archived text with a native composer',async t=>{
   const {page,state}=await workspace(t,false)
-  const id=await page.evaluate(()=>{
-    const sessions=JSON.parse(localStorage.getItem('workspace.sessions.v1'))
-    sessions[0].started=true;sessions[0].title='Archived design'
-    localStorage.setItem('workspace.sessions.v1',JSON.stringify(sessions))
-    return sessions[0].id
-  })
+  const id=state.sessions[0].id
+  state.sessions[0].started=true
+  state.sessions[0].title='Archived design'
+  state.sessions[0].nativeChat=false
   state.screens.set(id,'\x1b[32mEarlier response\x1b[0m')
   await page.reload()
   await page.locator('.archive .message-body').getByText('Earlier response').waitFor()
@@ -1244,7 +1332,8 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   await page.getByRole('button',{name:'Save comment',exact:true}).click()
   const originalComment=composer.getByRole('button',{name:'Edit unsent comment: Explain image limits.',exact:true})
   await originalComment.waitFor()
-  const commentId=await page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.draft.'+localStorage.getItem('workspace.activeSession'))).references[0].id)
+  const activeId=state.prefs.activeSession
+  const commentId=state.drafts.get(activeId).references[0].id
 
   const anchor=page.locator('.document-reference-highlight').first()
   await anchor.waitFor()
@@ -1277,7 +1366,7 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   await page.locator('#selection-review').getByRole('button',{name:'Save suggestion',exact:true}).click()
   await page.locator('#body p').getByText('Verify each image.',{exact:true}).waitFor()
   const originalSuggestion=store('snapshot').pending.at(-1)
-  const refs=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('workspace.draft.'+localStorage.getItem('workspace.activeSession'))).references)
+  const refs=()=>Promise.resolve(state.drafts.get(activeId).references)
   const suggestionId=(await refs())[1].id
   const queuedSuggestion=composer.getByRole('button',{name:/Edit unsent suggestion:/})
   const replacement=page.getByRole('textbox',{name:'Replacement text',exact:true})
@@ -2347,7 +2436,7 @@ test('reviewing the revised first draft saves the target edit and agent reply to
 })
 
 test('inline prose and diagram edits stay reviewable alongside overlapping agent drafts',{timeout:30000},async t=>{
-  const {page,store}=await workspace(t,false,{viewport:{width:1260,height:920}})
+  const {page,store,state}=await workspace(t,false,{viewport:{width:1260,height:920}})
   const graph={id:'receipts',title:'Receipt delivery',nodes:[
     {id:'inbox',label:'Inbox'},{id:'worker',label:'Worker'}
   ],edges:[{id:'send',from:'inbox',to:'worker',label:'Send receipt'}]}
@@ -2480,10 +2569,9 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   await viewDocument()
   await reviewSelected.click()
   await agentEdge.getByRole('button',{name:'Accept',exact:true}).click()
-  await page.evaluate(({proposal})=>{
-    const key=Object.keys(localStorage).find(key=>key.startsWith('workspace.change-review.'))
-    localStorage.setItem(key,JSON.stringify({head:3,accepted:[proposal+':0']}))
-  },{proposal:agent.proposal_id})
+  for (const [key,rev] of state.docReviews) {
+    state.docReviews.set(key,{...rev,reviewFormat:1,reviewHead:3,reviewAccepted:[agent.proposal_id+':0']})
+  }
   await page.reload()
   await changes.click()
   await agentEdge.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
@@ -2603,4 +2691,49 @@ test('unavailable uncertain history still permits an explicit acknowledgement af
   assert.equal(await prompt.inputValue(),'')
   await prompt.press('Enter')
   assert.equal(state.submissions.length,1)
+})
+
+test('legacy localStorage sessions, drafts, references and review selections migrate into SQLite and clear localStorage',async t=>{
+  const {page,state}=await workspace(t,false)
+  const legacyId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  state.bindings.set(legacyId,state.folder)
+  state.sessions.length=0
+  state.drafts.clear()
+  state.docReviews.clear()
+  delete state.prefs.activeSession
+  delete state.prefs.sidebarCollapsed
+  await page.evaluate(({legacyId,folder})=>{
+    sessionStorage.clear()
+    localStorage.setItem('workspace.sessions.v1',JSON.stringify([
+      {id:legacyId,title:'Migrated session',folder,harness:'claude',started:false,draft:'Legacy draft'},
+    ]))
+    localStorage.setItem('workspace.activeSession',legacyId)
+    localStorage.setItem('workspace.collapsed','true')
+    localStorage.setItem('workspace.draft.'+legacyId,JSON.stringify({
+      text:'Review [@1] soon',
+      textId:'legacy-text-id',
+      version:'legacy-v1',
+      references:[{id:'ref-1',number:1,label:'Document (body, version 1)',excerpt:'Legacy excerpt',comment:'Check migration.'}],
+    }))
+    localStorage.setItem('workspace.change-review.'+legacyId,JSON.stringify({
+      format:2,head:2,accepted:['4:0'],
+    }))
+  },{legacyId,folder:state.folder})
+
+  await page.reload()
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Review [@1] soon')
+  assert.equal(await prompt.inputValue(),'Review [@1] soon')
+  await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
+  assert.equal(await page.locator('#sidebar').isHidden(),true)
+  assert.equal(await page.evaluate(()=>localStorage.length),0)
+  assert.equal(state.sessions.some(s=>s.id===legacyId && s.harness==='claude'),true)
+  assert.deepEqual(state.docReviews.get(legacyId+':default').reviewAccepted,['4:0'])
+  assert.equal(state.prefs.sidebarCollapsed,'true')
+
+  // Reloading again with completely empty localStorage preserves everything from SQLite.
+  await page.reload()
+  await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Review [@1] soon')
+  await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
+  assert.equal(await page.locator('#sidebar').isHidden(),true)
 })

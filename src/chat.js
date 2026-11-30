@@ -13,28 +13,28 @@ const messageFor=error=>String(error?.message || error)
 
 export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
 
-function formatReference({id,number,label,excerpt,comment,suggestion,baseProposalId,codeEvidenceId}, includeId=false) {
+function formatReference({id,number,label,excerpt,comment,suggestion,baseProposalId,codeEvidenceId,docPath,docTitle}, includeId=false, includeDoc=false) {
   const quote=excerpt ? '\n'+excerpt.split('\n').map(line=>'> '+line).join('\n') : ''
   const kind=codeEvidenceId ? 'Code evidence for ' : comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
+  const docContext=includeId && includeDoc && !codeEvidenceId ? (docPath ? ' · Document: '+docPath : docTitle ? ' · Document: '+docTitle : '') : ''
   const ids=includeId?(comment?' · Comment ID: '+id:'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
-    (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:''):''
+    (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:'')+docContext:''
   return tokenFor(number)+' '+kind+label+ids+quote+(detail ? '\n\n'+detail : '')
 }
 
-export function mountChat({record,root,call,changed,saveRecord,trace,referencesChanged,locateReference,editFeedback}) {
+export function mountChat({record,root,call,changed,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,syncChannel}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message'), permissionChoice=$('permission-mode')
   let toolHistory=mountToolHistory(list)
   const entries=new Map(), cards=new Map(), requests=new Map()
+  const localSubmissions=new Map()
   let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true
   let submission,stopping,polling,connectionProblem='',operationError=''
   let requestedMode='',renderedOptions
-  const draftKey=chatDraftKey(record.id)
-  const pendingKey=id=>'workspace.submission.'+record.id+'.'+id
-  const storedDraft=()=>JSON.parse(localStorage.getItem(draftKey) || 'null')
-  let draft=storedDraft() || {text:record.draft,textId:'legacy',references:record.references || []}
+  let draft={text:record.draft || '',textId:'initial',references:record.references || [],version:''}
+  let saveDraftPromise=Promise.resolve(), savingDraftCount=0
   const dirty=new Set()
   const referenceList=$('chat-references')
   const reviewQueue=$('chat-review-queue')
@@ -50,19 +50,27 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
   function saveDraft() {
     draft={text:record.draft,references:record.references,textId:draft.textId,version:crypto.randomUUID()}
-    localStorage.setItem(draftKey,JSON.stringify(draft))
+    const payload={text:draft.text,textId:draft.textId,references:draft.references,version:draft.version}
+    const run=()=>call('save_session_draft',payload)
+      .then(()=>{ syncChannel?.postMessage({type:'draft',sessionId:record.id,version:payload.version}) })
+      .catch(()=>{})
+    const idle=savingDraftCount===0
+    savingDraftCount++
+    saveDraftPromise=(idle ? run() : saveDraftPromise.then(run))
+      .finally(()=>{ savingDraftCount-- })
   }
 
   function applyDraft(next) {
     if (!next || next.version===draft.version) return
+    const compacted=compactDraft(next.references || [], next.text || '')
     const numbers=new Map(record.references.map(item=>[item.number,
-      next.references.find(reference=>reference.id===item.id)?.number ?? null]))
+      compacted.items.find(reference=>reference.id===item.id)?.number ?? null]))
     const selection=[prompt.selectionStart,prompt.selectionEnd,prompt.selectionDirection]
-    draft=next
-    record.draft=next.text
-    record.references=next.references
-    if (prompt.value!==next.text) {
-      prompt.value=next.text
+    draft={text:compacted.value,references:compacted.items,textId:next.textId || 'initial',version:next.version || ''}
+    record.draft=draft.text
+    record.references=draft.references
+    if (prompt.value!==draft.text) {
+      prompt.value=draft.text
       prompt.setSelectionRange(...selection)
     }
     renderReferences()
@@ -70,18 +78,30 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     referencesChanged(numbers)
   }
 
-  window.addEventListener('storage',event=>{
-    if (event.key!==draftKey) return
-    applyDraft(storedDraft())
+  async function syncDraft(force=false) {
+    if (!force && savingDraftCount>0) return
+    const next=await call('read_session_draft',force ? {} : {sinceVersion:draft.version}).catch(()=>null)
+    if (!next || (!force && savingDraftCount>0)) return
+    if (next.version===draft.version) return
+    applyDraft(next)
     changed()
+  }
+
+  syncChannel?.addEventListener('message',event=>{
+    if (event.data?.type==='draft' && event.data.sessionId===record.id && event.data.version!==draft.version) {
+      void syncDraft(false)
+    }
   })
 
   function sentReferences() {
     return [...new Map(Array.from(entries.values()).flatMap(item=>item.references || [])
       .map(item=>[item.id,item])).values()]
   }
+  function sharedDocumentCommentReferences() {
+    return (getDocumentComments?.() || []).map(thread=>thread.reference).filter(Boolean)
+  }
   function pickerReferences() {
-    return [...new Map([...sentReferences(),...draftReferences()].map(item=>[item.id,item])).values()]
+    return [...new Map([...sharedDocumentCommentReferences(),...sentReferences(),...draftReferences()].map(item=>[item.id,item])).values()]
   }
   function commentReferences() {
     const unsent=new Set(pendingFeedback().map(item=>item.id))
@@ -106,7 +126,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         ? assistantReplies.get(item.id)
         : null
       for (const reference of references) {
-        if (!comments.has(reference.id)) comments.set(reference.id,{reference,reply,turnId:item.id})
+        if (!comments.has(reference.id)) comments.set(reference.id,{reference,reply,turnId:item.id,sessionId:record.id})
       }
     }
     return [...comments.values()]
@@ -203,9 +223,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     referencesChanged()
     return reference
   }
-  function reconcileSuggestions(pending, openComment) {
+  function reconcileSuggestions(pending, openComment, docId=null) {
     const current=draftReferences()
     const expired=current.filter(item=>item.suggestion && !item.reused &&
+      (!docId || !item.docId || item.docId===docId) &&
       !sending(item.id) && !pending.has(item.suggestion.id))
     if (!expired.length) return
     const removed=new Set(expired)
@@ -234,7 +255,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     function importReference(id) {
       const existing=draftReferences().find(item=>item.id===id)
       if (existing) return existing
-      const old=sentReferences().find(item=>item.id===id)
+      const old=sentReferences().find(item=>item.id===id) || sharedDocumentCommentReferences().find(item=>item.id===id)
       if (!old) return null
       const item={...old,number:draftReferences().length+1,reused:true}
       record.references.push(item)
@@ -473,13 +494,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     requests.set(id,view)
   }
 
-  function consumeSubmission(id) {
-    const key=pendingKey(id)
-    const sent=JSON.parse(localStorage.getItem(key) || 'null')
+  function applyConsumedSubmission(sent) {
     if (!sent) return
-    applyDraft(storedDraft())
     const before=record.references
-    const submitted=new Map(sent.references.map(reference=>[reference.id,reference]))
+    const submitted=new Map((sent.references || []).map(reference=>[reference.id,reference]))
     const original=reference=>{
       const matching=submitted.get(reference.id)
       return matching && sameValue({ ...reference,number:matching.number },matching)
@@ -501,10 +519,27 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const next={text:compacted.value,references:compacted.items,
       textId:clearText ? crypto.randomUUID() : draft.textId,version:crypto.randomUUID()}
     if (next.text!==draft.text || !sameValue(next.references,draft.references)) {
-      localStorage.setItem(draftKey,JSON.stringify(next))
       applyDraft(next)
+      saveDraft()
     }
-    localStorage.removeItem(key)
+  }
+
+  function consumeSubmission(id) {
+    const local=localSubmissions.get(id)
+    if (local) {
+      localSubmissions.delete(id)
+      applyConsumedSubmission(local)
+      call('delete_pending_submission',{runId:id}).catch(()=>{})
+      return
+    }
+    void (async()=>{
+      await saveDraftPromise
+      const sent=await call('consume_pending_submission',{runId:id}).catch(()=>null)
+      if (!sent) return
+      await syncDraft(true)
+      applyConsumedSubmission(sent)
+      changed()
+    })()
   }
 
   function applySnapshot(snapshot) {
@@ -548,7 +583,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (item.kind==='user' && !entries.has(item.id)) consumeSubmission(item.id)
       transcriptChanged=restoreItem(item,!turn) || transcriptChanged
     }
-    if (turn && !activeTurn(turn) && !turn.accepted) localStorage.removeItem(pendingKey(turn.runId))
+    if (turn && !activeTurn(turn) && !turn.accepted) {
+      localSubmissions.delete(turn.runId)
+      call('delete_pending_submission',{runId:turn.runId}).catch(()=>{})
+    }
     syncRequests(turn)
     if (transcriptChanged) {
       paint()
@@ -567,6 +605,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (polling && !force) return
     if (!force) polling=true
     try {
+      void syncDraft(false)
       const uncertain=submission?.uncertain ? submission : null
       const snapshot=await call('turn_snapshot',force || uncertain || revision===undefined ? {} : {since:revision})
       const recovered=Boolean(connectionProblem)
@@ -575,7 +614,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (uncertain && submission===uncertain) {
         submission=null
         if (snapshot?.turn?.runId!==uncertain.id && !snapshot?.chat?.items?.some(item=>item.id===uncertain.id)) {
-          localStorage.removeItem(pendingKey(uncertain.id))
+          localSubmissions.delete(uncertain.id)
+          call('delete_pending_submission',{runId:uncertain.id}).catch(()=>{})
           operationError='No turn was started. Your draft is ready to send.'
         } else operationError=''
         renderReferences()
@@ -647,8 +687,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     changed()
   }
   async function submit(binding) {
-    const latestDraft=storedDraft()
-    if (latestDraft && latestDraft.version!==draft.version) {
+    if (!binding || submission || activeTurn(turn) || requiresDeliveryReview(turn) || revision===undefined) return
+    await saveDraftPromise
+    const latestDraft=await call('read_session_draft',{}).catch(()=>null)
+    if (latestDraft && latestDraft.version && latestDraft.version!==draft.version) {
       applyDraft(latestDraft)
       operationError='The draft changed in another window. Review it before sending.'
       changed()
@@ -657,25 +699,31 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const raw=prompt.value
     const draftText=raw.trim()
     const references=[...draftReferences()]
-    if (!binding || submission || activeTurn(turn) || requiresDeliveryReview(turn) || (!draftText && !references.length) || revision===undefined) return
+    if (!draftText && !references.length) return
     mentions.dismiss()
     const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : '')
     const ids=new Map(references.map(item=>[item.number,item.id]))
     const contextItems=references.map(item=>({...item,links:Object.fromEntries(
       referenceNumbers(item.comment || '').filter(number=>ids.has(number)).map(number=>[number,ids.get(number)])
     )}))
+    const distinctDocs=new Set(contextItems.map(item=>item.docId).filter(Boolean))
+    const includeDoc=distinctDocs.size>1 || contextItems.some(item=>item.docPath)
     const contextTitle=contextItems.some(item=>item.codeEvidenceId) ? 'Attached context' : 'Document context'
     const context=contextItems.length ? contextTitle+' (reference numbers apply to this message)\n\n'+
-      contextItems.map(item=>formatReference(item,true)).join('\n\n') : ''
+      contextItems.map(item=>formatReference(item,true,includeDoc)).join('\n\n') : ''
     const value=[instruction,context].filter(Boolean).join('\n\n')
     const id=crypto.randomUUID()
     const expectedRevision=revision
     const userItem={id,kind:'user',text:value,...(contextItems.length
       ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {})}
     if (!record.started) userItem.title=draftText || references[0].label
-    if (!draft.version) saveDraft()
+    if (!draft.version) {
+      saveDraft()
+      await saveDraftPromise
+    }
     submission={id,references}
-    localStorage.setItem(pendingKey(id),JSON.stringify({text:raw,textId:draft.textId,references}))
+    localSubmissions.set(id,{text:raw,textId:draft.textId,references})
+    await call('save_pending_submission',{runId:id,text:raw,textId:draft.textId,references}).catch(()=>{})
     follow=true
     commandsDismissed=true;menu.hidden=true
     operationError=''
@@ -692,7 +740,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       try {
         const latest=await poll(true)
         if (latest?.turn?.runId!==id && !latest?.chat?.items?.some(item=>item.id===id)) {
-          localStorage.removeItem(pendingKey(id))
+          localSubmissions.delete(id)
+          call('delete_pending_submission',{runId:id}).catch(()=>{})
           operationError=error.staleFolder ? '' : messageFor(error)
         }
       } catch {
@@ -755,7 +804,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       }
       const existing=record.references || []
       const match=existing.find(item=>!isReviewItem(item) && (reference.codeEvidenceId ? item.codeEvidenceId===reference.codeEvidenceId :
-        !item.codeEvidenceId && item.label===reference.label && item.excerpt===reference.excerpt))
+        !item.codeEvidenceId && item.docId===reference.docId && item.label===reference.label && item.excerpt===reference.excerpt))
       if (match) reference=match
       else {
         reference.number=existing.length+1
@@ -775,6 +824,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     },
     commandScopeChanged(){commands=[];settings={};requestedMode='';commandDiscovery=null;refreshCommands()},
     async restore() {
+      await syncDraft(true)
       const snapshot=await poll(true).catch(()=>null)
       if (snapshot?.revision!==0 || !record.started || record.nativeChat) return
       const screen=await call('read_screen')

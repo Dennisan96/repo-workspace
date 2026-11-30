@@ -201,7 +201,8 @@ test('a question and document keep captured code when Git advances or the source
 
     const binding=await page.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
-      const sessionId=JSON.parse(localStorage.getItem('workspace.sessions.v1')).find(record=>record.started).id
+      const {sessions}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
+      const sessionId=sessions.find(record=>record.started).id
       return invoke('use_folder',{sessionId,sourceId:sessionId})
     })
     const moved=join(dir,'relocated')
@@ -211,7 +212,8 @@ test('a question and document keep captured code when Git advances or the source
     // path changes, independent of the restored UI's disabled controls.
     const failures=await page.evaluate(async binding=>{
       const {invoke}=await import('/src/transport.js')
-      const sessionId=JSON.parse(localStorage.getItem('workspace.sessions.v1')).find(record=>record.started).id
+      const {sessions}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
+      const sessionId=sessions.find(record=>record.started).id
       const {revision,chat}=await invoke('turn_snapshot',{sessionId})
       const runId=crypto.randomUUID()
       const errors=await Promise.allSettled([
