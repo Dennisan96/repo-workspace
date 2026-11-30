@@ -96,7 +96,7 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
     feedback.textContent='Loading comparison…'
     diff.setAttribute('aria-busy','true')
     try {
-      const result=await call('compare_repo_document',{path,version:state.version,base})
+      const result=await call('compare_repo_document',{path,version:state.version,docId:state.docId,base})
       if (request!==compareRequest) return
       const destination='workspace version '+state.version
       const label=base==='head' ? 'HEAD' : 'Working tree'
