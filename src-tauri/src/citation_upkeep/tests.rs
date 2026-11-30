@@ -196,16 +196,25 @@ fn manual_mode_persists_across_clients_and_invalidates_in_flight_work() -> Resul
     let other = fixture.repo.with_file_name("other-repo");
     fs::create_dir(&other)?;
     fixture.bind(OTHER, &other)?;
-    assert_eq!(workspace_mode(&fixture.root, FIRST, None)?, Mode::Automatic);
+    assert_eq!(
+        workspace_mode(&fixture.root, FIRST, None, None)?,
+        Mode::Automatic
+    );
     fixture.write("const limit = 5;\n")?;
     fixture.scan()?;
     let in_flight = fixture.claim()?;
     assert_eq!(
-        workspace_mode(&fixture.root, SECOND, Some(Mode::Manual))?,
+        workspace_mode(&fixture.root, SECOND, None, Some(Mode::Manual))?,
         Mode::Manual
     );
-    assert_eq!(workspace_mode(&fixture.root, FIRST, None)?, Mode::Manual);
-    assert_eq!(workspace_mode(&fixture.root, OTHER, None)?, Mode::Automatic);
+    assert_eq!(
+        workspace_mode(&fixture.root, FIRST, None, None)?,
+        Mode::Manual
+    );
+    assert_eq!(
+        workspace_mode(&fixture.root, OTHER, None, None)?,
+        Mode::Automatic
+    );
     assert!(!renew(&fixture.db, &in_flight)?);
     fixture.scan()?;
     assert_eq!(fixture.pending()?, 0);
@@ -213,7 +222,7 @@ fn manual_mode_persists_across_clients_and_invalidates_in_flight_work() -> Resul
     assert_eq!(checked["citations"][0]["status"], "changed");
 
     assert_eq!(
-        workspace_mode(&fixture.root, FIRST, Some(Mode::Automatic))?,
+        workspace_mode(&fixture.root, FIRST, None, Some(Mode::Automatic))?,
         Mode::Automatic
     );
     fixture.scan()?;
@@ -226,7 +235,16 @@ fn manual_mode_persists_across_clients_and_invalidates_in_flight_work() -> Resul
     fixture.scan()?;
     let newest = fixture.claim()?;
     assert_eq!(newest.base_version, 2);
+    let displayed = binding(&fixture.db, FIRST)?.unwrap();
     fixture.bind(FIRST, &other)?;
+    for setting in [None, Some(Mode::Manual)] {
+        let error = workspace_mode(&fixture.root, FIRST, Some(&displayed), setting).unwrap_err();
+        assert_eq!(error.to_string(), session_store::CHANGED_FOLDER);
+    }
+    assert_eq!(
+        workspace_mode(&fixture.root, OTHER, None, None)?,
+        Mode::Automatic
+    );
     assert!(publish::<()>(&newest, |_| panic!("The session changed folders"))?.is_none());
     Ok(())
 }

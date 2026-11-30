@@ -137,6 +137,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if(cmd==='read_citation_upkeep' || cmd==='set_citation_upkeep') {
       const folder=state.bindings.get(sessionId)
       assert.ok(folder)
+      assert.deepEqual(data.binding,binding(folder))
       state.citationModes ||= new Map()
       if (cmd==='set_citation_upkeep') {
         if (state.failUpkeepSave) throw new Error('Fixture storage failure')

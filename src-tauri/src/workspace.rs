@@ -726,8 +726,11 @@ pub enum Command {
         label: Option<String>,
         doc_id: Option<String>,
     },
-    ReadCitationUpkeep {},
+    ReadCitationUpkeep {
+        binding: Option<FolderBinding>,
+    },
     SetCitationUpkeep {
+        binding: Option<FolderBinding>,
         mode: citation_upkeep::Mode,
     },
     ReadCitationUpkeepHistory {
@@ -1437,12 +1440,13 @@ pub fn dispatch(
     request: Command,
 ) -> Result<Value, String> {
     let request = match request {
-        Command::ReadCitationUpkeep {} | Command::SetCitationUpkeep { .. } => {
+        Command::ReadCitationUpkeep { ref binding }
+        | Command::SetCitationUpkeep { ref binding, .. } => {
             let setting = match request {
-                Command::SetCitationUpkeep { mode } => Some(mode),
+                Command::SetCitationUpkeep { mode, .. } => Some(mode),
                 _ => None,
             };
-            return citation_upkeep::workspace_mode(root, session_id, setting)
+            return citation_upkeep::workspace_mode(root, session_id, binding.as_ref(), setting)
                 .map(|mode| json!({"mode":mode}))
                 .map_err(|error| error.to_string());
         }
@@ -1781,7 +1785,7 @@ fn dispatch_workspace(
         }
         Command::TurnSnapshot { .. }
         | Command::CheckCitations { .. }
-        | Command::ReadCitationUpkeep {}
+        | Command::ReadCitationUpkeep { .. }
         | Command::SetCitationUpkeep { .. }
         | Command::TurnAnswer { .. }
         | Command::TurnStop { .. }

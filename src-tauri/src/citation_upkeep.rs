@@ -127,19 +127,29 @@ fn binding(db: &Connection, session: &str) -> Result<Option<FolderBinding>> {
         .optional()?)
 }
 
-pub fn workspace_mode(root: &Path, session: &str, setting: Option<Mode>) -> Result<Mode> {
+pub fn workspace_mode(
+    root: &Path,
+    session: &str,
+    expected: Option<&FolderBinding>,
+    setting: Option<Mode>,
+) -> Result<Mode> {
     workspace::ensure_id(session)?;
     let mut db = session_store::open(root)?;
     ensure_schema(&db)?;
-    let Some(setting) = setting else {
-        let binding = binding(&db, session)?.context("Choose a folder first.")?;
-        workspace::require_folder(Path::new(&binding.folder), &binding.identity)?;
-        return mode(&db, &binding);
+    let behavior = if setting.is_some() {
+        TransactionBehavior::Immediate
+    } else {
+        TransactionBehavior::Deferred
     };
-
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = db.transaction_with_behavior(behavior)?;
+    if let Some(expected) = expected {
+        session_store::require_binding(&tx, session, expected)?;
+    }
     let binding = binding(&tx, session)?.context("Choose a folder first.")?;
     workspace::require_folder(Path::new(&binding.folder), &binding.identity)?;
+    let Some(setting) = setting else {
+        return mode(&tx, &binding);
+    };
     let key = params![binding.folder, binding.identity];
     match setting {
         Mode::Automatic => {

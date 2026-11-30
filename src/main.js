@@ -515,7 +515,7 @@ function makeView(record) {
     'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','open_repo_document',
     'list_repo_documents','repo_git_status','compare_repo_document','set_repo_document_roots',
     'repo_document_status','save_repo_document','reconcile_repo_document',
-    'record_diagram_preview_width','native_handoff',
+    'record_diagram_preview_width','native_handoff','read_citation_upkeep','set_citation_upkeep',
   ])
   const call=async(name,args={})=>{
     const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
