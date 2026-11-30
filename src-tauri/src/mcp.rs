@@ -2,13 +2,14 @@ use crate::{
     code_evidence, diagram, diagram_preview, document_patch,
     store::{self, ARTIFACT},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, Write},
     path::Path,
 };
-fn tools(workspace_available: bool) -> Value {
+fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
     let label = json!({"type":"string","maxLength":160});
@@ -69,6 +70,19 @@ fn tools(workspace_available: bool) -> Value {
         }}}
     ]);
     if workspace_available {
+        if capture_available {
+            list.as_array_mut().unwrap().push(json!({
+                "name":"capture_code_evidence",
+                "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in this chat and returns its lines, provenance, and Markdown citations ready to embed in the document.",
+                "annotations":{"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false},
+                "inputSchema":{"type":"object","required":["path"],"additionalProperties":false,"properties":{
+                    "path":{"type":"string","minLength":1,"maxLength":1024,"description":"File path relative to the bound session folder (no leading slash, '..', or symlinks)."},
+                    "start_line":{"type":"integer","minimum":1,"description":"First 1-based line to capture. Defaults to 1."},
+                    "end_line":{"type":"integer","minimum":1,"description":"Last 1-based line to capture. Defaults to the last line of the file."},
+                    "symbol":{"type":"string","minLength":1,"maxLength":120,"description":"Optional identifier verified to appear within the captured line range."}
+                }}
+            }));
+        }
         list.as_array_mut().unwrap().push(json!({
             "name":"inspect_code_evidence",
             "description":"Inspect immutable source attached in this chat and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
@@ -284,12 +298,98 @@ fn comment_replies(arguments: &Value) -> Result<Vec<store::CommentReply>> {
         .unwrap_or_default())
 }
 
+enum FolderGuard<'a> {
+    Session { root: &'a Path, folder: &'a Path },
+    #[cfg(test)]
+    Verified { folder: &'a Path, identity: &'a str },
+}
+
+impl<'a> FolderGuard<'a> {
+    fn require(&self, session_run: Option<(&str, &str)>) -> Result<&'a Path> {
+        match *self {
+            Self::Session { root, folder } => {
+                let (session, run) = session_run.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Code evidence capture needs an active Repo Workspace chat with a bound folder."
+                    )
+                })?;
+                verify_bound_folder(root, session, run, folder)?;
+                Ok(folder)
+            }
+            #[cfg(test)]
+            Self::Verified { folder, identity } => {
+                crate::workspace::require_folder(folder, identity)?;
+                Ok(folder)
+            }
+        }
+    }
+}
+
+fn verify_bound_folder(root: &Path, session: &str, run: &str, folder: &Path) -> Result<()> {
+    let registry = crate::session_store::open(root)?;
+    let raw: Option<String> = registry
+        .query_row(
+            "SELECT intent FROM turn_runs WHERE run=? AND session=?",
+            [run, session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let raw = raw.context("The session folder is unavailable or has changed.")?;
+    let intent: Value = serde_json::from_str(&raw)?;
+    let bound_folder = intent["folder"]
+        .as_str()
+        .context("The session folder is unavailable or has changed.")?;
+    let identity = intent["folderIdentity"]
+        .as_str()
+        .context("The session folder is unavailable or has changed.")?;
+    ensure!(
+        Path::new(bound_folder) == folder,
+        "The session folder is unavailable or has changed."
+    );
+    crate::workspace::require_folder(folder, identity)
+}
+
 fn tool_result(
     db: &mut rusqlite::Connection,
     author: &str,
     params: &Value,
     session_run: Option<(&str, &str)>,
+    folder: Option<&FolderGuard<'_>>,
 ) -> Result<Value> {
+    if params["name"] == "capture_code_evidence" {
+        ensure!(
+            session_run.is_some(),
+            "Code evidence capture needs an active Repo Workspace chat with a bound folder."
+        );
+        let guard = folder.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Code evidence capture needs an active Repo Workspace chat with a bound folder."
+            )
+        })?;
+        let folder = guard.require(session_run)?;
+        let arguments = &params["arguments"];
+        let path = arguments["path"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Supply a file path relative to the session folder."))?;
+        let start_line = arguments
+            .get("start_line")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let end_line = arguments
+            .get("end_line")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let symbol = arguments
+            .get("symbol")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let evidence =
+            code_evidence::capture_for_agent(db, folder, path, start_line, end_line, symbol)?;
+        return Ok(json!({"content":[{"type":"text","text":evidence.to_string()}]}));
+    }
     if params["name"] == "inspect_code_evidence" {
         ensure!(
             session_run.is_some(),
@@ -332,9 +432,18 @@ fn tool_result(
     Ok(json!({"content":[{"type":"text","text":receipt.to_string()}]}))
 }
 
-pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> Result<()> {
+pub fn serve(
+    path: &Path,
+    author: &str,
+    trace: Option<&crate::trace::Trace>,
+    folder: Option<&Path>,
+) -> Result<()> {
     let mut db = store::open(path)?;
     let session_run = trace.and_then(crate::trace::Trace::session_run);
+    let folder_guard = folder.and_then(|folder| {
+        path.parent()
+            .map(|root| FolderGuard::Session { root, folder })
+    });
     if session_run.is_some() {
         diagram_preview::initialize(&db)?;
     }
@@ -357,13 +466,22 @@ pub fn serve(path: &Path, author: &str, trace: Option<&crate::trace::Trace>) -> 
                 })
             }
             Some("ping") => json!({}),
-            Some("tools/list") => json!({"tools":tools(session_run.is_some())}),
+            Some("tools/list") => {
+                json!({"tools":tools(session_run.is_some(), folder_guard.is_some())})
+            }
             Some("tools/call") => match session_run
                 .map_or(Ok(()), |(_, run)| {
                     crate::session_store::ToolLease::check(path.parent().unwrap(), run)
                 })
-                .and_then(|()| tool_result(&mut db, author, &m["params"], session_run))
-            {
+                .and_then(|()| {
+                    tool_result(
+                        &mut db,
+                        author,
+                        &m["params"],
+                        session_run,
+                        folder_guard.as_ref(),
+                    )
+                }) {
                 Ok(content) => content,
                 Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
             },
@@ -401,10 +519,13 @@ mod tests {
                 .map(|tool| tool["name"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
-        assert!(!names(&tools(false))
+        assert!(!names(&tools(false, false))
             .iter()
-            .any(|name| name == "preview_diagram"));
-        let listed = tools(true);
+            .any(|name| name == "preview_diagram" || name == "capture_code_evidence"));
+        assert!(!names(&tools(true, false))
+            .iter()
+            .any(|name| name == "capture_code_evidence"));
+        let listed = tools(true, true);
         assert_eq!(
             names(&listed),
             [
@@ -413,6 +534,7 @@ mod tests {
                 "patch_document",
                 "suggest_changes",
                 "suggest_diagram",
+                "capture_code_evidence",
                 "inspect_code_evidence",
                 "preview_diagram"
             ]
@@ -436,13 +558,137 @@ mod tests {
         assert_eq!(layout["properties"]["return_edges"]["uniqueItems"], true);
         let mut db = store::open(Path::new(":memory:"))?;
         let request = json!({"name":"preview_diagram","arguments":{}});
-        assert!(tool_result(&mut db, "codex", &request, None)
+        assert!(tool_result(&mut db, "codex", &request, None, None)
             .unwrap_err()
             .to_string()
             .contains("active Repo Workspace chat"));
-        assert!(tool_result(&mut db, "codex", &request, Some(("chat", "turn"))).is_err());
+        assert!(tool_result(&mut db, "codex", &request, Some(("chat", "turn")), None).is_err());
         assert!(store::snapshot(&db)?.is_null());
         Ok(())
+    }
+
+    #[test]
+    fn capture_code_evidence_tool_verifies_folder_identity_and_paths() -> Result<()> {
+        use std::{
+            fs,
+            process::Command,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "workspace-mcp-capture-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+        let result = (|| -> Result<()> {
+            let repo = root.join("repo");
+            fs::create_dir_all(repo.join("src"))?;
+            fs::write(
+                repo.join("src/worker.js"),
+                "const MAX = 3;\nexport function runJob() {\n  return MAX;\n}\n",
+            )?;
+            fs::write(root.join("outside.txt"), "secret\n")?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(root.join("outside.txt"), repo.join("link.js"))?;
+            for args in [
+                &["init", "--quiet"][..],
+                &["config", "user.name", "Test"],
+                &["config", "user.email", "test@example.invalid"],
+                &["add", "src/worker.js"],
+                &["commit", "--quiet", "-m", "Add worker"],
+            ] {
+                let status = Command::new("git")
+                    .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()?;
+                ensure!(status.success(), "git {args:?} failed");
+            }
+            let identity = crate::workspace::folder_identity(&repo)?;
+            let guard = FolderGuard::Verified {
+                folder: &repo,
+                identity: &identity,
+            };
+            let mut db = store::open(Path::new(":memory:"))?;
+
+            // Missing session or folder is rejected.
+            let capture_req = json!({"name":"capture_code_evidence","arguments":{
+                "path":"src/worker.js","start_line":2,"end_line":4,"symbol":"runJob"
+            }});
+            assert!(tool_result(&mut db, "codex", &capture_req, None, Some(&guard)).is_err());
+            assert!(
+                tool_result(&mut db, "codex", &capture_req, Some(("chat", "turn")), None).is_err()
+            );
+
+            // Valid committed capture succeeds and is inspectable by ID.
+            let response = tool_result(
+                &mut db,
+                "codex",
+                &capture_req,
+                Some(("chat", "turn")),
+                Some(&guard),
+            )?;
+            let captured: Value =
+                serde_json::from_str(response["content"][0]["text"].as_str().unwrap())?;
+            assert_eq!(captured["provenance"], "verified_at_capture");
+            assert_eq!(captured["symbol"], "runJob");
+            assert_eq!(captured["startLine"], 2);
+            assert_eq!(captured["endLine"], 4);
+            let id = captured["id"].as_str().unwrap();
+            let inspected = tool_result(
+                &mut db,
+                "codex",
+                &json!({"name":"inspect_code_evidence","arguments":{"id":id}}),
+                Some(("chat", "turn")),
+                Some(&guard),
+            )?;
+            let inspected: Value =
+                serde_json::from_str(inspected["content"][0]["text"].as_str().unwrap())?;
+            assert_eq!(inspected["citation"], captured["citation"]);
+
+            // Traversal and symlinks are rejected.
+            let escape_req = json!({"name":"capture_code_evidence","arguments":{"path":"../outside.txt"}});
+            assert!(tool_result(
+                &mut db,
+                "codex",
+                &escape_req,
+                Some(("chat", "turn")),
+                Some(&guard),
+            )
+            .is_err());
+            #[cfg(unix)]
+            {
+                let link_req = json!({"name":"capture_code_evidence","arguments":{"path":"link.js"}});
+                assert!(tool_result(
+                    &mut db,
+                    "codex",
+                    &link_req,
+                    Some(("chat", "turn")),
+                    Some(&guard),
+                )
+                .is_err());
+            }
+
+            // Moving/replacing the bound folder invalidates folder identity.
+            let moved = root.join("moved");
+            fs::rename(&repo, &moved)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&moved, &repo)?;
+            assert!(tool_result(
+                &mut db,
+                "codex",
+                &capture_req,
+                Some(("chat", "turn")),
+                Some(&guard),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unavailable or has changed"));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        result
     }
 
     #[test]

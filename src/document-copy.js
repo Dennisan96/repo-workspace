@@ -25,11 +25,29 @@ export function mountDocumentCopy(root,invoke,{getVersion,drawLegacy}) {
   const trigger=$('document-copy'), dialog=$('document-copy-dialog')
   const action=$('copy-committed-version'), info=$('document-copy-info'), status=$('document-copy-status')
   const next=$('document-copy-next'), imageList=$('document-copy-images'), imageHelp=$('document-copy-image-help')
-  let contents, version, pending=false, generation=0
+  const appendixOption=$('document-copy-appendix-option'), appendix=$('document-copy-appendix'), appendixLabel=$('document-copy-appendix-label')
+  let revision, contents, version, pending=false, generation=0
 
   function message(value,error=false) {
     status.textContent=value
     status.classList.toggle('copy-error',error)
+  }
+
+  async function build(request) {
+    const prepared=await prepareDocumentCopy(revision,drawLegacy,{
+      includeEvidenceAppendix:!appendix || appendix.checked,
+    })
+    if (request!==generation) return
+    contents=prepared
+    info.textContent=contents.title+' · Version '+version
+    if (appendixOption && appendixLabel) {
+      const count=contents.localEvidenceCount || 0
+      appendixOption.hidden=!count
+      appendixLabel.textContent=count===1
+        ? 'Include source evidence appendix (1 local capture)'
+        : 'Include source evidence appendix ('+count+' local captures)'
+    }
+    message(contents.missingImages ? 'Some diagrams will be copied as text.' : '')
   }
 
   async function prepare() {
@@ -38,18 +56,31 @@ export function mountDocumentCopy(root,invoke,{getVersion,drawLegacy}) {
     action.textContent='Copy version'
     message('Preparing the committed version…')
     try {
-      const revision=await invoke('read_copy_version',{version})
-      const prepared=await prepareDocumentCopy(revision,drawLegacy)
+      revision=await invoke('read_copy_version',{version})
       if (request!==generation) return
-      contents=prepared
-      info.textContent=contents.title+' · Version '+version
-      message(contents.missingImages ? 'Some diagrams will be copied as text.' : '')
+      await build(request)
     } catch {
       if (request!==generation) return
       message('This committed version could not be prepared. Try loading it again.',true)
       action.textContent='Load again'
     }
-    action.disabled=false
+    if (request===generation) action.disabled=false
+  }
+
+  if (appendix) {
+    appendix.onchange=async()=>{
+      if (!revision || pending) return
+      const request=++generation
+      action.disabled=true
+      next.hidden=true
+      message('Updating copy options…')
+      try {
+        await build(request)
+      } catch {
+        if (request===generation) message('This committed version could not be prepared. Try loading it again.',true)
+      }
+      if (request===generation) action.disabled=false
+    }
   }
 
   async function write(copy,success) {
@@ -78,11 +109,14 @@ export function mountDocumentCopy(root,invoke,{getVersion,drawLegacy}) {
   trigger.onclick=()=>{
     version=getVersion()
     if (!version) return
+    revision=null
     contents=null
     pending=false
     imageList.replaceChildren()
     imageHelp.open=false
     next.hidden=true
+    if (appendixOption) appendixOption.hidden=true
+    if (appendix) appendix.checked=true
     info.textContent='Version '+version
     dialog.showModal()
     prepare()

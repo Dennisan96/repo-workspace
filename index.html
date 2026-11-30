@@ -94,6 +94,7 @@
           <div class="existing-session-heading-group">
             <h2 id="code-evidence-heading" tabindex="-1">Attach code evidence</h2>
             <p id="code-evidence-location"></p>
+            <a id="code-evidence-remote" class="code-evidence-remote" target="_blank" rel="noopener noreferrer" hidden>Open permalink <span aria-hidden="true">↗</span></a>
           </div>
           <button id="close-code-evidence" type="button" class="icon-button" aria-label="Close code evidence"><span data-icon="close"></span></button>
         </header>
@@ -248,6 +249,10 @@
           <div class="document-copy-body">
             <p id="document-copy-info"></p>
             <p class="document-copy-description">Copy this committed version, then paste into a new Google Doc to share for review.</p>
+            <label id="document-copy-appendix-option" class="document-copy-option" hidden>
+              <input type="checkbox" id="document-copy-appendix" checked>
+              <span id="document-copy-appendix-label">Include source evidence appendix</span>
+            </label>
             <div class="document-copy-actions">
               <button type="button" id="copy-committed-version" class="secondary" disabled>Copy version</button>
               <p id="document-copy-status" role="status"></p>

@@ -123,7 +123,7 @@ fn resolve_folder(path: &Path) -> Result<PathBuf> {
     Ok(folder)
 }
 
-fn folder_identity(path: &Path) -> Result<String> {
+pub(crate) fn folder_identity(path: &Path) -> Result<String> {
     ensure!(
         path.canonicalize()? == path,
         "The session folder has moved."
@@ -496,6 +496,10 @@ pub enum Command {
     },
     OpenCodeEvidence {
         id: String,
+    },
+    OpenCodeCitation {
+        href: String,
+        label: Option<String>,
     },
     SaveChat {
         data: String,
@@ -980,6 +984,17 @@ fn dispatch_workspace(
             symbol,
         ),
         Command::OpenCodeEvidence { id } => code_evidence::open(&w.db()?, w.folder().ok(), &id),
+        Command::OpenCodeCitation { href, label } => {
+            let db = w.db()?;
+            let doc_path = repo_markdown::bound_path(&db)?;
+            code_evidence::open_citation(
+                &db,
+                w.folder().ok(),
+                doc_path.as_deref(),
+                &href,
+                label.as_deref(),
+            )
+        }
         Command::SaveChat {
             data,
             expected_revision,
@@ -1047,7 +1062,22 @@ fn dispatch_workspace(
             picks
         )?)),
         Command::ReadVersion { version } => store::committed_version(&w.db()?, version),
-        Command::ReadCopyVersion { version } => store::revision_for_copy(&w.db()?, version),
+        Command::ReadCopyVersion { version } => {
+            let db = w.db()?;
+            let mut revision = store::revision_for_copy(&db, version)?;
+            if revision["artifact_id"] == "document" {
+                if let Some(body) = revision["fields"]["body"].as_str() {
+                    let doc_path = repo_markdown::bound_path(&db)?;
+                    revision["code_evidence"] = code_evidence::resolve_for_copy(
+                        &db,
+                        w.folder().ok(),
+                        doc_path.as_deref(),
+                        body,
+                    );
+                }
+            }
+            Ok(revision)
+        }
         Command::ResolveComment {
             comment_id,
             version,
