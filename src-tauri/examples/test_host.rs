@@ -2,8 +2,10 @@
 #[allow(dead_code)]
 #[path = "../src/diagram.rs"]
 mod diagram;
+#[allow(dead_code)]
 #[path = "../src/review_queue.rs"]
 mod review_queue;
+#[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;
 

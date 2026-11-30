@@ -23,7 +23,7 @@ function provenance({commit,digest,committed}) {
     +(commit ? ' · Base '+commit.slice(0,12) : '')
 }
 
-export function mountCodeEvidence(root,{call,attach,folder}) {
+export function mountCodeEvidence(root,{call,attach,folder,documentId}) {
   const el=id=>root.querySelector('#'+id)
   const dialog=el('code-evidence-dialog'), trigger=el('attach-code')
   const heading=el('code-evidence-heading'), location=el('code-evidence-location'), status=el('code-evidence-status')
@@ -260,7 +260,7 @@ export function mountCodeEvidence(root,{call,attach,folder}) {
       const current=sequence
       report('Opening the cited source…')
       try {
-        const result=await call('open_code_citation',{href,label})
+        const result=await call('open_code_citation',{href,label,docId:documentId()})
         if (!dialog.open || current!==sequence) return
         if (result.matched) displayEvidence(result)
         else report('This code citation could not be resolved.')
@@ -271,7 +271,7 @@ export function mountCodeEvidence(root,{call,attach,folder}) {
     }
     const request=++sequence
     try {
-      const result=await call('open_code_citation',{href,label})
+      const result=await call('open_code_citation',{href,label,docId:documentId()})
       if (request!==sequence) return
       if (!result.matched) {
         await call('open_link',{url:href})
