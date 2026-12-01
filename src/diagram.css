@@ -1,21 +1,47 @@
 .workspace-diagram {
-  --diagram-ink: var(--ink,#292929);
-  --diagram-line: #dedbd6;
-  --diagram-wire: #716c76;
-  --diagram-focus: #69459a;
-  --diagram-wash: #f3ecfa;
   min-width: 0;
   margin: 12px 0;
-  border: 1px solid var(--line,#e8e8e6);
-  border-radius: 11px;
-  background: #fbfaf9;
-  color: var(--diagram-ink);
+  border: 1px solid var(--diagram-line,#dedbd6);
+  border-radius: var(--radius-md,11px);
+  background: var(--diagram-bg,#fbfaf9);
+  color: var(--diagram-ink,#292929);
+}
+
+.workspace-diagram[data-export-surface="paper"] {
+  --diagram-bg: #fff;
+  --diagram-ink: #1e1b18;
+  --diagram-node-bg: #fff;
+  --diagram-node-stroke: #bdb7bf;
+  --diagram-wire: #5f5a63;
+  --diagram-edge-badge-bg: #fff;
+  --diagram-line: #d8d5d0;
+  --diagram-focus: #5d447c;
+  --diagram-wash: #f3ecfa;
+  --diagram-group-bg: #f4f2f7;
+  --diagram-group-stroke: #c4b8d1;
+  --diagram-group-label: #53475e;
+}
+
+/* The delivery board uses the older SVG classes in the same clipboard flow. */
+.workspace-diagram[data-export-surface="paper"] :is(.node-title,.node-key,.wire-label) {
+  fill: var(--diagram-ink,#1e1b18);
+}
+
+.workspace-diagram[data-export-surface="paper"] .node-box {
+  fill: var(--diagram-node-bg,#fff);
+  stroke: var(--diagram-node-stroke,#bdb7bf);
+}
+
+.workspace-diagram[data-export-surface="paper"] .wire-tag {
+  fill: var(--diagram-edge-badge-bg,#fff);
+  stroke: var(--diagram-line,#d8d5d0);
 }
 
 .workspace-diagram figcaption {
   display: block;
   padding: 9px 12px;
-  border-bottom: 1px solid var(--line,#e8e8e6);
+  border-bottom: 1px solid var(--diagram-line,#dedbd6);
+  background: var(--diagram-caption-bg,#fff);
   font-size: 12px;
   font-weight: 600;
 }
@@ -23,7 +49,7 @@
 .workspace-diagram-stage {
   overflow: auto;
   overscroll-behavior-inline: contain;
-  background-image: radial-gradient(#ebe8e6 1px, transparent 1px);
+  background-image: radial-gradient(var(--diagram-dot,#ebe8e6) 1px, transparent 1px);
   background-size: 16px 16px;
   border-radius: inherit;
 }
@@ -32,15 +58,16 @@
   display: block;
   flex: none;
   margin-inline: auto;
-  width: min(100%,var(--diagram-width));
-  min-width: var(--diagram-readable-width);
+  width: min(100%,var(--diagram-width,100%));
+  min-width: var(--diagram-readable-width,0);
   max-width: none;
   height: auto;
+  font-family: var(--font-ui,Geist,sans-serif);
   user-select: none;
 }
 
 .workspace-diagram-stage:focus-visible {
-  outline: 2px solid var(--diagram-focus);
+  outline: 2px solid var(--diagram-focus,#69459a);
   outline-offset: -2px;
 }
 
@@ -50,7 +77,7 @@
   justify-content: space-between;
   gap: 8px;
   padding: 2px 8px;
-  border-bottom: 1px solid var(--line,#e8e8e6);
+  border-bottom: 1px solid var(--diagram-line,#dedbd6);
   color: var(--muted,#65606b);
   text-align: center;
   font-size: 11px;
@@ -61,12 +88,12 @@
   width: 24px;
   height: 24px;
   padding: 0;
-  color: var(--ink);
+  color: var(--diagram-ink,#292929);
   font-size: 17px;
 }
 
 .workspace-diagram-overflow button:hover {
-  background: var(--wash,#eee);
+  background: var(--diagram-wash,#f3ecfa);
 }
 
 .workspace-diagram [role="button"] {
@@ -76,7 +103,7 @@
 
 .workspace-diagram-wire {
   fill: none;
-  stroke: var(--diagram-wire);
+  stroke: var(--diagram-wire,#716c76);
   stroke-width: 1.6;
   pointer-events: none;
 }
@@ -90,7 +117,7 @@
 
 .workspace-diagram-badge-leader {
   fill: none;
-  stroke: var(--diagram-wire);
+  stroke: var(--diagram-wire,#716c76);
   stroke-width: 1;
   stroke-dasharray: 2 3;
   pointer-events: none;
@@ -98,15 +125,15 @@
 
 .workspace-diagram-arrow {
   fill: none;
-  stroke: var(--diagram-wire);
+  stroke: var(--diagram-wire,#716c76);
   stroke-width: 1.4;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .workspace-diagram-marquee {
-  fill: #7852a51a;
-  stroke: var(--diagram-focus);
+  fill: var(--diagram-marquee-bg,#7852a51a);
+  stroke: var(--diagram-focus,#69459a);
   stroke-dasharray: 4 3;
   stroke-width: 1.5;
   vector-effect: non-scaling-stroke;
@@ -114,20 +141,20 @@
 }
 
 .workspace-diagram-node-box {
-  fill: #fff;
-  stroke: #bdb7bf;
+  fill: var(--diagram-node-bg,#fff);
+  stroke: var(--diagram-node-stroke,#bdb7bf);
   stroke-width: 1.2;
 }
 
 .workspace-diagram-edge-badge {
-  fill: #fff;
-  stroke: var(--diagram-line);
+  fill: var(--diagram-edge-badge-bg,#fff);
+  stroke: var(--diagram-line,#dedbd6);
   stroke-width: 1;
 }
 
 .workspace-diagram-node-label,
 .workspace-diagram-edge-label {
-  fill: var(--diagram-ink);
+  fill: var(--diagram-ink,#292929);
   text-anchor: middle;
   dominant-baseline: central;
   pointer-events: none;
@@ -145,13 +172,13 @@
 
 .workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"])
   :is(.workspace-diagram-node-box,.workspace-diagram-edge-badge) {
-  fill: var(--diagram-wash);
-  stroke: var(--diagram-focus);
+  fill: var(--diagram-wash,#f3ecfa);
+  stroke: var(--diagram-focus,#69459a);
   stroke-width: 2;
 }
 
 .workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-wire {
-  stroke: var(--diagram-focus);
+  stroke: var(--diagram-focus,#69459a);
   stroke-width: 2.2;
 }
 
@@ -174,8 +201,8 @@
 }
 
 .workspace-diagram .moving-node-target .workspace-diagram-node-box {
-  fill: var(--diagram-wash);
-  stroke: var(--diagram-focus);
+  fill: var(--diagram-wash,#f3ecfa);
+  stroke: var(--diagram-focus,#69459a);
   stroke-width: 2;
 }
 
@@ -184,22 +211,22 @@
 }
 
 .workspace-diagram-group-box {
-  fill: #f4f0f7;
+  fill: var(--diagram-group-bg,#f4f0f7);
   fill-opacity: .8;
-  stroke: #c4b5d1;
+  stroke: var(--diagram-group-stroke,#c4b5d1);
   stroke-width: 1.2;
   stroke-dasharray: 4 3;
 }
 
 .workspace-diagram-group-label {
-  fill: #62536e;
+  fill: var(--diagram-group-label,#62536e);
   font-size: 11px;
   font-weight: 600;
 }
 
 .workspace-diagram-kind {
   fill: none;
-  stroke: var(--diagram-focus);
+  stroke: var(--diagram-focus,#69459a);
   stroke-width: 1.35;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -216,6 +243,7 @@
 
 .workspace-diagram-edit {
   margin-inline-start: auto;
+  color: var(--diagram-ink,#292929);
   font-size: 12px;
   white-space: nowrap;
 }
@@ -223,14 +251,15 @@
 .diagram-structure-editor {
   width: min(400px,calc(100vw - 32px));
   max-height: calc(100dvh - 48px);
-  color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 12px;
+  background: var(--surface-elevated,#fff);
+  color: var(--ink,#292929);
+  border: 1px solid var(--border-subtle,#e8e8e6);
+  border-radius: var(--radius-lg,12px);
   padding: 16px;
-  box-shadow: 0 8px 32px #25251d30;
+  box-shadow: var(--shadow-lg,0 8px 32px #25251d30);
 }
 
-.diagram-structure-editor::backdrop { background: #25232950; }
+.diagram-structure-editor::backdrop { background: var(--backdrop,#25232950); }
 .diagram-structure-editor form { display: grid; gap: 12px; }
 .diagram-structure-editor header,
 .diagram-structure-editor footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -238,7 +267,17 @@
 .diagram-edit-field { display: grid; gap: 4px; }
 .diagram-structure-editor label { font-size: 12px; font-weight: 550; }
 .diagram-structure-editor select,
-.diagram-structure-editor input { width: 100%; padding: 7px; color: inherit; font: inherit; border: 1px solid var(--line); border-radius: 6px; }
+.diagram-structure-editor input {
+  width: 100%;
+  padding: 7px;
+  background: var(--surface-subtle,#f7f7f5);
+  color: inherit;
+  font: inherit;
+  border: 1px solid var(--border-strong,#d9d9d5);
+  border-radius: var(--radius-sm,6px);
+}
+.diagram-structure-editor :is(input,select,button):focus-visible,
+.workspace-diagram button:focus-visible { outline: 2px solid var(--focus-ring,#89769b); }
 .diagram-edit-fields { display: grid; gap: 10px; }
-.diagram-edit-feedback { margin: 0; color: var(--muted); font-size: 12px; }
+.diagram-edit-feedback { margin: 0; color: var(--muted,#65606b); font-size: 12px; }
 .diagram-structure-editor footer button { flex: none; }

@@ -100,7 +100,7 @@ function previewVector(figure,stage,svg,viewport,scroll,image) {
   const frame=drawingFrame(viewport,image,getComputedStyle(figure).backgroundColor)
 
   const css=getComputedStyle(stage)
-  const dot=css.backgroundImage.match(/rgba?\([^)]*\)/)?.[0]
+  const dot=css.backgroundImage.match(/(?:rgba?|color)\([^)]*\)/)?.[0]
   const interval=parseFloat(css.backgroundSize)
   if (dot && interval>0) {
     const pattern=svgElement('pattern',{id:'preview-dot',width:interval,height:interval,patternUnits:'userSpaceOnUse'})
@@ -133,28 +133,47 @@ async function pngBase64(vector,{width,height}) {
   return png
 }
 
+function offscreenDrawingHost(width) {
+  const host=document.createElement('div')
+  host.inert=true
+  host.setAttribute('aria-hidden','true')
+  host.style.cssText=`position:fixed;left:-10000px;top:0;width:${width}px;visibility:hidden;pointer-events:none`
+  return host
+}
+
 // Rasterize the full SVG bounds even when the visible document scrolls.
 export async function renderDiagramImage(svg) {
   const {width,height}=svg.viewBox.baseVal
   const scale=Math.min(2,4096/Math.max(width,height))
   const image={width:Math.max(1,Math.round(width*scale)),height:Math.max(1,Math.round(height*scale))}
   await waitForAsset(document.fonts.load('600 13px Geist')).catch(()=>{})
-  const frame=drawingFrame({width,height},image,'#ffffff')
-  const clone=inlineDrawingStyles(svg)
-  clone.setAttribute('width',width)
-  clone.setAttribute('height',height)
-  frame.append(clone)
-  return {png:await pngBase64(new XMLSerializer().serializeToString(frame),image),width}
+  const host=offscreenDrawingHost(width)
+  const paper=document.createElement('figure')
+  paper.className='workspace-diagram'
+  paper.dataset.exportSurface='paper'
+  const source=svg.cloneNode(true)
+  paper.append(source)
+  host.append(paper)
+  let vector
+  try {
+    document.body.append(host)
+    const frame=drawingFrame({width,height},image,getComputedStyle(paper).backgroundColor)
+    const drawing=inlineDrawingStyles(source)
+    drawing.setAttribute('width',width)
+    drawing.setAttribute('height',height)
+    frame.append(drawing)
+    vector=new XMLSerializer().serializeToString(frame)
+  } finally {
+    host.remove()
+  }
+  return {png:await pngBase64(vector,image),width}
 }
 
 // Measure the same figure as the document, then render just its scrollable
 // drawing area. The temporary host never participates in the visible layout.
 export async function renderDiagramPreview(diagram,{panelWidth,scrollX=0,scrollY=0}) {
   if (!Number.isFinite(panelWidth) || panelWidth<3) throw new Error('The document pane is too narrow to preview.')
-  const host=document.createElement('div')
-  host.inert=true
-  host.setAttribute('aria-hidden','true')
-  host.style.cssText=`position:fixed;left:-10000px;top:0;width:${panelWidth}px;visibility:hidden;pointer-events:none`
+  const host=offscreenDrawingHost(panelWidth)
   const figure=renderDiagram(diagram,{interactive:false})
   const stage=figure.querySelector('.workspace-diagram-stage')
   const svg=figure.querySelector('svg')
