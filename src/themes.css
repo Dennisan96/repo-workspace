@@ -1,0 +1,293 @@
+/* Shared roles resolve against the selected palette on the root element. */
+:root,
+:root[data-theme="espresso"] {
+  color-scheme: dark;
+
+  --font-ui: Geist, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-doc-heading: 'Iowan Old Style', 'New York', Georgia, serif;
+  --font-doc-body: var(--font-ui);
+  --mono: 'IBM Plex Mono', Menlo, monospace;
+
+  --surface-shell: #161412;
+  --surface-sidebar: #181512;
+  --surface-canvas: #1c1916;
+  --surface-doc: #211e1a;
+  --surface-elevated: #28241f;
+  --surface-subtle: #2a2520;
+  --surface-code: #181512;
+  --backdrop: rgba(15, 12, 9, 0.64);
+
+  --side-color-scheme: inherit;
+  --side-ink: var(--ink);
+  --side-ink-soft: var(--ink-soft);
+  --side-muted: var(--muted);
+  --side-border: var(--border-subtle);
+  --side-surface: var(--surface-subtle);
+  --side-hover: color-mix(in srgb, var(--ink) 8%, transparent);
+  --side-active-bg: var(--accent-soft);
+  --side-active-ink: var(--ink);
+
+  --ink: #f2ece3;
+  --ink-soft: #c9c0b3;
+  --muted: #93897c;
+  --line: var(--border-subtle);
+  --wash: var(--surface-subtle);
+  --border-subtle: rgba(245, 232, 214, 0.10);
+  --border-strong: rgba(245, 232, 214, 0.18);
+  --focus-ring: var(--accent);
+
+  --accent: #e59a3c;
+  --accent-hover: #efa84d;
+  --accent-fg: #1b1307;
+  --accent-soft: rgba(229, 154, 60, 0.16);
+  --accent-border: rgba(229, 154, 60, 0.42);
+
+  --ref-bg: rgba(229, 154, 60, 0.16);
+  --ref-bg-hover: rgba(229, 154, 60, 0.24);
+  --ref-ink: #f4be75;
+  --ref-border: rgba(229, 154, 60, 0.42);
+  --ref-highlight: rgba(229, 154, 60, 0.22);
+  --ref-pin-bg: #e59a3c;
+  --ref-pin-fg: #1b1307;
+
+  --cite-bg: rgba(107, 191, 138, 0.15);
+  --cite-bg-hover: rgba(107, 191, 138, 0.24);
+  --cite-ink: #82d39f;
+  --cite-border: rgba(107, 191, 138, 0.35);
+
+  --status-ok: var(--cite-ink);
+  --status-ok-bg: color-mix(in srgb, var(--status-ok) 14%, transparent);
+  --status-warn: #efbb79;
+  --status-warn-bg: color-mix(in srgb, var(--status-warn) 14%, transparent);
+  --status-err: #f3a29b;
+  --status-err-bg: color-mix(in srgb, var(--status-err) 14%, transparent);
+  --find-match-bg: var(--status-warn-bg);
+  --find-active-bg: color-mix(in srgb, var(--status-warn) 28%, transparent);
+  --find-active-ring: var(--status-warn);
+
+  --diff-add-bg: var(--status-ok-bg);
+  --diff-add-row-bg: color-mix(in srgb, var(--status-ok) 20%, var(--surface-doc));
+  --diff-add-ink: var(--ink);
+  --diff-add-sign: var(--status-ok);
+  --diff-del-bg: var(--status-err-bg);
+  --diff-del-row-bg: color-mix(in srgb, var(--status-err) 20%, var(--surface-doc));
+  --diff-del-ink: var(--ink);
+  --diff-del-sign: var(--status-err);
+
+  --diagram-bg: #181613;
+  --diagram-caption-bg: #211e1a;
+  --diagram-dot: #36302a;
+  --diagram-ink: #f2ece3;
+  --diagram-line: #443d34;
+  --diagram-wire: #9a8f80;
+  --diagram-focus: #e59a3c;
+  --diagram-wash: rgba(229, 154, 60, 0.16);
+  --diagram-node-bg: #26221d;
+  --diagram-node-stroke: #4b4339;
+  --diagram-edge-badge-bg: #26221d;
+  --diagram-group-bg: rgba(229, 154, 60, 0.06);
+  --diagram-group-stroke: rgba(229, 154, 60, 0.30);
+  --diagram-group-label: #c9b59a;
+  --diagram-marquee-bg: rgba(229, 154, 60, 0.14);
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 15px;
+  --shadow-sm: 0 2px 8px rgba(9, 7, 5, 0.18);
+  --shadow-md: 0 8px 26px rgba(9, 7, 5, 0.32);
+  --shadow-lg: 0 20px 64px rgba(9, 7, 5, 0.44);
+  --pane-gap: 0px;
+  --pane-pad: 0px;
+  --pane-radius: 0px;
+  --pane-shadow: none;
+}
+
+/* Light palettes share contrast and elevation defaults. */
+:root:is([data-theme="editorial"], [data-theme="swiss"], [data-theme="nordic"], [data-theme="botanical"]) {
+  color-scheme: light;
+  --backdrop: rgba(24, 29, 32, 0.42);
+  --border-subtle: color-mix(in srgb, var(--ink) 13%, transparent);
+  --border-strong: color-mix(in srgb, var(--ink) 24%, transparent);
+  --status-warn: #93510b;
+  --status-err: #ad373c;
+  --shadow-sm: 0 2px 8px rgba(24, 29, 32, 0.07);
+  --shadow-md: 0 8px 26px rgba(24, 29, 32, 0.14);
+  --shadow-lg: 0 20px 64px rgba(24, 29, 32, 0.20);
+}
+
+/* Alternate diagram palettes follow the document and reference roles. */
+:root:is([data-theme="editorial"], [data-theme="obsidian"], [data-theme="swiss"], [data-theme="nordic"], [data-theme="botanical"]) {
+  --diagram-bg: var(--surface-canvas);
+  --diagram-caption-bg: var(--surface-elevated);
+  --diagram-dot: color-mix(in srgb, var(--muted) 34%, var(--diagram-bg));
+  --diagram-ink: var(--ink);
+  --diagram-line: var(--border-strong);
+  --diagram-wire: var(--muted);
+  --diagram-focus: var(--ref-pin-bg);
+  --diagram-wash: var(--ref-bg);
+  --diagram-node-bg: var(--surface-doc);
+  --diagram-node-stroke: var(--border-strong);
+  --diagram-edge-badge-bg: var(--surface-elevated);
+  --diagram-group-bg: color-mix(in srgb, var(--diagram-focus) 6%, transparent);
+  --diagram-group-stroke: var(--ref-border);
+  --diagram-group-label: var(--ref-ink);
+  --diagram-marquee-bg: var(--ref-highlight);
+  --ref-border: color-mix(in srgb, var(--ref-pin-bg) 38%, transparent);
+  --ref-highlight: color-mix(in srgb, var(--ref-pin-bg) 22%, transparent);
+  --cite-bg-hover: color-mix(in srgb, var(--cite-ink) 13%, var(--cite-bg));
+  --cite-border: color-mix(in srgb, var(--cite-ink) 36%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+:root[data-theme="editorial"] {
+  --surface-shell: #f6f3ec;
+  --surface-sidebar: #f2eee6;
+  --surface-canvas: #faf8f4;
+  --surface-doc: #ffffff;
+  --surface-elevated: #fffdf9;
+  --surface-subtle: #f1ece4;
+  --surface-code: #f7f3ed;
+  --ink: #1e1b18;
+  --ink-soft: #484038;
+  --muted: #6e6256;
+  --font-doc-body: 'Iowan Old Style', 'New York', Georgia, serif;
+  --accent: #b8441f;
+  --accent-hover: #9c3414;
+  --accent-fg: #ffffff;
+  --ref-bg: #fbeee8;
+  --ref-bg-hover: #f6dfd4;
+  --ref-ink: #9c3414;
+  --ref-pin-bg: var(--accent);
+  --ref-pin-fg: var(--accent-fg);
+  --cite-ink: #1e6340;
+  --cite-bg: #ebf5ee;
+}
+
+:root[data-theme="obsidian"] {
+  color-scheme: dark;
+  --font-doc-heading: var(--font-ui);
+  --surface-shell: #0b0d11;
+  --surface-sidebar: #0e1116;
+  --surface-canvas: #12151c;
+  --surface-doc: #151922;
+  --surface-elevated: #1b202b;
+  --surface-subtle: #202634;
+  --surface-code: #10131a;
+  --backdrop: rgba(5, 7, 11, 0.72);
+  --ink: #eceff5;
+  --ink-soft: #bdc6d6;
+  --muted: #929db0;
+  --border-subtle: rgba(224, 236, 255, 0.12);
+  --border-strong: rgba(224, 236, 255, 0.22);
+  --accent: #38bdf8;
+  --accent-hover: #67d0ff;
+  --accent-fg: #08121b;
+  --ref-bg: rgba(56, 189, 248, 0.15);
+  --ref-bg-hover: rgba(56, 189, 248, 0.24);
+  --ref-ink: #7dd3fc;
+  --ref-pin-bg: var(--accent);
+  --ref-pin-fg: var(--accent-fg);
+  --cite-ink: #34d399;
+  --cite-bg: rgba(52, 211, 153, 0.13);
+  --status-warn: #f6bf72;
+  --status-err: #fda4af;
+}
+
+:root[data-theme="swiss"] {
+  --font-doc-heading: var(--font-ui);
+  --surface-shell: #eef0f3;
+  --surface-sidebar: #f4f5f7;
+  --surface-canvas: #ffffff;
+  --surface-doc: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #eef0f3;
+  --surface-code: #f4f5f7;
+  --ink: #0b0d10;
+  --ink-soft: #393f47;
+  --muted: #586372;
+  --accent: #1d4ed8;
+  --accent-hover: #193eb0;
+  --accent-fg: #ffffff;
+  --ref-bg: #eff6ff;
+  --ref-bg-hover: #dceaff;
+  --ref-ink: #1e40af;
+  --ref-pin-bg: var(--accent);
+  --ref-pin-fg: var(--accent-fg);
+  --cite-ink: #15803d;
+  --cite-bg: #ecf7ef;
+  --status-warn: #c2410c;
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+}
+
+:root[data-theme="nordic"] {
+  --font-doc-heading: var(--font-ui);
+  --surface-shell: #e8eef4;
+  --surface-sidebar: transparent;
+  --surface-canvas: #ffffff;
+  --surface-doc: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #eff4f8;
+  --surface-code: #eff4f8;
+  --ink: #152232;
+  --ink-soft: #36485b;
+  --muted: #52677a;
+  --accent: #0f766e;
+  --accent-hover: #0b6059;
+  --accent-fg: #ffffff;
+  --ref-bg: #e6f7f5;
+  --ref-bg-hover: #d1f0eb;
+  --ref-ink: #0f625c;
+  --ref-pin-bg: var(--accent);
+  --ref-pin-fg: var(--accent-fg);
+  --cite-ink: #4338ca;
+  --cite-bg: #eef2ff;
+  --status-ok: #267044;
+  --pane-gap: 8px;
+  --pane-pad: 8px;
+  --pane-radius: 12px;
+  --pane-shadow: 0 2px 10px rgba(21, 34, 50, 0.06), 0 0 0 1px rgba(21, 34, 50, 0.06);
+}
+
+:root[data-theme="botanical"] {
+  --surface-shell: #eff5f1;
+  --surface-sidebar: #132822;
+  --surface-canvas: #fafcfb;
+  --surface-doc: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #eaf3ee;
+  --surface-code: #f0f6f2;
+  --side-color-scheme: dark;
+  --side-ink: #eef7f3;
+  --side-ink-soft: #bdd6cb;
+  --side-muted: #7ea897;
+  --side-border: rgba(215, 245, 232, 0.14);
+  --side-surface: rgba(255, 255, 255, 0.08);
+  --side-hover: rgba(255, 255, 255, 0.12);
+  --side-active-bg: rgba(255, 255, 255, 0.16);
+  --side-active-ink: #ffffff;
+  --ink: #13211c;
+  --ink-soft: #374d43;
+  --muted: #526c60;
+  --accent: #132822;
+  --accent-hover: #20463a;
+  --accent-fg: #ffffff;
+  --ref-bg: #fef3e2;
+  --ref-bg-hover: #fbe7ca;
+  --ref-ink: #92400e;
+  --ref-pin-bg: #b45309;
+  --ref-pin-fg: #ffffff;
+  --cite-ink: #0c7a56;
+  --cite-bg: #e7f6ef;
+}
+
+@media (max-width: 800px) {
+  :root[data-theme="nordic"] {
+    --pane-gap: 0px;
+    --pane-pad: 0px;
+    --pane-radius: 0px;
+    --pane-shadow: none;
+  }
+}
