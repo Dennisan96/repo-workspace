@@ -20,6 +20,15 @@ pub const CHANGED_FOLDER: &str =
 
 pub const UNIFIED_DB_NAME: &str = "workspace.sqlite";
 
+const DEFAULT_THEME: &str = "espresso";
+
+fn valid_theme(theme: &str) -> bool {
+    matches!(
+        theme,
+        DEFAULT_THEME | "editorial" | "obsidian" | "swiss" | "nordic" | "botanical"
+    )
+}
+
 pub fn db_path(root: &Path) -> PathBuf {
     root.join(UNIFIED_DB_NAME)
 }
@@ -1445,10 +1454,19 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
         )
         .optional()?
         .is_some_and(|v| v == "true");
+    let theme = db
+        .query_row(
+            "SELECT value FROM workspace_prefs WHERE key = 'theme'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|value| valid_theme(value));
     Ok(json!({
         "sessions": sessions,
         "activeSession": active_session,
         "sidebarCollapsed": sidebar_collapsed,
+        "theme": theme.as_deref().unwrap_or(DEFAULT_THEME),
     }))
 }
 
@@ -1586,8 +1604,12 @@ pub fn upsert_session(db: &Connection, session_id: &str, fields: &Value) -> Resu
 
 pub fn set_workspace_pref(db: &Connection, key: &str, value: &str) -> Result<()> {
     ensure!(
-        matches!(key, "activeSession" | "sidebarCollapsed"),
+        matches!(key, "activeSession" | "sidebarCollapsed" | "theme"),
         "Unsupported workspace preference"
+    );
+    ensure!(
+        key != "theme" || valid_theme(value),
+        "Unknown workspace theme"
     );
     db.execute(
         "INSERT INTO workspace_prefs(key, value) VALUES (?, ?)
@@ -2100,13 +2122,16 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
 
     if let Some(prefs) = payload["prefs"].as_object() {
         for (key, value) in prefs {
-            if matches!(key.as_str(), "activeSession" | "sidebarCollapsed") {
-                if let Some(val) = value.as_str() {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO workspace_prefs(key, value) VALUES (?, ?)",
-                        params![key, val],
-                    )?;
-                }
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            if matches!(key.as_str(), "activeSession" | "sidebarCollapsed")
+                || (key == "theme" && valid_theme(value))
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO workspace_prefs(key, value) VALUES (?, ?)",
+                    params![key, value],
+                )?;
             }
         }
     }

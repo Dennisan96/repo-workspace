@@ -29,9 +29,10 @@ import router from 'lucide-static/icons/git-fork.svg?raw'
 import code from 'lucide-static/icons/code-xml.svg?raw'
 import paperclip from 'lucide-static/icons/paperclip.svg?raw'
 import search from 'lucide-static/icons/search.svg?raw'
+import palette from 'lucide-static/icons/palette.svg?raw'
 
 const icons = {plus, sidebar, close, send, chat, folder, 'folder-open':folderOpen, home, file, book, panel, switch:toggle, layers, drive, history, workflow,
-  move, cursor, at, check, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search}
+  move, cursor, at, check, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette}
 export function paintIcons(root) {
  for (const slot of root.querySelectorAll('[data-icon]')) {
   slot.innerHTML = icons[slot.dataset.icon]
