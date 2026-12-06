@@ -629,7 +629,7 @@ export function renderDiagram(diagram,{interactive=true,editable=false}={}) {
 
 export function updateDiagramCanvas(figure,diagram) {
   figureDiagrams.set(figure,diagram)
-  drawDiagram(figure.querySelector('svg'),diagram,true,{editable:true})
+  drawDiagram(figure.querySelector('.workspace-diagram-svg'),diagram,true,{editable:true})
 }
 
 // Nodes use a fixed footprint. Preview that footprint at a free position in

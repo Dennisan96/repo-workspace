@@ -300,7 +300,8 @@
 .diagram-canvas-editor {
   box-sizing: border-box;
   width: min(850px,calc(100vw - 24px));
-  max-height: calc(100dvh - 24px);
+  margin-block: max(12px, 6dvh) auto;
+  max-height: calc(100dvh - max(24px, 12dvh));
   background: var(--surface-elevated,#fff);
   color: var(--ink,#292929);
   border: 1px solid var(--rim-strong, var(--border-strong));
@@ -326,21 +327,77 @@
   gap: 6px;
 }
 
+.diagram-canvas-bar,
+.diagram-canvas-context {
+  padding: 8px;
+  background: var(--diagram-caption-bg,#fff);
+}
+
+.diagram-canvas-bar {
+  border-bottom: 1px solid var(--diagram-line,#dedbd6);
+  border-radius: inherit;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.diagram-canvas-tools {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  max-width: 100%;
+  padding: 3px;
+  background: var(--fill-subtle, var(--surface-subtle));
+  border: 1px solid var(--rim, var(--border-subtle));
+  border-radius: var(--radius-sm,8px);
+}
+
 .diagram-canvas-tools button {
-  border: 1px solid var(--border);
-  padding: 4px 8px;
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  padding: 5px clamp(5px, 2vw, 10px);
+  min-height: 34px;
+  border: 1px solid transparent;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.diagram-canvas-tools button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
 }
 
 .diagram-canvas-tools button[aria-pressed="true"] {
   background: var(--diagram-wash, #f3ecfa);
   border-color: var(--diagram-focus, #69459a);
+  color: var(--diagram-focus, #69459a);
 }
 
-.diagram-canvas-options:not(:has(label:not([hidden]))) { display: none; }
-.diagram-canvas-options { margin-top: 8px; }
+.diagram-canvas-context {
+  border-top: 1px solid var(--diagram-line,#dedbd6);
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
+}
+
+.diagram-selection-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin: 0 0 4px;
+  font-size: 12px;
+}
+
+.diagram-canvas-options button {
+  min-height: 30px;
+  padding-inline: 8px;
+  border: 1px solid var(--rim, var(--border-subtle));
+}
+
 .diagram-edit-field { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .diagram-edit-field[hidden],
-.diagram-canvas-tools button[hidden] { display: none; }
+.diagram-canvas-options button[hidden],
+.diagram-canvas-context[hidden] { display: none; }
 
 .diagram-canvas-editor select,
 .diagram-inline-label {
@@ -362,15 +419,52 @@
 .diagram-canvas-editor .workspace-diagram { margin: 8px 0; }
 .diagram-canvas-editor .workspace-diagram-stage {
   position: relative;
-  max-height: 56dvh;
-  border-radius: inherit;
+  max-height: 48dvh;
   overscroll-behavior: contain;
 }
 
-.diagram-canvas-editor:has(.diagram-canvas-tools button:first-child[aria-pressed="true"]) .workspace-diagram-svg {
+.diagram-canvas-editor[data-tool="draw"] .workspace-diagram-stage {
   cursor: crosshair;
   touch-action: none;
 }
+
+.diagram-canvas-editor:not([data-tool="select"]) .workspace-diagram .workspace-diagram-node[role="button"] {
+  cursor: crosshair;
+}
+
+.diagram-canvas-editor .diagram-connection-target .workspace-diagram-node-box {
+  fill: var(--diagram-wash,#f3ecfa);
+  stroke: var(--diagram-focus,#69459a);
+  stroke-width: 2.5;
+  stroke-dasharray: 4 2;
+}
+
+.diagram-connection-preview {
+  fill: none;
+  stroke: var(--diagram-focus,#69459a);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.diagram-connect-handle {
+  color: var(--diagram-focus,#69459a);
+  touch-action: manipulation;
+}
+
+.diagram-connect-handle circle {
+  fill: var(--diagram-bg,#fff);
+  stroke: currentColor;
+  stroke-width: 1.5;
+}
+
+.diagram-connect-handle:is(:hover,:focus-visible) circle {
+  fill: var(--diagram-wash,#f3ecfa);
+  stroke-width: 2.5;
+}
+
+.diagram-connect-handle svg { pointer-events: none; }
 
 .diagram-draw-box {
   fill: var(--diagram-wash,#f3ecfa);
