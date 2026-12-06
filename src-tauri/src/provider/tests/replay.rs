@@ -255,6 +255,46 @@ fn codex_replays_skill_selection_confirmed_settings_approvals_questions_and_comp
 }
 
 #[test]
+fn codex_submits_only_the_selected_enabled_skill_path() {
+    let path = "/repo/tools/skills/review/SKILL.md";
+    let catalog = |enabled| {
+        json!({"id":4,"result":{"data":[
+            {"cwd":"/other","skills":[{"name":"review","path":path,"enabled":true}]},
+            {"cwd":"/repo","skills":[
+                {"name":"review","path":"/repo/.agents/skills/review/SKILL.md","enabled":true},
+                {"name":"review","path":path,"enabled":enabled}
+            ]}
+        ]}})
+    };
+    let replay = fixture(include_str!("fixtures/codex.ndjson"));
+    for enabled in [true, false] {
+        let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), Some("untrusted"))
+            .with_skills(vec![SkillInput {
+                name: "review".into(),
+                path: path.into(),
+            }]);
+        provider.start("/review delivery").unwrap();
+        provider.receive(replay[0].clone());
+        provider.receive(catalog(enabled));
+        let actions = provider.receive(replay[2].clone());
+        if enabled {
+            assert_eq!(
+                write(&actions)["params"]["input"],
+                json!([
+                    {"type":"text","text":"/review delivery","text_elements":[]},
+                    {"type":"skill","name":"review","path":path}
+                ])
+            );
+        } else {
+            assert!(!actions.contains(&Action::Delivery));
+            assert!(actions.iter().any(|action| matches!(action,
+                Action::Finished { error: Some(error) } if error.contains("skill `review` is unavailable")
+            )));
+        }
+    }
+}
+
+#[test]
 fn codex_rejects_the_wrong_or_busy_thread_and_unconfirmed_overrides_before_delivery() {
     for (thread, mode, message) in [
         (json!({"id":"replacement"}), "untrusted", "different thread"),
@@ -482,7 +522,7 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
     assert_eq!(
         catalog(),
         json!([
-            {"id":"codex","label":"Codex","canDiscoverCommands":false,"canListSessions":true,"canResumeInTerminal":true},
+            {"id":"codex","label":"Codex","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
             {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
             {"id":"fixture-stream","label":"Fixture Stream","canDiscoverCommands":false,"canListSessions":false,"canResumeInTerminal":false}
         ])
@@ -499,7 +539,8 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
     assert!(ProviderKind::Claude.valid_resume_id(CLAUDE_SESSION));
     assert!(!ProviderKind::Claude.valid_resume_id("12345678-1234-4234-8234-123456789ab-"));
     let avoid_binary = |_| panic!("This operation must not resolve a binary");
-    assert!(ProviderKind::Codex
+    assert!(ProviderKind::try_from("fixture-stream")
+        .unwrap()
         .discover_commands(Path::new("/repo"), avoid_binary)
         .is_err());
     let missing_project = ProviderKind::Claude

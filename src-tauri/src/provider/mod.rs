@@ -14,7 +14,7 @@ pub use registry::{catalog, ProviderKind};
 mod tests;
 
 use registry::{Registration, SessionDiscovery};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -54,6 +54,12 @@ trait Adapter: Send {
 pub struct Provider {
     adapter: Box<dyn Adapter>,
     context: Context,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub struct SkillInput {
+    pub name: String,
+    pub path: String,
 }
 
 impl Provider {
@@ -108,12 +114,18 @@ impl Provider {
                 seen_requests: HashSet::new(),
                 items: Items::default(),
                 images: Vec::new(),
+                skills: Vec::new(),
             },
         })
     }
 
     pub fn with_images(mut self, images: Vec<crate::session_images::Image>) -> Self {
         self.context.images = images;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: Vec<SkillInput>) -> Self {
+        self.context.skills = skills;
         self
     }
 
@@ -214,6 +226,7 @@ struct Context {
     seen_requests: HashSet<String>,
     items: Items,
     images: Vec<crate::session_images::Image>,
+    skills: Vec<SkillInput>,
 }
 
 impl Context {

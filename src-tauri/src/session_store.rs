@@ -106,6 +106,8 @@ pub struct Submission {
     pub user_item: Value,
     #[serde(default = "empty_list")]
     pub commands: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<crate::provider::SkillInput>,
     #[serde(default = "empty_object")]
     pub settings: Value,
     pub expected_revision: i64,
@@ -369,7 +371,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
@@ -384,6 +386,16 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
         if version < 3 {
             initialize_schema(&tx)?;
             backfill_chat_comment_replies(&tx)?;
+        }
+        let has_skills: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_drafts') WHERE name='skills_json')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_skills {
+            tx.execute_batch(
+                "ALTER TABLE session_drafts ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
+            )?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -1642,14 +1654,14 @@ pub fn read_session_draft(
     session_id: &str,
     since_version: Option<&str>,
 ) -> Result<Value> {
-    let stored: Option<(String, String, String, String)> = db
+    let stored: Option<(String, String, String, String, String)> = db
         .query_row(
-            "SELECT text, text_id, references_json, version FROM session_drafts WHERE session_id = ?",
+            "SELECT text, text_id, references_json, version, skills_json FROM session_drafts WHERE session_id = ?",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    let Some((text, text_id, refs_raw, version)) = stored else {
+    let Some((text, text_id, refs_raw, version, skill_raw)) = stored else {
         if since_version.is_some_and(|v| v.is_empty()) {
             return Ok(Value::Null);
         }
@@ -1665,13 +1677,18 @@ pub fn read_session_draft(
         return Ok(Value::Null);
     }
     let references: Value = serde_json::from_str(&refs_raw).unwrap_or_else(|_| json!([]));
-    Ok(json!({
+    let skills: Vec<Value> = serde_json::from_str(&skill_raw).unwrap_or_default();
+    let mut draft = json!({
         "text": text,
         "textId": text_id,
         "references": references,
         "images": crate::session_images::draft_images(db, session_id)?,
         "version": version
-    }))
+    });
+    if !skills.is_empty() {
+        draft["skills"] = json!(skills);
+    }
+    Ok(draft)
 }
 
 pub fn save_session_draft(
@@ -1681,17 +1698,19 @@ pub fn save_session_draft(
     text_id: &str,
     references: &Value,
     version: &str,
+    skills: &[Value],
 ) -> Result<()> {
     let now = store::now_ms();
     db.execute(
-        "INSERT INTO session_drafts(session_id, text, text_id, references_json, version, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        "INSERT INTO session_drafts(session_id, text, text_id, references_json, version, updated_at, skills_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
             text = excluded.text,
             text_id = excluded.text_id,
             references_json = excluded.references_json,
             version = excluded.version,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            skills_json = excluded.skills_json",
         params![
             session_id,
             text,
@@ -1699,6 +1718,7 @@ pub fn save_session_draft(
             serde_json::to_string(references)?,
             version,
             now,
+            serde_json::to_string(skills)?,
         ],
     )?;
     Ok(())

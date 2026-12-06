@@ -465,6 +465,8 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 .workspace-view:not(.has-history) #commands {top:calc(100% + 7px);bottom:auto;max-height:clamp(72px,calc(50dvh - 110px),230px)}
 .command-menu button {display:block;width:100%;text-align:left;padding:6px 9px;font-size:13px}
 .command-menu button:hover,.command-menu button:focus-visible {background:var(--wash)}
+.command-menu-status {padding:6px 9px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.skill-detail {display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;margin-top:2px;color:var(--muted);font-size:12px}
 .comment-mention-menu {width:min(360px,calc(100% - 10px));max-height:none;overflow:hidden}
 .comment-mention-heading,.comment-mention-empty {padding:5px 8px;font-size:11px;color:var(--muted)}
 .comment-mention-heading {font-weight:600}
