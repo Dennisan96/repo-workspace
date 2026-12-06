@@ -99,7 +99,7 @@ export function mountArtifactComments(root,{
       }
     }
     return mergedCommentThreads(doc).filter(({reference})=>{
-      const base=reference.version ?? Number(reference.label.match(/, version (\d+)/)?.[1])
+      const base=reference.version ?? Number(/, version (\d+)/.exec(reference.label)?.[1])
       return !base || base<=version
     }).map(thread=>{
       const addresses=replies.get(thread.reference.id) || []

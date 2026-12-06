@@ -6,6 +6,7 @@ export const referenceLabel=reference=>reference.codeEvidenceId ? reference.labe
 
 export function referenceAnchor(reference) {
   if (reference.anchor !== undefined) return reference.anchor
+  if (typeof reference.label!=='string') return null
   const document=reference.label.match(/^Document \((body|title|image (\d+))(?: at rendered text offset (\d+))?, version /)
   if (document && reference.excerpt) {
     return {artifact:'document',key:document[2] ? 'body' : document[1],text:reference.excerpt,

@@ -2300,6 +2300,8 @@ test('shared comment follow-ups survive retry, view refresh and reload',{timeout
   await page.locator('#stop').waitFor({state:'hidden'})
 
   for (const reference of userItem.references) store('record_comment',{sessionId,turnId:userItem.id,reference})
+  const unplaced='Confirm the next review date.'
+  store('record_comment',{sessionId,turnId:userItem.id,reference:{id:'old-review-note',comment:unplaced}})
   const id=userItem.references.find(reference=>reference.comment===rootComment).id
   const docId=store('snapshot').doc_id
   const attempts=[]
@@ -2342,6 +2344,9 @@ test('shared comment follow-ups survive retry, view refresh and reload',{timeout
   const before=await scroll.evaluate(el=>el.scrollTop)
   await capture('01-inline-retry-desktop')
   await button('All comments').click()
+  const oldNote=card(sidebar,unplaced)
+  await oldNote.getByRole('button',{name:'Reply',exact:true}).waitFor()
+  assert.equal(await oldNote.getByRole('button',{name:'Show in document',exact:true}).count(),0)
   const root=card(sidebar,rootComment), sibling=card(sidebar,siblingComment)
   const caret=thread=>input(thread).evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd])
   assert.deepEqual(await caret(root),[true,9,16])
