@@ -21,7 +21,8 @@
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
   box-shadow: var(--shadow-md), var(--specular-top, inset 0 1px 0 rgba(255, 244, 228, 0.07));
-  transition: border-radius 160ms ease;
+  interpolate-size: allow-keywords;
+  transition: width var(--dur-layout) var(--ease-standard), border-radius var(--dur-layout) var(--ease-standard);
 }
 #document-tools:has(#document-find-panel:not([hidden])) {
   width: 352px;
@@ -30,9 +31,7 @@
 @media (prefers-reduced-motion: reduce) {
   #document-tools { transition: none; }
 }
-.document:has(#document-tools:not([hidden])) article { padding-bottom: 84px; }
-/* Find navigation measures the scroll viewport to decide when to reveal a match. */
-.document:has(#document-tools:not([hidden]) #document-find-panel:not([hidden])) .scroll { margin-bottom: 90px; }
+.document:has(#document-tools:not([hidden])) article { padding-bottom: 98px; }
 .document:has(#document-tools:not([hidden])) :is(#selection-actions,#selection-review,#comment-peek) { z-index: 7; }
 .reviewing-changes #document-tools,
 .reviewing-comments #document-tools { display: none; }
@@ -162,3 +161,14 @@
   font-size: 12px;
 }
 .revision-note-field label span { color: var(--muted, #65616a); }
+
+#document-find-panel:not([hidden]) {
+  animation: document-find-expand var(--dur-layout) var(--ease-enter);
+}
+@keyframes document-find-expand {
+  from { height: 0; opacity: 0; margin-top: 0; overflow: clip; }
+  to { height: auto; opacity: 1; margin-top: 4px; overflow: clip; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #document-find-panel:not([hidden]) { animation: none; }
+}

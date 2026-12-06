@@ -1,9 +1,10 @@
+import { animateIn } from './motion.js'
 import { isDiagramEditable } from './diagram.js'
 import { diagramElement, documentDiagram, inlineMarkdownText, markdownTextSelection, replaceDiagramLabel } from './markdown.js'
 import { anchorRect, placeAnchoredCard, targetRect } from './artifact-selection.js'
 import { mountReferenceHighlights, referenceLabel, tokenFor } from './references.js'
 
-export function prepareInlineEdit(item,{source,displayed,references,context,initial,version,inline}) {
+export function prepareInlineEdit(item,{source,displayed,references,context,initial,version,inline,matchingSourceLine}) {
   const {key,quote,range,diagram}=item
   const draft={key,quote,source,version,initial,context,anchor:item,inline}
   if (diagram) {
@@ -28,11 +29,19 @@ export function prepareInlineEdit(item,{source,displayed,references,context,init
   if (source!==displayed) {
     const sectionEnd=match.sectionStart+match.section.length
     const sameLocation=source.slice(0,sectionEnd)===displayed.slice(0,sectionEnd)
-    const moved=source.indexOf(match.section)
-    if (!sameLocation && (moved<0 || source.indexOf(match.section,moved+1)!==-1)) {
-      return {error:'Review this preview in Changes before editing the same passage.'}
+    if (!sameLocation) {
+      let moved=source.indexOf(match.section)
+      if (moved>=0 && source.indexOf(match.section,moved+1)!==-1) {
+        const node=range.commonAncestorContainer
+        const scope=(node instanceof Element ? node : node.parentElement).closest('[data-source-line][data-source-end]')
+        const line=matchingSourceLine(source,scope)
+        moved=line===null ? -1 : (source.match(/[^\n]*\n|[^\n]+$/g) || []).slice(0,Number(line)).join('').length
+      }
+      if (moved<0 || source.slice(moved,moved+match.section.length)!==match.section) {
+        return {error:'Review this preview in Changes before editing the same passage.'}
+      }
+      start+=moved-match.sectionStart
     }
-    if (!sameLocation) start+=moved-match.sectionStart
   }
   return {draft:{...draft,mode:'suggest',start,replaceLength:match.length,inlineText:key==='body'},value:quote}
 }
@@ -58,7 +67,10 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
   const referencePicker=$('selection-reference')
   const {render:highlightReferences,dispose}=mountReferenceHighlights(reviewText,chat.draftReferences)
 
+  let placement, groupTarget
   function show(draft,value,markdown) {
+    placement=groupTarget=undefined
+    const wasHidden=review.hidden
     const {mode,key,quote,feedbackId}=draft
     const field=mode==='field'
     review.classList.toggle('inline-selection-review',!!draft.inline)
@@ -75,6 +87,7 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     $('selection-review-input').hidden=false
     $('selection-save').disabled=draft.inline || mode==='diagram' || (mode==='comment' && !value.trim())
     review.hidden=false
+    if (wasHidden) animateIn(review)
     showReferencePicker(draft)
     highlightReferences()
   }
@@ -85,7 +98,7 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     const source=reviewDraft.context.anchor
     const saved=reviewDraft.anchorOffset
     const validAnchor=element.isConnected && (!range || !range.collapsed)
-    const rect=(source?.members ? area?.() || targetRect(referenceTarget(source))
+    const rect=(source?.members ? area?.() || targetRect((groupTarget ??= referenceTarget(source) || false) || null)
       : validAnchor && anchorRect(reviewDraft.anchor)) ||
       new DOMRect(panel.left+saved.x,panel.top+saved.y-scroll.scrollTop,saved.width,saved.height)
     if (reviewDraft.inline) {
@@ -95,7 +108,7 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
       const y=Math.max(panel.top+8,Math.min(rect.top-6,panel.bottom-review.offsetHeight-8))
       review.style.left=x+'px'
       review.style.top=y+'px'
-    } else placeAnchoredCard(review,rect,panel)
+    } else placement=placeAnchoredCard(review,rect,panel,placement)
   }
 
   function showReferencePicker(reviewDraft) {
@@ -111,5 +124,5 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     referencePicker.value=''
   }
 
-  return {show,position,showReferencePicker,highlightReferences,dispose}
+  return {show,position,showReferencePicker,highlightReferences,dispose,invalidateTarget(){groupTarget=undefined}}
 }
