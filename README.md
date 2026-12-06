@@ -1,6 +1,24 @@
 # Repo Workspace
 
-A local workspace for discussing a repository with Codex or Claude Code and editing a document beside the conversation. The macOS app and browser display the same conversation, tool activity, and approval controls through a shared Rust implementation. Codex runs through its app-server protocol and Claude Code runs through its JSON message interface. Both use the installed harness and its account.
+Repo Workspace helps senior engineers develop technical designs quickly with a coding agent. You and the agent work on the same design document beside the conversation. You can read the rendered proposal, point to a sentence or a diagram arrow, and decide which revisions to keep.
+
+## Why technical design needs a shared workspace
+
+An agent can produce a first draft quickly. Much of the engineering work happens on the next read. A diagram might imply that an API waits for a worker to finish, while the text says the API returns as soon as it queues the job. Spotting that discrepancy takes engineering judgment. Acting on it should be as simple as pointing to the arrow and explaining when the API actually returns.
+
+**Markdown makes a design easy to read once rendered.** In a typical file-and-chat workflow, the preview is where you notice a problem, and the source editor is where you can select text for the agent. Even an editor with “add to chat” can leave you searching the raw Markdown for the sentence you just read. If the problem is an arrow in a rendered diagram, you also have to work out which line of diagram source drew it.
+
+**HTML gives the agent room to explain a design visually.** A generated page can lay out services, queues, and request paths so their relationships are easy to see. As a reviewer, you might want to rename one box yourself or ask the agent to reroute one connection. The page alone gives you no shared editing cursor. You end up inspecting markup or describing the target in chat as “the second arrow on the right,” a description that can go stale on the next revision.
+
+## How an engineer and an agent revise a design
+
+Suppose you ask Codex or Claude Code to draft the design for moving request processing to a background worker. As you read the draft, you can work through the discrepancy directly in the document.
+
+1. Select the sentence about the API response and type the wording you want to propose. You can make a small correction where you spotted it.
+2. Click the arrow in the inline diagram, choose **Comment**, and write “Show the API returning after the queue accepts the job.” When you send the comment, the agent receives a reference to that arrow and the document revision you reviewed.
+3. Ask the agent to bring the diagram into agreement with the text. Review its proposed edits alongside your own in **Changes**, then commit the suggestions you accept as the next document version.
+
+The engineer can spend the review deciding whether queue acceptance is the right guarantee. The workspace carries the context of *which sentence* and *which arrow* through the conversation, so each round of feedback can build on the last.
 
 ## Browser development on macOS
 
@@ -43,6 +61,8 @@ To pick up a saved local conversation, select its original folder and coding age
 To take a saved chat to Codex or Claude Code, choose **Continue in terminal** in the composer. Save the committed document to Markdown from this dialog when needed, then give the agent the displayed repository path. Prepare and copy the command into a local terminal to open the saved conversation in its original folder. Exit the terminal session and choose **Return to chat** to bring new messages into the same chat. Repo Workspace pauses chat sends during the handoff and keeps your draft and attachments. Close independently opened copies of the provider conversation before switching clients. If the provider transcript is missing or has changed, **End handoff** releases the handoff and keeps the saved conversation ID.
 
 ## How coding harnesses connect
+
+The macOS app and browser display the same conversation, tool activity, and approval controls through a shared Rust implementation. Codex runs through its app-server protocol and Claude Code runs through its JSON message interface. Both use the installed harness and its account.
 
 The [Rust session service](src-tauri/src/session_runtime.rs) owns the running process, the native conversation ID, and delivery of approval answers. Both clients send the same workspace commands and read a versioned snapshot. The service records a submission before sending it. The composer keeps the draft and references until the harness accepts the turn. Refreshing a browser tab reattaches to the same running process. Restarting the host restores the saved state and retires outstanding approval buttons.
 
