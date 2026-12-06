@@ -2,6 +2,20 @@
 :root {
   color-scheme: dark;
 
+  --dur-press: 80ms;
+  --dur-fast: 120ms;
+  --dur-enter: 180ms;
+  --dur-exit: 120ms;
+  --dur-layout: 240ms;
+  --dur-activity: 1200ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --offset-press: 1px;
+  --offset-menu: 4px;
+  --offset-dialog: 8px;
+  --offset-pane: 12px;
+
   --font-ui: Geist, -apple-system, BlinkMacSystemFont, sans-serif;
   --font-serif: 'Iowan Old Style', 'New York', Georgia, serif;
   --font-doc-heading: var(--font-serif);

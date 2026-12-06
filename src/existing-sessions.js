@@ -1,3 +1,4 @@
+import { animateIn, skeletonRows } from './motion.js'
 import { markdown } from './markdown.js'
 
 function element(tag,cls,text='') {
@@ -31,6 +32,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
   const seen=new Set()
 
   function controls() {
+    const surface=preview.hidden ? listView : preview
+    surface.setAttribute('aria-busy',String(busy))
     more.hidden=!listCursor
     older.hidden=!olderCursor
     more.disabled=older.disabled=busy
@@ -40,11 +43,13 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     close.disabled=back.disabled=attaching
   }
 
-  async function load(action,apply,message,again) {
+  async function load(action,apply,message,again,initialResults) {
     const current=++sequence
     busy=true
     retryAction=null
     status.textContent=message
+    const placeholders=initialResults ? skeletonRows(4) : []
+    initialResults?.append(...placeholders)
     controls()
     try {
       const result=await action()
@@ -56,7 +61,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
       status.textContent=error.message || String(error)
       retryAction=again
     } finally {
-      if (current===sequence) {
+      for (const row of placeholders) row.remove()
+      if (current===sequence && dialog.open) {
         busy=false
         controls()
       }
@@ -86,7 +92,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
         list.append(button)
       }
       if (!seen.size && !listCursor) status.textContent='No saved sessions for this folder.'
-    },cursor?'Loading more sessions…':'Finding saved sessions…',()=>listSessions(cursor))
+    },cursor?'Loading more sessions…':'Finding saved sessions…',()=>listSessions(cursor),cursor ? null : list)
   }
 
   function openPreview(item,button,{read=true}={}) {
@@ -98,6 +104,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     messages.replaceChildren()
     listView.hidden=true
     preview.hidden=false
+    animateIn(listView,null)
+    animateIn(preview)
     preview.scrollTop=0
     title.focus({preventScroll:true})
     if (read) readHistory(null)
@@ -120,6 +128,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
         throw new Error('Native transcript unavailable. '+(error.message || String(error)))
       }
     }, result=>{
+      messages.querySelectorAll('.skeleton-row').forEach(row=>row.remove())
       session=result.session
       olderCursor=result.nextCursor
       title.textContent=session.title || 'Untitled session'
@@ -145,11 +154,13 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
       if (session.active) status.textContent=readOnlyReview ? 'This conversation is currently in use in '+agent+'.' :
         'This session is in use. Close it in '+agent+' before continuing here.'
       else if (!history.length && !olderCursor) status.textContent='This session has no messages to preview.'
-    },cursor?'Loading earlier messages…':'Loading transcript…',()=>readHistory(cursor))
+    },cursor?'Loading earlier messages…':'Loading transcript…',()=>readHistory(cursor),cursor ? null : messages)
   }
 
   function openDialog(next,control) {
     if (!next || dialog.open) return false
+    sequence++
+    busy=attaching=false
     scopeAtOpen=next
     opener=control
     review=next.acknowledge
@@ -172,6 +183,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     listView.hidden=false
     status.textContent=''
     listView.scrollTop=0
+    controls()
     dialog.showModal()
     heading.focus({preventScroll:true})
     return true
@@ -190,6 +202,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
   close.onclick=()=>dialog.close()
   dialog.addEventListener('cancel',event=>{if(attaching)event.preventDefault()})
   dialog.addEventListener('close',()=>{
+    if (dialog.open) return
     sequence++
     busy=attaching=false
     session=selection=null
@@ -209,6 +222,9 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     status.textContent=''
     preview.hidden=true
     listView.hidden=false
+    animateIn(preview,null)
+    animateIn(listView)
+    preview.setAttribute('aria-busy','false')
     selection?.button.focus()
     controls()
   }
@@ -220,23 +236,28 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
   retry.onclick=()=>retryAction?.()
   continueSession.onclick=async()=>{
     if (busy || (!review && (!session || session.active))) return
+    const request=++sequence
     busy=attaching=true
     controls()
     status.textContent=review ? 'Saving acknowledgement…' : 'Opening session…'
     try {
       if (review) {
         await review()
-        dialog.close()
+        if (request===sequence && dialog.open) dialog.close()
       } else {
         const open=await attach(scopeAtOpen,session,history)
+        if (request!==sequence || !dialog.open) return
         dialog.close()
         open()
       }
     } catch(error) {
-      status.textContent=error.message || String(error)
+      if (request===sequence && dialog.open) status.textContent=error.message || String(error)
     } finally {
-      busy=attaching=false
-      controls()
+      if (request===sequence) {
+        busy=attaching=false
+        controls()
+      }
     }
   }
+  return {close:()=>{if (dialog.open) dialog.close()}}
 }

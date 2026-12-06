@@ -1,3 +1,4 @@
+import { animateIn, scrollIntoViewSmooth, showButtonFeedback, skeletonRows } from './motion.js'
 import {graphIcon} from './icons.js'
 import {mountRepoGit} from './repo-git.js'
 import {mountCitationUpkeepSettings} from './citation-upkeep-settings.js'
@@ -17,17 +18,28 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
   button.append(graphIcon('book'),buttonLabel)
   const picker=$('repository-documents'), search=$('repository-search')
   mountCitationUpkeepSettings(picker,call)
+  const pickerBody=picker.querySelector('.repository-dialog-content')
+  const closePicker=picker.querySelector('[data-close-repository-dialog]')
   const results=$('repository-document-results'), pickerStatus=$('repository-documents-status')
   const saveButton=$('save-repository-document'), saveDialog=$('repository-save')
+  const saveBody=saveDialog.querySelector('.repository-dialog-content')
+  const closeSave=saveDialog.querySelector('[data-close-repository-dialog]')
   const write=$('repository-write'), pathInput=$('repository-save-path')
   const saveStatus=$('repository-save-status'), merge=$('repository-merge-form')
   const rootsField=$('repository-roots'), rootsForm=$('repository-roots-form'), loadMore=$('repository-load-more')
   const pageSize=60
-  let entries=[], roots=[], visible=pageSize, pickerBusy=false, pickerRequest=0, saveBusy=false, state=null, availability={}
+  let entries=[], roots=[], visible=pageSize, pickerBusy=false, pickerRequest=0, saveBusy=false, saveRequest=0, state=null, availability={}
   const git=mountRepoGit(root,{call,folder,getSaveState:()=>({
     state,path:state?.path || pathInput.value.trim(),
   })})
 
+  function close() {
+    pickerRequest++
+    saveRequest++
+    git.resetDiff()
+    if (picker.open) picker.close()
+    if (saveDialog.open) saveDialog.close()
+  }
   function setAvailability(next) {
     availability=next
     button.hidden=!next.open
@@ -35,10 +47,7 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
     saveButton.hidden=!next.save
     saveButton.disabled=!!next.disabled
     git.setContext(next.context)
-    if (!next.context) {
-      if (picker.open) picker.close()
-      if (saveDialog.open) saveDialog.close()
-    }
+    if (!next.context && (picker.open || saveDialog.open)) close()
   }
   function showLocation(id,path,short=false) {
     const label=$(id)
@@ -47,10 +56,10 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
   }
   function errorText(error) {return error.message || String(error)}
 
-  picker.querySelector('[data-close-repository-dialog]').onclick=()=>picker.close()
+  closePicker.onclick=()=>picker.close()
   picker.addEventListener('cancel',event=>{if (pickerBusy) event.preventDefault()})
   picker.addEventListener('close',()=>{
-    pickerRequest++
+    if (picker.open) return
     button.focus({preventScroll:true})
   })
   function drawResults() {
@@ -106,50 +115,59 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
       const updated=await call('set_repo_document_roots',{
         roots:rootsField.value.split('\n').map(value=>value.trim()).filter(Boolean),
       })
-      if (request!==pickerRequest) return
+      if (request!==pickerRequest || !picker.open) return
       roots=updated
       rootsField.value=roots.join('\n')
       prioritize()
       status.textContent='Preferred folders saved.'
+      showButtonFeedback(submit,'Saved')
     } catch(error) {
-      if (request===pickerRequest) status.textContent=errorText(error)
+      if (request===pickerRequest && picker.open) status.textContent=errorText(error)
     } finally {
-      if (request===pickerRequest) submit.disabled=false
+      if (request===pickerRequest && picker.open) submit.disabled=false
     }
   }
   async function openEntry(entry) {
     if (pickerBusy || availability.disabled || availability.openingDisabled) return
+    const request=pickerRequest
+    const scope=folder()
     pickerBusy=true
     pickerStatus.textContent='Opening '+(entry.path || entry.title)+'…'
     results.inert=true
     search.disabled=true
-    const closer=picker.querySelector('[data-close-repository-dialog]')
-    closer.disabled=true
+    closePicker.disabled=true
     try {
       const result=entry.path
         ? await call('open_repo_document',{path:entry.path,harness:harness()})
         : await call('open_document',{docId:entry.docId,harness:harness()})
+      if (request!==pickerRequest || !picker.open || scope!==folder() || !root.isConnected) return
       picker.close()
       await opened(result)
     } catch(error) {
-      if (picker.open) pickerStatus.textContent=errorText(error)
-      else {
-        pickerStatus.textContent=errorText(error)
-        picker.showModal()
-      }
+      if (request!==pickerRequest || scope!==folder() || !root.isConnected || !availability.context) return
+      pickerStatus.textContent=errorText(error)
+      if (!picker.open) picker.showModal()
     } finally {
-      pickerBusy=false
-      results.inert=false
-      search.disabled=false
-      closer.disabled=false
+      if (request===pickerRequest) {
+        pickerBusy=false
+        results.inert=false
+        search.disabled=false
+        closePicker.disabled=false
+      }
     }
   }
   button.onclick=async()=>{
+    if (picker.open) return
+    pickerBusy=false
+    results.inert=false
+    closePicker.disabled=false
     const request=++pickerRequest
     const scope=folder()
     showLocation('repository-documents-folder',scope,true)
     search.value=''
-    results.replaceChildren()
+    results.replaceChildren(...skeletonRows(5,'li'))
+    results.setAttribute('aria-busy','true')
+    pickerBody.scrollTop=0
     entries=[]
     visible=pageSize
     loadMore.hidden=true
@@ -200,16 +218,22 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
       $('repository-preferences').hidden=false
       search.disabled=false
       prioritize()
-      if (document.activeElement===picker || document.activeElement===picker.querySelector('[data-close-repository-dialog]')) search.focus()
+      animateIn(results)
     } catch(error) {
       if (request===pickerRequest && picker.open) pickerStatus.textContent=errorText(error)
+    } finally {
+      if (request===pickerRequest && picker.open) {
+        results.querySelectorAll('.skeleton-row').forEach(row=>row.remove())
+        results.setAttribute('aria-busy','false')
+      }
     }
   }
   search.oninput=()=>{visible=pageSize;drawResults()}
 
-  function setSaveBusy(busy) {
+  function setSaveBusy(busy, cancellable=false) {
     saveBusy=busy
     for(const control of saveDialog.querySelectorAll('button,input,textarea')) control.disabled=busy
+    closeSave.disabled=busy && !cancellable
     if (!busy) {
       write.disabled=state?.saved===true
       $('repository-use-disk').disabled=state?.conflict?.repository===null
@@ -250,15 +274,22 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
       if (merge.hidden && changed) $('repository-merge').value=conflict.workspace
     } else merge.hidden=true
   }
-  saveDialog.querySelector('[data-close-repository-dialog]').onclick=()=>saveDialog.close()
-  saveDialog.addEventListener('cancel',event=>{if (saveBusy) event.preventDefault()})
+  closeSave.onclick=()=>saveDialog.close()
+  saveDialog.addEventListener('cancel',event=>{if (closeSave.disabled) event.preventDefault()})
   saveDialog.addEventListener('close',()=>{
+    if (saveDialog.open) return
+    saveRequest++
     git.resetDiff()
     saveButton.focus({preventScroll:true})
   })
   pathInput.oninput=git.resetDiff
 
+  const saveIsCurrent=(request,scope,docId)=>request===saveRequest && saveDialog.open &&
+    root.isConnected && scope===folder() && docId===getDocumentId()
+
   saveButton.onclick=async()=>{
+    if (saveDialog.open) return
+    const request=++saveRequest, scope=folder(), docId=getDocumentId()
     state=null
     merge.hidden=true
     $('repository-save-heading').textContent='Save to repository'
@@ -272,64 +303,83 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
     $('repository-handoff-status').textContent=''
     git.resetDiff()
     git.draw()
+    setSaveBusy(true,true)
+    const placeholders=skeletonRows(3)
+    saveBody.prepend(...placeholders)
     saveDialog.showModal()
+    saveBody.scrollTop=0
     void git.refresh()
-    setSaveBusy(true)
     try {
-      const result=await call('repo_document_status',{docId:getDocumentId()})
+      const result=await call('repo_document_status',{docId})
+      if (!saveIsCurrent(request,scope,docId)) return
       const preferred=result.roots?.[0]
       pathInput.value=(preferred && preferred!=='.' ? preferred+'/' : '')+(slug || 'design')+'.md'
       display(result)
       saveStatus.textContent=''
     } catch(error) {
-      saveStatus.textContent=errorText(error)
+      if (saveIsCurrent(request,scope,docId)) saveStatus.textContent=errorText(error)
     } finally {
-      setSaveBusy(false)
-      const displayed=/** @type {{path?:string}|null} */ (state)
-      if (displayed && !displayed.path) pathInput.focus()
-      else saveDialog.querySelector('[data-close-repository-dialog]').focus()
+      for (const row of placeholders) row.remove()
+      if (request===saveRequest && saveDialog.open) {
+        setSaveBusy(false)
+        const displayed=/** @type {{path?:string,conflict?:object}|null} */ (state)
+        if (displayed && !displayed.path && document.activeElement===closeSave) pathInput.focus({preventScroll:true})
+        if (displayed) animateIn($(displayed.conflict ? 'repository-conflict' : 'repository-save-ready'))
+      }
     }
   }
   $('repository-save-form').onsubmit=async event=>{
     event.preventDefault()
     if (saveBusy || !state || state.conflict || state.saved) return
+    const request=++saveRequest, scope=folder()
     const {version,docId}=state
     const path=state.path || pathInput.value.trim()
     setSaveBusy(true)
     saveStatus.textContent='Saving Markdown…'
     try {
       const result=await call('save_repo_document',{version,path,docId})
+      if (!saveIsCurrent(request,scope,docId)) return
       display(result)
       if (result.saved) await reconciled()
+      if (!saveIsCurrent(request,scope,docId)) return
       saveStatus.textContent=result.changed ? 'The file changed while you were saving. Review the latest state.'
         : 'Saved version '+version+' to '+path+'.'
-      if (result.saved) void git.refresh()
+      if (result.saved) {
+        showButtonFeedback(write,'Saved')
+        void git.refresh()
+      }
     } catch(error) {
-      saveStatus.textContent=errorText(error)
+      if (saveIsCurrent(request,scope,docId)) saveStatus.textContent=errorText(error)
     } finally {
-      setSaveBusy(false)
-      if (state?.conflict) $('repository-conflict-description').scrollIntoView({block:'nearest'})
-      saveDialog.querySelector('[data-close-repository-dialog]').focus({preventScroll:true})
+      if (request===saveRequest && saveDialog.open) {
+        setSaveBusy(false)
+        if (state?.conflict) scrollIntoViewSmooth(saveBody,$('repository-conflict-description'))
+        closeSave.focus({preventScroll:true})
+      }
     }
   }
   async function resolve(choice) {
     if (saveBusy || !state?.conflict) return
+    const request=++saveRequest, scope=folder()
     const {version,conflict,docId}=state
     setSaveBusy(true)
     saveStatus.textContent='Checking both versions…'
     try {
       const result=await call('reconcile_repo_document',{version,observed:conflict.observed,choice,docId})
+      if (!saveIsCurrent(request,scope,docId)) return
       display(result)
       if (result.reconciled) await reconciled()
+      if (!saveIsCurrent(request,scope,docId)) return
       saveStatus.textContent=result.changed ? 'A version changed while this dialog was open. Review the latest comparison.'
         : result.saved ? 'Repository version loaded as version '+result.version+'.'
         : 'Reconciliation recorded. Select Save Markdown to write the workspace version.'
     } catch(error) {
-      saveStatus.textContent=errorText(error)
+      if (saveIsCurrent(request,scope,docId)) saveStatus.textContent=errorText(error)
     } finally {
-      setSaveBusy(false)
-      if (state?.conflict) $('repository-save-status').scrollIntoView({block:'nearest'})
-      saveDialog.querySelector('[data-close-repository-dialog]').focus({preventScroll:true})
+      if (request===saveRequest && saveDialog.open) {
+        setSaveBusy(false)
+        closeSave.focus({preventScroll:true})
+      }
     }
   }
   $('repository-use-disk').onclick=()=>resolve({kind:'repository'})
@@ -345,5 +395,5 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
     event.preventDefault()
     void resolve({kind:'merge',markdown:$('repository-merge').value})
   }
-  return {button,setAvailability,pollGit:git.poll,dispose:git.dispose}
+  return {button,setAvailability,close,pollGit:git.poll,dispose(){close();git.dispose()}}
 }
