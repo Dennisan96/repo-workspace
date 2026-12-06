@@ -5,14 +5,21 @@ export const isReviewItem=reference=>Boolean(reference.comment || reference.sugg
 export const referenceLabel=reference=>reference.codeEvidenceId ? reference.label : reference.comment || reference.suggestion?.label || reference.excerpt || reference.label
 
 export function referenceAnchor(reference) {
-  if (reference.anchor !== undefined) return reference.anchor
-  if (typeof reference.label!=='string') return null
-  const document=reference.label.match(/^Document \((body|title|image (\d+))(?: at rendered text offset (\d+))?, version /)
-  if (document && reference.excerpt) {
-    return {artifact:'document',key:document[2] ? 'body' : document[1],text:reference.excerpt,
-      ...(document[2] ? {image:Number(document[2])} : {start:Number(document[3] || 0)})}
+  let anchor=reference.anchor
+  if (anchor===undefined) {
+    if (typeof reference.label!=='string') return null
+    const document=reference.label.match(/^Document \((body|title|image (\d+))(?: at rendered text offset (\d+))?, version /)
+    anchor=document && reference.excerpt
+      ? {artifact:'document',key:document[2] ? 'body' : document[1],text:reference.excerpt,
+        ...(document[2] ? {image:Number(document[2])} : {start:Number(document[3] || 0)})}
+      : legacyReferenceAnchor(reference)
   }
-  return legacyReferenceAnchor(reference)
+  if (anchor?.artifact==='document' && anchor.text && !anchor.review && Number.isInteger(anchor.start)) {
+    const version=reference.version ?? Number(/(?:, |base )version (\d+)/.exec(reference.label)?.[1])
+    const preview=/, preview(?: proposal |ing suggestions )([\d, ]+)/.exec(reference.label)?.[1]?.trim()
+    return {...anchor,offsetVersion:version || null,...(preview ? {offsetPreview:preview} : {})}
+  }
+  return anchor
 }
 
 export function referenceNumbers(value) {

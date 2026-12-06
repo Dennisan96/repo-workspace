@@ -4620,3 +4620,146 @@ test('timeline and chart components stay reviewable through chat, comments and G
   assert.match(exported.text,/Latency SLA: 180 ms/)
   assert.equal([...exported.html.matchAll(/data:image\/png;base64,iVBORw0KGgo/g)].length,3)
 })
+
+test('a shared selection follows its occurrence and detaches when an identical passage takes its offset',async t=>{
+  const {page,store,state}=await workspace(t,false,{viewport:{width:1280,height:840}})
+  const quote='Retry'
+  const ending=' each delivery after the receipt has expired and record the attempt in the delivery log.'
+  const first='## North\n\n'+quote+ending
+  const second='## South\n\n'+quote+ending
+  const shiftedIntro='## Delivery notes\n\n'+('This background is outside the selected passage. '.repeat(6)).trim()
+  const closing='Confirm the final approval.'
+  const layout=diagramFence(invoiceDiagram)
+  const combine=(...sections)=>sections.join('\n\n')
+  const created=store('create_document',{title:quote,markdown:combine(layout,first,second,closing),op:'repeated-passage'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
+  const paragraphs=page.locator('#body p').filter({hasText:quote+ending})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const editor=page.locator('#selection-review')
+  const comments=page.getByRole('region',{name:'Comments',exact:true})
+  const comment='When should the north delivery retry?'
+  await paragraphs.first().dblclick({position:{x:17,y:10}})
+  assert.equal(await page.evaluate(()=>getSelection().toString()),quote)
+  const originalOffset=await page.evaluate(()=>{
+    const selection=getSelection().getRangeAt(0)
+    const prefix=document.createRange()
+    prefix.selectNodeContents(document.querySelector('#body'))
+    prefix.setEnd(selection.startContainer,selection.startOffset)
+    return prefix.toString().length
+  })
+  await button(actions,'Comment').click()
+  await editor.getByRole('textbox').fill(comment)
+  await button(editor,'Save comment').click()
+  await page.locator('#artifact-title').click()
+  await button(actions,'Comment').click()
+  await editor.getByRole('textbox').fill('Does the title need a qualifier?')
+  await button(editor,'Save comment').click()
+  await button(page,'Send message').click()
+  const {sessionId,runId,userItem}=await state.accept(0)
+  const [reference,titleReference]=userItem.references
+  assert.equal(reference.excerpt,quote)
+  assert.equal(reference.anchor.start,originalOffset)
+  const {review,...offsetAnchor}=reference.anchor
+  const {before,after,multiple}=review
+  const legacyDuplicate={...reference,comment:'Older offset-only duplicate',id:crypto.randomUUID(),anchor:offsetAnchor}
+  const legacyOffset=await page.locator('#body').evaluate(body=>body.textContent.indexOf('Confirm the final approval.'))
+  const legacyUnique={...legacyDuplicate,comment:'Older offset-only unique quote',id:crypto.randomUUID(),excerpt:closing,
+    anchor:{...offsetAnchor,text:closing,start:legacyOffset}}
+  const diagramControlSize=await page.locator('#body [data-diagram-edit]').evaluate(button=>button.textContent.length)
+  const legacyImport={...legacyDuplicate,comment:'Previously imported duplicate',id:crypto.randomUUID(),
+    anchor:{...offsetAnchor,start:originalOffset-diagramControlSize,review:{version:reference.version,before,after,multiple}}}
+  const unknownOrigin={...legacyDuplicate,comment:'Older selection without a source version',id:crypto.randomUUID(),
+    version:undefined,label:'Document selection'}
+  state.complete(0)
+  await page.locator('#stop').waitFor({state:'hidden'})
+  state.artifactSnapshot=args=>({...store('snapshot',args),
+    comments:[reference,titleReference,legacyDuplicate,legacyUnique,legacyImport,unknownOrigin]
+      .map(reference=>({reference,session_id:sessionId,turn_id:runId}))})
+  await page.evaluate(()=>{
+    const invoke=window.__TAURI_INTERNALS__.invoke
+    window.anchorOriginReads=[]
+    window.__TAURI_INTERNALS__.invoke=(command,args)=>{
+      if (args?.request?.command==='read_version') window.anchorOriginReads.push(args.request.args.version)
+      return invoke(command,args)
+    }
+  })
+
+  const advance=async(version,body)=>{
+    const proposal=store('suggest',{base:version-1,op:'repeated-passage-'+version,author:'codex',edits:[{target:'body',value:body}],
+      comment_replies:version===3 ? [{comment_id:reference.id,reply:'The retry applies to the north delivery.'}] : []})
+    await acceptAllChanges(page)
+    await page.locator('#version').getByText('Version '+version,{exact:true}).waitFor()
+    assert.equal(store('snapshot').pending.some(item=>item.id===proposal.proposal_id),false)
+  }
+  const cardFor=ref=>comments.locator('[data-comment-id="'+ref.id+'"]')
+  const card=cardFor(reference)
+  const jump=button(card,'Show in document')
+  const marker=page.locator('.document-comment-marker[data-reference-id="'+reference.id+'"]')
+
+  const preview=store('suggest',{base:2,op:'preview-repeated-passage',edits:[{target:'body',value:combine(layout,second,closing)}]})
+  await previewSuggestion(page,preview.proposal_id)
+  await page.locator('#body').getByRole('heading',{name:'North',exact:true}).waitFor({state:'detached'})
+  await button(page,'Comments').click()
+  await card.getByText('Original text changed',{exact:true}).waitFor()
+  await button(cardFor(titleReference),'Show in document').waitFor()
+  assert.equal(await jump.count(),0)
+  await button(comments,'View document').click()
+  store('dismiss',{id:preview.proposal_id})
+  await page.locator('#body').getByRole('heading',{name:'North',exact:true}).waitFor()
+
+  await advance(3,combine(shiftedIntro,layout,first,second,closing))
+  await button(page,'Comments').click()
+  for (const ref of [legacyDuplicate,legacyUnique,legacyImport,titleReference]) {
+    await button(cardFor(ref),'Show in document').waitFor()
+  }
+  assert.equal(await button(cardFor(unknownOrigin),'Show in document').count(),0)
+  assert.deepEqual(await page.evaluate(()=>window.anchorOriginReads),[2])
+  await jump.click()
+  await marker.waitFor()
+  const [badge,north,south]=await page.evaluate(id=>{
+    const marker=document.querySelector('.document-comment-marker[data-reference-id="'+id+'"]')
+    const paragraphs=[...document.querySelectorAll('#body p')].filter(element=>element.textContent.startsWith('Retry'))
+    return [marker,...paragraphs].map(element=>element.getBoundingClientRect().top)
+  },reference.id)
+  assert.ok(Math.abs(badge-north)<Math.abs(badge-south),'The jump should land on the selected occurrence')
+  if (process.env.ANCHOR_REVIEW_SCREENSHOTS) {
+    await page.screenshot({path:join(process.env.ANCHOR_REVIEW_SCREENSHOTS,'anchor-desktop-shifted.png')})
+  }
+
+  await advance(4,combine(layout,second,closing))
+  assert.equal(await paragraphs.first().evaluate(paragraph=>{
+    const prefix=document.createRange()
+    prefix.selectNodeContents(paragraph.closest('#body'))
+    prefix.setEnd(paragraph.firstChild,0)
+    return prefix.toString().length
+  }),originalOffset,'The surviving copy must occupy the saved offset')
+  await page.reload()
+  await page.setViewportSize({width:420,height:800})
+  await button(page,'Comments').click()
+  await button(cardFor(legacyUnique),'Show in document').waitFor()
+  for (const ref of [reference,legacyDuplicate,legacyImport]) {
+    await cardFor(ref).getByText('Original text changed',{exact:true}).waitFor()
+    assert.equal(await button(cardFor(ref),'Show in document').count(),0)
+  }
+  assert.equal(await card.getByRole('blockquote').textContent(),quote)
+  assert.equal(await card.locator('..').getByRole('heading',{name:'Open',exact:true}).count(),1)
+  await button(comments,'View document').click()
+  assert.equal(await marker.count(),0)
+  await button(page,'Comments').click()
+  if (process.env.ANCHOR_REVIEW_SCREENSHOTS) {
+    await card.scrollIntoViewIfNeeded()
+    await page.screenshot({path:join(process.env.ANCHOR_REVIEW_SCREENSHOTS,'anchor-compact-detached.png')})
+  }
+
+  await page.setViewportSize({width:1280,height:840})
+  await button(comments,'View document').click()
+  await page.locator('#document-history').click()
+  await page.locator('.history-version').filter({hasText:'Version 2'}).click()
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  await button(page,'Comments').click()
+  for (const ref of [reference,legacyDuplicate,legacyUnique,legacyImport,titleReference]) {
+    await button(cardFor(ref),'Show in document').waitFor()
+  }
+  assert.equal(await card.getByText('The retry applies to the north delivery.',{exact:true}).count(),0)
+})
