@@ -161,12 +161,44 @@ pub struct Turn {
     pub uncertain_acknowledged: bool,
     pub requests: Vec<Value>,
     pub user_item: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steered_items: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_steer: Option<PendingSteer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_steer_error: Option<SteerRejection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered_stop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provisional_identity: Option<ProvisionalIdentity>,
+}
+
+impl Turn {
+    fn user_items(&self) -> impl Iterator<Item = (&str, &Value)> {
+        std::iter::once((self.run_id.as_str(), &self.user_item)).chain(
+            self.steered_items
+                .iter()
+                .filter_map(|item| Some((item["id"].as_str()?, item))),
+        )
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub struct PendingSteer {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerRejection {
+    pub id: String,
+    pub reason: String,
+    pub retry_as_next_turn: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -181,6 +213,8 @@ pub struct Snapshot {
     pub revision: i64,
     pub chat: Value,
     pub turn: Option<Turn>,
+    #[serde(rename = "pendingSteer", skip_serializing_if = "Option::is_none")]
+    pub pending_steer: Option<PendingSteer>,
     #[serde(rename = "nativeHandoff", skip_serializing_if = "std::ops::Not::not")]
     pub native_handoff: bool,
     #[serde(skip)]
@@ -194,6 +228,41 @@ impl Snapshot {
 
     pub fn turn_mut(&mut self) -> &mut Turn {
         self.turn.as_mut().expect("claimed turn")
+    }
+
+    pub fn steer_pending(&mut self, id: String, text: String) {
+        let pending = PendingSteer { id, text };
+        self.pending_steer = Some(pending.clone());
+        let turn = self.turn_mut();
+        turn.pending_steer = Some(pending);
+        turn.last_steer_error = None;
+    }
+
+    fn steer_clear_pending(&mut self) {
+        self.pending_steer = None;
+        self.turn_mut().pending_steer = None;
+    }
+
+    pub fn steer_accept(&mut self, id: &str, mut item: Value) {
+        self.steer_clear_pending();
+        let turn = self.turn_mut();
+        item["id"] = json!(id);
+        item["steered"] = json!(true);
+        item["turnRunId"] = json!(turn.run_id);
+        turn.steered_items.push(item.clone());
+        self.chat["items"]
+            .as_array_mut()
+            .expect("chat items")
+            .push(item);
+    }
+
+    pub fn steer_reject(&mut self, id: String, reason: String, retry_as_next_turn: bool) {
+        self.steer_clear_pending();
+        self.turn_mut().last_steer_error = Some(SteerRejection {
+            id,
+            reason,
+            retry_as_next_turn,
+        });
     }
 
     // The harness can allocate an ID before it accepts a prompt. Journal it
@@ -311,6 +380,13 @@ impl Snapshot {
     }
 
     pub fn finish(&mut self, status: Status, error: Option<String>) {
+        if let Some(pending) = &self.pending_steer {
+            self.steer_reject(
+                pending.id.clone(),
+                "The turn ended before the agent confirmed the steer.".into(),
+                status == Status::Completed,
+            );
+        }
         if status == Status::Uncertain {
             self.promote_identity();
         } else {
@@ -1211,23 +1287,31 @@ fn sync_turn_comments(db: &Connection, session: &str, turn: &Turn, chat: &Value)
     if !turn.accepted {
         return Ok(());
     }
-    sync_comment_item(db, session, &turn.run_id, &turn.user_item, || {
-        let prefix = format!("{}:", turn.run_id);
-        chat["items"]
-            .as_array()?
-            .iter()
-            .rev()
-            .take_while(|item| {
-                item["id"]
+    for (id, item) in turn.user_items() {
+        sync_comment_item(db, session, id, item, || {
+            latest_segment_reply(chat, &turn.run_id, id)
+        })?;
+    }
+    Ok(())
+}
+
+fn latest_segment_reply<'a>(chat: &'a Value, run: &str, user_item_id: &str) -> Option<&'a str> {
+    let items = chat["items"].as_array()?;
+    let start = items.iter().position(|item| item["id"] == user_item_id)?;
+    let prefix = format!("{run}:");
+    items[start + 1..]
+        .iter()
+        .take_while(|item| item["kind"] != "user")
+        .filter(|item| {
+            item["kind"] == "assistant"
+                && item["childId"].is_null()
+                && item["id"]
                     .as_str()
-                    .is_some_and(|id| id == turn.run_id || id.starts_with(&prefix))
-            })
-            .find_map(|item| {
-                (item["kind"] == "assistant")
-                    .then(|| item["text"].as_str())
-                    .flatten()
-            })
-    })
+                    .is_some_and(|id| id.starts_with(&prefix))
+        })
+        .filter_map(|item| item["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .last()
 }
 
 fn sync_comment_item<'a>(
@@ -1253,7 +1337,7 @@ fn sync_comment_item<'a>(
     } else {
         None
     };
-    let pinned = turn_doc_id(db, session, turn_id)?;
+    let pinned = turn_doc_id(db, session, item["turnRunId"].as_str().unwrap_or(turn_id))?;
     let active = active_doc_id(db, session)?;
     for reference in comment_refs {
         let Some(comment_id) = reference["id"].as_str() else {
@@ -1328,19 +1412,7 @@ fn link_chat_comment_reply(
     ) else {
         return Ok(());
     };
-    let prefix = format!("{run}:");
-    let reply = chat["items"].as_array().and_then(|items| {
-        items.iter().rev().find_map(|item| {
-            (item["kind"] == "assistant"
-                && item["childId"].is_null()
-                && item["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(&prefix)))
-            .then(|| item["text"].as_str())
-            .flatten()
-            .filter(|text| !text.trim().is_empty())
-        })
-    });
+    let reply = latest_segment_reply(chat, run, user_item["id"].as_str().unwrap_or(run));
     let Some(reply) = reply else {
         return Ok(());
     };
@@ -2309,10 +2381,13 @@ pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
     if !chat["items"].is_array() {
         chat["items"] = empty_list();
     }
+    let turn: Option<Turn> = progress.as_deref().map(serde_json::from_str).transpose()?;
+    let pending_steer = turn.as_ref().and_then(|turn| turn.pending_steer.clone());
     Ok(Snapshot {
         revision,
         chat,
-        turn: progress.as_deref().map(serde_json::from_str).transpose()?,
+        turn,
+        pending_steer,
         native_handoff,
         delivery,
     })
@@ -2541,6 +2616,10 @@ pub fn claim(
         uncertain_acknowledged: false,
         requests: Vec::new(),
         user_item: intent.submission.user_item.clone(),
+        steered_items: Vec::new(),
+        pending_steer: None,
+        last_steer_error: None,
+        steered_stop: false,
         error: None,
         settings: None,
         provisional_identity: None,
@@ -2566,6 +2645,7 @@ pub fn claim(
     tx.commit()?;
     current.revision = revision;
     current.turn = Some(turn);
+    current.pending_steer = None;
     current.delivery = false;
     Ok(current)
 }
@@ -2617,6 +2697,13 @@ pub fn update(
         }
     }
     if previous.chat != snapshot.chat {
+        let previous_steer_count = previous
+            .turn
+            .as_ref()
+            .map_or(0, |turn| turn.steered_items.len());
+        for item in turn.steered_items.iter().skip(previous_steer_count) {
+            crate::session_images::set_draft(&tx, session, item, false)?;
+        }
         tx.execute(
             "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
             params![session, serde_json::to_string(&snapshot.chat)?],
@@ -2693,7 +2780,9 @@ pub fn update(
             .as_ref()
             .is_some_and(|turn| turn.state.active())
     {
-        link_chat_comment_reply(&tx, session, &turn.run_id, &turn.user_item, &snapshot.chat)?;
+        for (_, item) in turn.user_items() {
+            link_chat_comment_reply(&tx, session, &turn.run_id, item, &snapshot.chat)?;
+        }
     }
     tx.commit()?;
     snapshot.revision = previous.revision + 1;
