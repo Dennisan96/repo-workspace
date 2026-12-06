@@ -748,6 +748,15 @@ pub enum Command {
     },
     TurnSubmit(Submission),
     QueueFollowup(session_followup::Request),
+    TurnSteer {
+        target_run_id: String,
+        draft_version: String,
+        submission: Box<Submission>,
+    },
+    PromoteFollowupToSteer {
+        target_run_id: String,
+        id: String,
+    },
     RestoreFollowup {
         id: String,
         #[serde(default)]
@@ -1209,7 +1218,7 @@ fn submit(
         && current
             .turn
             .as_ref()
-            .is_some_and(|turn| turn.state == session_store::Status::Completed)
+            .is_some_and(|turn| turn.state == session_store::Status::Completed || turn.steered_stop)
     {
         ensure!(
             session_followup::paused_reason(&db, session)?.is_some()
@@ -1326,12 +1335,16 @@ fn continue_followup(root: &Path, state: &Shared, session: &str) {
         let Some(turn) = &snapshot.turn else {
             return Ok(());
         };
-        if let Some(reason) = session_followup::failure_reason(turn.state) {
+        let resume_steer = turn.steered_stop
+            && turn.state == session_store::Status::Interrupted
+            && queued.steer_for_run.as_deref() == Some(&turn.run_id);
+        if let Some(reason) = session_followup::failure_reason(turn.state).filter(|_| !resume_steer)
+        {
             // Includes legacy queues whose preceding turn ended before pause state was introduced.
             session_followup::pause(&db, session, reason)?;
             return Ok(());
         }
-        if turn.state != session_store::Status::Completed
+        if (!resume_steer && turn.state != session_store::Status::Completed)
             || session_followup::paused_reason(&db, session)?.is_some()
         {
             return Ok(());
@@ -1560,6 +1573,37 @@ pub fn dispatch(
                     answer,
                 },
             )
+        }
+        Command::TurnSteer {
+            target_run_id,
+            draft_version,
+            submission,
+        } => {
+            return control(
+                root,
+                state,
+                session_id,
+                &target_run_id,
+                Control::Steer {
+                    target_run_id: target_run_id.clone(),
+                    source: session_followup::SteerSource::Draft {
+                        version: draft_version,
+                        submission,
+                    },
+                },
+            );
+        }
+        Command::PromoteFollowupToSteer { target_run_id, id } => {
+            return control(
+                root,
+                state,
+                session_id,
+                &target_run_id,
+                Control::Steer {
+                    target_run_id: target_run_id.clone(),
+                    source: session_followup::SteerSource::Queued(id),
+                },
+            );
         }
         Command::TurnStop { run_id } => {
             return control(root, state, session_id, &run_id, Control::Stop)
@@ -1890,6 +1934,8 @@ fn dispatch_workspace(
         | Command::ReadCitationUpkeep { .. }
         | Command::SetCitationUpkeep { .. }
         | Command::TurnAnswer { .. }
+        | Command::TurnSteer { .. }
+        | Command::PromoteFollowupToSteer { .. }
         | Command::TurnStop { .. }
         | Command::TurnAcknowledgeUncertain { .. } => {
             unreachable!()

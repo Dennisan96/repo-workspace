@@ -35,7 +35,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
-  const agentSettings=mountAgentSettings(root,record,call,syncChannel)
+  const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed)
   let toolHistory=mountToolHistory(list)
   const entries=new Map(), cards=new Map(), requests=new Map()
   const openLink=event=>{
@@ -129,6 +129,35 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     event.preventDefault()
     attachImages(pasted)
   })
+  const steerMode=()=>findHarness(remoteHarness || record.harness)?.steerMode
+  const supportsSteer=()=>['native_in_turn','interrupt_and_resume'].includes(steerMode())
+  const steerLabel=()=>steerMode()==='interrupt_and_resume' ? 'Interrupt & send' : 'Steer'
+  const steerHint=()=>steerMode()==='interrupt_and_resume'
+    ? 'Interrupt current step and continue' : 'Inject into current turn'
+  function steerBlock(text,preferences) {
+    if (!supportsSteer()) return 'This agent does not support steering.'
+    if (!activeTurn(turn) || !turn.accepted) return 'Wait for the agent to start before steering.'
+    if (turn.state==='awaiting_input') return 'Answer the pending request before steering.'
+    if (turn.pendingSteer || turn.steeredStop) return 'Steering…'
+    if (stopping) return 'This turn is stopping.'
+    if (steerMode()==='interrupt_and_resume' && text.trimStart().startsWith('/')) {
+      return 'Send Claude slash commands in a new turn.'
+    }
+    if (['model','permissionMode'].some(field=>preferences?.[field] &&
+      preferences[field] !== (turn.settings?.[field] ?? turn.requestedSettings?.[field]) &&
+      (field!=='model' || preferences[field]!==turn.requestedSettings?.model))) {
+      return 'Model and permission changes require a new turn.'
+    }
+    return ''
+  }
+  function promoteOldest() {
+    const item=queue.find(item=>!item.sending && !steerBlock(item.text || '',item.settings))
+    if (item) promote(item)
+  }
+  function promote(item) {
+    if (connectionProblem || steerBlock(item.text || '',item.settings)) return
+    return changeQueue('promote_followup_to_steer',{id:item.id,targetRunId:turn.runId})
+  }
   const queueItems=$('queue-items')
   const draftHasContent=()=>Boolean(prompt.value.trim() || draftReferences().length || images.length)
   function queueButton(label,action,handler,symbol=label) {
@@ -210,7 +239,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (item.sending || item.reason) {
         const status=document.createElement('span')
         status.className='queue-item-status'
-        status.textContent=item.sending ? 'Sending…' : item.reason
+        status.textContent=item.sending ? (turn?.pendingSteer?.id===item.id ? 'Steering…' : 'Sending…') : item.reason
         if (item.sending || item.reason!==queuePausedReason) row.append(status)
       }
       if (queueEdit?.id===item.id) {
@@ -233,6 +262,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         editor.append(input,actions)
         summary.replaceChildren(marker,editor,badges)
       } else if (!item.sending) {
+        const steer=queueButton('Steer','steer',()=>void promote(item))
+        actions.append(steer)
         actions.append(queueButton('Edit','edit',()=>showQueueEdit({id:item.id,text:item.text || ''},item.id)))
         if (index>0 && !queue[index-1].sending) actions.append(queueButton('Move up','up',()=>
           void changeQueue('reorder_followup',{id:item.id,beforeId:queue[index-1].id}),'↑'))
@@ -556,6 +587,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if(!card) {
         card=node('div','chat-item '+item.kind)
         card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?labelForHarness(record.harness):item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
+        if (item.steeredStop) card.classList.add('steered-stop')
+        if (item.steered) card.insertBefore(node('span','steered-badge','Steered'),card.lastChild)
         list.append(card);cards.set(id,card)
       }
       if (item.kind==='user') chatImages.clear(card.lastChild)
@@ -894,9 +927,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   function renderState(reviewReady,{binding,enabled,canChooseAgent}) {
     const state=turn?.state
     const reviewDelivery=requiresDeliveryReview(turn)
-    const interrupted=turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
+    const interrupted=turn?.steeredStop ? 'Steered to next message' : turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
     const sending=Boolean(submission && (!turn || submission.id!==turn.runId))
-    const label=nativeHandoff ? 'Terminal handoff active' : stopping ? 'Stopping…' : sending ? 'Starting…' : ({
+    const steering=turn?.pendingSteer || (activeTurn(turn) && turn?.steeredStop)
+    const label=nativeHandoff ? 'Terminal handoff active' : stopping ? 'Stopping…' : steering ? 'Steering…' : sending ? 'Starting…' : ({
       starting:'Starting…',running:'Working…',awaiting_input:'Waiting for your input',
       completed:reviewReady ? 'Ready for document review' : 'Response complete',
       failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
@@ -911,7 +945,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       ? ' Review delivery before sending another message.' : ''
     const unavailable=!findHarness(record.harness) ?
       labelForHarness(record.harness)+' is unavailable in this workspace.' : ''
-    const error=draftSaveError || operationError || connectionProblem || unavailable || ((turnError || '')+uncertain).trim()
+    const error=draftSaveError || operationError || connectionProblem || turn?.lastSteerError?.reason || unavailable || ((turnError || '')+uncertain).trim()
     if (turnMessage.textContent!==error) turnMessage.textContent=error
     turnMessage.hidden=!error
     const recovery=$('review-uncertain-delivery')
@@ -923,11 +957,20 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     queueBinding=binding
     const locked=queueMutation || imagePending || !enabled
     for (const control of queueItems.querySelectorAll('button,textarea')) control.disabled=locked
+    for (const steer of queueItems.querySelectorAll('[data-queue-action="steer"]')) {
+      const item=queue.find(item=>item.id===steer.closest('.queue-item').dataset.id)
+      const reason=steerBlock(item?.text || '',item?.settings)
+      steer.hidden=!activeTurn(turn) || !supportsSteer()
+      steer.disabled=locked || Boolean(reason || connectionProblem)
+      steer.title=reason || steerLabel()+' · '+steerHint()
+    }
+    const draftSteering=steeringDraft()
     for (const restore of queueItems.querySelectorAll('[data-queue-action="restore"]')) {
       const label=draftHasContent() ? 'Swap with draft' : 'Move to draft'
       if (restore.textContent!==label) restore.textContent=label
       restore.setAttribute('aria-label',label)
-      restore.title=label
+      restore.disabled=locked || draftSteering
+      restore.title=draftSteering ? 'This draft is being steered.' : label
     }
     $('resume-queue').disabled=locked || nativeHandoff || reviewDelivery || Boolean(connectionProblem)
     $('clear-queue').disabled=locked || queue.every(item=>item.sending)
@@ -943,6 +986,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   prompt.oninput=()=>updatePrompt()
   const queuedAtCapacity=()=>queue.length>=16
+  const steeringDraft=()=>Boolean(turn?.pendingSteer?.draftVersion===draft.version)
+  const composerQueueBlock=()=>steeringDraft() ? 'This draft is being steered.' :
+    queuedAtCapacity() ? 'Queue is full (16 messages)' : ''
+  const composerSteerBlock=()=>steerBlock(prompt.value,agentSettings.preferences) ||
+    (steerMode()==='interrupt_and_resume' && queuedAtCapacity() ? 'Queue is full (16 messages)' : '')
+  const draftReady=()=>!queueMutation && !imagePending && !preparingSubmit
+    && Boolean(record.draft.trim() || images.length || draftReferences().length)
   function composeSubmission(binding,settings) {
     const draftText=prompt.value.trim()
     const references=[...draftReferences()]
@@ -976,18 +1026,19 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       ...(Object.keys(settings).length ? {settings} : {})}
   }
 
-  async function submit(binding,queue=false) {
+  async function submit(binding,action,targetRunId) {
     if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
     if (commandPicker.openSkillShortcut(draft.skills)) return
-    if (queue && !activeTurn(turn)) {
+    if (action!=='send' && (!activeTurn(turn) || turn.runId!==targetRunId)) {
       operationError='The current turn ended. Your draft is ready to send.'
       changed()
       return
     }
-    if (queue ? queuedAtCapacity() : activeTurn(turn)) return
+    if (action==='queue' && composerQueueBlock() || action==='steer' && composerSteerBlock() ||
+      action==='send' && activeTurn(turn)) return
     preparingSubmit=true
     try {
-      await submitDraft(binding,queue)
+      await submitDraft(binding,action,targetRunId)
     } catch (error) {
       operationError=error.staleFolder ? '' : 'Could not prepare your message. Send again to retry. '+messageFor(error)
       changed()
@@ -996,7 +1047,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       changed()
     }
   }
-  async function submitDraft(binding,queue) {
+  async function submitDraft(binding,action,targetRunId) {
     await saveDraftPromise
     if (draftSaveError || !draft.version) {
       saveDraft()
@@ -1023,14 +1074,21 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     mentions.dismiss()
     const payload=composeSubmission(binding,settings)
     const id=payload.runId
-    if (queue) {
+    if (action!=='send') {
       queueMutation=true
       queueEpoch++
       operationError=''
       changed()
       try {
-        const next=await call('queue_followup',{afterRun:turn?.runId,draftVersion:version,submission:payload})
-        await draftUpdate(next.draft,version)
+        if (action==='steer') {
+          const reason=steerBlock(prompt.value,settings)
+          if (reason) throw new Error(reason)
+          applySnapshot(await call('turn_steer',{targetRunId,draftVersion:version,submission:payload}))
+          await draftUpdate(await call('read_session_draft',{}),version)
+        } else {
+          const next=await call('queue_followup',{afterRun:targetRunId,draftVersion:version,submission:payload})
+          await draftUpdate(next.draft,version)
+        }
         prompt.focus({preventScroll:true})
         await refreshQueue()
       } finally {
@@ -1110,9 +1168,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     get nativeHandoff(){return nativeHandoff},
     get canStop(){return activeTurn(turn) && !stopping},
     get composerLocked(){return queueMutation},
-    get queueFull(){return queuedAtCapacity()},
-    get canQueue(){return activeTurn(turn) && !queuedAtCapacity() && !queueMutation && !imagePending
-      && !preparingSubmit && Boolean(record.draft.trim() || images.length || draftReferences().length)},
+    get queueBlock(){return composerQueueBlock()},
+    get canQueue(){return activeTurn(turn) && !composerQueueBlock() && draftReady()},
+    get canSteer(){return draftReady() && !composerSteerBlock()},
+    get steerLabel(){return steerLabel()},
+    get steerHint(){return steerHint()},
+    get steerBlock(){return composerSteerBlock()},
+    promoteOldest,
     get canSubmit(){return !queueMutation && !imagePending && revision!==undefined && !nativeHandoff && !connectionProblem && !requiresDeliveryReview(turn)},
     get attention(){return requests.size>0 || subagents.attention},
     get parentAttention(){return [...requests.values()].some(view=>!view.request.childId)},

@@ -103,14 +103,14 @@
                 <div id="settings-busy-submit" class="settings-follow-up-options" role="radiogroup" aria-labelledby="settings-busy-submit-label" aria-describedby="settings-busy-submit-help">
                   <button type="button" role="radio" data-busy-submit-option="queue" aria-labelledby="settings-busy-queue-label" aria-describedby="settings-busy-queue-help">
                     <span id="settings-busy-queue-label">Queue message</span>
-                    <small id="settings-busy-queue-help">Wait until the current turn finishes (<kbd>⌘↵</kbd> to steer).</small>
+                    <small id="settings-busy-queue-help">Wait until the current turn finishes.</small>
                   </button>
                   <button type="button" role="radio" data-busy-submit-option="steer" aria-labelledby="settings-busy-steer-label" aria-describedby="settings-busy-steer-help">
                     <span id="settings-busy-steer-label">Steer turn</span>
-                    <small id="settings-busy-steer-help">Redirect the active turn (<kbd>⌘↵</kbd> to queue).</small>
+                    <small id="settings-busy-steer-help">Redirect the active turn.</small>
                   </button>
                 </div>
-                <p id="settings-busy-submit-help"><kbd class="settings-kbd">⌘⇧↵</kbd> Steer with the oldest queued message.</p>
+                <p id="settings-busy-submit-help"><kbd class="settings-kbd">⌘</kbd> / <kbd class="settings-kbd">Ctrl</kbd> + <kbd class="settings-kbd">Enter</kbd> runs the other action.</p>
               </div>
             </div>
           </section>
@@ -119,7 +119,9 @@
             <dl class="settings-card settings-shortcuts">
               <div class="settings-row"><dt>Toggle Settings</dt><dd><kbd class="settings-kbd">⌘</kbd> / <kbd class="settings-kbd">Ctrl</kbd> + <kbd class="settings-kbd">,</kbd></dd></div>
               <div class="settings-row"><dt>Close Settings</dt><dd><kbd class="settings-kbd">Esc</kbd></dd></div>
-              <div class="settings-row"><dt>Send chat message</dt><dd><kbd class="settings-kbd">Enter</kbd></dd></div>
+              <div class="settings-row"><dt>Send or run the default busy action</dt><dd><kbd class="settings-kbd">Enter</kbd></dd></div>
+              <div class="settings-row"><dt>Run the other busy action</dt><dd><kbd class="settings-kbd">⌘</kbd> / <kbd class="settings-kbd">Ctrl</kbd> + <kbd class="settings-kbd">Enter</kbd></dd></div>
+              <div class="settings-row"><dt>Steer with the oldest queued message</dt><dd><kbd class="settings-kbd">⌘</kbd> / <kbd class="settings-kbd">Ctrl</kbd> + <kbd class="settings-kbd">Shift</kbd> + <kbd class="settings-kbd">Enter</kbd></dd></div>
               <div class="settings-row"><dt>Insert a line break in chat</dt><dd><kbd class="settings-kbd">Shift</kbd> + <kbd class="settings-kbd">Enter</kbd></dd></div>
             </dl>
           </section>
@@ -227,8 +229,11 @@
               <button id="attach-code" type="button" class="quiet icon-button" aria-label="Attach code evidence" title="Attach code evidence" aria-haspopup="dialog" hidden><span data-icon="code"></span></button>
               <input id="image-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
               <button id="attach-image" type="button" class="quiet icon-button" aria-label="Attach image" title="Attach image"><span data-icon="paperclip"></span></button>
-              <button id="queue-followup" type="submit" class="send" hidden>Queue</button>
-              <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
+              <div id="busy-actions" hidden>
+                <button id="queue-followup" type="submit" class="send">Queue</button>
+                <button id="busy-secondary" type="button" class="secondary">Steer</button>
+                <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response">■</button>
+              </div>
               <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
             </div>
             <button id="repository-git-status" class="repository-git-status" type="button" hidden><span data-icon="router"></span><span id="repository-git-label"></span></button>

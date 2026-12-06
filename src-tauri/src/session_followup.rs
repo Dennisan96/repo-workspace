@@ -1,6 +1,6 @@
 use crate::{
     session_images, session_management,
-    session_store::{self, Status, Submission, Turn},
+    session_store::{self, PendingSteer, Status, Submission, Turn},
     store,
 };
 use anyhow::{ensure, Context, Result};
@@ -22,6 +22,14 @@ pub struct Request {
     pub submission: Submission,
 }
 
+pub enum SteerSource {
+    Draft {
+        version: String,
+        submission: Box<Submission>,
+    },
+    Queued(String),
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Replacement {
@@ -33,6 +41,7 @@ pub struct Queued {
     pub submission: Submission,
     pub attempt_run: Option<String>,
     pub blocked: Option<String>,
+    pub steer_for_run: Option<String>,
     after_run: String,
     position: i64,
     stored_submission: String,
@@ -42,7 +51,18 @@ pub struct Queued {
 impl Queued {
     fn sending(&self, turn: Option<&Turn>) -> bool {
         turn.is_some_and(|turn| {
-            turn.state.active() && self.attempt_run.as_ref() == Some(&turn.run_id)
+            let id = &self.submission.run_id;
+            (turn.state.active()
+                && (self.attempt_run.as_ref() == Some(&turn.run_id)
+                    || turn
+                        .pending_steer
+                        .as_ref()
+                        .is_some_and(|pending| &pending.id == id)))
+                || (turn.steered_stop
+                    && (turn.state.active()
+                        || turn.state == Status::Interrupted
+                        || turn.state == Status::Completed)
+                    && self.steer_for_run.as_ref() == Some(&turn.run_id))
         })
     }
 
@@ -136,12 +156,22 @@ fn prepare_item(
     };
     ensure!(
         ids(&draft["images"]) == ids(&submission.user_item["images"]),
-        "The image attachments changed. Review them before queueing."
+        "The image attachments changed. Review them before sending."
     );
     if !items(&draft["images"]).is_empty() {
         submission.user_item["images"] = draft["images"].clone();
     }
-    session_images::set_draft(db, session, &submission.user_item, false)
+    session_images::require_available(db, session, &submission.user_item)
+}
+
+fn require_unsubmitted_draft(turn: Option<&Turn>, version: &str) -> Result<()> {
+    ensure!(
+        turn.and_then(|turn| turn.pending_steer.as_ref())
+            .and_then(|pending| pending.draft_version.as_deref())
+            != Some(version),
+        "This draft is being steered."
+    );
+    Ok(())
 }
 
 pub fn enqueue(db: &mut Connection, session: &str, mut request: Request) -> Result<Value> {
@@ -160,6 +190,7 @@ pub fn enqueue(db: &mut Connection, session: &str, mut request: Request) -> Resu
         draft["version"] == request.draft_version,
         "The draft changed. Review it before queueing."
     );
+    require_unsubmitted_draft(snapshot.turn.as_ref(), &request.draft_version)?;
     let (count, position): (usize, i64) = tx.query_row(
         "SELECT count(*), coalesce(max(position),0)+1 FROM session_followups WHERE session=?",
         [session],
@@ -167,6 +198,7 @@ pub fn enqueue(db: &mut Connection, session: &str, mut request: Request) -> Resu
     )?;
     ensure!(count < MAX_QUEUED, "Queue up to 16 messages per session.");
     prepare_item(&tx, session, &mut request.submission, &draft)?;
+    session_images::set_draft(&tx, session, &request.submission.user_item, false)?;
     insert(
         &tx,
         session,
@@ -175,12 +207,131 @@ pub fn enqueue(db: &mut Connection, session: &str, mut request: Request) -> Resu
         &request.submission,
         &draft,
     )?;
+    clear_draft(&tx, session)?;
+    finish(tx, session, json!({}))
+}
+
+pub fn prepare_steer(
+    db: &Connection,
+    session: &str,
+    turn: &Turn,
+    source: SteerSource,
+    harness: &str,
+    interrupt: bool,
+) -> Result<(Submission, Option<String>)> {
+    session_management::require_open(db, session)?;
+    let (submission, draft, version) = match source {
+        SteerSource::Draft {
+            version,
+            mut submission,
+        } => {
+            let draft = session_store::read_session_draft(db, session, None)?;
+            ensure!(
+                draft["version"] == version,
+                "The draft changed. Review it before steering."
+            );
+            prepare_item(db, session, &mut submission, &draft)?;
+            ensure!(
+                queued(db, session, Some(&submission.run_id))?.is_none(),
+                "This message is already queued."
+            );
+            (*submission, Some(draft), Some(version))
+        }
+        SteerSource::Queued(id) => {
+            let item = editable(ordered(db, session)?, &id, Some(turn))?;
+            session_store::require_binding(db, session, &item.submission.binding)?;
+            (item.submission, None, None)
+        }
+    };
+    ensure!(
+        submission.harness == harness,
+        "The running turn uses a different agent."
+    );
+    if interrupt {
+        ensure!(
+            !submission.prompt.trim_start().starts_with('/'),
+            "Send Claude slash commands in a new turn."
+        );
+    }
+    for field in ["model", "permissionMode"] {
+        let value = &submission.settings[field];
+        let effective = turn
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.get(field))
+            .filter(|value| !value.is_null());
+        ensure!(
+            value.is_null()
+                || value == effective.unwrap_or(&turn.requested_settings[field])
+                || (field == "model" && value == &turn.requested_settings[field]),
+            "Model and permission changes require a new turn."
+        );
+    }
+    if interrupt || draft.is_none() {
+        let position: i64 = db.query_row(
+            "SELECT coalesce(min(position),0)-1 FROM session_followups WHERE session=?",
+            [session],
+            |row| row.get(0),
+        )?;
+        if let Some(draft) = draft {
+            let count: usize = db.query_row(
+                "SELECT count(*) FROM session_followups WHERE session=?",
+                [session],
+                |row| row.get(0),
+            )?;
+            ensure!(count < MAX_QUEUED, "Queue up to 16 messages per session.");
+            insert(db, session, position, &turn.run_id, &submission, &draft)?;
+            session_images::set_draft(db, session, &submission.user_item, false)?;
+            clear_draft(db, session)?;
+        }
+        db.execute(
+            "UPDATE session_followups SET position=?, steer_for_run=? WHERE session=? AND run_id=?",
+            params![
+                position,
+                interrupt.then_some(&turn.run_id),
+                session,
+                submission.run_id
+            ],
+        )?;
+        if interrupt {
+            unpause(db, session)?;
+        }
+    }
+    Ok((submission, version))
+}
+
+pub fn accept_steer(db: &Connection, session: &str, pending: &PendingSteer) -> Result<()> {
+    if let Some(version) = &pending.draft_version {
+        if session_store::read_session_draft(db, session, None)?["version"] == *version {
+            clear_draft(db, session)?;
+        }
+    } else {
+        db.execute(
+            "DELETE FROM session_followups WHERE session=? AND run_id=?",
+            (session, &pending.id),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn cancel_steer_stop(db: &Connection, session: &str, run: &str) -> Result<()> {
+    db.execute(
+        "UPDATE session_followups SET steer_for_run=NULL WHERE session=? AND steer_for_run=?",
+        (session, run),
+    )?;
+    pause(
+        db,
+        session,
+        "The preceding turn was stopped. Your queued messages are saved.",
+    )
+}
+
+fn clear_draft(db: &Connection, session: &str) -> Result<()> {
     save_draft(
-        &tx,
+        db,
         session,
         &json!({"text":"","references":[],"textId":"initial"}),
-    )?;
-    finish(tx, session, json!({}))
+    )
 }
 
 fn insert(
@@ -208,7 +359,7 @@ fn items(value: &Value) -> &[Value] {
 
 fn ordered(db: &Connection, session: &str) -> Result<Vec<Queued>> {
     let mut query = db.prepare(
-        "SELECT submission,draft,after_run,position,attempt_run,blocked FROM session_followups
+        "SELECT submission,draft,after_run,position,attempt_run,blocked,steer_for_run FROM session_followups
          WHERE session=? ORDER BY position",
     )?;
     let mut rows = query.query([session])?;
@@ -223,6 +374,7 @@ fn ordered(db: &Connection, session: &str) -> Result<Vec<Queued>> {
             position: row.get(3)?,
             attempt_run: row.get(4)?,
             blocked: row.get(5)?,
+            steer_for_run: row.get(6)?,
         });
     }
     Ok(queue)
@@ -358,6 +510,7 @@ pub fn add_to_snapshot(db: &Connection, session: &str, value: &mut Value) -> Res
             "commentCount":refs.iter().filter(|item| unsent_feedback(item)).count(),
             "skillCount":item.submission.skills.len(),
             "sending":sending,
+            "settings":item.submission.settings,
             "reason":item.blocked.or_else(|| {
                 (item.attempt_run.is_some() && !sending)
                     .then(|| "Delivery was interrupted. Review the last turn before sending again.".to_owned())
@@ -537,7 +690,9 @@ pub fn restore_draft(
             draft["version"] == replacement.draft_version,
             "The draft changed. Review it before swapping."
         );
+        require_unsubmitted_draft(turn.as_ref(), &replacement.draft_version)?;
         prepare_item(&tx, session, &mut replacement.submission, &draft)?;
+        session_images::set_draft(&tx, session, &replacement.submission.user_item, false)?;
         insert(
             &tx,
             session,

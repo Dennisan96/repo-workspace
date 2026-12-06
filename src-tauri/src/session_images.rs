@@ -86,10 +86,14 @@ pub fn remove(db: &mut Connection, session: &str, id: &str) -> Result<Value> {
     if tx.execute(
         "DELETE FROM session_images WHERE session=? AND id=? AND draft=1
          AND NOT EXISTS(
-            SELECT 1 FROM chat_heads h JOIN turn_runs t ON t.run=h.run, json_each(t.progress,'$.userItem.images') i
-            WHERE h.session=? AND json_extract(i.value,'$.id')=? AND json_extract(t.progress,'$.state') IN ('starting','running','awaiting_input')
+            SELECT 1 FROM chat_heads h JOIN turn_runs t ON t.run=h.run
+            WHERE h.session=?1 AND json_extract(t.progress,'$.state') IN ('starting','running','awaiting_input')
+            AND (
+                EXISTS(SELECT 1 FROM json_each(t.progress,'$.userItem.images') i WHERE json_extract(i.value,'$.id')=?2)
+                OR EXISTS(SELECT 1 FROM json_each(t.progress,'$.pendingSteer.imageIds') i WHERE i.value=?2)
+            )
          )",
-        params![session, id, session, id],
+        params![session, id],
     )? > 0 {
         touch_draft(&tx, session)?;
     }
@@ -215,6 +219,11 @@ pub fn delete_if_unused(db: &Connection, session: &str, item: &Value) -> Result<
                 WHERE r.session=image.session AND json_extract(i.value,'$.id')=image.id
                   AND (json_extract(r.progress,'$.accepted')=1
                     OR json_extract(r.progress,'$.state') IN ('starting','running','awaiting_input'))
+             )
+             AND NOT EXISTS(
+                SELECT 1 FROM chat_heads h JOIN turn_runs t ON t.run=h.run, json_each(t.progress,'$.pendingSteer.imageIds') i
+                WHERE h.session=image.session AND i.value=image.id
+                  AND json_extract(t.progress,'$.state') IN ('starting','running','awaiting_input')
              )
              AND NOT EXISTS(
                 SELECT 1 FROM chats c, json_each(c.data,'$.items') item, json_each(item.value,'$.images') i

@@ -1,12 +1,13 @@
 use crate::{
     harness,
-    provider::{Action, Provider, SkillInput, SteerInput},
-    session_images::Image,
-    session_store::{self, Snapshot, Status},
+    provider::{Action, Provider, ProviderKind, SteerInput, SteerMode},
+    session_followup::{self, SteerSource},
+    session_images,
+    session_store::{self, PendingSteer, Snapshot, Status},
     trace,
 };
-use anyhow::{anyhow, Context, Result};
-use rusqlite::Connection;
+use anyhow::{anyhow, ensure, Context, Result};
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
     fs::File,
@@ -32,16 +33,9 @@ pub enum Control {
         answer: Value,
     },
     Stop,
-    #[allow(dead_code)] // Wired to the workspace command in the integration branch.
-    StopForSteer,
-    #[allow(dead_code)] // Wired to the workspace command in the integration branch.
     Steer {
         target_run_id: String,
-        id: String,
-        prompt: String,
-        user_item: Value,
-        images: Vec<Image>,
-        skills: Vec<SkillInput>,
+        source: SteerSource,
     },
 }
 
@@ -308,7 +302,11 @@ impl Worker {
                     }
                     match self.control(control) {
                         Ok(actions) => {
-                            self.apply(actions)?;
+                            if actions.is_empty() {
+                                self.commit()?;
+                            } else {
+                                self.apply(actions)?;
+                            }
                             let _ = response.send(Ok(self.snapshot.clone()));
                         }
                         Err(error) => {
@@ -327,68 +325,112 @@ impl Worker {
     fn control(&mut self, control: Control) -> Result<Vec<Action>, String> {
         match control {
             Control::Answer { id, answer } => self.provider.answer(&id, answer),
-            Control::Stop | Control::StopForSteer => {
-                let for_steer = matches!(control, Control::StopForSteer);
-                if for_steer && self.stopping.is_some() {
-                    return Err("This turn is stopping.".into());
-                }
-                if self.stopping.is_none() {
-                    let turn = self.snapshot.turn_mut();
-                    if for_steer && turn.state == Status::AwaitingInput {
-                        return Err("Answer the pending request before steering.".into());
-                    }
-                    if for_steer && self.pending_steer_item.is_some() {
-                        return Err("The agent is still confirming the previous steer.".into());
-                    }
-                    turn.steered_stop = for_steer;
-                    self.stopping = Some(Instant::now() + STOP_GRACE);
-                }
+            Control::Stop => {
+                self.snapshot.turn_mut().steered_stop = false;
+                self.stopping
+                    .get_or_insert_with(|| Instant::now() + STOP_GRACE);
                 self.provider.interrupt()
             }
             Control::Steer {
                 target_run_id,
+                source,
+            } => self
+                .steer(&target_run_id, source)
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    fn steer(&mut self, target_run_id: &str, source: SteerSource) -> Result<Vec<Action>> {
+        ensure!(
+            target_run_id == self.run_id && self.snapshot.active(),
+            "This agent turn has ended."
+        );
+        ensure!(self.stopping.is_none(), "This turn is stopping.");
+        let turn = self.snapshot.turn.as_ref().expect("active turn");
+        ensure!(
+            turn.accepted,
+            "Wait for the agent to start before steering."
+        );
+        ensure!(
+            turn.state != Status::AwaitingInput,
+            "Answer the pending request before steering."
+        );
+        ensure!(
+            turn.pending_steer.is_none(),
+            "The agent is still confirming the previous steer."
+        );
+        let kind = ProviderKind::try_from(self.harness.as_str()).map_err(|error| anyhow!(error))?;
+        let mode = kind.steer_mode();
+        ensure!(
+            mode != SteerMode::None,
+            "This agent does not support steering."
+        );
+        let interrupt = mode == SteerMode::InterruptAndResume;
+
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut submission, draft_version) = session_followup::prepare_steer(
+            &tx,
+            &self.session,
+            turn,
+            source,
+            &self.harness,
+            interrupt,
+        )?;
+        let id = submission.run_id;
+        let items = self.snapshot.chat["items"].as_array().expect("chat items");
+        ensure!(
+            id != self.run_id && !items.iter().any(|item| item["id"] == id),
+            "This message is already in the transcript."
+        );
+        let user_item = &mut submission.user_item;
+        let images = session_images::submission_images(&tx, &self.session, user_item)?;
+        let mut next = self.snapshot.clone();
+        let steer_input = if interrupt {
+            let turn = next.turn_mut();
+            turn.last_steer_error = None;
+            turn.steered_stop = true;
+            None
+        } else {
+            let text = user_item["displayText"]
+                .as_str()
+                .or_else(|| user_item["text"].as_str())
+                .unwrap_or(&submission.prompt)
+                .to_owned();
+            let image_ids = user_item["images"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|image| image["id"].as_str().map(str::to_owned))
+                .collect();
+            next.steer_pending(PendingSteer {
+                id: id.clone(),
+                text,
+                image_ids,
+                draft_version,
+            });
+            Some(SteerInput {
                 id,
-                prompt,
-                user_item,
+                prompt: submission.prompt,
                 images,
-                skills,
-            } => {
-                if target_run_id != self.run_id || !self.snapshot.active() {
-                    return Err("This agent turn has ended.".into());
-                }
-                if self.stopping.is_some() {
-                    return Err("This turn is stopping.".into());
-                }
-                if self.snapshot.turn_mut().state == Status::AwaitingInput {
-                    return Err("Answer the pending request before steering.".into());
-                }
-                if self.pending_steer_item.is_some() {
-                    return Err("The agent is still confirming the previous steer.".into());
-                }
-                if id.is_empty() || id.contains(':') || user_item["kind"] != "user" {
-                    return Err("Invalid steering message.".into());
-                }
-                let items = self.snapshot.chat["items"].as_array().expect("chat items");
-                if id == self.run_id || items.iter().any(|item| item["id"] == id) {
-                    return Err("This message is already in the transcript.".into());
-                }
-                crate::session_images::require_available(&self.db, &self.session, &user_item)
-                    .map_err(|error| error.to_string())?;
-                let text = user_item["displayText"]
-                    .as_str()
-                    .or_else(|| user_item["text"].as_str())
-                    .unwrap_or(&prompt)
-                    .to_owned();
-                let actions = self.provider.steer(SteerInput {
-                    id: id.clone(),
-                    prompt,
-                    images,
-                    skills,
-                })?;
-                self.snapshot.steer_pending(id, text);
-                self.pending_steer_item = Some(user_item);
-                Ok(actions)
-            }
+                skills: submission.skills,
+            })
+        };
+        session_store::update_in(&tx, &self.session, &self.saved, &mut next)?;
+        let actions = steer_input
+            .map(|input| self.provider.steer(input))
+            .transpose()
+            .map_err(|error| anyhow!(error))?;
+        tx.commit()?;
+        self.snapshot = next;
+        self.saved.clone_from(&self.snapshot);
+        if let Some(actions) = actions {
+            self.pending_steer_item = Some(submission.user_item);
+            Ok(actions)
+        } else {
+            self.stopping = Some(Instant::now() + STOP_GRACE);
+            self.provider.interrupt().map_err(|error| anyhow!(error))
         }
     }
 
@@ -592,14 +634,18 @@ mod tests {
     const SESSION: &str = "steer-session";
     const RUN: &str = "fixture-run";
 
-    fn steer(id: &str, user_item: Value) -> Control {
+    fn steer(original: &Submission, id: &str, mut user_item: Value, version: &str) -> Control {
+        let mut submission = original.clone();
+        submission.run_id = id.into();
+        user_item["id"] = json!(id);
+        submission.prompt = user_item["text"].as_str().unwrap().into();
+        submission.user_item = user_item;
         Control::Steer {
             target_run_id: RUN.into(),
-            id: id.into(),
-            prompt: "Review the selected section".into(),
-            user_item,
-            images: Vec::new(),
-            skills: Vec::new(),
+            source: SteerSource::Draft {
+                version: version.into(),
+                submission: Box::new(submission),
+            },
         }
     }
 
@@ -675,13 +721,13 @@ mod tests {
             while IFS= read -r line; do
                 case "$line" in
                     *'"submit"'*) printf '%s\n' '{"review":"review-1","fragment":"Before steer"}' ;;
-                    *'"steer":"accepted"'*)
+                    *'"steer":"00000000-0000-4000-8000-000000000001"'*)
                         until [ -f "$1" ]; do /bin/sleep 0.02; done
-                        printf '%s\n' '{"steerAck":"unrelated"}' '{"steerAck":"accepted"}'
+                        printf '%s\n' '{"steerAck":"unrelated"}' '{"steerAck":"00000000-0000-4000-8000-000000000001"}'
                         printf '%s\n' '{"fragment":"After steer","fragmentId":"next-reply"}' ;;
-                    *'"steer":"denied"'*)
-                        printf '%s\n' '{"steerError":{"id":"denied","reason":"cannot steer a review turn"}}' ;;
-                    *'"steer":"ending"'*) printf '%s\n' '{"finished":true}' ;;
+                    *'"steer":"00000000-0000-4000-8000-000000000002"'*)
+                        printf '%s\n' '{"steerError":{"id":"00000000-0000-4000-8000-000000000002","reason":"cannot steer a review turn"}}' ;;
+                    *'"steer":"00000000-0000-4000-8000-000000000003"'*) printf '%s\n' '{"finished":true}' ;;
                 esac
             done
         "#, "steer-fixture"]).arg(&gate);
@@ -698,51 +744,69 @@ mod tests {
             folder: root.clone(),
             identity,
             session: SESSION.into(),
-            harness: submission.harness,
+            harness: submission.harness.clone(),
             external: false,
-            prompt: submission.prompt,
+            prompt: submission.prompt.clone(),
             provider,
             command: Ok(command),
             snapshot,
             claims: (claim, None),
             after_turn: None,
         })?;
-        let db = session_store::open(&root)?;
+        let mut db = session_store::open(&root)?;
         await_snapshot(&db, |s| s.chat["items"][1]["text"] == "Before steer")?;
         let controller = handle.controller();
         let plain_item = json!({"kind":"user","text":"Try again"});
-        let mut request = steer("stale", plain_item.clone());
+        let mut request = steer(&submission, "stale", plain_item.clone(), "");
         if let Control::Steer { target_run_id, .. } = &mut request {
             *target_run_id = "stale-run".into();
         }
         assert!(controller.send(request).is_err());
 
-        let mut item = json!({
+        let item = json!({
             "kind":"user","text":"Review the selected section",
             "images":draft["images"],
             "references":[{"id":"section-comment","docId":"fixture-doc","comment":"Clarify this claim."}]
         });
-        let images = session_images::submission_images(&db, SESSION, &mut item)?;
-        let snapshot = controller.send(Control::Steer {
-            target_run_id: RUN.into(),
-            id: "accepted".into(),
-            prompt: "Review the selected section".into(),
-            user_item: item,
-            images,
-            skills: Vec::new(),
-        })?;
-        assert_eq!(snapshot.pending_steer.unwrap().id, "accepted");
+        let version = draft["version"].as_str().unwrap();
+        let snapshot = controller.send(steer(
+            &submission,
+            "00000000-0000-4000-8000-000000000001",
+            item,
+            version,
+        ))?;
+        assert_eq!(
+            snapshot.pending_steer.unwrap().id,
+            "00000000-0000-4000-8000-000000000001"
+        );
         let stored = session_store::read(&db, SESSION)?;
         assert_eq!(
             serde_json::to_value(&stored)?["pendingSteer"]["id"],
-            "accepted"
+            "00000000-0000-4000-8000-000000000001"
         );
-        assert_eq!(session_images::draft_images(&db, SESSION)?.len(), 1);
+        let image_id = draft["images"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            session_images::remove(&mut db, SESSION, image_id)?["images"],
+            draft["images"]
+        );
         assert!(controller
-            .send(steer("duplicate", plain_item.clone()))
+            .send(steer(
+                &submission,
+                "00000000-0000-4000-8000-000000000004",
+                plain_item.clone(),
+                version
+            ))
             .is_err());
-        assert!(controller.send(Control::StopForSteer).is_err());
 
+        session_store::save_session_draft(
+            &db,
+            SESSION,
+            "Newer edit while steering",
+            "newer",
+            &json!([]),
+            "newer",
+            &[],
+        )?;
         std::fs::write(&gate, "")?;
         let accepted = await_snapshot(&db, |s| s.chat["items"][3]["text"] == "After steer")?;
         let items = accepted.chat["items"].as_array().unwrap();
@@ -754,7 +818,7 @@ mod tests {
             [
                 RUN,
                 "fixture-run:reply",
-                "accepted",
+                "00000000-0000-4000-8000-000000000001",
                 "fixture-run:next-reply"
             ]
         );
@@ -763,13 +827,21 @@ mod tests {
         assert!(accepted.pending_steer.is_none());
         assert_eq!(accepted.turn.unwrap().steered_items, [items[2].clone()]);
         assert!(session_images::draft_images(&db, SESSION)?.is_empty());
+        assert_eq!(
+            session_store::read_session_draft(&db, SESSION, None)?["text"],
+            "Newer edit while steering"
+        );
         assert!(
             session_images::read(&db, SESSION, items[2]["images"][0]["id"].as_str().unwrap())
                 .is_ok()
         );
         for (comment_id, turn_id, reply) in [
             ("initial-comment", RUN, "Before steer"),
-            ("section-comment", "accepted", "After steer"),
+            (
+                "section-comment",
+                "00000000-0000-4000-8000-000000000001",
+                "After steer",
+            ),
         ] {
             let stored: (String, String) = db.query_row(
                 "SELECT turn_id, fallback_reply FROM doc_comments
@@ -780,20 +852,43 @@ mod tests {
             assert_eq!(stored, (turn_id.into(), reply.into()));
         }
 
-        controller.send(steer("denied", plain_item.clone()))?;
+        session_store::save_session_draft(
+            &db,
+            SESSION,
+            "Try again",
+            "next",
+            &json!([]),
+            "next",
+            &[],
+        )?;
+        controller.send(steer(
+            &submission,
+            "00000000-0000-4000-8000-000000000002",
+            plain_item.clone(),
+            "next",
+        ))?;
         let rejected =
             await_snapshot(&db, |s| s.turn.as_ref().unwrap().last_steer_error.is_some())?;
         assert!(rejected.pending_steer.is_none());
         let rejection = rejected.turn.unwrap().last_steer_error.unwrap();
-        assert_eq!(rejection.id, "denied");
+        assert_eq!(rejection.id, "00000000-0000-4000-8000-000000000002");
         assert_eq!(rejection.reason, "cannot steer a review turn");
         assert!(!rejection.retry_as_next_turn);
 
-        controller.send(steer("ending", plain_item))?;
+        assert_eq!(
+            session_store::read_session_draft(&db, SESSION, None)?["text"],
+            "Try again"
+        );
+        controller.send(steer(
+            &submission,
+            "00000000-0000-4000-8000-000000000003",
+            plain_item,
+            "next",
+        ))?;
         let ended = await_snapshot(&db, |s| !s.active())?;
         assert!(ended.pending_steer.is_none());
         let rejection = ended.turn.unwrap().last_steer_error.unwrap();
-        assert_eq!(rejection.id, "ending");
+        assert_eq!(rejection.id, "00000000-0000-4000-8000-000000000003");
         assert!(rejection.retry_as_next_turn);
         assert_eq!(ended.chat["items"].as_array().unwrap().len(), 4);
         Ok(())

@@ -62,8 +62,10 @@ function showAppearance(next) {
   }
   if (appearance.docFont !== next.docFont) applyDocFont(next.docFont)
   if (appearance.uiDensity !== next.uiDensity) applyUiDensity(next.uiDensity)
+  const busyActionChanged=appearance.busySubmitBehavior!==next.busySubmitBehavior
   appearance = next
   settingsPage.syncAppearance(appearance)
+  if (busyActionChanged) for (const view of views.values()) view.updateControls()
 }
 
 function orderWorkspacePanes(root) {
@@ -838,6 +840,9 @@ function makeView(record) {
       save.click()
     },
   })
+  const macKeyboard=/Mac|iPhone|iPad/.test(navigator.platform)
+  const primaryBusyAction=()=>appearance.busySubmitBehavior
+  const secondaryBusyAction=()=>primaryBusyAction()==='queue' ? 'steer' : 'queue'
   function controls() {
     const agent=findHarness(record.harness)
     const sessionArchived=Boolean(record.archivedAt)
@@ -863,10 +868,20 @@ function makeView(record) {
     el('start').disabled=archived || folderStale || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
     el('start').hidden=chat.busy
-    el('queue-followup').hidden=!chat.busy
-    const queueButton=/** @type {HTMLButtonElement} */ (el('queue-followup'))
-    queueButton.title=chat.queueFull ? 'Queue is full (16 messages)' : 'Queue message (Enter)'
-    queueButton.disabled=archived || folderStale || !agent || !chat.canSubmit || !chat.canQueue || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    el('busy-actions').hidden=!chat.busy
+    const blocked=archived || folderStale || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    for (const [id,action,shortcut] of [
+      ['queue-followup',primaryBusyAction(),'Enter'],['busy-secondary',secondaryBusyAction(),macKeyboard ? '⌘↵' : 'Ctrl+Enter'],
+    ]) {
+      const button=/** @type {HTMLButtonElement} */ (el(id))
+      const steer=action==='steer'
+      const label=steer ? chat.steerLabel : 'Queue'
+      const hint=steer ? chat.steerHint : 'Queue message'
+      const reason=steer ? chat.steerBlock : chat.queueBlock
+      if (button.textContent!==label) button.textContent=label
+      button.title=reason || hint+' ('+shortcut+')'
+      button.disabled=blocked || (steer ? !chat.canSteer : !chat.canQueue)
+    }
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
@@ -1043,8 +1058,16 @@ function makeView(record) {
   })
   chat.renderHighlights()
   prompt.onkeydown=e=>{
-    if(e.key==='Enter' && !e.shiftKey && !e.isComposing && !e.defaultPrevented) {
-      e.preventDefault(); composer.requestSubmit()
+    if (e.key!=='Enter' || e.isComposing || e.defaultPrevented) return
+    if (chat.busy && e.altKey) return
+    const modified=macKeyboard ? e.metaKey : e.ctrlKey
+    if (chat.busy && modified) {
+      e.preventDefault()
+      if (e.shiftKey) chat.promoteOldest()
+      else el('busy-secondary').click()
+    } else if (!e.shiftKey && (!chat.busy || (!e.metaKey && !e.ctrlKey))) {
+      e.preventDefault()
+      composer.requestSubmit()
     }
   }
   function attachReference(reference,editor) {
@@ -1056,11 +1079,9 @@ function makeView(record) {
   }
   el('stop').onclick=()=>chat.stop()
   el('restore-session').onclick=()=>changeSession(record,{kind:'restore'}).then(()=>prompt.focus()).catch(error=>{status.textContent=String(error)})
-  composer.onsubmit=e=>{
-    e.preventDefault()
-    const queue=chat.busy
+  function submitComposer(action) {
     if(initializing || record.archivedAt || choosing || archived || folderStale || !findHarness(record.harness) ||
-      !chat.canSubmit || (queue && !chat.canQueue) || artifact.savingFeedback)return
+      !chat.canSubmit || (action==='queue' && !chat.canQueue) || (action==='steer' && !chat.canSteer) || artifact.savingFeedback)return
     if(artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
@@ -1068,8 +1089,14 @@ function makeView(record) {
     }
     if(!bound){folderPicker.open();return}
     const expected=binding
-    void recordPreviewWidth(true).then(()=>chat.submit(expected,queue))
+    const targetRunId=chat.runId
+    void recordPreviewWidth(true).then(()=>chat.submit(expected,action,targetRunId))
   }
+  composer.onsubmit=e=>{
+    e.preventDefault()
+    submitComposer(chat.busy ? primaryBusyAction() : 'send')
+  }
+  el('busy-secondary').onclick=()=>submitComposer(secondaryBusyAction())
   async function restore() {
     let chatError
     try {await chat.restore()} catch (error) {chatError=error}

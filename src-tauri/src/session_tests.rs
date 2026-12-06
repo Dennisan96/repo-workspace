@@ -1642,6 +1642,13 @@ fn queue_migration_preserves_the_legacy_item_and_pause() -> Result<()> {
     let saved = session_followup::queued(&reopened, CHAT, None)?.context("missing migrated row")?;
     assert_eq!(saved.attempt_run.as_deref(), Some(NEXT_RUN));
     assert_eq!(saved.submission.user_item, item.user_item);
+    reopened.execute_batch(
+        "ALTER TABLE session_followups DROP COLUMN steer_for_run; PRAGMA user_version=6;",
+    )?;
+    drop(reopened);
+    let upgraded = fixture.snapshot()?;
+    assert_eq!(upgraded["queue"], snapshot["queue"]);
+    assert_eq!(upgraded["queuePausedReason"], snapshot["queuePausedReason"]);
     Ok(())
 }
 
@@ -1821,5 +1828,250 @@ fn queue_caps_items_while_awaiting_input_and_failure_requires_resume() -> Result
     assert!(session_followup::paused_reason(&tx, CHAT)?.is_none());
     tx.rollback()?;
     assert!(session_followup::paused_reason(&db, CHAT)?.is_some());
+    Ok(())
+}
+
+fn start_steering_fixture(
+    fixture: &WorkspaceFixture,
+    first: &Submission,
+    script: &str,
+) -> Result<()> {
+    let (db, claim, snapshot) = fixture.claim(first)?;
+    let kind = ProviderKind::try_from(first.harness.as_str()).map_err(anyhow::Error::msg)?;
+    let provider = Provider::new(kind, fixture.repo.clone(), None, first.settings.clone())
+        .map_err(anyhow::Error::msg)?;
+    let mut command = process::Command::new("/bin/sh");
+    command
+        .args(["-c", script, "steering-fixture"])
+        .arg(&fixture.home);
+    let session = fixture.host.session(CHAT).unwrap();
+    let mut workspace = session.workspace.lock().unwrap();
+    workspace.turn = Some(session_runtime::start(session_runtime::Start {
+        db,
+        root: fixture.data.clone(),
+        folder: fixture.repo.clone(),
+        identity: workspace.folder_identity.clone().unwrap(),
+        session: CHAT.into(),
+        harness: first.harness.clone(),
+        external: false,
+        prompt: first.prompt.clone(),
+        provider,
+        command: Ok(command),
+        snapshot,
+        claims: (claim, None),
+        after_turn: None,
+    })?);
+    Ok(())
+}
+
+#[test]
+fn native_steer_commands_guard_the_turn_and_preserve_the_draft_on_rejection() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let original = submission(&fixture, RUN, 0);
+    start_steering_fixture(
+        &fixture,
+        &original,
+        r#"
+        while IFS= read -r line; do
+            case "$line" in
+                *'"method":"initialize"'*)
+                    printf '%s\n' '{"id":1,"result":{}}' ;;
+                *'"method":"thread/start"'*)
+                    printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread"},"model":"original-model","approvalPolicy":"on-request"}}' ;;
+                *'"method":"turn/start"'*)
+                    while [ ! -f "$1/start" ]; do /bin/sleep 0.02; done
+                    printf '%s\n' '{"id":3,"result":{"turn":{"id":"native-turn"}}}' ;;
+                *'"id":"workspace-steer-1"'*)
+                    while [ ! -f "$1/reject" ]; do /bin/sleep 0.02; done
+                    printf '%s\n' '{"id":"workspace-steer-1","error":{"message":"This review turn cannot be steered."}}' ;;
+                *'"id":"workspace-steer-2"'*)
+                    while [ ! -f "$1/accept" ]; do /bin/sleep 0.02; done
+                    printf '%s\n' '{"id":"workspace-steer-2","result":{"turnId":"native-turn"}}' ;;
+                *'"id":"workspace-steer-3"'*)
+                    printf '%s\n' '{"id":"workspace-steer-3","result":{"turnId":"native-turn"}}'
+                    printf '%s\n' '{"id":77,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"native-turn","questions":[{"id":"detail","header":"Detail","question":"Which detail?","isOther":true}]}}' ;;
+            esac
+        done
+    "#,
+    )?;
+    let third = "00000000-0000-4000-8000-000000000004";
+    let fresh = "00000000-0000-4000-8000-000000000005";
+    queue_test_message(&fixture, NEXT_RUN, RUN, "First queued turn")?;
+    queue_test_message(&fixture, third, RUN, "Second queued turn")?;
+    let draft = fixture.call(
+        "add_session_image",
+        json!({"image":{
+            "name":"figure.png","mime":"image/png","data":"iVBORw0KGgo="
+        }}),
+    )?;
+    let image_id = draft["images"][0]["id"].as_str().unwrap();
+    let draft = fixture.call(
+        "save_session_draft",
+        json!({
+            "text":"Keep this draft","textId":"steer-draft","version":"steer-version",
+            "references":original.user_item["references"]
+        }),
+    )?;
+    assert!(draft.is_null());
+    let mut item = submission(&fixture, fresh, 0);
+    item.user_item["images"] = fixture.call("read_session_draft", json!({}))?["images"].clone();
+    let steer = |item: &Submission, run: &str| {
+        fixture.call(
+            "turn_steer",
+            json!({
+                "targetRunId":run,"draftVersion":"steer-version","submission":item
+            }),
+        )
+    };
+    let promote = |id: &str, target: &str| {
+        fixture.call(
+            "promote_followup_to_steer",
+            json!({"targetRunId":target,"id":id}),
+        )
+    };
+    assert!(steer(&item, RUN).unwrap_err().to_string().contains("start"));
+    fs::write(fixture.home.join("start"), "")?;
+    fixture.wait(|shot| shot["turn"]["accepted"] == true)?;
+    assert!(steer(&item, NEXT_RUN).is_err());
+    assert!(promote(third, NEXT_RUN).is_err());
+    for settings in [
+        json!({"model":"different-model"}),
+        json!({"permissionMode":"never"}),
+    ] {
+        item.settings = settings;
+        assert!(steer(&item, RUN)
+            .unwrap_err()
+            .to_string()
+            .contains("new turn"));
+    }
+    item.settings = json!({"model":"original-model","permissionMode":"on-request"});
+    assert_eq!(steer(&item, RUN)?["pendingSteer"]["id"], fresh);
+    let duplicate = "00000000-0000-4000-8000-000000000006";
+    assert!(
+        queue_test_message(&fixture, duplicate, RUN, "Keep this draft")
+            .unwrap_err()
+            .to_string()
+            .contains("being steered")
+    );
+    let removed = fixture.call_from(
+        &Shared::default(),
+        "remove_session_image",
+        json!({"id":image_id}),
+    )?;
+    assert_eq!(removed["images"][0]["id"], image_id);
+    assert!(promote(third, RUN)
+        .unwrap_err()
+        .to_string()
+        .contains("confirming"));
+    fs::write(fixture.home.join("reject"), "")?;
+    fixture.wait(|shot| shot["turn"]["lastSteerError"]["id"] == fresh)?;
+    let saved = fixture.call("read_session_draft", json!({}))?;
+    assert_eq!(saved["text"], "Keep this draft");
+    assert_eq!(saved["images"][0]["id"], image_id);
+    assert_eq!(saved["references"], original.user_item["references"]);
+
+    assert_eq!(promote(third, RUN)?["pendingSteer"]["id"], third);
+    assert_eq!(fixture.snapshot()?["queue"][0]["sending"], true);
+    assert!(fixture
+        .call("edit_followup", json!({"id":third,"text":"Changed"}))
+        .is_err());
+    assert!(fixture
+        .call("reorder_followup", json!({"id":third}))
+        .is_err());
+    assert!(fixture
+        .call("remove_followup", json!({"id":third}))
+        .is_err());
+    fs::write(fixture.home.join("accept"), "")?;
+    let accepted = fixture.wait(|shot| shot["chat"]["items"][1]["id"] == third)?;
+    assert_eq!(accepted["chat"]["items"][1]["steered"], true);
+    assert_eq!(accepted["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(accepted["queue"][0]["id"], NEXT_RUN);
+    assert_eq!(fixture.call("read_session_draft", json!({}))?, saved);
+
+    steer(&item, RUN)?;
+    let waiting = fixture.wait(|shot| shot["turn"]["state"] == "awaiting_input")?;
+    assert_eq!(waiting["chat"]["items"][2]["id"], fresh);
+    assert_eq!(waiting["chat"]["items"][2]["steered"], true);
+    assert_eq!(fixture.call("read_session_draft", json!({}))?["text"], "");
+    assert!(steer(&item, RUN)
+        .unwrap_err()
+        .to_string()
+        .contains("pending request"));
+    assert!(promote(NEXT_RUN, RUN)
+        .unwrap_err()
+        .to_string()
+        .contains("pending request"));
+    Ok(())
+}
+
+#[test]
+fn claude_steer_preserves_partial_text_and_prioritizes_the_followup_unless_stopped() -> Result<()> {
+    for manual_stop in [false, true] {
+        let fixture = WorkspaceFixture::new()?;
+        let mut original = submission(&fixture, RUN, 0);
+        original.harness = "claude".into();
+        start_steering_fixture(
+            &fixture,
+            &original,
+            r#"
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"type":"user"'*)
+                        printf '%s\n' '{"type":"system","subtype":"init","session_id":"b660dc5f-cc7b-4b59-b856-79c0aeb4b3df"}'
+                        printf '%s\n' '{"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"Partial response."}]}}' ;;
+                    *'"subtype":"interrupt"'*)
+                        while [ ! -f "$1/finish" ]; do /bin/sleep 0.02; done
+                        printf '%s\n' '{"type":"result","subtype":"success","is_error":false}' ;;
+                esac
+            done
+        "#,
+        )?;
+        fixture.wait(|shot| shot["chat"]["items"][1]["text"] == "Partial response.")?;
+        let third = "00000000-0000-4000-8000-000000000004";
+        let queue = |id, text| {
+            let draft = fixture.call("read_session_draft", json!({}))?;
+            let mut item = submission(&fixture, id, 0);
+            item.harness = "claude".into();
+            item.prompt = text;
+            fixture.call(
+                "queue_followup",
+                json!({"afterRun":RUN,"draftVersion":draft["version"],"submission":item}),
+            )
+        };
+        queue(NEXT_RUN, "Earlier queue row".into())?;
+        queue(third, "Promoted row".into())?;
+        let stopping = fixture.call(
+            "promote_followup_to_steer",
+            json!({"targetRunId":RUN,"id":third}),
+        )?;
+        assert_eq!(stopping["turn"]["steeredStop"], true);
+        assert_eq!(fixture.snapshot()?["queue"][0]["id"], third);
+        if manual_stop {
+            fixture.call("turn_stop", json!({"runId":RUN}))?;
+        }
+        fs::write(fixture.home.join("finish"), "")?;
+        let finished = fixture.wait(|shot| shot["turn"]["state"] == "interrupted")?;
+        assert_eq!(finished["chat"]["items"][1]["text"], "Partial response.");
+        let db = folders(&fixture.data)?;
+        let front = session_followup::queued(&db, CHAT, None)?.unwrap();
+        assert_eq!(front.submission.run_id, third);
+        assert_eq!(finished["queue"][1]["id"], NEXT_RUN);
+        if manual_stop {
+            assert!(finished["turn"]["steeredStop"].is_null());
+            assert!(finished["queuePausedReason"].is_string());
+            assert!(front.steer_for_run.is_none());
+        } else {
+            assert_eq!(finished["turn"]["steeredStop"], true);
+            assert_eq!(
+                finished["chat"]["items"][2]["text"],
+                "Steered to next message"
+            );
+            assert!(finished["queuePausedReason"].is_null());
+            assert_eq!(front.steer_for_run.as_deref(), Some(RUN));
+            front
+                .claim(third, session_followup::Dispatch::Automatic)
+                .record(&db, CHAT)?;
+        }
+    }
     Ok(())
 }

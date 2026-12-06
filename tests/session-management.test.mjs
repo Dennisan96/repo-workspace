@@ -234,3 +234,156 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('busy composer shortcuts, queue steering, and Claude resume work through the WebSocket host', {timeout:120_000}, async ()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-steering-'))
+  const repo=join(dir,'release-notes'), data=join(dir,'data')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser,server
+  try {
+    await mkdir(repo)
+    execFileSync('git',['init','--quiet',repo])
+    const fixture=await readFile(new URL('./fixtures/session-management.cjs',import.meta.url))
+    for (const provider of ['codex','claude']) await writeFile(join(dir,provider),fixture,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=data
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:820}})
+    page.setDefaultTimeout(12000)
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+    const queue=page.getByRole('region',{name:'Queue tray'})
+    const row=text=>queue.getByRole('listitem').filter({hasText:text})
+    const primary=page.locator('#queue-followup:visible')
+    const secondary=page.locator('#busy-secondary:visible')
+    const send=async (value,key='Enter')=>{await prompt.fill(value);await prompt.press(key)}
+    const sent=text=>page.locator('.chat-item.user').filter({hasText:text})
+    const steered=text=>sent(text).getByText('Steered',{exact:true})
+    const screenshot=async name=>{
+      const directory=process.env.STEERING_SCREENSHOT_DIR
+      if (directory) await page.screenshot({path:join(directory,name+'.png'),animations:'disabled'})
+    }
+    const expectDraft=async value=>page.waitForFunction(value=>document.querySelector('.workspace-view:not([hidden]) #prompt')?.value===value,value)
+    const setCompact=async ()=>{
+      await page.setViewportSize({width:390,height:820})
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+      const layout=await page.locator('#busy-actions:visible').evaluate(el=>{
+        const composer=el.closest('.composer').getBoundingClientRect()
+        return [...el.children].every(button=>{
+          const bounds=button.getBoundingClientRect()
+          return bounds.left>=composer.left && bounds.right<=composer.right && bounds.right<=window.innerWidth
+            && bounds.top>=composer.top && bounds.bottom<=composer.bottom && bounds.bottom<=window.innerHeight
+        })
+      })
+      assert.equal(layout,true)
+    }
+
+    await chooseWorkspacePath(page,repo)
+    await send('Hold Codex release notes')
+    await page.getByText('Codex accepted the message.',{exact:true}).waitFor()
+    await send('Summarize the release risks')
+    await row('Summarize the release risks').waitFor()
+    assert.equal(await primary.textContent(),'Queue')
+    assert.equal(await secondary.textContent(),'Steer')
+    await prompt.fill('Keep the scope on the release')
+    await screenshot('codex-desktop-controls')
+    await setCompact()
+    await screenshot('codex-compact-controls')
+    await page.setViewportSize({width:1280,height:820})
+    await prompt.press('ControlOrMeta+Enter')
+    await steered('Keep the scope on the release').waitFor()
+    await expectDraft('')
+
+    await send('Save a note about the rollout')
+    await row('Save a note about the rollout').waitFor()
+    await send('Draft stays in the composer','ControlOrMeta+Shift+Enter')
+    await steered('Summarize the release risks').waitFor()
+    assert.equal(await prompt.inputValue(),'Draft stays in the composer')
+    await row('Save a note about the rollout').getByRole('button',{name:'Steer',exact:true}).click()
+    await steered('Save a note about the rollout').waitFor()
+    assert.equal(await prompt.inputValue(),'Draft stays in the composer')
+    const messages=await page.locator('.chat-item').allTextContents()
+    const index=text=>messages.findIndex(message=>message.includes(text))
+    assert.ok(index('Codex accepted')<index('Keep the scope') && index('Keep the scope')<index('Codex continued'))
+    assert.ok(index('Summarize the release risks')<index('Save a note about the rollout'))
+    await screenshot('codex-desktop-transcript')
+    await setCompact()
+    await screenshot('codex-compact-transcript')
+    await page.setViewportSize({width:1280,height:820})
+
+    await send('Keep this rejected draft','ControlOrMeta+Enter')
+    await page.getByText('Steering…',{exact:true}).waitFor()
+    assert.equal(await primary.isDisabled(),true)
+    assert.match(await primary.getAttribute('title'),/being steered/)
+    assert.equal(await prompt.inputValue(),'Keep this rejected draft')
+    await writeFile(join(dir,'reject-steer'),'')
+    await page.getByText('This review turn cannot be steered.',{exact:true}).waitFor()
+    assert.equal(await prompt.inputValue(),'Keep this rejected draft')
+
+    await page.locator('#settings-trigger').click()
+    await page.getByRole('button',{name:'Agents',exact:true}).click()
+    await page.locator('[data-busy-submit-option=steer]').click()
+    await page.getByRole('button',{name:'Back to workspace'}).click()
+    assert.equal(await primary.textContent(),'Steer')
+    assert.equal(await secondary.textContent(),'Queue')
+    await send('Check wording for operators')
+    await steered('Check wording for operators').waitFor()
+    await expectDraft('')
+    await send('Queue a second pass','ControlOrMeta+Enter')
+    await row('Queue a second pass').getByRole('button',{name:'Steer',exact:true}).click()
+    await sent('Queue a second pass').waitFor()
+    await queue.waitFor({state:'hidden'})
+    await page.getByText('Response complete',{exact:true}).waitFor()
+    await send('Hold for approval')
+    await page.getByText('Waiting for your input',{exact:true}).waitFor()
+    await prompt.fill('Queue while waiting for input')
+    await page.locator('#busy-secondary:enabled').waitFor()
+    assert.equal(await primary.isDisabled(),true)
+    assert.match(await primary.getAttribute('title'),/pending request/)
+    await secondary.click()
+    const queuedDuringInput=row('Queue while waiting for input')
+    await queuedDuringInput.waitFor()
+    assert.equal(await queuedDuringInput.getByRole('button',{name:'Steer',exact:true}).isDisabled(),true)
+    await page.getByRole('button',{name:'Stop response'}).click()
+    await page.locator('#turn-state[data-state=interrupted]').waitFor()
+
+    await page.getByRole('button',{name:'New agent session'}).click()
+    await chooseWorkspacePath(page,repo)
+    await setHarness(page,'claude')
+    await send('Hold Claude release review')
+    await page.getByText('Claude accepted the message.',{exact:true}).waitFor()
+    await send('Check the rollout checklist','ControlOrMeta+Enter')
+    await row('Check the rollout checklist').waitFor()
+    await prompt.fill('Hold higher priority wording')
+    assert.equal(await primary.textContent(),'Interrupt & send')
+    assert.match(await primary.getAttribute('title'),/Interrupt current step and continue/)
+    await screenshot('claude-desktop-controls')
+    await setCompact()
+    await screenshot('claude-compact-controls')
+    await prompt.press('Enter')
+    await sent('Hold higher priority wording').waitFor()
+    await page.getByText('Claude saved the final partial response.',{exact:true}).waitFor()
+    await page.locator('.notice.steered-stop').getByText('Steered to next message',{exact:true}).waitFor()
+    await screenshot('claude-compact-resumed')
+    const resumedReceipts=async()=> (await readFile(join(dir,'submissions.jsonl'),'utf8')).trim().split('\n').map(JSON.parse).filter(row=>row.provider==='claude')
+    assert.deepEqual((await resumedReceipts()).map(row=>[row.resumed,row.input[0].text]),[
+      [false,'Hold Claude release review'],[true,'Hold higher priority wording'],
+    ])
+    await row('Check the rollout checklist').waitFor()
+    assert.equal(await page.locator('#queue-paused:visible').count(),0)
+    await writeFile(join(dir,'release-claude'),'')
+    await sent('Check the rollout checklist').waitFor()
+    await queue.waitFor({state:'hidden'})
+    await page.getByText('Response complete',{exact:true}).waitFor()
+    assert.deepEqual((await resumedReceipts())[2].input[0].text,'Check the rollout checklist')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
