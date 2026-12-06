@@ -3,6 +3,7 @@ use super::*;
 pub(super) static REGISTRATION: Registration = Registration {
     id: "codex",
     label: "Codex",
+    steer_mode: SteerMode::NativeInTurn,
     different_session:
         "Codex opened a different thread. The original session could not be confirmed.",
     valid_resume_id,
@@ -159,6 +160,8 @@ pub(super) struct Codex {
     children: HashMap<String, CodexChild>,
     attachments: HashMap<String, String>,
     next_attachment: usize,
+    pending_steer: Option<(String, String)>,
+    next_steer: usize,
 }
 
 struct CodexChild {
@@ -239,11 +242,68 @@ impl Adapter for Codex {
             ));
         }
     }
+
+    fn steer(
+        &mut self,
+        cx: &mut Context,
+        steer: SteerInput,
+        out: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        if self.pending_steer.is_some() {
+            return Err("Codex is still confirming the previous steer.".into());
+        }
+        let (Some(thread_id), Some(turn_id)) = (&cx.identity, &self.turn_id) else {
+            return Err("Codex has no active turn to steer.".into());
+        };
+        let input = self
+            .user_input(&steer.prompt, &steer.skills, &steer.images, cx.private)?
+            .ok_or("Codex is still loading skills. Try again shortly.")?;
+        self.next_steer += 1;
+        let rpc_id = format!("workspace-steer-{}", self.next_steer);
+        out.push(rpc(
+            &rpc_id,
+            "turn/steer",
+            json!({
+                "threadId": thread_id,
+                "expectedTurnId": turn_id,
+                "input": input,
+                "clientUserMessageId": steer.id,
+            }),
+        ));
+        self.pending_steer = Some((rpc_id, steer.id));
+        Ok(())
+    }
 }
 
 impl Codex {
     fn response(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
         let result = &m["result"];
+        if self
+            .pending_steer
+            .as_ref()
+            .is_some_and(|(rpc_id, _)| m["id"] == *rpc_id)
+        {
+            let (_, id) = self.pending_steer.take().expect("matching steer");
+            let error = &m["error"];
+            if error.is_null() && string(&result["turnId"]).is_some() {
+                out.push(Action::SteerAccepted { id });
+            } else {
+                let reason = codex_error(error, "Codex did not confirm the steer.");
+                let message = reason.to_ascii_lowercase();
+                let retry_as_next_turn = message.contains("no active turn to steer")
+                    || message.contains("turn has already ended")
+                    || message.contains("turn already ended")
+                    || (message.contains("expected active turn id")
+                        && message.contains("but found"))
+                    || (message.contains("expectedturnid") && message.contains("mismatch"));
+                out.push(Action::SteerRejected {
+                    id,
+                    reason,
+                    retry_as_next_turn,
+                });
+            }
+            return;
+        }
         if let Some(thread) = string(&m["id"]).and_then(|id| self.attachments.remove(id)) {
             self.child_attached(cx, &thread, result, out);
             return;
@@ -427,35 +487,60 @@ impl Codex {
     }
 
     fn deliver(&self, cx: &mut Context, out: &mut Vec<Action>) {
+        if cx.phase != Phase::Starting {
+            return;
+        }
         let Some(thread_id) = cx.identity.as_deref() else {
             return;
         };
-        let mut input = vec![json!({"type":"text","text":self.prompt,"text_elements":[]})];
-        let leading = self.prompt.split_whitespace().next();
-        let manual_skill = leading
+        let input = match self.user_input(&self.prompt, &cx.skills, &cx.images, cx.private) {
+            Ok(Some(input)) => input,
+            Ok(None) => return, // Discovery can finish after thread/start.
+            Err(error) => {
+                cx.finish(Some(error), out);
+                return;
+            }
+        };
+        let message = rpc_value(
+            TURN,
+            "turn/start",
+            json!({"threadId":thread_id,"input":input}),
+        );
+        cx.images.clear();
+        cx.deliver(message, out);
+    }
+
+    fn user_input(
+        &self,
+        prompt: &str,
+        selections: &[SkillInput],
+        images: &[crate::session_images::Image],
+        private: bool,
+    ) -> Result<Option<Vec<Value>>, String> {
+        let mut input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
+        let manual_skill = prompt
+            .split_whitespace()
+            .next()
             .and_then(|word| word.strip_prefix('/'))
-            .filter(|_| !cx.private);
-        if !cx.skills.is_empty() || manual_skill.is_some() {
-            // Discovery can finish after thread/start. Keep the skill association in either ordering.
-            let Some(skills) = &self.skills else { return };
-            for selection in &cx.skills {
+            .filter(|_| !private);
+        if !selections.is_empty() || manual_skill.is_some() {
+            let Some(skills) = &self.skills else {
+                return Ok(None);
+            };
+            for selection in selections {
                 let available = skills.iter().any(|skill| {
                     skill["name"] == selection.name && skill["path"] == selection.path
                 });
                 if !available {
-                    cx.finish(
-                        Some(format!(
-                            "Codex skill `{}` is unavailable. Remove it from the draft and open the skill picker to choose again.",
-                            selection.name
-                        )),
-                        out,
-                    );
-                    return;
+                    return Err(format!(
+                        "Codex skill `{}` is unavailable. Remove it from the draft and open the skill picker to choose again.",
+                        selection.name
+                    ));
                 }
                 input.push(json!({"type":"skill","name":selection.name,"path":selection.path}));
             }
             if let Some(name) =
-                manual_skill.filter(|name| !cx.skills.iter().any(|skill| skill.name == *name))
+                manual_skill.filter(|name| !selections.iter().any(|skill| skill.name == *name))
             {
                 if let Some(skill) = skills.iter().find(|skill| skill["name"] == name) {
                     input.push(json!({"type":"skill","name":skill["name"],"path":skill["path"]}));
@@ -463,18 +548,11 @@ impl Codex {
             }
         }
         input.extend(
-            std::mem::take(&mut cx.images)
-                .into_iter()
+            images
+                .iter()
                 .map(|image| json!({"type":"image","url":image.data_url()})),
         );
-        cx.deliver(
-            rpc_value(
-                TURN,
-                "turn/start",
-                json!({"threadId":thread_id,"input":input}),
-            ),
-            out,
-        );
+        Ok(Some(input))
     }
 
     fn event(&mut self, cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
@@ -808,11 +886,11 @@ impl CodexChild {
     }
 }
 
-fn rpc(id: i64, method: &str, params: Value) -> Action {
+fn rpc(id: impl Serialize, method: &str, params: Value) -> Action {
     Action::Write(rpc_value(id, method, params))
 }
 
-fn rpc_value(id: i64, method: &str, params: Value) -> Value {
+fn rpc_value(id: impl Serialize, method: &str, params: Value) -> Value {
     if params.is_null() {
         json!({"id":id,"method":method})
     } else {

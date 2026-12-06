@@ -18,6 +18,7 @@ let savedAppearance = {
   theme: applyTheme(readCachedTheme().id).id,
   docFont: applyDocFont(readCachedDocFont()),
   uiDensity: applyUiDensity(readCachedUiDensity()),
+  busySubmitBehavior: 'queue',
 }
 let appearance = savedAppearance
 
@@ -45,6 +46,7 @@ const settingsPage = mountSettingsPage(document, {
   onThemeSelect: value => saveAppearance('theme', value),
   onDocFontSelect: value => saveAppearance('docFont', value),
   onDensitySelect: value => saveAppearance('uiDensity', value),
+  onBusySubmitSelect: value => saveAppearance('busySubmitBehavior', value),
   getWorkspaceScope: () => views.get(current?.id)?.settingsScope ?? null,
   getHarnesses: () => settingsAgents ?? harnesses(),
   onOpenChange(open) {
@@ -60,8 +62,10 @@ function showAppearance(next) {
   }
   if (appearance.docFont !== next.docFont) applyDocFont(next.docFont)
   if (appearance.uiDensity !== next.uiDensity) applyUiDensity(next.uiDensity)
+  const busyActionChanged=appearance.busySubmitBehavior!==next.busySubmitBehavior
   appearance = next
   settingsPage.syncAppearance(appearance)
+  if (busyActionChanged) for (const view of views.values()) view.updateControls()
 }
 
 function orderWorkspacePanes(root) {
@@ -104,6 +108,7 @@ function readSavedAppearance(stored, revision) {
     theme: resolveTheme(stored?.theme).id,
     docFont: resolveDocFont(stored?.docFont),
     uiDensity: resolveUiDensity(stored?.uiDensity),
+    busySubmitBehavior: stored?.busySubmitBehavior === 'steer' ? 'steer' : 'queue',
   }
   showAppearance(savedAppearance)
 }
@@ -835,6 +840,9 @@ function makeView(record) {
       save.click()
     },
   })
+  const macKeyboard=/Mac|iPhone|iPad/.test(navigator.platform)
+  const primaryBusyAction=()=>appearance.busySubmitBehavior
+  const secondaryBusyAction=()=>primaryBusyAction()==='queue' ? 'steer' : 'queue'
   function controls() {
     const agent=findHarness(record.harness)
     const sessionArchived=Boolean(record.archivedAt)
@@ -857,12 +865,22 @@ function makeView(record) {
     })
     codeEvidence.setAvailability(bound && !archived && !folderStale,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
-    el('start').disabled=archived || folderStale || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
-    el('start').hidden=chat.busy
-    el('queue-followup').hidden=!chat.busy
-    const queueButton=/** @type {HTMLButtonElement} */ (el('queue-followup'))
-    queueButton.disabled=archived || folderStale || !agent || !chat.canSubmit || !chat.canQueue || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    const blocked=archived || folderStale || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
+    const start=/** @type {HTMLButtonElement} */ (el('start'))
+    if (chat.busy) {
+      const steer=primaryBusyAction()==='steer'
+      const label=steer ? 'Steer turn' : 'Queue message'
+      const hint=steer ? chat.steerHint : 'Queue message'
+      const reason=steer ? chat.steerBlock : chat.queueBlock
+      start.setAttribute('aria-label',label)
+      start.title=reason || hint+' (Enter)'
+      start.disabled=blocked || (steer ? !chat.canSteer : !chat.canQueue)
+    } else {
+      start.setAttribute('aria-label','Send message')
+      start.title='Send message'
+      start.disabled=blocked
+    }
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
@@ -1039,8 +1057,16 @@ function makeView(record) {
   })
   chat.renderHighlights()
   prompt.onkeydown=e=>{
-    if(e.key==='Enter' && !e.shiftKey && !e.isComposing && !e.defaultPrevented) {
-      e.preventDefault(); composer.requestSubmit()
+    if (e.key!=='Enter' || e.isComposing || e.defaultPrevented) return
+    if (chat.busy && e.altKey) return
+    const modified=macKeyboard ? e.metaKey : e.ctrlKey
+    if (chat.busy && modified) {
+      e.preventDefault()
+      if (e.shiftKey) chat.promoteOldest()
+      else submitComposer(secondaryBusyAction())
+    } else if (!e.shiftKey && (!chat.busy || (!e.metaKey && !e.ctrlKey))) {
+      e.preventDefault()
+      composer.requestSubmit()
     }
   }
   function attachReference(reference,editor) {
@@ -1052,11 +1078,9 @@ function makeView(record) {
   }
   el('stop').onclick=()=>chat.stop()
   el('restore-session').onclick=()=>changeSession(record,{kind:'restore'}).then(()=>prompt.focus()).catch(error=>{status.textContent=String(error)})
-  composer.onsubmit=e=>{
-    e.preventDefault()
-    const queue=chat.busy
+  function submitComposer(action) {
     if(initializing || record.archivedAt || choosing || archived || folderStale || !findHarness(record.harness) ||
-      !chat.canSubmit || (queue && !chat.canQueue) || artifact.savingFeedback)return
+      !chat.canSubmit || (action==='queue' && !chat.canQueue) || (action==='steer' && !chat.canSteer) || artifact.savingFeedback)return
     if(artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
@@ -1064,7 +1088,12 @@ function makeView(record) {
     }
     if(!bound){folderPicker.open();return}
     const expected=binding
-    void recordPreviewWidth(true).then(()=>chat.submit(expected,queue))
+    const targetRunId=chat.runId
+    void recordPreviewWidth(true).then(()=>chat.submit(expected,action,targetRunId))
+  }
+  composer.onsubmit=e=>{
+    e.preventDefault()
+    submitComposer(chat.busy ? primaryBusyAction() : 'send')
   }
   async function restore() {
     let chatError
