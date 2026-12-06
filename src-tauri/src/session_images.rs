@@ -157,6 +157,7 @@ pub fn submission_images(db: &Connection, session: &str, item: &mut Value) -> Re
             .as_str()
             .context("Invalid image attachment ID.")?
             .to_owned();
+        ensure!(!id.starts_with("out-"), "Choose a composer attachment.");
         ensure!(ids.insert(id.clone()), "The same image was attached twice.");
         let (name, image) = read_image(db, session, &id)?
             .context("An attached image is unavailable. Review the draft.")?;
@@ -173,6 +174,12 @@ pub fn submission_images(db: &Connection, session: &str, item: &mut Value) -> Re
 
 pub fn require_available(db: &Connection, session: &str, item: &Value) -> Result<()> {
     for image in item["images"].as_array().into_iter().flatten() {
+        ensure!(
+            image["id"]
+                .as_str()
+                .is_some_and(|id| !id.starts_with("out-")),
+            "Choose a composer attachment."
+        );
         let exists = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM session_images WHERE session=? AND id=?)",
             params![session, image["id"].as_str()],
@@ -187,7 +194,7 @@ pub fn set_draft(db: &Connection, session: &str, item: &Value, draft: bool) -> R
     let mut changed = 0;
     for image in item["images"].as_array().into_iter().flatten() {
         changed += db.execute(
-            "UPDATE session_images SET draft=? WHERE session=? AND id=? AND draft<>?",
+            "UPDATE session_images SET draft=? WHERE session=? AND id=? AND draft<>? AND id NOT GLOB 'out-*'",
             params![draft, session, image["id"].as_str(), draft],
         )?;
     }
@@ -209,7 +216,7 @@ pub fn touch_draft(db: &Connection, session: &str) -> Result<()> {
 pub fn delete_if_unused(db: &Connection, session: &str, item: &Value) -> Result<()> {
     for image in item["images"].as_array().into_iter().flatten() {
         db.execute(
-            "DELETE FROM session_images AS image WHERE image.session=? AND image.id=? AND image.draft=0
+            "DELETE FROM session_images AS image WHERE image.session=? AND image.id=? AND image.draft=0 AND image.id NOT GLOB 'out-*'
              AND NOT EXISTS(
                 SELECT 1 FROM session_followups q, json_each(q.submission,'$.userItem.images') i
                 WHERE q.session=image.session AND json_extract(i.value,'$.id')=image.id

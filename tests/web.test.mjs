@@ -2308,3 +2308,119 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('preview receipts retain large PNGs and correlate reversed completions across the browser bridge', {timeout:120_000}, async()=>{
+  const {createHash}=await import('node:crypto')
+  const dir=await mkdtemp(join(tmpdir(),'workspace-output-images-'))
+  const data=join(dir,'data')
+  const repo=join(dir,'output-project')
+  const envNames=['PATH','REPO_WORKSPACE_WEB_DATA','REPO_WORKSPACE_PREVIEW_BROWSER']
+  const oldEnv=Object.fromEntries(envNames.map(name=>[name,process.env[name]]))
+  let server,browser
+  async function serve() {
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5349,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    return 'http://127.0.0.1:'+server.httpServer.address().port
+  }
+  try {
+    await mkdir(repo)
+    for (const [source,target] of [['output-image-codex.cjs','codex'],['output-image-browser.cjs','preview-browser']]) {
+      const script=await readFile(new URL('./fixtures/'+source,import.meta.url),'utf8')
+      await writeFile(join(dir,target),'#!/usr/bin/env node\n'+script,{mode:0o700})
+    }
+    process.env.PATH=dir+':'+oldEnv.PATH
+    process.env.REPO_WORKSPACE_WEB_DATA=data
+    process.env.REPO_WORKSPACE_PREVIEW_BROWSER=join(dir,'preview-browser')
+    const origin=await serve()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:830}})
+    page.setDefaultTimeout(30000)
+    await page.goto(origin)
+    await chooseWorkspacePath(page,repo)
+    const draftPng='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Zgn0AAAAASUVORK5CYII='
+    await page.locator('#image-file').setInputFiles({name:'fixture-upload.png',mimeType:'image/png',buffer:Buffer.from(draftPng,'base64')})
+    await page.getByText('fixture-upload.png',{exact:true}).waitFor()
+    await page.getByRole('textbox',{name:'Message',exact:true}).fill('Check the output preview receipts.')
+    await page.getByRole('button',{name:'Send message'}).click()
+    await page.locator('#stop').waitFor({state:'visible'})
+    await page.locator('#stop').waitFor({state:'hidden'})
+    assert.match(await page.locator('body').innerText(),/Preview checks finished\./)
+    await page.getByRole('list',{name:'Sent images'}).getByText('fixture-upload.png',{exact:true}).waitFor()
+    const screenshotDir=process.env.OUTPUT_IMAGE_SCREENSHOT_DIR
+    if (screenshotDir) await page.screenshot({path:join(screenshotDir,'output-image-session.png')})
+
+    const {sessionId,items,revision}=await page.evaluate(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      const {activeSession:sessionId}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
+      const {chat,revision}=await invoke('turn_snapshot',{sessionId})
+      return {sessionId,items:chat.items,revision}
+    })
+    const fixture=JSON.parse(await readFile(join(data,'fixture-output.json'),'utf8'))
+    assert.ok(fixture.serializedSize>6*1024*1024)
+    assert.ok(!JSON.stringify(items).includes('base64'))
+    assert.ok(!JSON.stringify(items).includes('...'))
+    const previews=['large-preview','small-preview','receipt-only','missing-preview'].map(id=>
+      items.find(item=>item.id.endsWith(':call-'+id))?.parts)
+    for (const [index,id] of ['large-preview','small-preview','receipt-only'].entries()) {
+      assert.equal(JSON.parse(previews[index][0].text).diagramId,id)
+      assert.equal(previews[index][1].type,'image')
+      assert.equal(previews[index][1].slot,1)
+      assert.match(previews[index][1].imageId,/^out-/)
+    }
+    assert.equal(JSON.parse(previews[3][0].text).diagramId,'missing-preview')
+    assert.equal(previews[3][1].reason,'Image content is unavailable.')
+    const ids=previews.slice(0,3).map(parts=>parts[1].imageId)
+    assert.equal(new Set(ids).size,3)
+    const transcriptPath=join(data,'session-events',sessionId+'.jsonl')
+    const trace=await readFile(transcriptPath,'utf8')
+    assert.ok(trace.includes('call-large-preview'))
+    assert.ok(!trace.includes('base64') && !trace.includes('iVBORw0KGgo') && !trace.includes('_workspacePreviewReceipt'))
+
+    await server.close()
+    await rename(repo,repo+'-moved')
+    const reopened=await serve()
+    await page.goto(reopened)
+    const restored=await page.evaluate(async({sessionId,ids})=>{
+      const {invoke}=await import('/src/transport.js')
+      const {chat,revision}=await invoke('turn_snapshot',{sessionId})
+      const results=[]
+      for (const id of ids) {
+        const {url}=await invoke('read_session_image',{sessionId,id})
+        const image=new Image()
+        image.src=url
+        await image.decode()
+        results.push({url,width:image.naturalWidth,height:image.naturalHeight})
+      }
+      const error=await invoke('read_session_image',{sessionId:crypto.randomUUID(),id:ids[0]})
+        .then(()=>'',error=>error.message)
+      return {items:chat.items,revision,results,error}
+    },{sessionId,ids})
+    assert.deepEqual(restored.items,items)
+    assert.equal(restored.revision,revision)
+    assert.match(restored.error,/unavailable/)
+    for(const [index,{url,width,height}] of restored.results.entries()) {
+      const png=Buffer.from(url.split(',')[1],'base64')
+      assert.equal(createHash('sha256').update(png).digest('hex'),fixture.hashes[index])
+      assert.deepEqual([width,height],[previews[index][1].width,previews[index][1].height])
+    }
+    if (screenshotDir) {
+      await page.evaluate(url=>{
+        const img=document.createElement('img')
+        img.src=url
+        img.style='position:fixed;z-index:9999;top:20px;right:20px;max-width:60vw;max-height:70vh;background:white'
+        document.body.append(img)
+      },restored.results[0].url)
+      await page.screenshot({path:join(screenshotDir,'output-image-lazy-read.png')})
+    }
+    const receipts=execFileSync('sqlite3',[join(data,'workspace.sqlite'),'SELECT count(*) FROM preview_receipts'],{encoding:'utf8'})
+    assert.equal(receipts.trim(),'0')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    for (const [name,value] of Object.entries(oldEnv)) {
+      if (value===undefined) delete process.env[name]
+      else process.env[name]=value
+    }
+    await rm(dir,{recursive:true,force:true})
+  }
+})

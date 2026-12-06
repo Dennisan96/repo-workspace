@@ -2072,3 +2072,233 @@ fn claude_steer_preserves_partial_text_and_prioritizes_the_followup_unless_stopp
     }
     Ok(())
 }
+
+#[test]
+fn output_image_slots_survive_rollback_replay_source_rename_and_restart() -> Result<()> {
+    use crate::output_images::{Content, Output, Part, Source, Unavailable};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{codecs::png::PngEncoder, ImageEncoder};
+
+    let fixture = WorkspaceFixture::new()?;
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(
+        &[32, 96, 128, 255],
+        1,
+        1,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    fs::write(fixture.repo.join("chart.png"), &png)?;
+    let upload = fixture.call(
+        "add_session_image",
+        json!({"image":{
+            "name":"draft.png","mime":"image/png","data":STANDARD.encode(&png)
+        }}),
+    )?;
+    let draft = upload["images"][0]["id"].as_str().unwrap();
+    let (mut db, claim, original) = fixture.claim(&submission(&fixture, RUN, 0))?;
+    db.execute(
+        "INSERT INTO session_catalog(session,title,folder) VALUES (?,?,?) ON CONFLICT(session) DO NOTHING",
+        rusqlite::params![CHAT, "Image fixture", fixture.repo.to_str().unwrap()],
+    )?;
+    let identity = folder_identity(&fixture.repo)?;
+    let folder = (fixture.repo.as_path(), identity.as_str());
+    let parent = format!("{RUN}:shared-id");
+    let child = format!("{RUN}:subagent:\"child\":entry:shared-id");
+    let mut snapshot = original.clone();
+    snapshot.accept("codex", false);
+    snapshot.publish(
+        json!({"id":parent,"kind":"assistant","text":"Legacy text"}),
+        false,
+    );
+    snapshot.publish(json!({"id":child,"kind":"activity","childId":format!("{RUN}:subagent:\"child\""),"state":"Done"}), false);
+    let source = |path: &str, sha256: Option<String>| Source::Workspace {
+        path: path.into(),
+        sha256,
+    };
+    let image = |slot, source| Part {
+        slot,
+        content: Content::Image {
+            source,
+            caption: Some(format!("Chart {slot}")),
+        },
+    };
+    let outputs = [
+        (
+            parent.clone(),
+            Output::Parts(vec![
+                image(2, source("chart.png", None)),
+                Part {
+                    slot: 0,
+                    content: Content::Text("Read this first.".into()),
+                },
+                image(1, source("chart.png", None)),
+                image(3, source("chart.png", Some("wrong digest".into()))),
+                image(4, source("absent.png", None)),
+                image(5, Source::Unavailable(Unavailable::Unsupported)),
+                image(
+                    6,
+                    Source::Inline {
+                        mime: "image/png".into(),
+                        base64: "iVBORw0KGgo=".into(),
+                    },
+                ),
+                image(
+                    7,
+                    Source::Inline {
+                        mime: "image/png".into(),
+                        base64: "A".repeat(crate::output_images::MAX_ENCODED + 1),
+                    },
+                ),
+            ]),
+        ),
+        (
+            child.clone(),
+            Output::Parts(vec![image(0, source("chart.png", None))]),
+        ),
+    ];
+    let write = |db: &mut rusqlite::Connection,
+                 previous: &session_store::Snapshot,
+                 next: &mut session_store::Snapshot| {
+        session_store::update_with_output(db, CHAT, previous, next, folder, &outputs)
+    };
+    db.execute_batch("CREATE TRIGGER force_output_rollback BEFORE INSERT ON chats BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;")?;
+    assert!(write(&mut db, &original, &mut snapshot)
+        .unwrap_err()
+        .to_string()
+        .contains("fixture rollback"));
+    assert_eq!(session_store::read(&db, CHAT)?.revision, original.revision);
+    let count = |db: &rusqlite::Connection| {
+        db.query_row(
+            "SELECT count(*) FROM session_images WHERE id GLOB 'out-*'",
+            [],
+            |row| row.get::<_, usize>(0),
+        )
+    };
+    assert_eq!(count(&db)?, 0);
+    db.execute_batch("DROP TRIGGER force_output_rollback")?;
+    write(&mut db, &original, &mut snapshot)?;
+    assert_eq!(count(&db)?, 1);
+    assert!(
+        write(&mut db, &original, &mut snapshot).is_err(),
+        "stale revision committed"
+    );
+    let items = &snapshot.chat["items"];
+    let parts = &items[1]["parts"];
+    let id = parts[1]["imageId"].as_str().unwrap();
+    assert_eq!(
+        parts[0],
+        json!({"type":"text","slot":0,"text":"Read this first."})
+    );
+    assert_eq!(parts[1]["caption"], "Chart 1");
+    assert_eq!(parts[2]["caption"], "Chart 2");
+    assert_eq!(parts[2]["imageId"], id);
+    assert_eq!(items[2]["parts"][0]["imageId"], id);
+    assert_eq!(
+        parts[3]["reason"],
+        "Image source changed before it could be saved."
+    );
+    assert_eq!(parts[4]["reason"], "Image content is unavailable.");
+    assert_eq!(parts[5]["reason"], "Unsupported image source or format.");
+    assert_eq!(parts[6]["reason"], "Invalid or corrupt image.");
+    assert_eq!(parts[7]["reason"], "Image exceeds the output size limit.");
+    assert!(!snapshot.chat.to_string().contains(&STANDARD.encode(&png)));
+    let id = id.to_owned();
+    let saved_parts = parts.clone();
+    fs::rename(
+        fixture.repo.join("chart.png"),
+        fixture.repo.join("moved.png"),
+    )?;
+    let mut next = snapshot.clone();
+    next.publish(
+        json!({"id":parent,"kind":"assistant","text":" continued."}),
+        true,
+    );
+    next.publish(
+        json!({"id":child,"kind":"activity","state":"Interrupted"}),
+        false,
+    );
+    write(&mut db, &snapshot, &mut next)?;
+    assert_eq!(
+        &next.chat["items"][1]["parts"].as_array().unwrap()[..3],
+        &saved_parts.as_array().unwrap()[..3]
+    );
+    assert_eq!(next.chat["items"][1]["text"], "Legacy text continued.");
+    assert_eq!(next.chat["items"][2]["parts"][0]["imageId"], id);
+    assert_eq!(count(&db)?, 1);
+    next.finish(session_store::Status::Completed, None);
+    let previous = session_store::read(&db, CHAT)?;
+    session_store::update(&mut db, CHAT, &previous, &mut next)?;
+    drop(db);
+    drop(claim);
+
+    let host = Shared::default();
+    let snapshot = fixture.call_from(&host, "turn_snapshot", json!({}))?;
+    assert_eq!(snapshot["chat"]["items"][1]["parts"][1]["imageId"], id);
+    let read = fixture.call_from(&host, "read_session_image", json!({"id":id}))?;
+    assert_eq!(
+        read["url"],
+        format!("data:image/png;base64,{}", STANDARD.encode(&png))
+    );
+    assert_eq!(
+        fixture.call_from(&host, "read_session_draft", json!({}))?["images"][0]["id"],
+        draft
+    );
+    let request = serde_json::from_value(json!({"command":"read_session_image","args":{"id":id}}))?;
+    assert!(dispatch(&fixture.data, &host, NEXT_RUN, request).is_err());
+    fixture.call_from(
+        &host,
+        "manage_session",
+        json!({"operation":{"kind":"delete"}}),
+    )?;
+    assert!(fixture
+        .call_from(&host, "read_session_image", json!({"id":id}))
+        .is_err());
+    assert_eq!(count(&session_store::open(&fixture.data)?)?, 0);
+    Ok(())
+}
+
+#[test]
+fn preview_receipts_isolate_claims_and_discard_abandoned_results_on_recovery() -> Result<()> {
+    use crate::{diagram_preview::Preview, preview_receipts};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{codecs::png::PngEncoder, ImageEncoder};
+
+    let fixture = WorkspaceFixture::new()?;
+    let (mut db, claim, _) = fixture.claim(&submission(&fixture, RUN, 0))?;
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes).write_image(
+        &[0, 0, 0, 255],
+        1,
+        1,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    let mut preview = Preview {
+        png: STANDARD.encode(bytes),
+        report: json!({"diagramId":"fixture","image":{"width":1,"height":1}}),
+    };
+    preview_receipts::stage(&mut db, CHAT, RUN, None, &mut preview)?;
+    let content = json!([{"type":"text","text":preview.report.to_string()}]);
+    let completion = preview_receipts::Completion::from_content(None, &content);
+    let tx = db.transaction()?;
+    assert!(preview_receipts::claim(&tx, NEXT_RUN, RUN, "item", &completion)?.is_none());
+    assert!(preview_receipts::claim(&tx, CHAT, NEXT_RUN, "item", &completion)?.is_none());
+    assert!(preview_receipts::claim(&tx, CHAT, RUN, "item", &completion)?.is_some());
+    assert!(preview_receipts::claim(&tx, CHAT, RUN, "item", &completion)?.is_some());
+    assert!(preview_receipts::claim(&tx, CHAT, RUN, "other-item", &completion)?.is_none());
+    tx.commit()?;
+    preview
+        .report
+        .as_object_mut()
+        .unwrap()
+        .remove(preview_receipts::REPORT_KEY);
+    preview_receipts::stage(&mut db, CHAT, RUN, Some("abandoned"), &mut preview)?;
+    let recovered = session_store::recover_locked(&mut db, &fixture.data, CHAT)?;
+    drop(claim);
+    assert!(!recovered.active());
+    let remaining: usize = db.query_row("SELECT count(*) FROM preview_receipts", [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(remaining, 0);
+    assert!(preview_receipts::stage(&mut db, CHAT, RUN, None, &mut preview).is_err());
+    Ok(())
+}
