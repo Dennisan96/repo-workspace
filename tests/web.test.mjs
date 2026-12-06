@@ -1555,7 +1555,10 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     const status=page.locator('#diagram-move-preview')
     const editor=page.getByRole('dialog',{name:'Edit diagram · Event routing'})
     const saveCanvas=()=>editor.getByRole('button',{name:'Commit version',exact:true}).click()
-    const cancelCanvas=()=>editor.getByRole('button',{name:'Cancel',exact:true}).click()
+    const cancelCanvas=async()=>{
+      await editor.getByRole('button',{name:'Cancel',exact:true}).click()
+      await page.locator('.diagram-canvas-editor').waitFor({state:'detached'})
+    }
     const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
     const dragRouter=async (dx,dy)=>{
       await box('router').scrollIntoViewIfNeeded()
@@ -1563,15 +1566,15 @@ test('document diagram shortcuts commit through the canvas while agent proposals
       await page.mouse.move(node.x+node.width/2,node.y+node.height/2)
       await page.mouse.down()
       await page.mouse.move(node.x+node.width/2+dx,node.y+node.height/2+dy,{steps:6})
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)))
     }
     await dragRouter(32,16)
     const draftMove=await point('router')
     await page.mouse.up()
     await editor.waitFor()
     assert.deepEqual(await point('router',editor),draftMove)
-    assert.deepEqual(await point('router'),router)
+    assert.deepEqual(await point('router'),draftMove)
     await cancelCanvas()
-    await editor.waitFor({state:'hidden'})
     assert.deepEqual(await point('router'),router)
     await changes.click()
     await queue.getByRole('button',{name:'Accept all',exact:true}).click()
@@ -1620,7 +1623,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     await page.mouse.up()
     await editor.waitFor()
     assert.deepEqual(await point('router',editor),moved)
-    assert.deepEqual(await point('router'),router)
+    assert.deepEqual(await point('router'),moved)
     assert.deepEqual(await point('email',editor),worker)
     assert.deepEqual(await point('webhook',editor),webhooks)
     const movedPort=await part('send',editor).locator('.workspace-diagram-wire').evaluate(el=>{
@@ -1696,7 +1699,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     await page.keyboard.press('Enter')
     await editor.waitFor()
     assert.deepEqual(await point('audit',editor),[audit[0],audit[1]+40])
-    assert.deepEqual(await point('audit'),audit)
+    assert.deepEqual(await point('audit'),[audit[0],audit[1]+40])
     await part('audit',editor).locator(':scope:focus').waitFor()
     if (screenshots) await page.screenshot({path:join(screenshots,'04-narrow-keyboard-draft.png')})
     await saveCanvas()
@@ -1717,13 +1720,14 @@ test('document diagram shortcuts commit through the canvas while agent proposals
         touchPoints:[{...contact,x:x+step*dx,y:y+step*5}]})
     }
     await figure.locator('.moving-node-target').waitFor()
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)))
     const touched=await point('router')
     assert.notDeepEqual(touched,moved)
     await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
     await editor.waitFor()
     assert.deepEqual(await point('router',editor),touched)
+    assert.deepEqual(await point('router'),touched)
     await cancelCanvas()
-    await editor.waitFor({state:'hidden'})
     assert.deepEqual(await point('router'),moved)
     assert.notEqual(await wire.getAttribute('d'),originalPath)
 
