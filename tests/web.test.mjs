@@ -1,3 +1,4 @@
+import {ganttFixture,barFixture} from './fixtures/gantt-chart.mjs'
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -433,9 +434,11 @@ const artifact=(name,args)=>{
   return result.content
 }
 const draft=${JSON.stringify(await readFile(new URL('./fixtures/google-docs-review.md',import.meta.url),'utf8'))}
-const diagram=${JSON.stringify(flowExtensions)}
+const flow=${JSON.stringify(flowExtensions)}
+const rollout=${JSON.stringify(ganttFixture)}
+const latency=${JSON.stringify(barFixture)}
 
-function preview(source){
+function preview(source,diagram=flow){
   const content=artifact('preview_diagram',{diagram})
   const report=JSON.parse(content.find(item=>item.type==='text').text)
   const image=content.find(item=>item.type==='image')
@@ -475,7 +478,11 @@ createInterface({input:process.stdin}).on('line',line=>{
         if(!stat.size)return
         fs.unwatchFile(gate)
         let outcome
-        try { outcome='Rendered without a view at '+preview('open_panel')+' px.' } catch(error){ outcome=error.message }
+        try {
+          const width=preview('open_panel',rollout)
+          if (preview('open_panel',latency)!==width) throw Error('Chart used a different saved panel width.')
+          outcome='Rendered without a view at '+width+' px.'
+        } catch(error){ outcome=error.message }
         send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'preview',delta:outcome}})
         send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
         fs.writeFileSync(${JSON.stringify(join(dir,'preview-outcome'))},outcome)

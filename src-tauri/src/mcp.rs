@@ -40,8 +40,47 @@ fn flow_diagram_schema(id: &Value, label: &Value) -> Value {
     }})
 }
 
-fn diagram_schema(flow: &Value) -> Value {
-    json!({"oneOf":[flow]})
+fn gantt_diagram_schema(id: &Value, label: &Value) -> Value {
+    let name = json!({"type":"string","maxLength":label["maxLength"],"pattern":"\\S"});
+    let time = json!({"type":"number","minimum":0,"maximum":365});
+    json!({"type":"object","description":"A rollout timeline. Items use offsets in the chosen unit from start_date or the first timeline unit.","required":["type","id","sections","tasks"],"additionalProperties":false,"properties":{
+        "type":{"const":"gantt"},"id":id,"title":label,
+        "unit":{"enum":["hour","day","week","sprint","phase"],"default":"week"},
+        "start_date":{"type":"string","format":"date","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "sections":{"type":"array","minItems":1,"maxItems":10,"items":{
+            "type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":name}
+        }},
+        "tasks":{"type":"array","minItems":1,"maxItems":36,"items":{
+            "type":"object","required":["id","section","label","start","duration"],"additionalProperties":false,
+            "properties":{"id":id,"section":id,"label":name,"start":time,"duration":time,
+                "kind":{"enum":["task","milestone"]},"status":{"enum":["planned","active","done","critical"]},
+                "depends_on":{"type":"array","maxItems":35,"uniqueItems":true,"items":id}},
+            "if":{"required":["kind"],"properties":{"kind":{"const":"milestone"}}},
+            "else":{"properties":{"duration":{"exclusiveMinimum":0}}}
+        }}
+    }})
+}
+
+fn chart_diagram_schema(id: &Value, label: &Value) -> Value {
+    let name = json!({"type":"string","maxLength":label["maxLength"],"pattern":"\\S"});
+    json!({"type":"object","description":"A bar or line chart with one value per category in each series.","required":["type","id","chart_kind","categories","series"],"additionalProperties":false,"properties":{
+        "type":{"const":"chart"},"id":id,"title":label,"chart_kind":{"enum":["bar","line"]},
+        "x_label":label,"y_label":label,"y_unit":{"type":"string","maxLength":24},
+        "y_min":{"type":"number"},"y_max":{"type":"number"},
+        "categories":{"type":"array","minItems":1,"maxItems":24,"items":name},
+        "series":{"type":"array","minItems":1,"maxItems":6,"items":{
+            "type":"object","required":["id","label","values"],"additionalProperties":false,
+            "properties":{"id":id,"label":name,"values":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"number"}}}
+        }},
+        "thresholds":{"type":"array","maxItems":4,"items":{
+            "type":"object","required":["id","label","value"],"additionalProperties":false,
+            "properties":{"id":id,"label":name,"value":{"type":"number"},"tone":{"enum":["warning","critical","target"]}}
+        }}
+    }})
+}
+
+fn diagram_schema(flow: &Value, id: &Value, label: &Value) -> Value {
+    json!({"oneOf":[flow, gantt_diagram_schema(id, label), chart_diagram_schema(id, label)]})
 }
 
 fn tools(workspace_available: bool, capture_available: bool) -> Value {
@@ -54,7 +93,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact."});
     let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
     let flow = flow_diagram_schema(&id, &label);
-    let diagram = diagram_schema(&flow);
+    let diagram = diagram_schema(&flow, &id, &label);
     let mut add_node = flow["properties"]["nodes"]["items"].clone();
     let mut add_edge = flow["properties"]["edges"]["items"].clone();
     for (schema, name) in [(&mut add_node, "add_node"), (&mut add_edge, "add_edge")] {
@@ -1476,6 +1515,78 @@ mod tests {
             request["arguments"]["operation_id"] = json!(field);
             let error = call(&mut db, "codex", &request).unwrap_err();
             assert!(error.to_string().contains(error_text), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_and_chart_suggestions_keep_the_discriminator_and_validate_components() -> Result<()>
+    {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created = store::create_document(&mut db, "codex", "create", "Rollout", "Intro")?;
+        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        let available = tools(true, false);
+        let definitions = available.as_array().unwrap();
+        let schema = |name| {
+            &definitions
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap()["inputSchema"]["properties"]["diagram"]
+        };
+        assert_eq!(schema("preview_diagram"), schema("suggest_diagram"));
+        for (diagram, field, invalid_value, error) in [
+            (
+                json!({"type":"gantt","id":"rollout","sections":[{"id":"release","label":"Release"}],
+                "tasks":[{"id":"canary","section":"release","label":"Canary","start":0,"duration":1}]}),
+                "/tasks/0/duration",
+                json!(0),
+                "positive duration",
+            ),
+            (
+                json!({"type":"chart","id":"latency","chart_kind":"line","categories":["Canary"],
+                "series":[{"id":"search","label":"Search","values":[125]}]}),
+                "/series/0/values",
+                json!([]),
+                "one finite value per category",
+            ),
+        ] {
+            let kind = diagram["type"].as_str().unwrap();
+            let type_schema = schema("suggest_diagram")["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["properties"]["type"]["const"] == kind)
+                .unwrap();
+            assert_eq!(type_schema["additionalProperties"], false);
+            assert!(type_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("type")));
+            preview_request(&db, None, json!({"diagram":diagram}))?;
+            let suggestion = |graph: &Value, op: &str| {
+                json!({"name":"suggest_diagram","arguments":{
+                    "base_version_id":2,"operation_id":op,"diagram":graph
+                }})
+            };
+            let result = call(&mut db, "codex", &suggestion(&diagram, kind))?;
+            let snapshot = store::snapshot(&db)?;
+            let pending = snapshot["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|pending| pending["id"] == result["proposal_id"])
+                .unwrap();
+            let body = pending["edits"][0]["value"].as_str().unwrap();
+            let saved: Value =
+                serde_json::from_str(body.lines().find(|line| line.starts_with('{')).unwrap())?;
+            assert_eq!(saved["type"], kind);
+            assert_eq!(saved["id"], diagram["id"]);
+            let mut invalid = diagram;
+            *invalid.pointer_mut(field).unwrap() = invalid_value;
+            let err = call(&mut db, "codex", &suggestion(&invalid, field)).unwrap_err();
+            assert!(err.to_string().contains(error), "{err}");
+            invalid["extra"] = json!(true);
+            assert!(preview_request(&db, None, json!({"diagram":invalid})).is_err());
         }
         Ok(())
     }

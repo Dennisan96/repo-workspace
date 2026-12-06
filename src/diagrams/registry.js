@@ -1,3 +1,5 @@
+import {chartHandler} from './chart.js'
+import {ganttHandler} from './gantt.js'
 import {flowHandler} from './flow.js'
 import {validId,validText} from './shared.js'
 
@@ -29,6 +31,8 @@ export function registerDiagramHandler(handler) {
 }
 
 registerDiagramHandler(flowHandler)
+registerDiagramHandler(ganttHandler)
+registerDiagramHandler(chartHandler)
 
 export function getDiagramType(diagram) {
   return diagram?.type || 'flow'

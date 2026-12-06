@@ -10,6 +10,13 @@ mod flow;
 pub use flow::FlowDiagram;
 pub(crate) use flow::{DiagramOperations, MAX_OPERATIONS};
 
+#[path = "diagram/chart.rs"]
+mod chart;
+#[path = "diagram/gantt.rs"]
+mod gantt;
+pub use chart::ChartDiagram;
+pub use gantt::GanttDiagram;
+
 #[path = "diagram/portable.rs"]
 pub(crate) mod portable;
 
@@ -23,6 +30,8 @@ type NodePosition = [i32; 2];
 #[derive(PartialEq)]
 pub enum Diagram {
     Flow(FlowDiagram),
+    Gantt(GanttDiagram),
+    Chart(ChartDiagram),
 }
 
 impl<'de> Deserialize<'de> for Diagram {
@@ -35,8 +44,14 @@ impl<'de> Deserialize<'de> for Diagram {
             Some("flow") => serde_json::from_value(serde_json::Value::Object(object))
                 .map(Self::Flow)
                 .map_err(serde::de::Error::custom),
+            Some("gantt") => serde_json::from_value(serde_json::Value::Object(object))
+                .map(Self::Gantt)
+                .map_err(serde::de::Error::custom),
+            Some("chart") => serde_json::from_value(serde_json::Value::Object(object))
+                .map(Self::Chart)
+                .map_err(serde::de::Error::custom),
             _ => Err(serde::de::Error::custom(format!(
-                "Invalid diagram type {kind}. Supported types: flow."
+                "Invalid diagram type {kind}. Supported types: flow, gantt, chart."
             ))),
         }
     }
@@ -49,8 +64,43 @@ impl Serialize for Diagram {
     ) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Self::Flow(flow) => flow.serialize(serializer),
+            Self::Gantt(gantt) => tagged("gantt", gantt, serializer),
+            Self::Chart(chart) => tagged("chart", chart, serializer),
         }
     }
+}
+
+fn tagged<T: Serialize, S: serde::Serializer>(
+    kind: &str,
+    diagram: &T,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Tagged<'a, T> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(flatten)]
+        diagram: &'a T,
+    }
+    Tagged { kind, diagram }.serialize(serializer)
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn diagram_objects<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error> {
+    Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|object| {
+            serde_json::from_value(serde_json::Value::Object(object))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -69,24 +119,32 @@ impl Diagram {
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::Flow(flow) => &flow.id,
+            Self::Gantt(gantt) => &gantt.id,
+            Self::Chart(chart) => &chart.id,
         }
     }
 
     pub(crate) fn title(&self) -> Option<&str> {
         match self {
             Self::Flow(flow) => flow.title.as_deref(),
+            Self::Gantt(gantt) => gantt.title.as_deref(),
+            Self::Chart(chart) => chart.title.as_deref(),
         }
     }
 
     pub(crate) fn kind_name(&self) -> &'static str {
         match self {
             Self::Flow(_) => "flow",
+            Self::Gantt(_) => "gantt",
+            Self::Chart(_) => "chart",
         }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Flow(flow) => flow.validate(),
+            Self::Gantt(gantt) => gantt.validate(),
+            Self::Chart(chart) => chart.validate(),
         }
     }
 
@@ -548,12 +606,12 @@ mod tests {
         let restyled = body.replace("dashed", "bidirectional");
         assert!(element_changes(&body, &restyled).is_none());
 
-        for invalid_type in [json!("sequence"), json!(""), json!(true), json!(null)] {
+        for invalid_type in [json!("unknown"), json!(""), json!(true), json!(null)] {
             graph["type"] = invalid_type;
             let error = serde_json::from_value::<Diagram>(graph.clone())
                 .err()
                 .unwrap();
-            assert!(error.to_string().contains("Supported types: flow."));
+            assert!(error.to_string().contains("Supported types: flow"));
         }
         graph["type"] = json!("flow");
         for invalid_style in [json!("dotted"), json!(null), json!(true)] {

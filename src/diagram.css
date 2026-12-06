@@ -507,3 +507,154 @@
 .diagram-canvas-editor footer { justify-content: flex-end; }
 .diagram-edit-feedback { flex: 1 1 140px; margin: 0; }
 .diagram-canvas-editor footer button { flex: none; }
+
+/* Gantt & Quantitative Chart diagrams */
+
+.workspace-diagram {
+  --diagram-chart-1: #efad63;
+  --diagram-chart-2: #78c9d4;
+  --diagram-chart-3: #b8a2ed;
+  --diagram-chart-4: #9ec783;
+  --diagram-chart-5: #ee91a7;
+  --diagram-chart-6: #a2b8e9;
+  --diagram-gantt-planned: #9d91ab;
+  --diagram-gantt-active: #efad63;
+  --diagram-gantt-done: #91c797;
+  --diagram-gantt-critical: #ef9188;
+  --diagram-threshold-warning: #eec080;
+  --diagram-threshold-critical: #f2a19a;
+  --diagram-threshold-target: #8acaaf;
+  --diagram-plot-muted: var(--muted, #a59a8c);
+}
+
+:root:is([data-theme="editorial"], [data-theme="swiss"], [data-theme="nordic"], [data-theme="botanical"]) .workspace-diagram,
+.workspace-diagram[data-export-surface="paper"] {
+  --diagram-chart-1: #a95317;
+  --diagram-chart-2: #087484;
+  --diagram-chart-3: #6c4db0;
+  --diagram-chart-4: #4d762e;
+  --diagram-chart-5: #a63c62;
+  --diagram-chart-6: #4666a6;
+  --diagram-gantt-planned: #70617d;
+  --diagram-gantt-active: #a95317;
+  --diagram-gantt-done: #377541;
+  --diagram-gantt-critical: #b03e3d;
+  --diagram-threshold-warning: #95510b;
+  --diagram-threshold-critical: #a93538;
+  --diagram-threshold-target: #226b50;
+  --diagram-plot-muted: #665e57;
+}
+
+.diagram-plot-decoration,
+.diagram-plot-heading,
+.diagram-plot-label,
+.diagram-plot-tick,
+.diagram-chart-value,
+.diagram-chart-threshold-label { pointer-events: none; }
+
+.diagram-plot-bg { fill: var(--diagram-bg); }
+.diagram-plot-panel { fill: color-mix(in srgb, var(--diagram-ink) 5%, var(--diagram-bg)); }
+.diagram-plot-grid { stroke: var(--diagram-line); stroke-width: 1; }
+
+.diagram-plot-heading,
+.diagram-plot-label,
+.diagram-plot-tick,
+.diagram-chart-value,
+.diagram-chart-threshold-label {
+  fill: var(--diagram-ink);
+  dominant-baseline: central;
+  font-size: 12px;
+}
+
+.diagram-plot-heading { font-weight: 650; }
+.diagram-plot-tick,
+.diagram-chart-value {
+  fill: var(--diagram-plot-muted);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+}
+.diagram-chart-value {
+  fill: var(--diagram-ink);
+  stroke: var(--diagram-bg);
+  stroke-width: 3px;
+  paint-order: stroke;
+}
+.diagram-plot-hit { fill: transparent; }
+
+.diagram-gantt-section-band { fill: color-mix(in srgb, var(--diagram-ink) 7%, var(--diagram-bg)); }
+.diagram-gantt-mark { fill: var(--diagram-gantt-status); }
+[data-status="planned"] { --diagram-gantt-status: var(--diagram-gantt-planned); }
+[data-status="active"] { --diagram-gantt-status: var(--diagram-gantt-active); }
+[data-status="done"] { --diagram-gantt-status: var(--diagram-gantt-done); }
+[data-status="critical"] { --diagram-gantt-status: var(--diagram-gantt-critical); }
+
+.diagram-gantt-links path {
+  fill: none;
+  stroke: var(--diagram-wire);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+}
+.diagram-gantt-links polygon { fill: var(--diagram-wire); }
+.diagram-gantt-milestone-label {
+  stroke: var(--diagram-bg);
+  stroke-width: 3px;
+  paint-order: stroke;
+}
+
+.diagram-chart-baseline { stroke: var(--diagram-wire); stroke-width: 1; }
+[data-chart-series="1"] { --diagram-series: var(--diagram-chart-1); }
+[data-chart-series="2"] { --diagram-series: var(--diagram-chart-2); }
+[data-chart-series="3"] { --diagram-series: var(--diagram-chart-3); }
+[data-chart-series="4"] { --diagram-series: var(--diagram-chart-4); }
+[data-chart-series="5"] { --diagram-series: var(--diagram-chart-5); }
+[data-chart-series="6"] { --diagram-series: var(--diagram-chart-6); }
+
+.diagram-chart-swatch,
+.diagram-chart-bar,
+.diagram-chart-point,
+.diagram-chart-area { fill: var(--diagram-series); }
+.diagram-chart-area { fill-opacity: .12; }
+.diagram-chart-line {
+  fill: none;
+  stroke: var(--diagram-series);
+  stroke-width: 2.4px;
+  stroke-linejoin: round;
+}
+.diagram-chart-point { stroke: var(--diagram-bg); stroke-width: 2px; }
+
+[data-tone="warning"] { --diagram-threshold: var(--diagram-threshold-warning); }
+[data-tone="critical"] { --diagram-threshold: var(--diagram-threshold-critical); }
+[data-tone="target"] { --diagram-threshold: var(--diagram-threshold-target); }
+
+.diagram-chart-threshold-line,
+.diagram-chart-threshold-stem {
+  fill: none;
+  stroke: var(--diagram-threshold);
+  stroke-width: 1;
+  pointer-events: none;
+}
+.diagram-chart-threshold-line { stroke-dasharray: 5 4; }
+.diagram-chart-threshold-badge {
+  fill: color-mix(in srgb, var(--diagram-threshold) 11%, var(--diagram-bg));
+  stroke: var(--diagram-threshold);
+}
+.diagram-chart-threshold-label { fill: var(--diagram-threshold); font-weight: 600; font-size: 11px; }
+
+.workspace-diagram-part[role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]) .diagram-plot-hit {
+  fill: var(--diagram-wash);
+}
+.workspace-diagram-part[role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]) :is(
+  .diagram-gantt-mark,.diagram-chart-bar,.diagram-chart-point,.diagram-chart-threshold-badge
+) {
+  stroke: var(--diagram-focus);
+  stroke-width: 2px;
+}
+
+.workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="1"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="1"]),
+.workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="2"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="2"]),
+.workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="3"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="3"]),
+.workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="4"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="4"]),
+.workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="5"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="5"]),
+.workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="6"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="6"]) {
+  opacity: .34;
+}
