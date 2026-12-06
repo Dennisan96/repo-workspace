@@ -68,6 +68,8 @@ pub(crate) struct Citation {
     #[serde(skip)]
     pub symbol: Option<String>,
     #[serde(skip)]
+    pub summary: Option<String>,
+    #[serde(skip)]
     pub link: Range<usize>,
     #[serde(skip)]
     pub block: Range<usize>,
@@ -84,6 +86,7 @@ impl Citation {
             current: None,
             reason: None,
             symbol: None,
+            summary: None,
             link,
             block,
         }
@@ -104,6 +107,9 @@ impl Citation {
         self.original = Some(Passage::new(start, captured));
         self.path = Some(path.clone());
         self.symbol = evidence.symbol;
+        self.summary = evidence
+            .summary
+            .or_else(|| parse_label_hints(Some(&self.label)).summary);
         let Some(bytes) = read_working(repo, &path)? else {
             self.status = Status::Missing;
             self.reason = Some("The cited file is missing from the working tree.".into());
@@ -294,7 +300,7 @@ impl Resolver<'_> {
             digest: String::new(),
             committed: true,
         };
-        evidence_from_bytes(path, bytes, revision, start, end, None)
+        evidence_from_bytes(path, bytes, revision, start, end, None, None)
     }
 
     fn saved_evidence(
