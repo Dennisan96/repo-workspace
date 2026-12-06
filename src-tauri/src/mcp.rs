@@ -2037,7 +2037,8 @@ mod tests {
         assert_eq!(
             read["addressed_comments"],
             json!([{
-                "comment_id":"diagram-comment","version":4,"reply":"Renamed this arrow.","author":"codex"
+                "comment_id":"diagram-comment","version":4,"reply":"Renamed this arrow.","author":"codex",
+                "author_kind":"agent","source":"proposal"
             }])
         );
         assert_eq!(call(&mut db, "codex", &label)?["status"], "applied");
@@ -2202,7 +2203,8 @@ mod tests {
         assert_eq!(
             final_doc["addressed_comments"],
             json!([{
-                "comment_id":"rev-1","version":5,"reply":"Updated retry count, rollout, and risks.","author":"codex"
+                "comment_id":"rev-1","version":5,"reply":"Updated retry count, rollout, and risks.","author":"codex",
+                "author_kind":"agent","source":"proposal"
             }])
         );
 

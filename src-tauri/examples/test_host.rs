@@ -60,6 +60,22 @@ enum Request {
         #[serde(rename = "resolvedVersion")]
         resolved_version: i64,
     },
+    PostCommentReply {
+        #[serde(rename = "docId", alias = "doc_id")]
+        doc_id: String,
+        #[serde(rename = "commentId", alias = "comment_id")]
+        comment_id: String,
+        #[serde(rename = "operationId", alias = "operation_id")]
+        operation_id: String,
+        reply: String,
+    },
+    RecordComment {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "turnId")]
+        turn_id: String,
+        reference: Value,
+    },
     Dismiss {
         id: i64,
     },
@@ -128,6 +144,23 @@ fn main() -> Result<()> {
             resolved_version,
         } => {
             store::reopen_comment(&mut db, &comment_id, resolved_version)?;
+            Value::Null
+        }
+        Request::PostCommentReply {
+            doc_id,
+            comment_id,
+            operation_id,
+            reply,
+        } => store::post_human_comment_reply(&mut db, &doc_id, &comment_id, &operation_id, &reply)?,
+        Request::RecordComment {
+            session_id,
+            turn_id,
+            reference,
+        } => {
+            let comment_id = reference["id"].as_str()
+                .ok_or_else(|| anyhow::anyhow!("Missing comment ID"))?;
+            let doc_id = reference["docId"].as_str().unwrap_or(store::DEFAULT_DOC);
+            store::record_comment(&db, doc_id, comment_id, &session_id, &turn_id, &reference, None)?;
             Value::Null
         }
         Request::Dismiss { id } => {

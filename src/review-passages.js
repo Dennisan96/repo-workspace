@@ -1,3 +1,6 @@
+import {textNodes} from './dom.js'
+import {hydrateDocumentDiagrams,renderDocumentMarkdown} from './markdown.js'
+
 export function parseReviewNotes(input) {
   const source=input.replace(/\r\n?/g,'\n').trim()
   if (!source) throw new Error('Paste at least one review note.')
@@ -13,64 +16,130 @@ export function parseReviewNotes(input) {
     return {quote:value.slice(0,body.index).replace(/^Quote:[ \t]*/i,'').trim(),comment}
   })
 }
-import {textNodes} from './dom.js'
-
 const normalizeQuote=value=>value.trim().replace(/\s+/g,' ')
 const contextWidth=64
 
-export function indexReviewText(body) {
-  const source=[], visible=[], headings=[]
-  let start=0
+export function indexReviewText(body,retainNodes=true) {
+  const source=[], visible=[], headings=[], nodes=[]
+  let start=0, previousHeading, includesDiagram=false
   for (const node of textNodes(body)) {
+    if (retainNodes && node.length) nodes.push({node,start})
     const heading=node.parentElement?.closest('h1,h2,h3,h4,h5,h6')
-    if (heading && headings.at(-1)?.element!==heading) headings.push({start,element:heading})
+    if (heading && heading!==previousHeading) {
+      headings.push({start,text:heading.textContent})
+      previousHeading=heading
+    }
+    const inDiagram=Boolean(node.parentElement?.closest('.workspace-diagram'))
+    includesDiagram ||= inDiagram
     source.push(node.data)
-    visible.push(node.parentElement?.closest('.workspace-diagram')?'\0'.repeat(node.length):node.data)
+    visible.push(inDiagram?'\0'.repeat(node.length):node.data)
     start+=node.length
   }
-  const raw=source.join(''), searchable=visible.join('')
+  const raw=source.join(''), searchable=includesDiagram ? visible.join('') : raw
   const text=[], offsets=[]
   for (let offset=0;offset<searchable.length;offset++) {
     const character=searchable[offset]
     if (/\s/.test(character)) {
       if (!text.length || text.at(-1)===' ') continue
       text.push(' ')
-    } else text.push(character)
+    } else {
+      // A diagram is a boundary. Its controls can add text in the live view.
+      if (character==='\0' && text.at(-1)==='\0') continue
+      text.push(character)
+    }
     offsets.push(offset)
   }
-  return {raw,text:text.join(''),offsets,headings}
+  return {raw,searchable,text:text.join(''),offsets,headings,nodes,includesDiagram,matchesByQuote:new Map()}
+}
+
+export function indexReviewField(value,markdown,interactive=false) {
+  const template=document.createElement('template')
+  if (markdown) {
+    template.innerHTML=renderDocumentMarkdown(value)
+    hydrateDocumentDiagrams(template.content,{interactive})
+  } else template.content.textContent=value
+  return indexReviewText(template.content,false)
 }
 
 export function matchReviewPassages(index,quote,limit=Infinity) {
   const phrase=normalizeQuote(quote)
+  const cached=index.matchesByQuote.get(phrase)
+  if (cached) return limit===Infinity ? cached : cached.slice(0,limit)
   const matches=[]
   if (!phrase) return matches
   for (let at=index.text.indexOf(phrase);at!==-1;at=index.text.indexOf(phrase,at+1)) {
     const end=at+phrase.length
     const start=index.offsets[at]
-    const heading=index.headings.findLast(item=>item.start<=start)?.element.textContent
+    const heading=index.headings[entryAt(index.headings,start)]?.text
     const before=index.text.slice(Math.max(0,at-contextWidth),at).split('\0').at(-1)
     const after=index.text.slice(end,end+contextWidth).split('\0')[0]
     matches.push({
-      start,heading,text:index.raw.slice(start,index.offsets[end-1]+1),
+      position:at,start,heading,text:index.raw.slice(start,index.offsets[end-1]+1),
       before,after,beforeTruncated:at>contextWidth && before.length===contextWidth,
       afterTruncated:end+contextWidth<index.text.length && after.length===contextWidth,
     })
-    if (matches.length===limit) break
+    if (matches.length===limit) return matches
   }
+  index.matchesByQuote.set(phrase,matches)
   return matches
+}
+
+const matchesContext=(match,before,after)=>match.before.endsWith(before) && match.after.startsWith(after)
+
+export function captureReviewPassage(index,start,text,version,preview) {
+  if (!text.trim() || index.searchable.slice(start,start+text.length)!==text) return null
+  const matches=matchReviewPassages(index,text)
+  const firstLetter=start+text.length-text.trimStart().length
+  const selected=matches.find(match=>match.start===firstLetter)
+  if (!selected) return null
+  const {before,after}=selected
+  const others=matches.filter(match=>match!==selected)
+  return {version,position:selected.position,before,after,multiple:others.length>0,
+    uniquePair:Boolean(before && after && !others.some(match=>matchesContext(match,before,after))),
+    ...(preview ? {preview} : {}),
+  }
 }
 
 export function resolveReviewPassage(index,anchor,sameVersion) {
   const review=anchor.review
-  const matches=matchReviewPassages(index,anchor.text)
   if (sameVersion) {
-    const match=matches.find(item=>item.start===anchor.start)
-    if (match) return match
+    const {position}=review
+    if (position===undefined) {
+      const {start,text}=anchor
+      if (index.searchable.slice(start,start+text.length)===text) return {start,text}
+    } else {
+      const phrase=normalizeQuote(anchor.text)
+      if (phrase && index.text.startsWith(phrase,position)) {
+        const offset=index.offsets[position]
+        const start=offset-anchor.text.length+anchor.text.trimStart().length
+        if (index.searchable.slice(start,start+anchor.text.length)===anchor.text) return {start,text:anchor.text}
+        return {start:offset,text:index.raw.slice(offset,index.offsets[position+phrase.length-1]+1)}
+      }
+    }
   }
+  const matches=matchReviewPassages(index,anchor.text)
   if (matches.length===1 && !review.multiple) return matches[0]
-  const score=match=>Number(Boolean(review.before && match.before.endsWith(review.before)))
-    +Number(Boolean(review.after && match.after.startsWith(review.after)))
-  const ranked=matches.map(match=>({match,score:score(match)})).sort((a,b)=>b.score-a.score)
-  return ranked[0]?.score>0 && ranked[0].score!==ranked[1]?.score ? ranked[0].match : null
+  // Deleting an occurrence can leave one of its neighbors next to another copy.
+  if (!review.uniquePair) return null
+  const contextual=matches.filter(match=>matchesContext(match,review.before,review.after))
+  return contextual.length===1 ? contextual[0] : null
+}
+
+export function reviewPassageRange(index,start,end) {
+  const first=index.nodes[entryAt(index.nodes,start)], last=index.nodes[entryAt(index.nodes,end-1)]
+  if (!first || !last || end<=start || end>last.start+last.node.length) return null
+  const range=document.createRange()
+  range.setStart(first.node,start-first.start)
+  range.setEnd(last.node,end-last.start)
+  return range
+}
+
+function entryAt(entries,offset) {
+  let low=0, high=entries.length
+  while (low<high) {
+    const middle=(low+high)>>>1
+    if (entries[middle].start<=offset) low=middle+1
+    else high=middle
+  }
+  return low-1
 }

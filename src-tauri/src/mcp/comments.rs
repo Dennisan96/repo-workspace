@@ -102,12 +102,10 @@ pub(super) fn call(
     let operation_id = args
         .get("operation_id")
         .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty() && id.len() <= 120)
         .context("Supply an operation ID of up to 120 bytes.")?;
     let reply = args
         .get("reply")
         .and_then(Value::as_str)
-        .filter(|reply| !reply.trim().is_empty() && reply.len() <= 4000)
         .context("Supply a nonempty reply of up to 4000 bytes.")?;
     if let Some(reference) = submitted
         .into_iter()
@@ -115,15 +113,6 @@ pub(super) fn call(
     {
         store::record_comment(&tx, &doc_id, comment_id, session, run, reference, None)?;
     }
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM doc_comments WHERE doc_id = ? AND comment_id = ?)",
-        [&doc_id, comment_id],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        exists,
-        "Comment is unavailable on this document. Call list_comments for its exact IDs."
-    );
     let receipt = store::post_comment_reply(
         &tx,
         &doc_id,
