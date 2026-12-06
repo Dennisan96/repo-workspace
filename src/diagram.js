@@ -51,9 +51,9 @@ function validLayout(layout,edges) {
   return true
 }
 
-/** @typedef {{id:string,label:string,position?:[number,number]}} WorkspaceDiagramNode */
+/** @typedef {{id:string,label:string,kind?:keyof typeof nodeKinds,position?:[number,number]}} WorkspaceDiagramNode */
 /** @typedef {{id:string,from:string,to:string,label?:string}} WorkspaceDiagramEdge */
-/** @typedef {{id:string,title?:string,nodes:WorkspaceDiagramNode[],edges:WorkspaceDiagramEdge[],layout?:{main_path?:string[],return_edges?:string[]}}} WorkspaceDiagram */
+/** @typedef {{id:string,title?:string,nodes:WorkspaceDiagramNode[],edges:WorkspaceDiagramEdge[],groups?:{id:string,label:string,nodes:string[]}[],layout?:{main_path?:string[],return_edges?:string[]}}} WorkspaceDiagram */
 
 /** @returns {WorkspaceDiagram|null} */
 export function parseDiagram(source) {
@@ -169,7 +169,20 @@ function layout({nodes,edges,groups},mainEdges,returnEdges) {
     const [x,y]=position
     Object.assign(node,{x,y,manual:true})
   }
-  return {positions,width,height:2*GUTTER+NODE_HEIGHT+(rows.length-1)*(NODE_HEIGHT+ROW_GAP)}
+  // Reconnecting an edge can assign a new row to an automatic node. Reserve
+  // manually placed boxes first so an automatic neighbor stays selectable.
+  const placed=[...positions.values()].filter(node=>node.manual)
+  let height=2*GUTTER+NODE_HEIGHT+(rows.length-1)*(NODE_HEIGHT+ROW_GAP)
+  if (placed.length) for (const node of positions.values()) {
+    if (node.manual) continue
+    const lane=placed.filter(other=>Math.abs(other.x-node.x)<NODE_WIDTH+6).sort((a,b)=>a.y-b.y)
+    for (const other of lane) {
+      if (Math.abs(other.y-node.y)<NODE_HEIGHT+6) node.y=other.y+NODE_HEIGHT+6
+    }
+    placed.push(node)
+    height=Math.max(height,node.y+NODE_HEIGHT/2+GUTTER)
+  }
+  return {positions,width,height}
 }
 
 function placeGroups(groups,positions,pitch) {
@@ -452,13 +465,13 @@ function drawGroup(scene,group,positions,bounds) {
   scene.append(element)
 }
 
-function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
+function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}) {
   const mainEdges=new Set(diagram.layout?.main_path)
   const returnEdges=new Set(diagram.layout?.return_edges)
   const {positions,width,height}=layout(diagram,mainEdges,returnEdges)
   const markerId='workspace-diagram-arrow-'+(++nextMarker)
   const clipId=markerId+'-badge-cutouts'
-  const clipUrl=`url(#${clipId})`
+  const clipUrl=diagram.edges.some(edge=>edge.label?.trim()) ? `url(#${clipId})` : 'none'
   const cutouts=[]
   const scene=document.createDocumentFragment()
   const defs=svgElement('defs')
@@ -474,7 +487,7 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
     if (!groups.has(key)) groups.set(key,[])
     groups.get(key).push(edge.id)
   }
-  const bounds=[{x:0,y:0},{x:width,y:height}]
+  const bounds=[{x:0,y:0},{x:width,y:editable?Math.max(280,height+88):height}]
   for (const group of diagram.groups || []) drawGroup(scene,group,positions,bounds)
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
   const leftNode=Math.min(0,...occupied.map(node=>node.x-NODE_WIDTH/2-GUTTER))
@@ -492,25 +505,31 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
     const lane=mainEdges.has(edge.id) ? 0 : group.indexOf(edge.id)-(group.length-1)/2
     const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,leftNode,rightNode,returnEdges.has(edge.id))
     const label=edge.label || ''
-    const name=label.trim() || edge.id
-    const element=target('edge',edge.id,label,name,interactive,from.label+' → '+to.label)
+    const endpoints=from.label+' → '+to.label
+    const name=label.trim() || endpoints
+    const element=target('edge',edge.id,label,name,interactive,label.trim() ? endpoints : '')
+    bounds.push(...pathBounds)
+    if (interactive) element.append(svgElement('path',{d:path,class:'workspace-diagram-edge-hit','clip-path':clipUrl}))
+    element.append(svgElement('path',{d:path,class:'workspace-diagram-wire','marker-end':`url(#${markerId})`,'clip-path':clipUrl}))
+    if (!label.trim()) {
+      const anchor=candidates[0]
+      element.append(svgElement('circle',{cx:anchor.x,cy:anchor.y,r:9,fill:'transparent','data-diagram-anchor':''}))
+      scene.append(element)
+      continue
+    }
     const lines=labelLines(name,146)
     const badge=badgePosition(candidates,Math.max(...lines.map(textWidth))+16,lines.length===1?22:36,occupied)
     occupied.push(badge)
     cutouts.push(badgeCutout(badge))
-    bounds.push(...pathBounds,{x:badge.x-badge.width/2-8,y:badge.y-badge.height/2-8},
+    bounds.push({x:badge.x-badge.width/2-8,y:badge.y-badge.height/2-8},
       {x:badge.x+badge.width/2+8,y:badge.y+badge.height/2+8})
-    if (interactive) element.append(svgElement('path',{d:path,class:'workspace-diagram-edge-hit','clip-path':clipUrl}))
     if (Math.abs(badge.x-badge.anchor.x)>badge.width/2 || Math.abs(badge.y-badge.anchor.y)>badge.height/2) {
       element.append(svgElement('path',{
         d:`M ${point(badge.anchor)} L ${point(badge)}`,class:'workspace-diagram-badge-leader','clip-path':clipUrl,
       }))
     }
-    element.append(
-      svgElement('path',{d:path,class:'workspace-diagram-wire','marker-end':`url(#${markerId})`,'clip-path':clipUrl}),
-      svgElement('rect',{x:badge.x-badge.width/2,y:badge.y-badge.height/2,width:badge.width,height:badge.height,rx:BADGE_RADIUS,
-        class:'workspace-diagram-edge-badge','data-diagram-anchor':''}),
-    )
+    element.append(svgElement('rect',{x:badge.x-badge.width/2,y:badge.y-badge.height/2,width:badge.width,height:badge.height,rx:BADGE_RADIUS,
+        class:'workspace-diagram-edge-badge','data-diagram-anchor':''}))
     drawLabel(element,lines,badge.x,badge.y,13,'workspace-diagram-edge-label')
     scene.append(element)
   }
@@ -559,12 +578,12 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
   }
 }
 
-export function renderDiagram(diagram,{interactive=true}={}) {
+export function renderDiagram(diagram,{interactive=true,editable=false}={}) {
   const figure=document.createElement('figure')
   figureDiagrams.set(figure,diagram)
   figure.className='workspace-diagram'
   figure.dataset.diagramId=diagram.id
-  if (interactive || diagram.title?.trim()) {
+  if (!editable && (interactive || diagram.title?.trim())) {
     const caption=document.createElement('figcaption')
     if (diagram.title?.trim()) {
       const title=document.createElement('span')
@@ -585,7 +604,7 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   const stage=document.createElement('div')
   stage.className='workspace-diagram-stage'
   const svg=svgElement('svg',{class:'workspace-diagram-svg',role:interactive?'group':'img','aria-label':diagram.title?.trim() || 'Diagram'})
-  drawDiagram(svg,diagram,interactive)
+  drawDiagram(svg,diagram,interactive,{editable})
   const hint=document.createElement('div')
   hint.className='workspace-diagram-overflow'
   hint.hidden=true
@@ -606,6 +625,51 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   stage.append(svg)
   figure.append(hint,stage)
   return figure
+}
+
+export function updateDiagramCanvas(figure,diagram) {
+  figureDiagrams.set(figure,diagram)
+  drawDiagram(figure.querySelector('svg'),diagram,true,{editable:true})
+}
+
+// Nodes use a fixed footprint. Preview that footprint at a free position in
+// the resulting layout so adding an unconnected node cannot cover a neighbor.
+export function diagramDrawBox(svg,diagram) {
+  const frame=svgElement('rect',{class:'diagram-draw-box','aria-hidden':'true',width:NODE_WIDTH,height:NODE_HEIGHT,rx:9})
+  const newNode={id:crypto.randomUUID(),label:'New node'}
+  const positions=layout({...diagram,nodes:[...diagram.nodes,newNode]},new Set(diagram.layout?.main_path),
+    new Set(diagram.layout?.return_edges)).positions
+  positions.delete(newNode.id)
+  const occupied=[...positions.values()]
+  svg.append(frame)
+  function place(x,y) {
+    const [cx,cy]=boundDiagramPosition(x,y)
+    // A free rectangle's nearest center is either the requested center or
+    // aligned with a neighboring rectangle's expanded boundary on each axis.
+    const xs=new Set([cx]),ys=new Set([cy])
+    for (const node of occupied) {
+      xs.add(Math.ceil(node.x+NODE_WIDTH+6)).add(Math.floor(node.x-NODE_WIDTH-6))
+      ys.add(Math.ceil(node.y+NODE_HEIGHT+6)).add(Math.floor(node.y-NODE_HEIGHT-6))
+    }
+    let position=[cx,cy],distance=Infinity
+    for (const px of xs) for (const py of ys) {
+      const d=(px-cx)**2+(py-cy)**2
+      if (d>=distance || Math.max(Math.abs(px),Math.abs(py))>MAX_NODE_COORDINATE) continue
+      if (occupied.some(node=>Math.abs(node.x-px)<NODE_WIDTH+6 && Math.abs(node.y-py)<NODE_HEIGHT+6)) continue
+      position=[px,py]
+      distance=d
+    }
+    frame.setAttribute('x',position[0]-NODE_WIDTH/2)
+    frame.setAttribute('y',position[1]-NODE_HEIGHT/2)
+    return position
+  }
+  return {place,remove:()=>frame.remove()}
+}
+
+/** @returns {[number,number]} */
+export function boundDiagramPosition(x,y) {
+  const bounded=value=>Math.max(-MAX_NODE_COORDINATE,Math.min(MAX_NODE_COORDINATE,Math.round(value)))
+  return [bounded(x),bounded(y)]
 }
 
 function selectionBox(start,end) {
@@ -736,7 +800,6 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
   let move, cancelledPointer, swallowClick=false
   const svgPoint=(event,svg)=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
   const nodeToMove=element=>element.closest('.workspace-diagram-node[role="button"]')
-  const bounded=value=>Math.max(-MAX_NODE_COORDINATE,Math.min(MAX_NODE_COORDINATE,Math.round(value)))
 
   function begin(node,pointer) {
     if (move || !node) return false
@@ -763,7 +826,7 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
   }
 
   function update(position) {
-    position=position.map(bounded)
+    position=boundDiagramPosition(...position)
     if (position.every((value,index)=>value===move.position[index])) return
     move.position=position
     const diagram=figureDiagrams.get(move.figure)

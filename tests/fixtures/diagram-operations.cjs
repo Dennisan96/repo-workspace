@@ -91,6 +91,12 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(staged.status,'pending')
       assert.deepEqual(call('suggest_diagram',args),staged)
       reply='Staged candidate resolution for review.'
+    } else if (prompt==='Stage candidate resolution again.') {
+      const doc=call('read_artifact')
+      assert.equal(doc.version,2)
+      assert.deepEqual(doc.pending,[])
+      call('suggest_diagram',request(2,'candidate-resolution-after-discard'))
+      reply='Staged candidate resolution again.'
     } else if (prompt==='Restage candidate resolution on the saved layout.') {
       const doc=call('read_artifact')
       assert.equal(doc.version,3)

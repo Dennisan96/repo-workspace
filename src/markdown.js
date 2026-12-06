@@ -198,14 +198,6 @@ export function replaceDiagramLabel(source,{diagramId,elementKind,elementId},lab
   return replaceDiagram(source,block,'Use a valid label of up to 160 characters.')
 }
 
-export function replaceDiagramPosition(source,{diagramId,elementId},position) {
-  const block=documentDiagram(source,diagramId)
-  const node=diagramElement(block?.diagram,'node',elementId)
-  if (!node) throw new Error('This diagram node is no longer available.')
-  node.position=position
-  return replaceDiagram(source,block,'This position is outside the diagram coordinate range.')
-}
-
 export function replaceDiagramStructure(source,diagram) {
   const block=documentDiagram(source,diagram.id)
   if (!block) throw new Error('This diagram is no longer available.')

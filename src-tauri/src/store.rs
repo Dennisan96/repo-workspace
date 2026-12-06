@@ -1465,6 +1465,76 @@ pub fn apply_in(db: &mut Connection, doc_id: &str, head: i64, ids: &[i64]) -> Re
     proposal_transaction(db, |tx| apply_tx(tx, doc_id, head, ids))
 }
 
+pub fn commit_diagram_edit(
+    db: &mut Connection,
+    doc_id: &str,
+    base: i64,
+    operation: &str,
+    body: String,
+    draft: Option<i64>,
+) -> Result<i64> {
+    ensure!(!operation.is_empty(), "Supply an operation ID.");
+    let operation = format!("diagram-edit:{operation}");
+    proposal_transaction(db, |tx| {
+        let original = match draft {
+            Some(id) => draft_fields_in(tx, doc_id, id)?,
+            None => version_in(tx, doc_id, base)?,
+        };
+        ensure!(
+            original["title"].is_string(),
+            "Open a Markdown document to edit its diagram."
+        );
+        if original["body"].as_str() == Some(&body) {
+            ensure!(
+                next_version_in(tx, doc_id)? == base + 1,
+                "Version changed. Close the editor and reopen the latest diagram."
+            );
+            return Ok(base);
+        }
+
+        let mut edits = vec![Edit {
+            target: "body".into(),
+            value: json!(body),
+        }];
+        if draft.is_some() {
+            edits.push(Edit {
+                target: "title".into(),
+                value: original["title"].clone(),
+            });
+        }
+        // Use the existing history and idempotency records. The edit and its
+        // version are published together; the edit is never pending for review.
+        let receipt = propose_with_template(
+            tx,
+            doc_id,
+            "",
+            "You",
+            &operation,
+            base,
+            edits,
+            Vec::new(),
+            legacy_artifact::template(),
+            ProposalLinks {
+                draft,
+                ..Default::default()
+            },
+        )?;
+        if let Some(version) = receipt["committed_version_id"].as_i64() {
+            return Ok(version);
+        }
+        ensure!(
+            next_version_in(tx, doc_id)? == base + 1,
+            "Version changed. Close the editor and reopen the latest diagram."
+        );
+        apply_tx(
+            tx,
+            doc_id,
+            base,
+            &[receipt["proposal_id"].as_i64().unwrap()],
+        )
+    })
+}
+
 pub(crate) fn apply_tx(tx: &Transaction, doc_id: &str, head: i64, ids: &[i64]) -> Result<i64> {
     let current: i64 = tx.query_row(
         "SELECT max(version) FROM doc_versions WHERE doc_id = ?",
@@ -1891,6 +1961,42 @@ pub fn migrate_legacy_artifact_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_diagram_commit_can_save_an_initial_draft_and_retry_after_newer_work() -> Result<()> {
+        let mut db = open(Path::new(":memory:"))?;
+        let body = "Intro\n\n```workspace-diagram\n{\"id\":\"flow\",\"nodes\":[{\"id\":\"in\",\"label\":\"Inbox\"}],\"edges\":[]}\n```\n";
+        let creation = create_document_in(&mut db, "design", "", "Codex", "initial", "Design", body)?;
+        let draft = creation["proposal_id"].as_i64();
+        assert_eq!(
+            commit_diagram_edit(&mut db, "design", 1, "unchanged", body.into(), draft)?,
+            1
+        );
+        assert!(committed_versions_in(&db, "design")?.is_empty());
+
+        let renamed = body.replace("Inbox", "Intake");
+        assert_eq!(
+            commit_diagram_edit(&mut db, "design", 1, "rename", renamed.clone(), draft)?,
+            2
+        );
+        let edited = snapshot_doc(&db, "design", false)?;
+        assert_eq!(edited["fields"]["title"], "Design");
+        assert_eq!(edited["fields"]["body"], renamed);
+        assert_eq!(edited["pending"], json!([]));
+
+        let newer = renamed.replace("Intake", "Intake queue");
+        assert_eq!(
+            commit_diagram_edit(&mut db, "design", 2, "extend", newer, None)?,
+            3
+        );
+        assert_eq!(
+            commit_diagram_edit(&mut db, "design", 1, "rename", renamed, draft)?,
+            2
+        );
+        assert_eq!(committed_versions_in(&db, "design")?, vec![3, 2]);
+        Ok(())
+    }
+
     fn stage(db: &mut Connection, author: &str, key: &str, value: Value) -> i64 {
         propose(
             db,

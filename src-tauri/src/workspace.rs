@@ -889,6 +889,13 @@ pub enum Command {
         revision_note: Option<String>,
         doc_id: Option<String>,
     },
+    CommitDiagramEdit {
+        base: i64,
+        operation: String,
+        body: String,
+        draft: Option<i64>,
+        doc_id: Option<String>,
+    },
     ReadVersion {
         version: i64,
         doc_id: Option<String>,
@@ -1979,6 +1986,20 @@ fn dispatch_workspace(
                 &operation,
                 picks,
                 revision_note.as_deref()
+            )?))
+        }
+        Command::CommitDiagramEdit {
+            base,
+            operation,
+            body,
+            draft,
+            doc_id,
+        } => {
+            let mut db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, doc_id.as_deref())?
+                .context("No active document.")?;
+            Ok(json!(store::commit_diagram_edit(
+                &mut db, &id, base, &operation, body, draft,
             )?))
         }
         Command::ReadVersion { version, doc_id } => {
