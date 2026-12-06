@@ -184,6 +184,7 @@ export function openDiagramCanvasEditor(root,diagram,config) {
 
   function toggleMode(next) {
     if (!finishLabel()) return
+    nodeMove.cancel()
     mode=mode===next ? null : next
     sync()
     if (mode==='draw') svg.focus({preventScroll:true})
@@ -244,7 +245,9 @@ export function openDiagramCanvasEditor(root,diagram,config) {
 
   function editLabel(part) {
     if (saving || stale || mode || !part || !finishLabel()) return
+    nodeMove.cancel()
     selectPart(part)
+    focusPart(part)
     const item=selection()
     const input=element('input',null,'diagram-inline-label')
     input.setAttribute('aria-label',selected.kind==='node' ? 'Node label' : 'Edge label')
@@ -314,17 +317,20 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     },
   })
   const point=event=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
-  const drawBounds=(start,end)=>new DOMRect(Math.min(start.x,end.x),Math.min(start.y,end.y),
-    Math.abs(start.x-end.x),Math.abs(start.y-end.y))
+  function positionBox(event) {
+    const end=point(event)
+    drawing.position=drawing.frame.place((drawing.start.x+end.x)/2,(drawing.start.y+end.y)/2)
+  }
 
   stage.addEventListener('pointerdown',event=>{
     if (mode!=='draw' || event.target!==svg || !event.isPrimary || event.button!==0) return
     event.preventDefault()
-    drawing={id:event.pointerId,start:point(event),frame:diagramDrawBox(svg)}
+    drawing={id:event.pointerId,start:point(event),frame:diagramDrawBox(svg,draft)}
+    positionBox(event)
     stage.setPointerCapture(event.pointerId)
   })
   stage.addEventListener('pointermove',event=>{
-    if (drawing?.id===event.pointerId) drawing.frame.update(drawBounds(drawing.start,point(event)))
+    if (drawing?.id===event.pointerId) positionBox(event)
   })
   function endDrawing() {
     if (!drawing) return
@@ -335,9 +341,9 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   }
   stage.addEventListener('pointerup',event=>{
     if (drawing?.id!==event.pointerId) return
-    const {x,y,width,height}=drawBounds(drawing.start,point(event))
+    const [x,y]=drawing.position
     endDrawing()
-    addNode(x+width/2,y+height/2)
+    addNode(x,y)
   })
   stage.addEventListener('pointercancel',endDrawing)
   stage.addEventListener('lostpointercapture',endDrawing)
@@ -358,7 +364,10 @@ export function openDiagramCanvasEditor(root,diagram,config) {
         const visible=new DOMPoint(stage.getBoundingClientRect().left+stage.clientWidth/2,
           stage.getBoundingClientRect().top+stage.clientHeight/2).matrixTransform(svg.getScreenCTM().inverse())
         stage.scrollTop=stage.scrollHeight
-        addNode(visible.x,box.y+box.height-46)
+        const frame=diagramDrawBox(svg,draft)
+        const [x,y]=frame.place(visible.x,box.y+box.height-46)
+        frame.remove()
+        addNode(x,y)
       } else choosePart(part)
     } else return
     event.preventDefault()
@@ -395,6 +404,9 @@ export function openDiagramCanvasEditor(root,diagram,config) {
       mode=null
       sync()
     }
+  })
+  dialog.addEventListener('focusin',event=>{
+    if (keyboardMoving && !svg.contains(event.target)) nodeMove.cancel()
   })
   const observer=new ResizeObserver(()=>fitDocumentDiagrams(dialog))
   dialog.addEventListener('close',()=>{

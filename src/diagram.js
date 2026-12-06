@@ -492,7 +492,7 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}
     const lane=mainEdges.has(edge.id) ? 0 : group.indexOf(edge.id)-(group.length-1)/2
     const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,leftNode,rightNode,returnEdges.has(edge.id))
     const label=edge.label || ''
-    const name=label.trim() || edge.id
+    const name=label.trim() || from.label+' → '+to.label
     const element=target('edge',edge.id,label,name,interactive,from.label+' → '+to.label)
     const lines=labelLines(name,146)
     const badge=badgePosition(candidates,Math.max(...lines.map(textWidth))+16,lines.length===1?22:36,occupied)
@@ -613,15 +613,38 @@ export function updateDiagramCanvas(figure,diagram) {
   drawDiagram(figure.querySelector('svg'),diagram,true,{editable:true})
 }
 
-export function diagramDrawBox(svg) {
-  const frame=svgElement('rect',{class:'diagram-draw-box','aria-hidden':'true'})
+// Nodes use a fixed footprint. Preview that footprint at a free position in
+// the resulting layout so adding an unconnected node cannot cover a neighbor.
+export function diagramDrawBox(svg,diagram) {
+  const frame=svgElement('rect',{class:'diagram-draw-box','aria-hidden':'true',width:NODE_WIDTH,height:NODE_HEIGHT,rx:9})
+  const newNode={id:crypto.randomUUID(),label:'New node'}
+  const positions=layout({...diagram,nodes:[...diagram.nodes,newNode]},new Set(diagram.layout?.main_path),
+    new Set(diagram.layout?.return_edges)).positions
+  positions.delete(newNode.id)
+  const occupied=[...positions.values()]
   svg.append(frame)
-  return {
-    update({x,y,width,height}) {
-      for (const [name,value] of Object.entries({x,y,width,height})) frame.setAttribute(name,value)
-    },
-    remove:()=>frame.remove(),
+  function place(x,y) {
+    const [cx,cy]=boundDiagramPosition(x,y)
+    // A free rectangle's nearest center is either the requested center or
+    // aligned with a neighboring rectangle's expanded boundary on each axis.
+    const xs=new Set([cx]),ys=new Set([cy])
+    for (const node of occupied) {
+      xs.add(Math.ceil(node.x+NODE_WIDTH+6)).add(Math.floor(node.x-NODE_WIDTH-6))
+      ys.add(Math.ceil(node.y+NODE_HEIGHT+6)).add(Math.floor(node.y-NODE_HEIGHT-6))
+    }
+    let position=[cx,cy],distance=Infinity
+    for (const px of xs) for (const py of ys) {
+      const d=(px-cx)**2+(py-cy)**2
+      if (d>=distance || Math.max(Math.abs(px),Math.abs(py))>MAX_NODE_COORDINATE) continue
+      if (occupied.some(node=>Math.abs(node.x-px)<NODE_WIDTH+6 && Math.abs(node.y-py)<NODE_HEIGHT+6)) continue
+      position=[px,py]
+      distance=d
+    }
+    frame.setAttribute('x',position[0]-NODE_WIDTH/2)
+    frame.setAttribute('y',position[1]-NODE_HEIGHT/2)
+    return position
   }
+  return {place,remove:()=>frame.remove()}
 }
 
 /** @returns {[number,number]} */

@@ -1051,6 +1051,9 @@ test('canvas diagram edits commit together and survive history, reload, and a po
 
     let canvas=await edit()
     assert.equal(await getButton(canvas,'Commit version').isDisabled(),true)
+    await select('api')
+    await getButton(canvas,'Move').click()
+    await part('api').press('ArrowRight')
     await getButton(canvas,'Draw box').click()
     await canvas.locator('svg').press('Enter')
     await canvas.getByRole('textbox',{name:'Node label'}).fill('Temporary node')
@@ -1073,6 +1076,11 @@ test('canvas diagram edits commit together and survive history, reload, and a po
     await page.mouse.move(blank.x-22,blank.y-15)
     await page.mouse.down()
     await page.mouse.move(blank.x+22,blank.y+15,{steps:5})
+    const footprint=rect=>{
+      const {x,y,width,height}=rect.getBBox()
+      return [x,y,width,height]
+    }
+    const outlined=await canvas.locator('.diagram-draw-box').evaluate(footprint)
     await capture('01-drawing-box-desktop')
     await page.mouse.up()
     const label=canvas.getByRole('textbox',{name:'Node label'})
@@ -1082,6 +1090,7 @@ test('canvas diagram edits commit together and survive history, reload, and a po
     await label.press('Enter')
     const audit=canvas.getByRole('button',{name:'Audit #Store',exact:true})
     const auditId=await audit.getAttribute('data-diagram-element')
+    assert.deepEqual(await shape(auditId).evaluate(footprint),outlined)
     await canvas.getByLabel('Node kind').selectOption('database')
     await canvas.getByLabel('Group').selectOption('storage')
     await select(auditId)
@@ -1103,6 +1112,7 @@ test('canvas diagram edits commit together and survive history, reload, and a po
     await part(auditId).press('Enter')
     const newEdge=canvas.locator('[data-diagram-kind="edge"][aria-pressed="true"]')
     const newEdgeId=await newEdge.getAttribute('data-diagram-element')
+    assert.equal(await newEdge.getAttribute('aria-label'),'Jobs queue → Audit #Store')
     await rename(newEdgeId,'Audit | Write','pointer')
     await rename('queue','Dispatch queue')
     await select('dispatch')
@@ -1116,6 +1126,15 @@ test('canvas diagram edits commit together and survive history, reload, and a po
     await part('queue').press('Enter')
 
     await page.setViewportSize({width:390,height:844})
+    await select('api')
+    await canvas.locator('.workspace-diagram-stage').evaluate(stage=>{stage.scrollTop=stage.scrollHeight})
+    await getButton(canvas,'Rename').click()
+    const scrolledLabel=canvas.getByRole('textbox',{name:'Node label'})
+    assert.equal(await scrolledLabel.evaluate(input=>{
+      const bounds=input.getBoundingClientRect()
+      return document.elementFromPoint(bounds.x+bounds.width/2,bounds.y+bounds.height/2)===input
+    }),true)
+    await scrolledLabel.press('Escape')
     await select('unused')
     await part('unused').press('Delete')
     await select('partner')

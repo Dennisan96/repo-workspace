@@ -218,17 +218,30 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const rows=proposals.map(({id,author})=>{
       const source=author==='citation-upkeep' ? 'Citation upkeep' : labelForHarness(author)
       const mode=shown.has(id) ? 'Previewing suggestion ' : 'Selected suggestion '
-      return {id,label:source+' · '+mode+id}
+      return {id,label:source+' · '+mode+id,canEnd:id!==doc.initial_proposal_id}
     })
     const key=JSON.stringify(rows)
     if (agentPreview.dataset.rows!==key) {
       agentPreview.dataset.rows=key
-      agentPreview.replaceChildren(...rows.map(({id,label})=>{
+      agentPreview.replaceChildren(...rows.map(({id,label,canEnd})=>{
         const row=part('div','agent-suggestion-preview-row','')
         const discard=part('button','quiet','Discard suggestion '+id)
         discard.type='button'
         discard.onclick=()=>discardAgentPreview(id,discard)
-        row.append(part('span','',label),discard)
+        const actions=part('div','agent-preview-actions','')
+        if (canEnd) {
+          const end=part('button','quiet','End preview')
+          end.type='button'
+          end.setAttribute('aria-label','End preview of suggestion '+id)
+          end.onclick=()=>{
+            setProposalPreview(doc.pending.find(item=>item.id===id),false)
+            status.textContent='Preview closed. Suggestion '+id+' is still in Changes.'
+            changesButton.focus({preventScroll:true})
+          }
+          actions.append(end)
+        }
+        actions.append(discard)
+        row.append(part('span','',label),actions)
         return row
       }))
     }
@@ -1361,6 +1374,18 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (selection && text && openInline(selection,{text})) event.preventDefault()
   },{signal})
 
+  function setProposalPreview(proposal,enabled) {
+    trace('artifact.preview',{proposal:proposal.id,selected:enabled})
+    if (enabled) {
+      selected.add(proposal.id)
+      if (proposal.author && proposal.author!=='You') saveReviewState({previewedProposal:proposal.id})
+    } else {
+      selected.delete(proposal.id)
+      if (Number(reviewState.previewedProposal)===proposal.id) saveReviewState({previewedProposal:null})
+    }
+    if (proposal.author==='You') rememberFeedbackPreviews()
+    render()
+  }
   function proposalActions(proposal,busy) {
     const preview=part('label','change-preview','')
     const check=document.createElement('input')
@@ -1368,18 +1393,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     check.checked=selected.has(proposal.id)
     check.disabled=busy
     check.setAttribute('aria-label','Preview suggestion '+proposal.id)
-    check.onchange=()=>{
-      trace('artifact.preview',{proposal:proposal.id,selected:check.checked})
-      if (check.checked) {
-        selected.add(proposal.id)
-        if (proposal.author && proposal.author!=='You') saveReviewState({previewedProposal:proposal.id})
-      } else {
-        selected.delete(proposal.id)
-        if (Number(reviewState.previewedProposal)===proposal.id) saveReviewState({previewedProposal:null})
-      }
-      if (proposal.author==='You') rememberFeedbackPreviews()
-      render()
-    }
+    check.onchange=()=>setProposalPreview(proposal,check.checked)
     preview.append(check,'Preview')
     const reference=part('button','quiet','')
     reference.type='button'
