@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) static REGISTRATION: Registration = Registration {
+    steer_mode: SteerMode::InterruptAndResume,
     id: "claude",
     label: "Claude Code",
     different_session:

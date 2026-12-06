@@ -522,9 +522,9 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
     assert_eq!(
         catalog(),
         json!([
-            {"id":"codex","label":"Codex","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
-            {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
-            {"id":"fixture-stream","label":"Fixture Stream","canDiscoverCommands":false,"canListSessions":false,"canResumeInTerminal":false}
+            {"id":"codex","label":"Codex","steerMode":"native_in_turn","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
+            {"id":"claude","label":"Claude Code","steerMode":"interrupt_and_resume","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
+            {"id":"fixture-stream","label":"Fixture Stream","steerMode":"native_in_turn","canDiscoverCommands":false,"canListSessions":false,"canResumeInTerminal":false}
         ])
     );
     assert_eq!(
@@ -653,4 +653,148 @@ fn claude_attributes_early_child_messages_and_only_the_verified_child_request() 
         item(&active_without_status, r#"subagent:"new-tool""#).0["state"],
         "Running"
     );
+}
+
+fn steer_input(id: &str) -> SteerInput {
+    SteerInput {
+        id: id.into(),
+        prompt: "Check the second attachment".into(),
+        images: Vec::new(),
+        skills: Vec::new(),
+    }
+}
+
+fn codex_before_acceptance() -> (Provider, Vec<Value>) {
+    let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), Some("untrusted"));
+    let replay = fixture(include_str!("fixtures/codex.ndjson"));
+    codex_initialized(&mut provider);
+    for message in &replay[1..4] {
+        provider.receive(message.clone());
+    }
+    (provider, replay)
+}
+
+#[test]
+fn codex_steers_the_confirmed_turn_with_rich_input_and_ignores_the_echo() {
+    let (mut provider, replay) = codex_before_acceptance();
+    provider.receive(replay[6].clone());
+    let mut steer = steer_input("follow-up");
+    steer.prompt = "/review the second attachment".into();
+    steer.skills = vec![SkillInput {
+        name: "review".into(),
+        path: "/missing/SKILL.md".into(),
+    }];
+    assert!(provider.steer(steer).err().unwrap().contains("unavailable"));
+
+    let mut steer = steer_input("follow-up");
+    steer.prompt = "/review the second attachment".into();
+    steer.skills = vec![SkillInput {
+        name: "review".into(),
+        path: "/repo/.agents/skills/review/SKILL.md".into(),
+    }];
+    steer.images = vec![crate::session_images::Image {
+        mime: "image/png".into(),
+        base64: "aW1hZ2U=".into(),
+    }];
+    let actions = provider.steer(steer).unwrap();
+    let message = write(&actions);
+    let id = message["id"].as_str().expect("string RPC id");
+    assert_eq!(
+        message,
+        &json!({"id":id,"method":"turn/steer","params":{
+            "threadId": CODEX_THREAD, "expectedTurnId": "fixture-turn",
+            "clientUserMessageId":"follow-up",
+            "input":[
+                {"type":"text","text":"/review the second attachment","text_elements":[]},
+                {"type":"skill","name":"review","path":"/repo/.agents/skills/review/SKILL.md"},
+                {"type":"image","url":"data:image/png;base64,aW1hZ2U="}
+            ]
+        }})
+    );
+    assert!(provider.steer(steer_input("while-pending")).is_err());
+    assert!(provider
+        .receive(json!({"id":"unrelated","result":{"turnId":"fixture-turn"}}))
+        .is_empty());
+    assert!(provider.receive(json!({"method":"item/completed","params":{
+        "threadId": CODEX_THREAD, "turnId":"fixture-turn",
+        "item":{"id":"provider-user-item","type":"userMessage","content":message["params"]["input"]}
+    }})).is_empty());
+    assert_eq!(
+        provider.receive(json!({"id":id,"result":{"turnId":"fixture-turn"}})),
+        [Action::SteerAccepted {
+            id: "follow-up".into()
+        }]
+    );
+    assert!(provider
+        .receive(json!({"id":id,"result":{"turnId":"fixture-turn"}}))
+        .is_empty());
+
+    let mut steer = steer_input("manual");
+    steer.prompt = "/review the second attachment".into();
+    let next = provider.steer(steer).unwrap();
+    assert_ne!(write(&next)["id"], id);
+    assert_eq!(
+        write(&next)["params"]["input"][1],
+        message["params"]["input"][1]
+    );
+}
+
+#[test]
+fn codex_only_retries_steer_rejections_from_a_turn_race() {
+    let (mut provider, replay) = codex_before_acceptance();
+    provider.receive(replay[6].clone());
+    for (reason, retry_as_next_turn) in [
+        (
+            "expected active turn id `fixture-turn` but found `new-turn`",
+            true,
+        ),
+        ("no active turn to steer", true),
+        ("cannot steer a review turn", false),
+        ("cannot steer a compact turn", false),
+        ("expectedTurnId must not be empty", false),
+    ] {
+        let actions = provider.steer(steer_input("follow-up")).unwrap();
+        let response = json!({"id":write(&actions)["id"],"error":{"code":-32600,"message":reason}});
+        assert_eq!(
+            provider.receive(response),
+            [Action::SteerRejected {
+                id: "follow-up".into(),
+                reason: reason.into(),
+                retry_as_next_turn,
+            }]
+        );
+    }
+    let actions = provider.steer(steer_input("follow-up")).unwrap();
+    assert_eq!(
+        provider.receive(json!({"id":write(&actions)["id"],"result":{}})),
+        [Action::SteerRejected {
+            id: "follow-up".into(),
+            reason: "Codex did not confirm the steer.".into(),
+            retry_as_next_turn: false,
+        }]
+    );
+}
+
+#[test]
+fn steer_requires_acceptance_and_waits_for_input_and_stops() {
+    let (mut provider, replay) = codex_before_acceptance();
+    assert!(provider.steer(steer_input("early")).is_err());
+    provider.receive(replay[6].clone());
+    provider.receive(replay[7].clone());
+    assert_eq!(
+        provider.steer(steer_input("needs-approval")).unwrap_err(),
+        "Answer the pending request before steering."
+    );
+    provider.interrupt().unwrap();
+    assert_eq!(
+        provider.steer(steer_input("stopping")).unwrap_err(),
+        "This turn is stopping."
+    );
+
+    let (mut provider, replay) = codex_before_acceptance();
+    provider.receive(replay[6].clone());
+    provider.receive(json!({"method":"turn/completed","params":{
+        "threadId":CODEX_THREAD,"turn":{"id":"fixture-turn","status":"completed"}
+    }}));
+    assert!(provider.steer(steer_input("late")).is_err());
 }
