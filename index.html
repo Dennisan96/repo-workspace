@@ -137,7 +137,7 @@
   <template id="session-template">
     <div class="workspace-view">
       <p class="subagent-announcement" role="status"></p>
-      <section class="conversation" aria-label="Agent chat">
+      <section class="conversation" id="conversation-pane" aria-label="Agent chat">
         <h2 class="margin-heading">Margin notes</h2>
         <div class="chat-center">
           <div class="greeting"><h1>What are we working on?</h1></div>
@@ -482,6 +482,7 @@
             <p id="repository-save-status" class="repository-status" role="status"></p>
         </footer>
       </dialog>
+      <div class="pane-separator" role="separator" aria-label="Chat width" aria-orientation="vertical" aria-controls="conversation-pane" tabindex="0"></div>
       <aside class="document" aria-label="Session document" hidden>
         <header class="doc-toolbar">
           <strong><span data-icon="file"></span>Document</strong>

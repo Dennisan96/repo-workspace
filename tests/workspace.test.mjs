@@ -378,7 +378,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
     if(cmd==='read_external_session') return state.readExternal?.(data)
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
-    if(cmd==='record_diagram_preview_width') return null
+    if(cmd==='record_diagram_preview_width') {
+      state.previewWidths?.push({width:data.width,source:data.source})
+      return null
+    }
     if(cmd==='snapshot') {
       await state.beforeArtifactSnapshot?.()
       if (state.artifactSnapshot) return state.artifactSnapshot(data)
@@ -437,6 +440,107 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   }
   await open()
   return {page,open,state,store}
+}
+
+for (const theme of ['manuscript','editorial']) {
+  test(`the split pane resizes and restores both panes in ${theme}`,async t=>{
+    const {page,open,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
+    if (theme==='editorial') {
+      await page.locator('#settings-trigger').click()
+      await page.locator('[data-theme-option="editorial"]').click()
+      await page.getByRole('button',{name:'Back to workspace'}).click()
+    }
+    const separator=page.getByRole('separator',{name:'Chat width'})
+    const workspaceView=page.locator('.workspace-view')
+    const chat=page.getByRole('region',{name:'Agent chat'})
+    const doc=page.getByRole('complementary',{name:'Session document'})
+    const graph=page.locator('#graph')
+    const button=name=>page.getByRole('button',{name,exact:true})
+    await page.exposeFunction('lastSplitPreview',()=>state.previewWidths?.at(-1))
+    const waitForWidth=(width,source)=>page.waitForFunction(async expected=>{
+      const measured=await window.lastSplitPreview()
+      return measured?.source===expected.source && measured.width===expected.width
+    },{width,source})
+    const center=async()=>{
+      const {x,y,width,height}=await separator.boundingBox()
+      return {x:x+width/2,y:y+height/2}
+    }
+    const frames=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    const expected=theme==='manuscript' ? -1 : 1
+    await separator.waitFor()
+    await page.waitForFunction(()=>document.querySelector('.pane-separator').hasAttribute('aria-valuenow'))
+    assert.equal(await separator.getAttribute('aria-orientation'),'vertical')
+    assert.equal(await separator.getAttribute('tabindex'),'0')
+    assert.equal(Math.sign((await doc.boundingBox()).x-(await chat.boundingBox()).x),expected)
+    const start=await center()
+    const originalChatWidth=(await chat.boundingBox()).width
+    const originalGraph=await graph.getAttribute('viewBox')
+    await frames()
+    state.previewWidths=[]
+
+    await page.mouse.move(start.x,start.y)
+    await page.mouse.down()
+    assert.equal(await workspaceView.getAttribute('data-resizing'),'true')
+    await page.mouse.move(start.x-80,start.y+20,{steps:4})
+    await frames()
+    assert.ok(Math.abs((await center()).x-(start.x-80))<1)
+    assert.ok(Math.abs((await chat.boundingBox()).width-(originalChatWidth-80*expected))<1)
+    assert.equal(await graph.getAttribute('viewBox'),originalGraph)
+    assert.deepEqual(state.previewWidths,[])
+    await page.mouse.up()
+    await frames()
+    assert.equal(await workspaceView.getAttribute('data-resizing'),null)
+    assert.notEqual(await graph.getAttribute('viewBox'),originalGraph)
+    const openWidth=await doc.locator('#body').evaluate(node=>node.clientWidth)
+    await waitForWidth(openWidth,'open_panel')
+    assert.deepEqual(state.previewWidths,[{width:openWidth,source:'open_panel'}])
+
+    const dragged=await center()
+    await button('Close document').click()
+    await separator.waitFor({state:'hidden'})
+    await waitForWidth(openWidth,'expected_panel')
+    await button('Document').click()
+    await open()
+    assert.ok(Math.abs((await center()).x-dragged.x)<1)
+    await separator.press('ArrowRight')
+    assert.ok(Math.abs((await center()).x-dragged.x-24)<1)
+    await separator.press('ArrowLeft')
+    assert.ok(Math.abs((await center()).x-dragged.x)<1)
+
+    await separator.press('Home')
+    assert.equal((await chat.boundingBox()).width,260)
+    assert.equal(await separator.getAttribute('aria-valuenow'),await separator.getAttribute('aria-valuemin'))
+    await separator.press('End')
+    assert.ok(Math.abs((await doc.boundingBox()).width-320)<1)
+    assert.equal(await separator.getAttribute('aria-valuenow'),await separator.getAttribute('aria-valuemax'))
+    const edge=await center()
+    await page.mouse.move(edge.x,edge.y)
+    await page.mouse.down()
+    await page.mouse.move(expected===1 ? 1319 : 0,edge.y)
+    await page.mouse.up()
+    assert.ok(Math.abs((await doc.boundingBox()).width-320)<1)
+
+    await separator.dblclick()
+    assert.equal((await chat.boundingBox()).width,originalChatWidth)
+    await separator.press('ArrowLeft')
+    await separator.press('Enter')
+    assert.equal((await chat.boundingBox()).width,originalChatWidth)
+
+    await button('Expand review').click()
+    await separator.waitFor({state:'hidden'})
+    await button('Show chat').click()
+    await separator.waitFor()
+    for (const width of [800,390]) {
+      await page.setViewportSize({width,height:860})
+      await separator.waitFor({state:'hidden'})
+      await doc.waitFor()
+    }
+    await page.setViewportSize({width:900,height:860})
+    await separator.waitFor()
+    await separator.press('End')
+    assert.ok(Math.abs((await doc.boundingBox()).width-320)<1)
+    assert.ok((await chat.boundingBox()).width>=260)
+  })
 }
 
 test('Settings applies appearance choices and returns to the active session', async t=>{

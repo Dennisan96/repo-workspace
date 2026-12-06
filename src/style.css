@@ -122,6 +122,39 @@ h1,h2,h3,p,figure {margin:0}
 #workspace {flex:1;display:flex}
 #workspace-startup {margin:auto;display:grid;justify-items:center;gap:10px;padding:20px;color:var(--muted);font-size:14px;text-align:center}
 .workspace-view {display:flex;width:100%;height:100%;gap:var(--island-gap);padding:0 var(--island-pad) var(--island-pad)}
+.pane-separator {display:none}
+@media (width > 800px) {
+  .workspace-view.has-document:not(.review-focus) > .pane-separator {
+    --separator-hit:10px;
+    position:relative;
+    z-index:2;
+    display:block;
+    flex:0 0 var(--separator-hit);
+    /* Fit the hit area over the existing gap, including Manuscript's flush seam. */
+    margin-inline:calc((var(--island-gap) + var(--separator-hit)) / -2);
+    cursor:col-resize;
+    touch-action:none;
+  }
+  .pane-separator::after {content:'';position:absolute;inset-block:0;left:50%;width:1px}
+  .pane-separator:focus-visible {outline:none}
+  .pane-separator:is(:hover,:focus-visible,:active)::after,
+  .workspace-view[data-resizing="true"] > .pane-separator::after {background:var(--accent)}
+
+  .workspace-view.has-document:not(.review-focus) {
+    --split-available:calc(100% - var(--island-gap));
+    --split-min-chat:260;
+    --split-min-doc:320;
+    --split-min-scale:min(1px, var(--split-available) / (var(--split-min-chat) + var(--split-min-doc)));
+  }
+  :root[data-chat-split] .workspace-view.has-document:not(.review-focus) > .conversation {
+    flex:0 0 clamp(
+      var(--split-min-chat) * var(--split-min-scale),
+      var(--chat-split) * var(--split-available),
+      var(--split-available) - var(--split-min-doc) * var(--split-min-scale)
+    );
+  }
+  :root[data-chat-split] .workspace-view.has-document:not(.review-focus) > .document {flex:1;width:auto}
+}
 .conversation {flex:1;display:flex;background:var(--ambient-glow),var(--surface-canvas);border-radius:var(--island-radius);box-shadow:var(--island-shadow)}
 .chat-center {width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 clamp(22px,5vw,85px) 9vh}
 .greeting {width:min(100%,660px);margin:0 auto clamp(22px,3vw,34px)}
@@ -380,7 +413,7 @@ figcaption svg {width:14px;height:14px;color:var(--diagram-focus)}
 .board-hint {color:var(--muted);font:10px var(--mono)}
 .board-hint svg {color:inherit;width:12px}
 .board {background:radial-gradient(circle,var(--diagram-dot) .85px,transparent 1px) 5px 5px/14px 14px;padding:15px}
-#graph {width:100%;height:180px;display:block;touch-action:none;font-family:var(--font-ui)}
+#graph {width:var(--split-graph-width,100%);height:180px;display:block;touch-action:none;font-family:var(--font-ui)}
 #graph g[role=button] {cursor:pointer}
 #graph .node {cursor:grab !important}
 #graph .node:active {cursor:grabbing !important}
