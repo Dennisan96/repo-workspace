@@ -333,12 +333,12 @@ h1,h2,h3,p,figure {margin:0}
 .tool-history {width:min(100%,520px);margin:0 0 calc(var(--space-message) - 4px);color:var(--ink-soft);font-size:12px}
 .tool-history summary {list-style:none}
 .tool-history summary::-webkit-details-marker {display:none}
-.tool-history-heading {display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 9px;border-radius:999px;background:var(--fill-subtle);cursor:pointer}
+.tool-history-heading {position:relative;display:flex;flex-wrap:wrap;align-items:center;align-content:center;gap:2px 8px;min-height:32px;padding:4px 29px 4px 9px;border-radius:16px;background:var(--fill-subtle);cursor:pointer}
 .tool-history-heading:hover {background:var(--fill-hover)}
 .tool-history-heading > svg {width:14px;height:14px;flex:none;color:var(--muted)}
-.tool-history-heading > svg:last-child {width:12px;height:12px;transition:transform .14s ease}
+.tool-history-heading > svg:last-child {position:absolute;top:10px;right:9px;width:12px;height:12px;transition:transform .14s ease}
 .tool-history[open] .tool-history-heading > svg:last-child {transform:rotate(180deg)}
-.tool-history-count {font-weight:560;color:var(--ink)}
+.tool-history-count {font-weight:560;color:var(--ink);white-space:nowrap}
 .tool-history-status {margin-left:auto;font:11px/1.4 var(--mono);text-align:right}
 .tool-history[data-state=done] .tool-history-status,.tool-history-row[data-state=done] .tool-history-row-status {color:var(--status-ok)}
 .tool-history[data-state=running] .tool-history-status,.tool-history-row[data-state=running] .tool-history-row-status {color:var(--ref-ink)}

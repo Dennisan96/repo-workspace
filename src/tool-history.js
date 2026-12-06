@@ -3,7 +3,7 @@ import { prefersReducedMotion } from './motion.js'
 import { reconcileChildren } from './chat-dom.js'
 
 const runningStates=new Set(['working','running','in_progress','pending','started','queued'])
-const attentionStates=new Set(['failed','declined','unsupported','interrupted','stopped','error','cancelled','canceled'])
+const terminalOutcomes=new Set(['failed','declined','interrupted','stopped','cancelled','unsupported','error'])
 const statusKey=item=>String(item.state || '').toLowerCase()
 export const toolIsRunning=item=>item.kind==='activity' && runningStates.has(statusKey(item))
 
@@ -131,7 +131,7 @@ export function mountToolHistory(list) {
       const group=run.map(item=>rows.get(item.id)?.group).find(group=>group && !groups.has(group)) || makeGroup()
       groups.add(group)
       group.root.dataset.chatItem=run[0].id
-      let running=0,attention=0
+      const counts=new Map()
       const members=run.map(item=>{
         used.add(item.id)
         let row=rows.get(item.id)
@@ -140,26 +140,34 @@ export function mountToolHistory(list) {
           rows.set(item.id,row)
         }
         row.group=group
-        const live=toolIsRunning(item), warning=attentionStates.has(statusKey(item))
-        if (live) running++
-        if (warning) attention++
+        const state=statusKey(item)
+        const outcome=state==='canceled' ? 'cancelled' : state
+        const live=toolIsRunning(item), terminal=terminalOutcomes.has(outcome)
+        const bucket=live ? 'running' : terminal ? outcome : 'done'
+        counts.set(bucket,(counts.get(bucket) || 0)+1)
         if (row.item!==item) {
           if (row.item?.title!==item.title || !row.item) row.title.textContent=item.title || 'Tool call'
           if (row.item?.state!==item.state || !row.item) row.status.textContent=item.state || 'Done'
           updateOutput(row.output,item,row.root.open)
           row.item=item
           row.root.dataset.output=String(!row.output.hidden)
-          row.root.dataset.state=live ? 'running' : warning ? 'attention' : 'done'
+          row.root.dataset.state=live ? 'running' : terminal ? 'attention' : 'done'
         }
         return row.root
       })
       reconcileChildren(group.body,members)
       group.updateCount(run.length)
-      const review=attention && attention+(attention===1 ? ' needs review' : ' need review')
-      const status=[running && running+' running',review].filter(Boolean).join(' · ') || 'Done'
+      const running=counts.get('running')
+      const outcomes=[]
+      for (const outcome of terminalOutcomes) {
+        const count=counts.get(outcome)
+        if (count) outcomes.push(count+'\u00a0'+(outcome==='error' && count>1 ? 'errors' : outcome))
+      }
+      const summaries=running ? [running+'\u00a0running',...outcomes] : outcomes
+      const status=summaries.join('\u00a0· ') || 'Done'
       if (group.status.textContent!==status) group.status.textContent=status
       group.heading.setAttribute('aria-label',run.length+(run.length===1 ? ' tool call, ' : ' tool calls, ')+status)
-      group.root.dataset.state=attention ? 'attention' : running ? 'running' : 'done'
+      group.root.dataset.state=outcomes.length ? 'attention' : running ? 'running' : 'done'
       children.push(group.root)
     }
     for (const id of rows.keys()) if (!used.has(id)) rows.delete(id)
