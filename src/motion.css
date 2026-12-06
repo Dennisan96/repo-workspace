@@ -55,6 +55,10 @@ html.theme-switching :is(.sidebar,.settings-page,.topbar,.workspace-view) {
   animation:motion-fade var(--dur-enter) var(--ease-enter);
 }
 
+.workspace-view[data-resizing="true"],
+.workspace-view[data-resizing="true"] > :is(.conversation,.document) {transition:none}
+.workspace-view[data-resizing="true"] * {user-select:none}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-press:0ms;

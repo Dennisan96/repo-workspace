@@ -22,6 +22,18 @@ let savedAppearance = {
 }
 let appearance = savedAppearance
 
+const chatSplitKey='workspace.chatSplit'
+function applyChatSplit(ratio) {
+  const html=document.documentElement
+  html.toggleAttribute('data-chat-split',ratio!==null)
+  if (ratio===null) html.style.removeProperty('--chat-split')
+  else html.style.setProperty('--chat-split',String(ratio))
+}
+try {
+  const ratio=Number(sessionStorage.getItem(chatSplitKey))
+  if (ratio>0 && ratio<1) applyChatSplit(ratio)
+} catch {}
+
 const $ = id => document.getElementById(id)
 const legacySettingsPrefix = 'workspace.agent-settings.'
 const liveTurn = state => ['starting','running','awaiting_input'].includes(state)
@@ -794,8 +806,9 @@ function makeView(record) {
   const openingFeedback='Opening the document…'
   const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
   let hadArtifact=false
-  const conversation=root.querySelector('.conversation')
+  const conversation=el('conversation-pane')
   function panel(open,reason){
+    if (!open) endSplitDrag()
     const changed=docPane.hidden===open
     docPane.hidden=!open
     root.classList.toggle('has-document',open)
@@ -808,6 +821,7 @@ function makeView(record) {
         animateIn(docPane,null)
         if (narrowSwap) animateIn(conversation,'fade')
       }
+      schedulePreviewWidth()
     }
     if (!open) artifact.closeCitationCheck()
     if(reason==='user') artifact.setPanelState(open?'open':'closed')
@@ -888,10 +902,117 @@ function makeView(record) {
   })
   const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder,
     documentId:()=>artifact?.docId,viewedCitation:()=>artifact?.viewedCitation})
+  const separator=/** @type {HTMLElement} */ (root.querySelector('.pane-separator'))
+  const splitGraph=el('graph')
+  let splitDrag, splitSettleTimer
+  function splitGeometry() {
+    const chatWidth=conversation.getBoundingClientRect().width
+    const width=chatWidth+docPane.getBoundingClientRect().width
+    const styles=getComputedStyle(root)
+    const minChat=Number(styles.getPropertyValue('--split-min-chat'))
+    const minDoc=Number(styles.getPropertyValue('--split-min-doc'))
+    const scale=Math.min(1,width/(minChat+minDoc))
+    return {width,chatWidth,min:minChat*scale,max:width-minDoc*scale}
+  }
+  function updateSplitAria({width,min,max},chatWidth) {
+    const percent=value=>String(Math.round(100*value/width))
+    separator.setAttribute('aria-valuemin',percent(min))
+    separator.setAttribute('aria-valuemax',percent(max))
+    separator.setAttribute('aria-valuenow',percent(chatWidth))
+  }
+  function resizeSplit(geometry,width) {
+    const chatWidth=Math.max(geometry.min,Math.min(geometry.max,width))
+    const ratio=chatWidth/geometry.width
+    if (splitDrag?.ratio===undefined && !splitSettleTimer) holdSplitGraph()
+    applyChatSplit(ratio)
+    updateSplitAria(geometry,chatWidth)
+    return ratio
+  }
+  function persistChatSplit(ratio) {
+    try {
+      if (ratio===null) sessionStorage.removeItem(chatSplitKey)
+      else sessionStorage.setItem(chatSplitKey,String(ratio))
+    } catch {}
+  }
+  function holdSplitGraph() {
+    // Keep the legacy SVG's own resize observer from redrawing during the gesture.
+    const width=splitGraph.clientWidth
+    if (width) root.style.setProperty('--split-graph-width',width+'px')
+  }
+  function settleSplit() {
+    if (splitDrag) return
+    clearTimeout(splitSettleTimer)
+    splitSettleTimer=null
+    root.style.removeProperty('--split-graph-width')
+    if (!root.isConnected) return
+    artifact.fitGraph()
+    schedulePreviewWidth()
+  }
+  function queueSplitSettle() {
+    clearTimeout(splitSettleTimer)
+    splitSettleTimer=setTimeout(settleSplit,120)
+  }
+  separator.onpointerdown=event=>{
+    if (splitDrag || event.button!==0 || !event.isPrimary) return
+    event.preventDefault()
+    separator.focus({preventScroll:true})
+    separator.setPointerCapture(event.pointerId)
+    splitDrag={id:event.pointerId,startX:event.clientX,direction:manuscript() ? -1 : 1,
+      geometry:splitGeometry(),ratio:undefined}
+    root.dataset.resizing='true'
+  }
+  function moveSplit(event) {
+    if (event.pointerId!==splitDrag?.id) return
+    const {startX,direction,geometry,ratio}=splitDrag
+    const delta=(event.clientX-startX)*direction
+    if (delta || ratio!==undefined) splitDrag.ratio=resizeSplit(geometry,geometry.chatWidth+delta)
+  }
+  function endSplitDrag() {
+    if (!splitDrag) return
+    const {id,ratio}=splitDrag
+    splitDrag=null
+    delete root.dataset.resizing
+    if (separator.hasPointerCapture(id)) separator.releasePointerCapture(id)
+    if (ratio!==undefined) persistChatSplit(ratio)
+    if (ratio!==undefined || splitSettleTimer) settleSplit()
+    else schedulePreviewWidth()
+  }
+  separator.onpointermove=moveSplit
+  separator.onpointerup=event=>{
+    if (event.pointerId!==splitDrag?.id) return
+    moveSplit(event)
+    endSplitDrag()
+  }
+  separator.onpointercancel=separator.onlostpointercapture=event=>{
+    if (event.pointerId===splitDrag?.id) endSplitDrag()
+  }
+  function resetSplit() {
+    if (!document.documentElement.hasAttribute('data-chat-split')) return
+    if (!splitSettleTimer) holdSplitGraph()
+    applyChatSplit(null)
+    persistChatSplit(null)
+    const geometry=splitGeometry()
+    updateSplitAria(geometry,geometry.chatWidth)
+    queueSplitSettle()
+  }
+  separator.ondblclick=resetSplit
+  separator.onkeydown=event=>{
+    if (splitDrag || event.altKey || event.ctrlKey || event.metaKey) return
+    const {key}=event
+    if (!['ArrowLeft','ArrowRight','Home','End','Enter'].includes(key)) return
+    event.preventDefault()
+    if (key==='Enter') {resetSplit();return}
+    const geometry=splitGeometry()
+    const step=(manuscript() ? -24 : 24)*(key==='ArrowLeft' ? -1 : 1)
+    const width=key==='Home' ? geometry.min : key==='End' ? geometry.max : geometry.chatWidth+step
+    persistChatSplit(resizeSplit(geometry,width))
+    queueSplitSettle()
+  }
+
   let previewWidthKey,previewWidthFrame,previewWidthDoc
   let previewWidthWrite=Promise.resolve()
   function recordPreviewWidth(force=false) {
-    if (!binding || folderStale || !root.isConnected || document.hidden) return Promise.resolve()
+    if ((!force && (splitDrag || splitSettleTimer)) || !binding || folderStale || !root.isConnected || document.hidden) return Promise.resolve()
     const docId=artifact?.docId
     const {width,source}=documentPreviewSize(root)
     if (width<3 || width>10_000) return Promise.resolve()
@@ -904,15 +1025,20 @@ function makeView(record) {
     return previewWidthWrite
   }
   function schedulePreviewWidth() {
-    if (previewWidthFrame) return
+    if (previewWidthFrame || splitDrag || splitSettleTimer) return
     previewWidthFrame=requestAnimationFrame(()=>{
       previewWidthFrame=null
+      if (separator.offsetWidth && !splitDrag) {
+        const geometry=splitGeometry()
+        updateSplitAria(geometry,geometry.chatWidth)
+      }
       void recordPreviewWidth()
     })
   }
   const previewObserver=new ResizeObserver(schedulePreviewWidth)
   previewObserver.observe(root)
   previewObserver.observe(el('body'))
+  previewObserver.observe(conversation)
   function locateChatTurn(turnId) {
     if (initializing) {pendingChatTurn=turnId;return}
     if (!root.isConnected) return
@@ -1245,6 +1371,7 @@ function makeView(record) {
     updateControls:controls,
     get settingsScope() {return folderStale ? null : settingsScope},
     hide() {
+      endSplitDrag()
       chat.hide()
       folderPicker.close()
       repository.close()
@@ -1255,6 +1382,8 @@ function makeView(record) {
     },
     dispose() {
       disposed=true
+      endSplitDrag()
+      clearTimeout(splitSettleTimer)
       previewObserver.disconnect()
       if (previewWidthFrame) cancelAnimationFrame(previewWidthFrame)
       artifact.dispose()
