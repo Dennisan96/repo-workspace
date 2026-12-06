@@ -865,22 +865,21 @@ function makeView(record) {
     })
     codeEvidence.setAvailability(bound && !archived && !folderStale,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
-    el('start').disabled=archived || folderStale || chat.busy || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
-    el('start').hidden=chat.busy
-    el('busy-actions').hidden=!chat.busy
     const blocked=archived || folderStale || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
-    for (const [id,action,shortcut] of [
-      ['queue-followup',primaryBusyAction(),'Enter'],['busy-secondary',secondaryBusyAction(),macKeyboard ? '⌘↵' : 'Ctrl+Enter'],
-    ]) {
-      const button=/** @type {HTMLButtonElement} */ (el(id))
-      const steer=action==='steer'
-      const label=steer ? chat.steerLabel : 'Queue'
+    const start=/** @type {HTMLButtonElement} */ (el('start'))
+    if (chat.busy) {
+      const steer=primaryBusyAction()==='steer'
+      const label=steer ? 'Steer turn' : 'Queue message'
       const hint=steer ? chat.steerHint : 'Queue message'
       const reason=steer ? chat.steerBlock : chat.queueBlock
-      if (button.textContent!==label) button.textContent=label
-      button.title=reason || hint+' ('+shortcut+')'
-      button.disabled=blocked || (steer ? !chat.canSteer : !chat.canQueue)
+      start.setAttribute('aria-label',label)
+      start.title=reason || hint+' (Enter)'
+      start.disabled=blocked || (steer ? !chat.canSteer : !chat.canQueue)
+    } else {
+      start.setAttribute('aria-label','Send message')
+      start.title='Send message'
+      start.disabled=blocked
     }
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
@@ -1064,7 +1063,7 @@ function makeView(record) {
     if (chat.busy && modified) {
       e.preventDefault()
       if (e.shiftKey) chat.promoteOldest()
-      else el('busy-secondary').click()
+      else submitComposer(secondaryBusyAction())
     } else if (!e.shiftKey && (!chat.busy || (!e.metaKey && !e.ctrlKey))) {
       e.preventDefault()
       composer.requestSubmit()
@@ -1096,7 +1095,6 @@ function makeView(record) {
     e.preventDefault()
     submitComposer(chat.busy ? primaryBusyAction() : 'send')
   }
-  el('busy-secondary').onclick=()=>submitComposer(secondaryBusyAction())
   async function restore() {
     let chatError
     try {await chat.restore()} catch (error) {chatError=error}

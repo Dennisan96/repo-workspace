@@ -151,10 +151,8 @@ h1,h2,h3,p,figure {margin:0}
 .queue-summary:has(.queue-editor) {flex-wrap:wrap}
 .queue-editor {display:flex;flex:1 1 150px;flex-wrap:wrap;align-items:center;gap:5px;min-width:0}
 .queue-editor textarea {flex:1;min-width:120px;min-height:32px;resize:vertical;padding:4px 6px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-elevated);color:var(--ink);font:inherit}
-#busy-actions {display:flex;flex:none;align-items:center;gap:4px;margin-inline-start:auto}
-#busy-actions button {height:34px;margin:0;white-space:nowrap}
-#busy-actions #stop {width:34px;padding:0;display:inline-flex;align-items:center;justify-content:center}
-#queue-followup,#busy-secondary {width:auto;padding-inline:10px;font-size:12px}
+#composer-actions {display:flex;flex:none;align-items:center;gap:4px;margin-inline-start:auto}
+#composer-actions button {width:34px;height:34px;margin:0;padding:0;display:inline-flex;align-items:center;justify-content:center}
 @container (max-width: 480px) {
   .queue-item-body {flex-wrap:wrap}
   .queue-summary {flex-basis:100%}

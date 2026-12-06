@@ -102,7 +102,7 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     },png)
     await page.getByRole('list',{name:'Draft images'}).getByRole('img',{name:'queue-sketch.png'}).waitFor()
     await prompt.fill('Check the dispatch sketch')
-    await button('Queue').click()
+    await button('Queue message').click()
     await queue.getByText('Check the dispatch sketch',{exact:true}).waitFor()
     await peer.getByRole('region',{name:'Queue tray'}).getByText('Check the dispatch sketch',{exact:true}).waitFor()
     assert.equal((await receipts()).length,1)
@@ -112,7 +112,7 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await queue.waitFor({state:'hidden'})
     assert.equal(await prompt.inputValue(),'Check the dispatch sketch')
     await page.getByRole('list',{name:'Draft images'}).getByRole('img',{name:'queue-sketch.png'}).waitFor()
-    await button('Queue').press('Enter')
+    await button('Queue message').press('Enter')
     const sketch=queue.getByRole('listitem').filter({hasText:'Check the dispatch sketch'})
     await sketch.waitFor()
     await send('Verify the retry schedule')
@@ -258,8 +258,7 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     const prompt=page.getByRole('textbox',{name:'Message',exact:true})
     const queue=page.getByRole('region',{name:'Queue tray'})
     const row=text=>queue.getByRole('listitem').filter({hasText:text})
-    const primary=page.locator('#queue-followup:visible')
-    const secondary=page.locator('#busy-secondary:visible')
+    const primary=page.locator('#start:visible')
     const send=async (value,key='Enter')=>{await prompt.fill(value);await prompt.press(key)}
     const sent=text=>page.locator('.chat-item.user').filter({hasText:text})
     const screenshot=async name=>{
@@ -270,9 +269,9 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     const setCompact=async ()=>{
       await page.setViewportSize({width:390,height:820})
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
-      const layout=await page.locator('#busy-actions:visible').evaluate(el=>{
+      const layout=await page.locator('#composer-actions:visible').evaluate(el=>{
         const composer=el.closest('.composer').getBoundingClientRect()
-        return [...el.children].every(button=>{
+        return [...el.children].filter(button=>!button.hidden).every(button=>{
           const bounds=button.getBoundingClientRect()
           return bounds.left>=composer.left && bounds.right<=composer.right && bounds.right<=window.innerWidth
             && bounds.top>=composer.top && bounds.bottom<=composer.bottom && bounds.bottom<=window.innerHeight
@@ -286,8 +285,7 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await page.getByText('Codex accepted the message.',{exact:true}).waitFor()
     await send('Summarize the release risks')
     await row('Summarize the release risks').waitFor()
-    assert.equal(await primary.textContent(),'Queue')
-    assert.equal(await secondary.textContent(),'Steer')
+    assert.equal(await primary.getAttribute('aria-label'),'Queue message')
     await prompt.fill('Keep the scope on the release')
     await screenshot('codex-desktop-controls')
     await setCompact()
@@ -316,7 +314,7 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await page.setViewportSize({width:1280,height:820})
 
     await send('Keep this rejected draft','ControlOrMeta+Enter')
-    await page.waitForFunction(()=>document.querySelector('#queue-followup')?.disabled===true)
+    await page.waitForFunction(()=>document.querySelector('#start')?.disabled===true)
     assert.match(await primary.getAttribute('title'),/being steered/)
     assert.equal(await prompt.inputValue(),'Keep this rejected draft')
     await writeFile(join(dir,'reject-steer'),'')
@@ -327,8 +325,7 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await page.getByRole('button',{name:'Agents',exact:true}).click()
     await page.locator('[data-busy-submit-option=steer]').click()
     await page.getByRole('button',{name:'Back to workspace'}).click()
-    assert.equal(await primary.textContent(),'Steer')
-    assert.equal(await secondary.textContent(),'Queue')
+    assert.equal(await primary.getAttribute('aria-label'),'Steer turn')
     await send('Check wording for operators')
     await sent('Check wording for operators').waitFor()
     await expectDraft('')
@@ -340,10 +337,9 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await send('Hold for approval')
     await page.getByText('Waiting for your input',{exact:true}).waitFor()
     await prompt.fill('Queue while waiting for input')
-    await page.locator('#busy-secondary:enabled').waitFor()
     assert.equal(await primary.isDisabled(),true)
     assert.match(await primary.getAttribute('title'),/pending request/)
-    await secondary.click()
+    await prompt.press('ControlOrMeta+Enter')
     const queuedDuringInput=row('Queue while waiting for input')
     await queuedDuringInput.waitFor()
     assert.equal(await queuedDuringInput.getByRole('button',{name:'Steer',exact:true}).isDisabled(),true)
@@ -358,7 +354,7 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await send('Check the rollout checklist','ControlOrMeta+Enter')
     await row('Check the rollout checklist').waitFor()
     await prompt.fill('Hold higher priority wording')
-    assert.equal(await primary.textContent(),'Steer')
+    assert.equal(await primary.getAttribute('aria-label'),'Steer turn')
     assert.match(await primary.getAttribute('title'),/Interrupt current step and continue/)
     await screenshot('claude-desktop-controls')
     await setCompact()
