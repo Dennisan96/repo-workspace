@@ -1206,7 +1206,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
 })
 
-test('targeted diagram operations surface a human move conflict and commit against the saved layout in Chrome', {timeout:120_000}, async () => {
+test('targeted diagram proposals survive a direct human canvas commit in Chrome', {timeout:120_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-diagram-operations-'))
   const realClick=process.env.DIAGRAM_OPERATIONS_CLICK_REPO
   const repo=realClick || join(dir,'click')
@@ -1300,20 +1300,23 @@ test('targeted diagram operations surface a human move conflict and commit again
     assert.equal(await changes.isVisible(),false)
     await send('Stage candidate resolution again.','Staged candidate resolution again.')
 
-    await box.scrollIntoViewIfNeeded()
-    const rect=await box.boundingBox()
+    await body.getByRole('button',{name:'Edit diagram Click shell completion',exact:true}).click()
+    const editor=page.getByRole('dialog',{name:'Edit diagram · Click shell completion'})
+    const editorBox=node('request',editor).locator('[data-diagram-anchor]')
+    await editorBox.scrollIntoViewIfNeeded()
+    const rect=await editorBox.boundingBox()
     await page.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2)
     await page.mouse.down()
     await page.mouse.move(rect.x+rect.width/2+26,rect.y+rect.height/2+12,{steps:6})
     await page.mouse.up()
-    await page.getByText('Previewing move for Completion request.',{exact:true}).waitFor()
-    const moved=await center()
+    const moved=await editorBox.evaluate(el=>{
+      const {x,y,width,height}=el.getBBox()
+      return [x+width/2,y+height/2]
+    })
     assert.notDeepEqual(moved,original)
-    await page.getByRole('button',{name:'Review move',exact:true}).click()
-    await agent.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
-    const human=queue.getByRole('article').filter({hasText:'Node position · request'})
-    await human.getByRole('button',{name:'Accept',exact:true}).click()
-    await commit()
+    assert.deepEqual(await center(),original)
+    await editor.getByRole('button',{name:'Commit version',exact:true}).click()
+    await editor.waitFor({state:'hidden'})
     await version(3)
     assert.deepEqual(await center(),moved)
 

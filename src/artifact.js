@@ -3,7 +3,7 @@ import {mountDocumentNavigation} from './document-navigation.js'
 import {mountDocumentHistory} from './document-history.js'
 import { diagramEditSummary, diagramElement, documentDiagram, markdown, replaceDiagramPosition, replaceDiagramStructure } from './markdown.js'
 import { fitDocumentDiagrams, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
-import { openDiagramStructureEditor } from './diagram-editor.js'
+import { openDiagramCanvasEditor } from './diagram-editor.js'
 import { graphIcon } from './icons.js'
 import { labelForHarness } from './harness-catalog.js'
 import { mountChangeQueue } from './change-queue.js'
@@ -32,6 +32,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
   let reviewStateDocId=null
   let historical=null, liveScrollTop=0
+  let diagramEditor
   const historyButton=$('document-history')
   let editingRequests=0, feedbackRequests=0, savingText=false
   const toolbar=$('selection-actions'), review=$('selection-review'), reviewText=$('selection-review-text')
@@ -472,6 +473,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (unchanged) return
     loaded=true
     if (switchedDoc) {
+      diagramEditor?.close()
       nodeMove.cancel()
       documentSource.close()
       documentCopy.close()
@@ -1235,34 +1237,72 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   $('artifact-title').onkeydown=e=>{
     if(!historical && e.key==='Enter'){$('artifact-title').click();$('selection-comment').focus()}
   }
-  function editDiagramStructure(button) {
-    if (!canMoveNode()) return
+  function editDiagramCanvas(button) {
+    if (diagramEditor?.open || !canMoveNode()) return
     const diagramId=button.closest('[data-diagram-id]').dataset.diagramId
     const initial=draftProposalId()
-    const source=initial ? previewValue('body') : doc.fields.body
-    const {diagram}=documentDiagram(source,diagramId) || {}
+    const source=initial ? doc.pending.find(item=>item.id===initial)?.edits.find(edit=>edit.target==='body')?.value
+      : doc.fields.body
+    const {diagram}=documentDiagram(source || '',diagramId) || {}
     if (!diagram) {
-      $('document-update-status').textContent='Commit this diagram before editing its structure.'
+      status.textContent='This diagram is available in a suggestion. Commit it before editing the canvas.'
+      return
+    }
+    const displayed=previewValue('body')
+    if (source!==displayed && JSON.stringify(diagram)!==JSON.stringify(documentDiagram(displayed,diagramId)?.diagram)) {
+      status.textContent='Turn off the suggestion preview to edit the saved diagram.'
       return
     }
     const version=doc.version
     const documentId=doc.doc_id
+    const operations=new Map()
+    const stage=button.closest('.workspace-diagram').querySelector('.workspace-diagram-stage')
+    const scrollLeft=stage?.scrollLeft || 0
+    nodeMove.cancel()
+    cancelMarquee()
     hideToolbar()
     comments.closePeek()
-    openDiagramStructureEditor(root,diagram,{
-      async save(draft) {
-        if (doc.doc_id!==documentId || doc.version!==version) {
-          throw new Error('The document changed. Reopen the diagram editor to continue.')
-        }
-        const value=replaceDiagramStructure(source,draft)
-        await stage('body',value,version,{initial,previewEdit:true})
+    const editor=openDiagramCanvasEditor(root,diagram,{
+      trigger:button,
+      onClose() {
+        if (diagramEditor!==editor) return
+        diagramEditor=null
+        if (doc?.doc_id!==documentId || button.isConnected) return
+        const current=$('body').querySelector('[data-diagram-id="'+diagramId+'"]')
+        current?.querySelector('[data-diagram-edit]')?.focus({preventScroll:true})
+        const currentStage=current?.querySelector('.workspace-diagram-stage')
+        if (currentStage) currentStage.scrollLeft=scrollLeft
       },
-      review:openChanges,
+      async save(draft) {
+        if (doc?.doc_id!==documentId) {
+          throw Object.assign(new Error('The active document changed. Reopen the diagram editor.'),{stale:true})
+        }
+        const body=replaceDiagramStructure(source,draft)
+        if (!operations.has(body)) operations.set(body,crypto.randomUUID())
+        editingRequests++
+        controls()
+        try {
+          const committed=await callDocument('commit_diagram_edit',{
+            docId:documentId,base:version,operation:operations.get(body),body,draft:initial,
+          })
+          if (doc?.doc_id===documentId && editor.open) await showCommittedVersion(committed)
+        } catch (error) {
+          if (/Version changed|The draft changed/.test(String(error))) {
+            await refresh().catch(report)
+            throw Object.assign(new Error('The document changed. Close the editor and reopen the latest diagram.'),{stale:true})
+          }
+          throw error
+        } finally {
+          editingRequests--
+          controls()
+        }
+      },
     })
+    diagramEditor=editor
   }
   $('body').onclick = e => {
     const structure=e.target.closest('[data-diagram-edit]')
-    if (structure && !historical) {editDiagramStructure(structure);return}
+    if (structure && !historical) {editDiagramCanvas(structure);return}
     if (!historical && editFeedbackAt(e)) {e.preventDefault();return}
     const link=e.target.closest('a')
     if (link) {
@@ -1410,6 +1450,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     fitGraph:legacy.fit,
     closeCitationCheck:citationCheck.close,
     dispose() {
+      diagramEditor?.close()
       listeners.abort()
       citationCheck.close()
       cancelMarquee()
@@ -1471,6 +1512,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     focusFeedbackEdit,
     editFeedback,
     async bind(path) {
+      diagramEditor?.close()
       documentSource.close()
       nodeMove.cancel()
       documentCopy.close()

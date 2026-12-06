@@ -608,7 +608,7 @@ function makeView(record) {
     'record_diagram_preview_width','native_handoff','read_citation_upkeep','set_citation_upkeep',
   ])
   const call=async(name,args={})=>{
-    const saving=['apply','commit_changes','dismiss','suggest'].includes(name)
+    const saving=['apply','commit_changes','commit_diagram_edit','dismiss','suggest'].includes(name)
     const scoped=scopedCommands.has(name)
     const requestedBinding=args.binding || (scoped ? binding : undefined)
     try {

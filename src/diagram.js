@@ -51,9 +51,9 @@ function validLayout(layout,edges) {
   return true
 }
 
-/** @typedef {{id:string,label:string,position?:[number,number]}} WorkspaceDiagramNode */
+/** @typedef {{id:string,label:string,kind?:keyof typeof nodeKinds,position?:[number,number]}} WorkspaceDiagramNode */
 /** @typedef {{id:string,from:string,to:string,label?:string}} WorkspaceDiagramEdge */
-/** @typedef {{id:string,title?:string,nodes:WorkspaceDiagramNode[],edges:WorkspaceDiagramEdge[],layout?:{main_path?:string[],return_edges?:string[]}}} WorkspaceDiagram */
+/** @typedef {{id:string,title?:string,nodes:WorkspaceDiagramNode[],edges:WorkspaceDiagramEdge[],groups?:{id:string,label:string,nodes:string[]}[],layout?:{main_path?:string[],return_edges?:string[]}}} WorkspaceDiagram */
 
 /** @returns {WorkspaceDiagram|null} */
 export function parseDiagram(source) {
@@ -452,7 +452,7 @@ function drawGroup(scene,group,positions,bounds) {
   scene.append(element)
 }
 
-function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
+function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}) {
   const mainEdges=new Set(diagram.layout?.main_path)
   const returnEdges=new Set(diagram.layout?.return_edges)
   const {positions,width,height}=layout(diagram,mainEdges,returnEdges)
@@ -474,7 +474,7 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
     if (!groups.has(key)) groups.set(key,[])
     groups.get(key).push(edge.id)
   }
-  const bounds=[{x:0,y:0},{x:width,y:height}]
+  const bounds=[{x:0,y:0},{x:width,y:editable?Math.max(280,height+88):height}]
   for (const group of diagram.groups || []) drawGroup(scene,group,positions,bounds)
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
   const leftNode=Math.min(0,...occupied.map(node=>node.x-NODE_WIDTH/2-GUTTER))
@@ -559,12 +559,12 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false}={}) {
   }
 }
 
-export function renderDiagram(diagram,{interactive=true}={}) {
+export function renderDiagram(diagram,{interactive=true,editable=false}={}) {
   const figure=document.createElement('figure')
   figureDiagrams.set(figure,diagram)
   figure.className='workspace-diagram'
   figure.dataset.diagramId=diagram.id
-  if (interactive || diagram.title?.trim()) {
+  if (!editable && (interactive || diagram.title?.trim())) {
     const caption=document.createElement('figcaption')
     if (diagram.title?.trim()) {
       const title=document.createElement('span')
@@ -585,7 +585,7 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   const stage=document.createElement('div')
   stage.className='workspace-diagram-stage'
   const svg=svgElement('svg',{class:'workspace-diagram-svg',role:interactive?'group':'img','aria-label':diagram.title?.trim() || 'Diagram'})
-  drawDiagram(svg,diagram,interactive)
+  drawDiagram(svg,diagram,interactive,{editable})
   const hint=document.createElement('div')
   hint.className='workspace-diagram-overflow'
   hint.hidden=true
@@ -606,6 +606,28 @@ export function renderDiagram(diagram,{interactive=true}={}) {
   stage.append(svg)
   figure.append(hint,stage)
   return figure
+}
+
+export function updateDiagramCanvas(figure,diagram) {
+  figureDiagrams.set(figure,diagram)
+  drawDiagram(figure.querySelector('svg'),diagram,true,{editable:true})
+}
+
+export function diagramDrawBox(svg) {
+  const frame=svgElement('rect',{class:'diagram-draw-box','aria-hidden':'true'})
+  svg.append(frame)
+  return {
+    update({x,y,width,height}) {
+      for (const [name,value] of Object.entries({x,y,width,height})) frame.setAttribute(name,value)
+    },
+    remove:()=>frame.remove(),
+  }
+}
+
+/** @returns {[number,number]} */
+export function boundDiagramPosition(x,y) {
+  const bounded=value=>Math.max(-MAX_NODE_COORDINATE,Math.min(MAX_NODE_COORDINATE,Math.round(value)))
+  return [bounded(x),bounded(y)]
 }
 
 function selectionBox(start,end) {
@@ -736,7 +758,6 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
   let move, cancelledPointer, swallowClick=false
   const svgPoint=(event,svg)=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
   const nodeToMove=element=>element.closest('.workspace-diagram-node[role="button"]')
-  const bounded=value=>Math.max(-MAX_NODE_COORDINATE,Math.min(MAX_NODE_COORDINATE,Math.round(value)))
 
   function begin(node,pointer) {
     if (move || !node) return false
@@ -763,7 +784,7 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
   }
 
   function update(position) {
-    position=position.map(bounded)
+    position=boundDiagramPosition(...position)
     if (position.every((value,index)=>value===move.position[index])) return
     move.position=position
     const diagram=figureDiagrams.get(move.figure)
