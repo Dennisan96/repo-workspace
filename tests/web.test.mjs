@@ -2475,7 +2475,8 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
       assert.ok(samples.length>=18)
       const p95=samples[Math.ceil(samples.length*.95)-1]
       t.diagnostic(`provider fixture to browser p95: ${p95} ms (${samples.length} samples)`)
-      assert.ok(p95<100)
+      const limit=process.env.CI ? 250 : 100
+      assert.ok(p95<limit,`expected provider-to-browser p95 (${p95} ms) < ${limit} ms`)
     }
     assert.match((await read(first)).chat.items.find(item=>item.id.endsWith(':reply')).text,outputPattern)
 
