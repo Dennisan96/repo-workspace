@@ -8,6 +8,11 @@ import { WebSocketServer, WebSocket } from 'ws'
 import { buildDiagramPreview } from './scripts/build-diagram-preview.mjs'
 
 const loopback = '127.0.0.1'
+const chatEvent = 'workspace-chat-update'
+const chatReady = 'workspace-chat-ready'
+const chatBacklog = 256 * 1024
+const heartbeatMs = 5_000
+const validSession = id => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)
 const dataDir = process.env.REPO_WORKSPACE_WEB_DATA || join(homedir(),
   'Library', 'Application Support', 'org.repo-workspace.web')
 
@@ -25,7 +30,55 @@ function workspaceBridge() {
         handleProtocols: () => protocol,
       })
       const pending = new Map()
-      let backend, exited, sequence = 0
+      const subscriptions = new Map()
+      let backend, exited, hostEpoch, sequence = 0
+
+      function flushMissed(ws, client) {
+        for (const [key, frame] of client.missed) {
+          if (ws.bufferedAmount >= chatBacklog) break
+          ws.send(JSON.stringify({event:chatEvent, payload:frame}))
+          client.missed.delete(key)
+        }
+      }
+
+      function forwardChat(line, frame) {
+        const catalog = frame.kind === 'invalidate' && frame.scope === 'catalog'
+        const bytes = Buffer.byteLength(line)
+        for (const [ws, client] of subscriptions) {
+          if (ws.readyState !== WebSocket.OPEN || (!catalog && !client.sessions.has(frame.sessionId))) continue
+          flushMissed(ws, client)
+          if (ws.bufferedAmount + bytes <= chatBacklog) {
+            ws.send(line)
+            continue
+          }
+          const {v, sessionId, runId, hostEpoch, seq, durableRevision} = frame
+          const missed = frame.kind === 'invalidate' && bytes <= chatBacklog ? frame : {
+            v, sessionId, runId, hostEpoch, seq, durableRevision, kind:'invalidate', scope:'snapshot',
+          }
+          client.missed.set(catalog ? 'catalog' : sessionId + ':' + missed.scope, missed)
+          flushMissed(ws, client)
+        }
+      }
+
+      const drain = setInterval(() => {
+        for (const [ws, client] of subscriptions) {
+          if (ws.readyState === WebSocket.OPEN) flushMissed(ws, client)
+        }
+      }, 50)
+      const heartbeat = setInterval(() => {
+        for (const [ws, client] of subscriptions) {
+          if (ws.readyState !== WebSocket.OPEN) continue
+          if (!client.alive) {
+            ws.terminate()
+            continue
+          }
+          client.alive = false
+          ws.ping()
+          if (hostEpoch && ws.bufferedAmount < chatBacklog) {
+            ws.send(JSON.stringify({event:chatReady, hostEpoch}))
+          }
+        }
+      }, heartbeatMs)
 
       function localHost(req) {
         const host = loopback + ':' + http.address().port
@@ -54,6 +107,7 @@ function workspaceBridge() {
         const failed = () => {
           if (backend !== child) return
           backend = undefined
+          hostEpoch = undefined
           child.stdin.destroy()
           pending.clear()
           for (const ws of sockets.clients) ws.close(1011, 'The local workspace host stopped.')
@@ -66,6 +120,17 @@ function workspaceBridge() {
           let message
           try { message = JSON.parse(line) } catch { failed(); return }
           if (child !== backend) return
+          if (message.event === chatEvent) {
+            forwardChat(line, message.payload)
+            return
+          }
+          if (message.event === chatReady) {
+            hostEpoch = message.hostEpoch
+            for (const ws of sockets.clients) {
+              if (ws.readyState === WebSocket.OPEN) ws.send(line)
+            }
+            return
+          }
           if (message.event==='workspace-artifact-update') {
             for (const ws of sockets.clients) {
               if (ws.readyState===WebSocket.OPEN) ws.send(line)
@@ -93,10 +158,34 @@ function workspaceBridge() {
         }
         sockets.handleUpgrade(req, socket, head, ws => {
           const child = backend || startHost()
+          const client = {sessions:new Set(), missed:new Map(), alive:true}
+          subscriptions.set(ws, client)
+          if (hostEpoch) ws.send(JSON.stringify({event:chatReady, hostEpoch}))
+          ws.on('pong', () => { client.alive = true })
           ws.on('error', () => ws.terminate())
           ws.on('message', data => {
             let message
             try { message = JSON.parse(data) } catch { /* rejected below */ }
+            if (message?.type === 'subscribe_chat' || message?.type === 'unsubscribe_chat') {
+              const {sessionId} = message
+              if (!validSession(sessionId)) {
+                ws.close(1007, 'Invalid chat session')
+                return
+              }
+              if (message.type === 'subscribe_chat') {
+                if (client.sessions.size >= 64 && !client.sessions.has(sessionId)) {
+                  ws.close(1008, 'Too many chat subscriptions')
+                  return
+                }
+                client.sessions.add(sessionId)
+              } else {
+                client.sessions.delete(sessionId)
+                for (const key of client.missed.keys()) {
+                  if (key.startsWith(sessionId + ':')) client.missed.delete(key)
+                }
+              }
+              return
+            }
             if (!Number.isSafeInteger(message?.id) || !message.request) {
               ws.close(1007, 'Invalid workspace message')
               return
@@ -105,17 +194,24 @@ function workspaceBridge() {
               ws.close(1011, 'The local workspace host stopped.')
               return
             }
+            if (message.request.command === 'chat_stream_replay' && !client.sessions.has(message.sessionId)) {
+              ws.send(JSON.stringify({id:message.id, error:'Subscribe to the chat before requesting replay.'}))
+              return
+            }
             // Different pages start numbering at one. Only the originating socket gets its reply.
             const id = ++sequence
             pending.set(id, {ws, id:message.id})
             child.stdin.write(JSON.stringify({...message, id}) + '\n')
           })
           ws.once('close', () => {
+            subscriptions.delete(ws)
             for (const [id, route] of pending) if (route.ws === ws) pending.delete(id)
           })
         })
       })
       shutdown = async () => {
+        clearInterval(drain)
+        clearInterval(heartbeat)
         for (const ws of sockets.clients) ws.terminate()
         sockets.close()
         backend?.stdin.end()
