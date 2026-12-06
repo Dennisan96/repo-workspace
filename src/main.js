@@ -1,5 +1,5 @@
 import { animateIn } from './motion.js'
-import { invoke, browserMode, subscribeArtifactUpdates } from './transport.js'
+import { invoke, browserMode, subscribeArtifactUpdates, subscribeChatUpdates } from './transport.js'
 import { chatDraftKey, mountChat } from './chat.js'
 import { findHarness, harnesses, labelForHarness, loadHarnessCatalog } from './harness-catalog.js'
 import { paintIcons, graphIcon } from './icons.js'
@@ -1005,7 +1005,7 @@ function makeView(record) {
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
     chat.renderState(artifact.agentReviewReady,{
-      binding,canChooseAgent:!el('harness').disabled,
+      binding,restoring:initializing,canChooseAgent:!el('harness').disabled,
       enabled:bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent),
     })
     const folderName=workspaceName(record.folder)
@@ -1047,8 +1047,7 @@ function makeView(record) {
     expand.title=expandLabel
     expand.lastElementChild.textContent=expandLabel
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
-    root.classList.toggle('has-history',record.started || chat.busy)
-    root.classList.toggle('has-document',!docPane.hidden)
+    chat.setLayout(record.started || chat.busy,!docPane.hidden,initializing)
     prompt.placeholder=initializing ? 'Restoring draft…' : docPane.hidden ? promptPlaceholder : 'Reply in chat…'
     if (previewWidthDoc!==artifact.docId) {
       previewWidthDoc=artifact.docId
@@ -1202,7 +1201,7 @@ function makeView(record) {
     }
     if(!bound){folderPicker.open();return}
     const expected=binding
-    void recordPreviewWidth(true).then(()=>chat.submit(expected,queue))
+    void chat.submit(expected,queue,recordPreviewWidth(true))
   }
   async function restore() {
     let chatError
@@ -1221,10 +1220,13 @@ function makeView(record) {
     }
     if (chatError) throw chatError
   }
+  if (record.activeDocId || record.repoDocument) root.setAttribute('data-restoring-chat','')
   restore().catch(error=>{status.textContent=String(error)}).finally(()=>{
     initializing=false
     if (!disposed) {
       controls()
+      root.removeAttribute('data-restoring-chat')
+      if (root.isConnected) chat.show()
       openPendingFeedback()
       if (pendingChatTurn) {
         const turnId=pendingChatTurn
@@ -1243,6 +1245,7 @@ function makeView(record) {
     updateControls:controls,
     get settingsScope() {return folderStale ? null : settingsScope},
     hide() {
+      chat.hide()
       folderPicker.close()
       repository.close()
       existingSessions.close()
@@ -1273,7 +1276,7 @@ function makeView(record) {
       if (!initializing && bound && !folderStale) artifact.invalidate()
     },
     show() {
-      if (!initializing) void chat.poll()
+      if (!initializing) {chat.show();void chat.poll()}
       trace('ui.session_selected')
       if (chat.parentAttention) exposeRequest()
       folderPicker.close()
@@ -1331,6 +1334,11 @@ window.addEventListener('focus',()=>{
   views.get(current?.id)?.pollChat()
   if (current) void refreshCatalog()
 })
+let catalogPush
+void subscribeChatUpdates(frame=>{
+  if (frame.kind!=='invalidate' || frame.scope!=='catalog' || !current || catalogPush) return
+  catalogPush=setTimeout(()=>{catalogPush=null;void refreshCatalog()},60)
+}).catch(()=>{})
 void openWorkspace()
 setInterval(()=>views.get(current?.id)?.pollGit(),900)
 setInterval(()=>{

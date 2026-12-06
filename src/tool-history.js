@@ -1,4 +1,6 @@
 import { graphIcon } from './icons.js'
+import { prefersReducedMotion } from './motion.js'
+import { reconcileChildren } from './chat-dom.js'
 
 const runningStates=new Set(['working','running','in_progress','pending','started','queued'])
 const attentionStates=new Set(['failed','declined','unsupported','interrupted','stopped','error','cancelled','canceled'])
@@ -9,71 +11,123 @@ function node(tag,className,text='') {
   return Object.assign(document.createElement(tag),{className,textContent:text})
 }
 
-export function mountToolHistory(list) {
-  const groups=new WeakMap(), rows=new Map(), changed=new Set()
+function makeGroup() {
+  const root=node('details','tool-history')
+  const heading=node('summary','tool-history-heading')
+  const count=node('span','tool-history-count')
+  const slot=node('span','tool-count-slot')
+  const number=node('span','tool-count-number')
+  const unit=document.createTextNode('')
+  slot.setAttribute('aria-hidden','true')
+  slot.append(number)
+  count.append(slot,unit)
+  const status=node('span','tool-history-status')
+  const icon=graphIcon('layers')
+  const chevron=graphIcon('down')
+  icon.setAttribute('aria-hidden','true')
+  chevron.setAttribute('aria-hidden','true')
+  heading.append(icon,count,status,chevron)
+  const body=node('div','tool-history-items')
+  root.append(heading,body)
+  let total=0, settled=0, scheduled=0, animation
 
-  function appendGroup() {
-    const root=node('details','tool-history')
-    const heading=node('summary','tool-history-heading')
-    const count=node('span','tool-history-count')
-    const status=node('span','tool-history-status')
-    const icon=graphIcon('layers')
-    const chevron=graphIcon('down')
-    icon.setAttribute('aria-hidden','true')
-    chevron.setAttribute('aria-hidden','true')
-    heading.append(icon,count,status,chevron)
-    const body=node('div','tool-history-items')
-    root.append(heading,body)
-    list.append(root)
-    const group={root,count,status,body,items:new Map()}
-    groups.set(root,group)
-    return group
-  }
-
-  function appendRow() {
-    const group=groups.get(list.lastElementChild) || appendGroup()
-    const root=node('details','tool-history-row')
-    const heading=node('summary','tool-history-row-heading')
-    const title=node('span','tool-history-row-title')
-    const status=node('span','tool-history-row-status')
-    const output=node('pre','tool-history-output')
-    heading.append(title,status)
-    heading.onclick=event=>{if (output.hidden) event.preventDefault()}
-    root.append(heading,output)
-    group.body.append(root)
-    return {group,root,title,status,output}
-  }
-
-  function update(item) {
-    let row=rows.get(item.id)
-    if (!row) {
-      row=appendRow()
-      rows.set(item.id,row)
+  function updateCount(next) {
+    if (total===next) return
+    const label=next===1 ? ' tool call' : ' tool calls'
+    total=next
+    count.setAttribute('aria-label',next+label)
+    unit.data=label
+    number.textContent=String(next)
+    slot.style.setProperty('--tool-count-width',Math.max(1,String(next).length)+'ch')
+    if (!settled || prefersReducedMotion() || !root.isConnected || !root.getClientRects().length) {
+      settled=next
+      return
     }
-    row.title.textContent=item.title || 'Tool call'
-    row.status.textContent=item.state || 'Done'
-    row.output.textContent=item.detail || ''
-    row.output.hidden=!item.detail
-    row.root.dataset.output=String(Boolean(item.detail))
-    row.root.dataset.state=toolIsRunning(item) ? 'running' : attentionStates.has(statusKey(item)) ? 'attention' : 'done'
-    row.group.items.set(item.id,item)
-    changed.add(row.group)
-  }
-
-  function refresh() {
-    for (const group of changed) {
-      let running=0,attention=0
-      for (const item of group.items.values()) {
-        if (toolIsRunning(item)) running++
-        else if (attentionStates.has(statusKey(item))) attention++
+    cancelAnimationFrame(scheduled)
+    if (animation?.playState==='running') return
+    scheduled=requestAnimationFrame(()=>{
+      if (prefersReducedMotion() || !root.isConnected) {settled=total;return}
+      const easing=getComputedStyle(slot).getPropertyValue('--ease-enter').trim()
+      slot.dataset.previous=String(settled)
+      const outgoing=slot.animate([{translate:'0 0'},{translate:'0 -100%'}],{
+        duration:150,easing,pseudoElement:'::before',
+      })
+      animation=number.animate([{translate:'0 100%',color:'var(--accent)'},{translate:'0 0'}],{
+        duration:150,easing,
+      })
+      const finish=()=>{
+        outgoing.cancel()
+        animation=null
+        settled=total
+        delete slot.dataset.previous
       }
-      const total=group.items.size
-      group.count.textContent=total+(total===1 ? ' tool call' : ' tool calls')
-      const review=attention && attention+(attention===1 ? ' needs review' : ' need review')
-      group.status.textContent=[running && running+' running',review].filter(Boolean).join(' · ') || 'Done'
-      group.root.dataset.state=attention ? 'attention' : running ? 'running' : 'done'
-    }
-    changed.clear()
+      void animation.finished.then(finish,finish)
+    })
   }
-  return {update,refresh}
+  return {root,body,status,heading,updateCount}
+}
+
+function makeRow() {
+  const root=node('details','tool-history-row')
+  const heading=node('summary','tool-history-row-heading')
+  const title=node('span','tool-history-row-title')
+  const status=node('span','tool-history-row-status')
+  const output=node('pre','tool-history-output')
+  heading.append(title,status)
+  heading.onclick=event=>{if (output.hidden) event.preventDefault()}
+  root.append(heading,output)
+  return {root,title,status,output,group:null,item:null}
+}
+
+export function mountToolHistory(list) {
+  const rows=new Map()
+  function reconcile(items,card) {
+    const children=[], used=new Set(), groups=new Set()
+    let index=0
+    while (index<items.length) {
+      if (items[index].kind!=='activity') {
+        children.push(card(items[index++]))
+        continue
+      }
+      const run=[]
+      while (items[index]?.kind==='activity') run.push(items[index++])
+      const group=run.map(item=>rows.get(item.id)?.group).find(group=>group && !groups.has(group)) || makeGroup()
+      groups.add(group)
+      group.root.dataset.chatItem=run[0].id
+      let running=0,attention=0
+      const members=run.map(item=>{
+        used.add(item.id)
+        let row=rows.get(item.id)
+        if (!row) {
+          row=makeRow()
+          rows.set(item.id,row)
+        }
+        row.group=group
+        const live=toolIsRunning(item), warning=attentionStates.has(statusKey(item))
+        if (live) running++
+        if (warning) attention++
+        if (row.item!==item) {
+          row.item=item
+          row.title.textContent=item.title || 'Tool call'
+          row.status.textContent=item.state || 'Done'
+          row.output.textContent=item.detail || ''
+          row.output.hidden=!item.detail
+          row.root.dataset.output=String(Boolean(item.detail))
+          row.root.dataset.state=live ? 'running' : warning ? 'attention' : 'done'
+        }
+        return row.root
+      })
+      reconcileChildren(group.body,members)
+      group.updateCount(run.length)
+      const review=attention && attention+(attention===1 ? ' needs review' : ' need review')
+      const status=[running && running+' running',review].filter(Boolean).join(' · ') || 'Done'
+      if (group.status.textContent!==status) group.status.textContent=status
+      group.heading.setAttribute('aria-label',run.length+(run.length===1 ? ' tool call, ' : ' tool calls, ')+status)
+      group.root.dataset.state=attention ? 'attention' : running ? 'running' : 'done'
+      children.push(group.root)
+    }
+    for (const id of rows.keys()) if (!used.has(id)) rows.delete(id)
+    reconcileChildren(list,children)
+  }
+  return {reconcile}
 }

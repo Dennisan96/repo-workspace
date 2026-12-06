@@ -1,3 +1,4 @@
+import { animateIn } from './motion.js'
 function mentionAtCursor(input) {
   const end=input.selectionEnd
   if (end!==input.selectionStart) return null
@@ -68,7 +69,9 @@ export function mountCommentMentions(input,menu,comments,insert) {
     }))
     empty.hidden=matches.length>0
     empty.textContent=available.length ? 'No matching comments' : 'No document comments yet'
+    const opening=menu.hidden
     menu.hidden=false
+    if (opening) animateIn(menu,'menu')
     current=mention
     select(Math.max(0,matches.findIndex(({reference})=>reference.id===previous)))
   }

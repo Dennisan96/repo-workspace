@@ -106,6 +106,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   }
   state.complete=(index,items=[])=>state.update(index,{state:'completed',requests:[],items})
   const mutations=new Set(['create_document','suggest','apply','dismiss','commit_changes','resolve_comment','reopen_comment'])
+  state.push=frame=>page.evaluate(payload=>window.pushWorkspaceChat(payload),{v:1,hostEpoch:'fixture',...frame})
   state.emitArtifact=()=>Promise.all(context.pages().map(tab=>tab.evaluate(()=>window.pushWorkspaceArtifact?.()).catch(()=>{})))
   const store = (cmd,args) => {
     const result=JSON.parse(execFileSync(resolve('src-tauri/target/debug/examples/test_host'),[db],{
@@ -164,6 +165,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return storeSnapshot(sessionId,JSON.parse(data.data),null)
     }
     if(cmd==='read_chat') return state.chats.has(sessionId) ? JSON.stringify(snapshot(sessionId).chat) : null
+    if(cmd==='chat_stream_replay') {
+      if (!state.pushEnabled) throw new Error('Push unavailable in this fixture')
+      return {hostEpoch:'fixture',frames:[]}
+    }
     if(cmd==='turn_snapshot') {
       state.snapshotCounts.set(sessionId,(state.snapshotCounts.get(sessionId) || 0)+1)
       await state.beforeSnapshot?.(data)
@@ -301,10 +306,28 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }
     if(cmd===state.failWrite) throw new Error('Fixture storage failure')
     if(cmd==='save_session_draft') {
-      state.drafts.set(sessionId,{text:data.text,textId:data.textId,references:data.references,version:data.version})
+      state.drafts.set(sessionId,{images:state.drafts.get(sessionId)?.images,text:data.text,textId:data.textId,references:data.references,version:data.version})
       return null
     }
+    if (cmd==='add_session_image' || cmd==='remove_session_image') {
+      const previous=state.drafts.get(sessionId) || {text:'',textId:'initial',references:[]}
+      const images=previous.images || []
+      const draft={...previous,version:crypto.randomUUID(),images:cmd==='add_session_image'
+        ? [...images,{id:crypto.randomUUID(),name:data.image.name,mime:data.image.mime,data:data.image.data}]
+        : images.filter(image=>image.id!==data.id)}
+      state.drafts.set(sessionId,draft)
+      return draft
+    }
+    if (cmd==='read_session_image') {
+      state.imageReads ||= []
+      state.imageReads.push(data.id)
+      const image=state.drafts.get(sessionId)?.images?.find(image=>image.id===data.id)
+      if (!image) throw new Error('Image not found')
+      return {url:'data:'+image.mime+';base64,'+image.data}
+    }
     if(cmd==='save_pending_submission') {
+      await state.beforePendingSubmission?.()
+
       state.pendingSubmissions.set(sessionId+':'+data.runId,{text:data.text,textId:data.textId,references:data.references})
       return null
     }
@@ -372,6 +395,11 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     window.pushWorkspaceArtifact=()=>{
       for (const [id,{event,handler}] of listeners) {
         if (event==='workspace-artifact-update') callbacks.get(handler)?.({id,event,payload:sequence++})
+      }
+    }
+    window.pushWorkspaceChat=payload=>{
+      for (const [id,{event,handler}] of listeners) {
+        if (event==='workspace-chat-update') callbacks.get(handler)?.({id,event,payload})
       }
     }
     window.__TAURI_INTERNALS__ = {
@@ -1432,6 +1460,7 @@ test('failed draft and submission writes keep the typed message available to ret
   await send.click()
   await page.getByText(/Could not prepare your message/).waitFor()
   assert.equal(state.submissions.length,0)
+  assert.equal(await page.locator('#messages [data-pending]').count(),0)
   assert.equal(await prompt.inputValue(),'Keep this newer edit')
   state.failWrite=null
   await send.click()
@@ -1487,6 +1516,9 @@ test('a lost submit receipt reattaches without retransmitting the message',async
   await prompt.fill('Retain the message during reconnect')
   await page.getByRole('button',{name:'Send message'}).click()
   await page.getByText('Delivery could not be confirmed. Your draft is saved while chat reconnects.',{exact:true}).waitFor()
+  const pending=page.locator('#messages [data-pending]')
+  await pending.getByText('Delivery unconfirmed').waitFor()
+  await pending.evaluate(card=>{window.uncertainCard=card})
   assert.equal(await prompt.inputValue(),'Retain the message during reconnect')
   assert.equal(await page.getByRole('button',{name:'Send message'}).isVisible(),false)
   state.beforeSnapshot=null
@@ -1495,6 +1527,7 @@ test('a lost submit receipt reattaches without retransmitting the message',async
   await page.getByText('Received once.',{exact:true}).waitFor()
   assert.equal(await prompt.inputValue(),'')
   assert.equal(await page.locator('#messages .user').count(),1)
+  assert.ok(await page.locator('#messages .user').evaluate(card=>card===window.uncertainCard))
   assert.equal(state.submitAttempts,1)
 })
 
@@ -4465,4 +4498,125 @@ test('timeline and chart components stay reviewable through chat, comments and G
   assert.match(exported.text,/Traffic at 25%: 135 ms/)
   assert.match(exported.text,/Latency SLA: 180 ms/)
   assert.equal([...exported.html.matchAll(/data:image\/png;base64,iVBORw0KGgo/g)].length,3)
+})
+
+test('chat push promotes the pending card and preserves selected Markdown and open tools during deltas',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:1080,height:740}})
+  state.pushEnabled=true
+  await page.reload()
+  const prompt=page.locator('#prompt')
+  const pending=page.locator('#messages [data-pending]')
+  let release
+  state.beforePendingSubmission=()=>new Promise(resolve=>{release=resolve})
+  t.after(()=>release?.())
+  await prompt.fill('Stream while reading')
+  await prompt.press('Enter')
+  await pending.getByText('Preparing…').waitFor()
+  await pending.evaluate(card=>{window.originalPending=card})
+  release()
+  let releaseReceipt
+  state.afterSubmit=()=>new Promise(resolve=>{releaseReceipt=resolve})
+  t.after(()=>releaseReceipt?.())
+  const {sessionId,runId,userItem}=await state.waitForTurn(0)
+  const activity=index=>({id:runId+':tool'+index,kind:'activity',title:'Read file '+index,state:'Working',detail:'Read fixture text'})
+  const checkpoint=(seq,baseRevision,durableRevision,turn,ops=[])=>state.push({
+    sessionId,runId,kind:'checkpoint',seq,throughSeq:seq,baseRevision,durableRevision,turn,ops,
+  })
+  const turn={runId,state:'starting',accepted:false,userItem,requests:[]}
+  await checkpoint(1,0,1,turn)
+  await pending.getByText('Sending…').waitFor()
+  releaseReceipt()
+  await checkpoint(2,1,2,turn,[{type:'upsertItem',item:activity(0)}])
+  const tool=page.locator('#messages > .tool-history')
+  await tool.locator('summary').first().click()
+  await tool.locator('.tool-history-row summary').click()
+  await tool.evaluate(node=>{window.originalTool=node})
+  const reply={id:runId+':reply',kind:'assistant',text:'Select these words.\n\n```text\n'+ 'long-column '.repeat(120)}
+  await checkpoint(3,2,3,{...turn,state:'running',accepted:true},[
+    {type:'upsertItem',item:userItem,beforeId:activity(0).id},
+    {type:'upsertItem',item:reply},
+  ])
+  const message=page.locator('#messages .assistant .message-body')
+  await message.locator('pre').waitFor()
+  const position=await message.evaluate(body=>{
+    const paragraph=body.querySelector('p')
+    const range=document.createRange()
+    range.selectNodeContents(paragraph)
+    const selection=document.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    const pre=body.querySelector('pre')
+    pre.scrollLeft=150
+    window.chatBlock={paragraph,pre}
+    return pre.scrollLeft
+  })
+  assert.equal(position,150)
+  const ops=[{type:'appendText',itemId:reply.id,text:'\nnew streamed code\n```\n\nA later block.'}]
+  for (let index=1;index<=4;index++) ops.push({type:'upsertItem',item:activity(index),beforeId:reply.id})
+  await state.push({sessionId,runId,kind:'delta',seq:4,durableRevision:3,ops})
+  await state.push({sessionId,runId,kind:'delta',seq:4,durableRevision:3,ops})
+  await message.getByText('A later block.',{exact:true}).waitFor()
+  assert.deepEqual(await message.evaluate(body=>({
+    selection:document.getSelection().toString(),
+    identity:body.querySelector('p')===window.chatBlock.paragraph && body.querySelector('pre')===window.chatBlock.pre,
+    scrollLeft:body.querySelector('pre').scrollLeft,
+  })),{selection:'Select these words.',identity:true,scrollLeft:150})
+  assert.equal(await message.getByText('A later block.',{exact:true}).count(),1)
+  assert.ok(await page.locator('#messages .user').evaluate(card=>card===window.originalPending))
+  assert.ok(await tool.evaluate(node=>node===window.originalTool && node.open && node.querySelector('details').open))
+  const count=tool.locator('.tool-history-count')
+  assert.equal(await count.getAttribute('aria-label'),'5 tool calls')
+  await page.waitForFunction(()=>!document.querySelector('.tool-count-slot').hasAttribute('data-previous'))
+  assert.equal(await count.textContent(),'5 tool calls')
+  await checkpoint(5,3,4,{...turn,state:'completed',accepted:true})
+  await page.getByText('Response complete',{exact:true}).waitFor()
+  assert.equal(await message.getAttribute('data-chat-streaming'),null)
+})
+
+test('draft image add and remove retains sibling thumbnail elements and reads',async t=>{
+  const {page,state}=await workspace(t,false)
+  const file=page.locator('#image-file')
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2QAAAAASUVORK5CYII=','base64')
+  const attach=name=>file.setInputFiles({name,mimeType:'image/png',buffer:png})
+  await attach('first.png')
+  const first=page.getByRole('img',{name:'first.png'})
+  await first.waitFor()
+  await first.evaluate(image=>{window.firstThumbnail=image})
+  await attach('second.png')
+  await page.getByRole('img',{name:'second.png'}).waitFor()
+  await page.getByRole('button',{name:'Remove second.png',exact:true}).click()
+  await page.getByRole('img',{name:'second.png'}).waitFor({state:'detached'})
+  assert.ok(await first.evaluate(image=>image===window.firstThumbnail && image.complete))
+  assert.equal(state.imageReads.length,2)
+  assert.equal(new Set(state.imageReads).size,2)
+})
+
+test('switching sessions restores the visible transcript anchor and jump-to-latest repins',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:1100,height:700}})
+  await page.locator('#prompt').fill('A long transcript')
+  await page.locator('#prompt').press('Enter')
+  const paragraph='Inspect this sample entry while reading through the chat history. '.repeat(12)
+  await state.accept(0)
+  state.complete(0,Array.from({length:32},(_,index)=>({id:'message'+index,kind:'assistant',text:index+' '+paragraph})))
+  const list=page.locator('#messages'), jump=page.getByRole('button',{name:'Jump to latest'})
+  await list.locator('.assistant').last().waitFor()
+  await list.evaluate(node=>{node.dispatchEvent(new WheelEvent('wheel'));node.scrollTop=540})
+  await jump.waitFor()
+  const anchor=()=>list.evaluate(node=>{
+    const top=node.getBoundingClientRect().top
+    const item=[...node.children].find(item=>item.getBoundingClientRect().bottom>top)
+    return [item.dataset.chatItem,item.getBoundingClientRect().top-top]
+  })
+  const before=await anchor()
+  await page.locator('#new-session').click()
+  await page.locator('#messages').waitFor({state:'hidden'})
+  await page.getByRole('button',{name:'A long transcript',exact:true}).click()
+  await jump.waitFor()
+  assert.deepEqual(await anchor(),before)
+  await jump.click()
+  await page.waitForFunction(()=>{
+    const list=document.querySelector('#messages')
+    return list.scrollHeight-list.scrollTop-list.clientHeight<3
+  })
+  assert.equal(await jump.isVisible(),false)
 })

@@ -1,4 +1,5 @@
 import { graphIcon } from './icons.js'
+import { reconcileChildren } from './chat-dom.js'
 
 export function readImageFile(file) {
   return new Promise((resolve,reject)=>{
@@ -10,7 +11,7 @@ export function readImageFile(file) {
 }
 
 export function mountChatImages(read) {
-  const pending=new WeakMap()
+  const pending=new WeakMap(), previews=new Map()
   const observer=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
     for (const {target,isIntersecting} of entries) {
       if (!isIntersecting || !pending.has(target)) continue
@@ -28,10 +29,16 @@ export function mountChatImages(read) {
   }
 
   function render(list,images,remove) {
-    clear(list)
     list.hidden=!images?.length
-    list.replaceChildren(...(images || []).map(image=>{
+    const existing=new Map([...list.children].map(item=>[item.dataset.imageId,item]))
+    const children=(images || []).map(image=>{
+      const previous=existing.get(image.id)
+      if (previous) {
+        existing.delete(image.id)
+        return previous
+      }
       const item=document.createElement('li')
+      item.dataset.imageId=image.id
       const preview=document.createElement('img')
       preview.alt=image.name
       preview.loading='lazy'
@@ -50,16 +57,29 @@ export function mountChatImages(read) {
         button.onclick=()=>remove(image.id)
         item.append(button)
       }
-      const show=()=>read(image.id).then(({url})=>{
-        if (typeof url==='string') preview.src=url
-      }).catch(()=>preview.remove())
+      const show=()=>{
+        if (!previews.has(image.id)) {
+          previews.set(image.id,read(image.id).catch(error=>{
+            previews.delete(image.id)
+            throw error
+          }))
+
+        }
+        return previews.get(image.id).then(({url})=>{
+          if (typeof url==='string') preview.src=url
+        }).catch(()=>preview.remove())
+      }
       if (remove || !observer) void show()
       else {
         pending.set(item,show)
         observer.observe(item)
       }
       return item
-    }))
+    })
+    for (const item of existing.values()) {
+      if (pending.delete(item)) observer?.unobserve(item)
+    }
+    reconcileChildren(list,children)
   }
 
   return {render,clear,dispose:()=>observer?.disconnect()}

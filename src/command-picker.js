@@ -1,3 +1,4 @@
+import { animateIn } from './motion.js'
 import { findHarness } from './harness-catalog.js'
 
 const skillWord=/^[\p{L}\p{M}\p{N}_:/-]*/u
@@ -143,7 +144,9 @@ export function mountCommandPicker(prompt,menu,record,call,reportSelection) {
         } else status(available.length ? 'No matching Codex skills.' : 'No enabled Codex skills in this folder.')
       }
     }
+    const opening=menu.hidden && menu.childElementCount>0
     menu.hidden=!menu.childElementCount
+    if (opening) animateIn(menu,'menu')
   }
   function dismiss() {
     dismissed=true
