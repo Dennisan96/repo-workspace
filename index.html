@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Workspace</title></head>
+<html lang="en" data-theme="espresso" data-color-scheme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Workspace</title></head>
 <body>
   <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
     <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong></div>
@@ -12,6 +12,20 @@
       </div>
     </div>
     <nav id="sessions" aria-label="Sessions"></nav>
+    <div class="sidebar-footer">
+      <button id="theme-settings-trigger" type="button" class="theme-trigger" aria-haspopup="dialog" aria-expanded="false" aria-controls="theme-settings" title="Appearance">
+        <span data-icon="palette"></span>
+        <span class="theme-trigger-label">Theme</span>
+        <span id="theme-settings-current" class="theme-trigger-value">Espresso Desk</span>
+      </button>
+      <section id="theme-settings" class="theme-settings" role="dialog" aria-labelledby="theme-settings-heading" tabindex="-1" hidden>
+        <div class="theme-settings-header">
+          <h2 id="theme-settings-heading">Appearance</h2>
+          <button id="theme-settings-close" type="button" class="icon-button" aria-label="Close appearance settings"><span data-icon="close"></span></button>
+        </div>
+        <div id="theme-options" class="theme-options" role="radiogroup" aria-label="Workspace theme"></div>
+      </section>
+    </div>
   </aside>
   <main class="main">
     <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-title"></span><div id="header-actions"></div></header>

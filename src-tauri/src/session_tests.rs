@@ -110,6 +110,51 @@ fn submission(fixture: &WorkspaceFixture, run: &str, revision: i64) -> Submissio
 }
 
 #[test]
+fn workspace_theme_defaults_persists_and_rejects_unsupported_values() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let read = || fixture.call("list_sessions", json!({}));
+    let set = |key: &str, value: &str| {
+        fixture.call("set_workspace_pref", json!({"key":key,"value":value}))
+    };
+    assert_eq!(read()?["theme"], "espresso");
+
+    set("theme", "obsidian")?;
+    assert_eq!(read()?["theme"], "obsidian");
+    set("theme", "editorial")?;
+    assert_eq!(read()?["theme"], "editorial");
+    assert!(set("theme", "unknown").is_err());
+    assert!(set("unknown", "espresso").is_err());
+    assert_eq!(read()?["theme"], "editorial");
+
+    folders(&fixture.data)?.execute(
+        "UPDATE workspace_prefs SET value = 'unknown' WHERE key = 'theme'",
+        [],
+    )?;
+    assert_eq!(read()?["theme"], "espresso");
+    Ok(())
+}
+
+#[test]
+fn workspace_theme_migration_ignores_invalid_values_and_preserves_saved_selection() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let read = || fixture.call("list_sessions", json!({}));
+    let migrate = |theme: Value| {
+        fixture.call(
+            "migrate_client_state",
+            json!({"payload":{"prefs":{"theme":theme}}}),
+        )
+    };
+    migrate(json!("unknown"))?;
+    migrate(json!(true))?;
+    assert_eq!(read()?["theme"], "espresso");
+    migrate(json!("botanical"))?;
+    assert_eq!(read()?["theme"], "botanical");
+    migrate(json!("swiss"))?;
+    assert_eq!(read()?["theme"], "botanical");
+    Ok(())
+}
+
+#[test]
 fn agent_settings_migrate_by_field_and_binding_and_are_removed_on_delete() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
     let binding = fixture.binding();

@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { chromium, webkit } from 'playwright-core'
 import { invoiceDiagram, scoreInvoiceDiagram } from './fixtures/invoice-diagram.mjs'
 import { setHarness } from './fixtures/agent-settings.mjs'
+import { resolveTheme } from '../src/themes.js'
 
 let browser
 before(async () => {
@@ -212,6 +213,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
           turnState:snapshot(s.id).turn?.state})),
         activeSession:state.prefs.activeSession || null,
         sidebarCollapsed:state.prefs.sidebarCollapsed==='true',
+        theme:resolveTheme(state.prefs.theme).id,
       }
     }
     if(cmd==='upsert_session') {
@@ -242,7 +244,12 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       state.agentSettings.set(key,saved)
       return null
     }
-    if(cmd==='set_workspace_pref') { state.prefs[data.key]=data.value; return null }
+    if(cmd==='set_workspace_pref') {
+      if (!['activeSession','sidebarCollapsed','theme'].includes(data.key)) throw new Error('Unsupported workspace preference')
+      if (data.key==='theme' && resolveTheme(data.value).id!==data.value) throw new Error('Unknown workspace theme')
+      state.prefs[data.key]=data.value
+      return null
+    }
     if(cmd==='migrate_client_state') {
       const p=data.payload || {}
       for (const s of [...(p.sessions || [])].reverse()) {
@@ -271,6 +278,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
         }
       }
       for (const [k,v] of Object.entries(p.prefs || {})) {
+        if (k==='theme' && resolveTheme(v).id!==v) continue
         if (!(k in state.prefs)) state.prefs[k]=v
       }
       return {ok:true}
@@ -379,6 +387,52 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   await open()
   return {page,open,state,store}
 }
+
+test('Appearance applies and saves themes from the sidebar with mouse and keyboard', async t=>{
+  const {page,state}=await workspace(t,false)
+  const trigger=page.locator('#theme-settings-trigger')
+  const panel=page.getByRole('dialog',{name:'Appearance'})
+  const current=page.locator('#theme-settings-current')
+  const option=id=>panel.locator('[data-theme-option="'+id+'"]')
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'espresso')
+  assert.equal(await current.innerText(),'Espresso Desk')
+
+  await trigger.click()
+  assert.equal(await trigger.getAttribute('aria-expanded'),'true')
+  assert.deepEqual(await panel.getByRole('radio').evaluateAll(radios=>radios.map(radio=>radio.dataset.themeOption)),
+    ['espresso','editorial','obsidian','swiss','nordic','botanical'])
+  assert.equal(await option('espresso').getAttribute('aria-checked'),'true')
+  assert.equal(await option('espresso').evaluate(el=>el===document.activeElement),true)
+  await option('editorial').click()
+  await page.waitForFunction(()=>document.documentElement.dataset.theme==='editorial')
+  assert.equal(await page.locator('html').getAttribute('data-color-scheme'),'light')
+  assert.equal(await option('editorial').getAttribute('aria-checked'),'true')
+  assert.equal(await option('espresso').getAttribute('aria-checked'),'false')
+  assert.equal(await current.innerText(),'Editorial Paper')
+  assert.equal(state.prefs.theme,'editorial')
+
+  await page.keyboard.press('ArrowDown')
+  await page.waitForFunction(()=>document.documentElement.dataset.theme==='obsidian')
+  assert.equal(await page.locator('html').getAttribute('data-color-scheme'),'dark')
+  assert.equal(await option('obsidian').getAttribute('aria-checked'),'true')
+  assert.equal(await option('editorial').getAttribute('aria-checked'),'false')
+  assert.equal(await current.innerText(),'Obsidian Studio')
+  assert.equal(state.prefs.theme,'obsidian')
+
+  await page.keyboard.press('Escape')
+  await panel.waitFor({state:'hidden'})
+  assert.equal(await trigger.getAttribute('aria-expanded'),'false')
+  assert.equal(await trigger.evaluate(el=>el===document.activeElement),true)
+
+  await trigger.click()
+  await page.getByRole('textbox',{name:'Message',exact:true}).click()
+  await panel.waitFor({state:'hidden'})
+
+  await trigger.click()
+  await panel.getByRole('button',{name:'Close appearance settings'}).click()
+  await panel.waitFor({state:'hidden'})
+  assert.equal(await trigger.evaluate(el=>el===document.activeElement),true)
+})
 
 test('the desktop document action copies the committed delivery board and its portable image', async t=>{
   const {page,state,store}=await workspace(t)
@@ -3731,12 +3785,13 @@ test('legacy localStorage sessions, drafts, references and review selections mig
   assert.equal(await prompt.inputValue(),'Review [@1] soon')
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
   assert.equal(await page.locator('#sidebar').isHidden(),true)
-  assert.equal(await page.evaluate(()=>localStorage.length),0)
+  assert.deepEqual(await page.evaluate(()=>Object.entries(localStorage)),[['workspace.theme','espresso']])
   assert.equal(state.sessions.some(s=>s.id===legacyId && s.harness==='claude'),true)
   assert.deepEqual(state.docReviews.get(legacyId+':default').reviewAccepted,['4:0'])
   assert.equal(state.prefs.sidebarCollapsed,'true')
 
-  // Reloading again with completely empty localStorage preserves everything from SQLite.
+  // Reloading with an empty cache still restores the migrated state from SQLite.
+  await page.evaluate(()=>localStorage.clear())
   await page.reload()
   await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Review [@1] soon')
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()

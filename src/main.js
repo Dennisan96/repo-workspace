@@ -9,6 +9,9 @@ import { mountNativeHandoff } from './native-handoff.js'
 import { mountCodeEvidence } from './code-evidence.js'
 import { mountRepoMarkdown } from './repo-markdown.js'
 import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
+import { applyTheme, DEFAULT_THEME, mountThemeSettings, readCachedTheme, resolveTheme } from './themes.js'
+
+let savedTheme = applyTheme(readCachedTheme().id).id
 
 const $ = id => document.getElementById(id)
 const legacySettingsPrefix = 'workspace.agent-settings.'
@@ -25,6 +28,44 @@ const serverRecords = new Set()
 let catalogRequest=0
 let current
 paintIcons(document)
+
+let themeWrites = Promise.resolve()
+let pendingThemeWrites = 0
+let themeRevision = 0
+const themeSettings = mountThemeSettings(document, {
+  onSelect(theme) {
+    const sessionId = current?.id || startupId
+    applyTheme(theme.id)
+    themeRevision++
+    pendingThemeWrites++
+    themeWrites = themeWrites.then(async () => {
+      try {
+        await invoke('set_workspace_pref', { sessionId, key: 'theme', value: theme.id })
+        savedTheme = theme.id
+        syncChannel?.postMessage({ type: 'theme', theme: theme.id })
+      } catch (error) {
+        console.warn('Could not save workspace theme', error)
+      } finally {
+        themeRevision++
+        pendingThemeWrites--
+        if (!pendingThemeWrites) showSavedTheme()
+      }
+    })
+  },
+})
+
+function showSavedTheme() {
+  themeSettings.sync(applyTheme(savedTheme).id)
+}
+
+function readSavedTheme(stored, revision) {
+  // A catalog response can arrive after a selection or a peer update.
+  if (pendingThemeWrites || revision !== themeRevision) return
+  const themeId = resolveTheme(stored?.theme || DEFAULT_THEME).id
+  if (themeId === savedTheme) return
+  savedTheme = themeId
+  showSavedTheme()
+}
 
 function safeJson(raw, fallback=null) {
   if (raw == null) return fallback
@@ -413,8 +454,10 @@ async function refreshCatalog() {
   try {
     const request=++catalogRequest
     const before=new Set(serverRecords)
+    const requestedThemeRevision = themeRevision
     const data=await invoke('list_sessions',{sessionId:current?.id || startupId})
     if (request!==catalogRequest) return
+    readSavedTheme(data, requestedThemeRevision)
     const remoteRecords=data?.sessions || []
     const known=new Map(records.map(r=>[r.id,r]))
     const remoteIds=new Set(remoteRecords.map(record=>record.id))
@@ -451,6 +494,11 @@ async function switchToSession(sessionId, turnId=null) {
 }
 syncChannel?.addEventListener('message',event=>{
   if (event.data?.type==='sessions') void refreshCatalog()
+  if (event.data?.type==='theme') {
+    themeRevision++
+    savedTheme = resolveTheme(event.data.theme).id
+    if (!pendingThemeWrites) showSavedTheme()
+  }
 })
 
 async function attachExistingSession(scope,session,messages) {
@@ -482,6 +530,7 @@ async function attachExistingSession(scope,session,messages) {
 }
 function collapse(value, persist=true) {
   if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
+  if (value) themeSettings.close(false)
   document.body.classList.toggle('collapsed',value)
   $('sidebar').hidden=value
   $('compact-new').hidden=!value
@@ -1039,7 +1088,9 @@ async function openWorkspace() {
       await invoke('migrate_client_state',{sessionId:startupId,payload:legacy.payload})
       for (const key of legacy.keys) localStorage.removeItem(key)
     }
+    const requestedThemeRevision = themeRevision
     const stored=await invoke('list_sessions',{sessionId:startupId})
+    readSavedTheme(stored, requestedThemeRevision)
     records.length=0
     serverRecords.clear()
     for (const item of stored?.sessions || []) {records.push(item);serverRecords.add(item.id)}
