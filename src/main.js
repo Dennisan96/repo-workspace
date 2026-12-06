@@ -9,6 +9,18 @@ import { mountNativeHandoff } from './native-handoff.js'
 import { mountCodeEvidence } from './code-evidence.js'
 import { mountRepoMarkdown } from './repo-markdown.js'
 import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
+import { mountSettingsPage } from './settings.js'
+import {
+  applyDocFont, applyTheme, applyUiDensity, readCachedDocFont, readCachedTheme, readCachedUiDensity,
+  resolveDocFont, resolveTheme, resolveUiDensity,
+} from './themes.js'
+
+let savedAppearance = {
+  theme: applyTheme(readCachedTheme().id).id,
+  docFont: applyDocFont(readCachedDocFont()),
+  uiDensity: applyUiDensity(readCachedUiDensity()),
+}
+let appearance = savedAppearance
 
 const $ = id => document.getElementById(id)
 const legacySettingsPrefix = 'workspace.agent-settings.'
@@ -25,6 +37,75 @@ const serverRecords = new Set()
 let catalogRequest=0
 let current
 paintIcons(document)
+
+let appearanceWrites = Promise.resolve()
+let pendingAppearanceWrites = 0
+let appearanceRevision = 0
+let settingsAgents, settingsAgentsRead
+const settingsPage = mountSettingsPage(document, {
+  onThemeSelect: value => saveAppearance('theme', value),
+  onDocFontSelect: value => saveAppearance('docFont', value),
+  onDensitySelect: value => saveAppearance('uiDensity', value),
+  getWorkspaceScope: () => views.get(current?.id)?.settingsScope ?? null,
+  getHarnesses: () => settingsAgents ?? harnesses(),
+  onOpenChange(open) {
+    if (open) void refreshSettingsAgents()
+  },
+})
+settingsPage.syncAppearance(appearance)
+
+function showAppearance(next) {
+  if (appearance.theme !== next.theme) applyTheme(next.theme)
+  if (appearance.docFont !== next.docFont) applyDocFont(next.docFont)
+  if (appearance.uiDensity !== next.uiDensity) applyUiDensity(next.uiDensity)
+  appearance = next
+  settingsPage.syncAppearance(appearance)
+}
+
+function saveAppearance(key, value) {
+  const sessionId = current?.id || startupId
+  showAppearance({...appearance, [key]: value})
+  appearanceRevision++
+  pendingAppearanceWrites++
+  appearanceWrites = appearanceWrites.then(async () => {
+    try {
+      await invoke('set_workspace_pref', {sessionId, key, value})
+      savedAppearance = {...savedAppearance, [key]: value}
+      syncChannel?.postMessage({type: 'appearance'})
+    } catch (error) {
+      console.warn('Could not save workspace preference', key, error)
+    } finally {
+      appearanceRevision++
+      pendingAppearanceWrites--
+      if (!pendingAppearanceWrites) {
+        showAppearance(savedAppearance)
+        void refreshCatalog()
+      }
+    }
+  })
+}
+
+function readSavedAppearance(stored, revision) {
+  // A catalog response can arrive after a selection or a peer update.
+  if (pendingAppearanceWrites || revision !== appearanceRevision) return
+  savedAppearance = {
+    theme: resolveTheme(stored?.theme).id,
+    docFont: resolveDocFont(stored?.docFont),
+    uiDensity: resolveUiDensity(stored?.uiDensity),
+  }
+  showAppearance(savedAppearance)
+}
+
+async function refreshSettingsAgents() {
+  if (settingsAgentsRead) return
+  try {
+    settingsAgentsRead = invoke('list_harnesses', {sessionId: current?.id || startupId})
+    settingsAgents = await settingsAgentsRead
+    settingsPage.refreshAgents()
+  } catch {} finally {
+    settingsAgentsRead = undefined
+  }
+}
 
 function safeJson(raw, fallback=null) {
   if (raw == null) return fallback
@@ -368,6 +449,7 @@ sessionDialog.onclose=()=>{
   target.focus({preventScroll:true})
 }
 function activate(record) {
+  settingsPage.close(false)
   if (record!==current) views.get(current?.id)?.hide()
   current=record
   showArchived=Boolean(record.archivedAt)
@@ -413,8 +495,10 @@ async function refreshCatalog() {
   try {
     const request=++catalogRequest
     const before=new Set(serverRecords)
+    const requestedAppearanceRevision = appearanceRevision
     const data=await invoke('list_sessions',{sessionId:current?.id || startupId})
     if (request!==catalogRequest) return
+    readSavedAppearance(data, requestedAppearanceRevision)
     const remoteRecords=data?.sessions || []
     const known=new Map(records.map(r=>[r.id,r]))
     const remoteIds=new Set(remoteRecords.map(record=>record.id))
@@ -437,6 +521,8 @@ async function refreshCatalog() {
       }
     }
     drawSidebar()
+    void settingsPage.refreshWorkspace()
+    if (settingsPage.isOpen()) void refreshSettingsAgents()
   } catch {}
 }
 async function switchToSession(sessionId, turnId=null) {
@@ -451,6 +537,10 @@ async function switchToSession(sessionId, turnId=null) {
 }
 syncChannel?.addEventListener('message',event=>{
   if (event.data?.type==='sessions') void refreshCatalog()
+  if (event.data?.type==='appearance') {
+    appearanceRevision++
+    if (!pendingAppearanceWrites) void refreshCatalog()
+  }
 })
 
 async function attachExistingSession(scope,session,messages) {
@@ -510,7 +600,7 @@ function makeView(record) {
    * @returns {Id extends keyof SessionControls ? SessionControls[Id] : HTMLElement}
    */
   const el=id=>/** @type {Id extends keyof SessionControls ? SessionControls[Id] : HTMLElement} */ (root.querySelector('#'+id))
-  let binding, folderStale=false
+  let binding, settingsScope, folderStale=false
   const scopedCommands=new Set([
     'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','open_repo_document',
     'list_repo_documents','repo_git_status','compare_repo_document','set_repo_document_roots',
@@ -533,6 +623,7 @@ function makeView(record) {
         // open picker or taking over the existing folder recovery flow.
         if (!['repo_git_status','record_diagram_preview_width'].includes(name) && requestedBinding===binding) {
           folderStale=true
+          if (current===record) void settingsPage.refreshWorkspace()
           folderPicker.close()
           if (!docPane.hidden) panel(false,'folder_changed')
           status.textContent=message
@@ -803,17 +894,24 @@ function makeView(record) {
       schedulePreviewWidth()
     }
   }
-  async function showBinding(current) {
+  async function showBinding(next) {
     if (disposed) return
-    archived=current.available===false
-    binding=archived ? undefined : {folder:current.folder,identity:current.identity}
+    archived=next.available===false
+    binding=archived ? undefined : {folder:next.folder,identity:next.identity}
     folderStale=false
-    bound=true
-    if (record.folder!==current.folder) {
-      record.folder=current.folder
-      await save(record,{folder:current.folder})
+    const workspaceBinding = binding
+    settingsScope = workspaceBinding && {
+      sessionId: record.id,
+      folder: workspaceBinding.folder,
+      call: (name, args) => call(name, {...args, binding:workspaceBinding}),
     }
-    await artifact.bind(current.folder)
+    if (record===current) void settingsPage.refreshWorkspace()
+    bound=true
+    if (record.folder!==next.folder) {
+      record.folder=next.folder
+      await save(record,{folder:next.folder})
+    }
+    await artifact.bind(next.folder)
     schedulePreviewWidth()
     drawSidebar()
   }
@@ -981,6 +1079,7 @@ function makeView(record) {
     repositoryButton:repository.button,
     trace,
     updateControls:controls,
+    get settingsScope() {return folderStale ? null : settingsScope},
     hide() {
       folderPicker.close()
       chat.closeAgentSettings()
@@ -1033,13 +1132,16 @@ async function openWorkspace() {
   startupStatus.textContent='Connecting to the workspace…'
   try {
     const catalog=await loadHarnessCatalog(startupId)
+    settingsPage.refreshAgents()
     if (!catalog.length) throw new Error('No coding agents are registered with the workspace.')
     const legacy=collectLegacyLocalStorage()
     if (legacy) {
       await invoke('migrate_client_state',{sessionId:startupId,payload:legacy.payload})
       for (const key of legacy.keys) localStorage.removeItem(key)
     }
+    const requestedAppearanceRevision = appearanceRevision
     const stored=await invoke('list_sessions',{sessionId:startupId})
+    readSavedAppearance(stored, requestedAppearanceRevision)
     records.length=0
     serverRecords.clear()
     for (const item of stored?.sessions || []) {records.push(item);serverRecords.add(item.id)}

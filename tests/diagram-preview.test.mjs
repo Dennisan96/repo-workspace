@@ -16,7 +16,7 @@ const invoice={id:'invoice',title:'Invoice processing',nodes:[
   {id:'log',from:'step0',to:'audit'},
 ]}
 
-test('diagram preview uses the fitted canvas, reports crop and labels, and leaves the page unchanged',async()=>{
+async function withDiagramPage(run) {
   const server=await createServer({configFile:false,logLevel:'error',server:{host:'127.0.0.1',port:0}})
   let browser
   try {
@@ -28,45 +28,115 @@ test('diagram preview uses the fitted canvas, reports crop and labels, and leave
       headers:{'content-security-policy':"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'"},
     }))
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/diagram-preview-fixture.html`)
-    const result=await page.evaluate(async diagram=>{
-      await import('/src/style.css')
-      const {renderDiagram,fitDocumentDiagrams}=await import('/src/diagram.js')
-      const {renderDiagramPreview}=await import('/src/diagram-preview.js')
-      const width=472
-      const viewer=document.createElement('section')
-      viewer.style.width=width+'px'
-      const figure=renderDiagram(diagram)
-      viewer.append(figure)
-      document.body.append(viewer)
-      fitDocumentDiagrams(viewer)
-      const stage=figure.querySelector('.workspace-diagram-stage')
-      const focus=document.querySelector('body > button')
-      focus.focus()
-      const before=document.body.innerHTML
-      const first=await renderDiagramPreview(diagram,{panelWidth:width})
-      const last=await renderDiagramPreview(diagram,{panelWidth:width,scrollX:9999,scrollY:9999})
-      return {first,last,samePage:document.body.innerHTML===before && document.activeElement===focus,
-        stage:{width:stage.clientWidth,height:stage.clientHeight,totalWidth:stage.scrollWidth,totalHeight:stage.scrollHeight}}
-    },invoice)
-    const {png,report}=result.first
-    assert.equal(result.samePage,true)
-    assert.equal(report.panelWidth,472)
-    assert.equal(report.viewport.width,result.stage.width)
-    assert.equal(report.scroll.maxX,result.stage.totalWidth-result.stage.width)
-    assert.equal(report.scroll.maxY,result.stage.totalHeight-report.viewport.height)
-    assert.ok(report.scroll.maxX>0 && report.scroll.maxY>0)
-    assert.equal(report.signals.horizontalOverflow,true)
-    assert.deepEqual(report.signals.truncatedLabels,[{kind:'node',id:'audit'}])
-    assert.ok(report.signals.offscreenLabelCount>0)
-    assert.equal(result.last.report.scroll.x,report.scroll.maxX)
-    assert.equal(result.last.report.scroll.y,report.scroll.maxY)
-    const bytes=Buffer.from(png,'base64')
-    assert.equal(bytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a')
-    assert.deepEqual([bytes.readUInt32BE(16),bytes.readUInt32BE(20)],[report.image.width,report.image.height])
-    assert.ok(report.image.width<=1200 && report.image.height<=1200)
-    assert.notEqual(result.last.png,png)
+    await run(page)
   } finally {
     await browser?.close()
     await server.close()
   }
-})
+}
+
+test('diagram preview uses the fitted canvas, reports crop and labels, and leaves the page unchanged',()=>withDiagramPage(async page=>{
+  const result=await page.evaluate(async diagram=>{
+    await import('/src/style.css')
+    const {renderDiagram,fitDocumentDiagrams}=await import('/src/diagram.js')
+    const {renderDiagramPreview}=await import('/src/diagram-preview.js')
+    const width=472
+    const viewer=document.createElement('section')
+    viewer.style.width=width+'px'
+    const figure=renderDiagram(diagram)
+    viewer.append(figure)
+    document.body.append(viewer)
+    fitDocumentDiagrams(viewer)
+    const stage=figure.querySelector('.workspace-diagram-stage')
+    const focus=document.querySelector('body > button')
+    focus.focus()
+    const before=document.body.innerHTML
+    const first=await renderDiagramPreview(diagram,{panelWidth:width})
+    const last=await renderDiagramPreview(diagram,{panelWidth:width,scrollX:9999,scrollY:9999})
+    return {first,last,samePage:document.body.innerHTML===before && document.activeElement===focus,
+      stage:{width:stage.clientWidth,height:stage.clientHeight,totalWidth:stage.scrollWidth,totalHeight:stage.scrollHeight}}
+  },invoice)
+  const {png,report}=result.first
+  assert.equal(result.samePage,true)
+  assert.equal(report.panelWidth,472)
+  assert.equal(report.viewport.width,result.stage.width)
+  assert.equal(report.scroll.maxX,result.stage.totalWidth-result.stage.width)
+  assert.equal(report.scroll.maxY,result.stage.totalHeight-report.viewport.height)
+  assert.ok(report.scroll.maxX>0 && report.scroll.maxY>0)
+  assert.equal(report.signals.horizontalOverflow,true)
+  assert.deepEqual(report.signals.truncatedLabels,[{kind:'node',id:'audit'}])
+  assert.ok(report.signals.offscreenLabelCount>0)
+  assert.equal(result.last.report.scroll.x,report.scroll.maxX)
+  assert.equal(result.last.report.scroll.y,report.scroll.maxY)
+  const bytes=Buffer.from(png,'base64')
+  assert.equal(bytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a')
+  assert.deepEqual([bytes.readUInt32BE(16),bytes.readUInt32BE(20)],[report.image.width,report.image.height])
+  assert.ok(report.image.width<=1200 && report.image.height<=1200)
+  assert.notEqual(result.last.png,png)
+}))
+
+test('diagram PNG export draws dark labels and wires on white paper from a dark theme',()=>withDiagramPage(async page=>{
+  const result=await page.evaluate(async()=>{
+    const {renderDiagram}=await import('/src/diagram.js')
+    const {renderDiagramImage}=await import('/src/diagram-preview.js')
+    document.documentElement.dataset.theme='espresso'
+    const theme=document.createElement('style')
+    theme.textContent=`
+      :root[data-theme="espresso"] {
+        --diagram-bg: #221d19;
+        --diagram-node-bg: #2d2620;
+        --diagram-ink: #f2ece3;
+        --diagram-wire: #d1bfb0;
+      }
+    `
+    document.head.append(theme)
+    const figure=renderDiagram({
+      id:'export',nodes:[{id:'read',label:'Read invoice'},{id:'file',label:'File invoice'}],
+      edges:[{id:'next',from:'read',to:'file',label:'Next'}],
+    },{interactive:false})
+    document.body.append(figure)
+    const svg=figure.querySelector('svg')
+    const label=svg.querySelector('.workspace-diagram-node-label')
+    const wire=svg.querySelector('.workspace-diagram-wire')
+    const focus=document.querySelector('button')
+    focus.focus()
+    const before=document.body.innerHTML
+    const foreground=getComputedStyle(label).fill
+    const liveWire=getComputedStyle(wire).stroke
+    const {png,width}=await renderDiagramImage(svg)
+
+    const image=new Image()
+    image.src='data:image/png;base64,'+png
+    await image.decode()
+    const canvas=document.createElement('canvas')
+    canvas.width=image.width
+    canvas.height=image.height
+    const context=canvas.getContext('2d')
+    context.drawImage(image,0,0)
+    const view=svg.viewBox.baseVal
+    const scale=image.width/view.width
+    const box=label.getBBox()
+    const labelPixels=context.getImageData(
+      Math.floor((box.x-view.x)*scale),Math.floor((box.y-view.y)*scale),
+      Math.ceil(box.width*scale),Math.ceil(box.height*scale),
+    ).data
+    const allPixels=context.getImageData(0,0,image.width,image.height).data
+    const containsColor=(pixels,r,g,b)=>pixels.some((value,index)=>
+      index%4===0 && value===r && pixels[index+1]===g && pixels[index+2]===b && pixels[index+3]===255)
+    return {
+      foreground,liveWire,width,viewWidth:view.width,
+      background:[...allPixels.slice(0,4)],
+      hasPaperLabel:containsColor(labelPixels,30,27,24),
+      hasPaperWire:containsColor(allPixels,95,90,99),
+      samePage:document.body.innerHTML===before && document.activeElement===focus &&
+        getComputedStyle(label).fill===foreground,
+    }
+  })
+  assert.equal(result.foreground,'rgb(242, 236, 227)')
+  assert.equal(result.liveWire,'rgb(209, 191, 176)')
+  assert.equal(result.width,result.viewWidth)
+  assert.deepEqual(result.background,[255,255,255,255])
+  assert.equal(result.hasPaperLabel,true)
+  assert.equal(result.hasPaperWire,true)
+  assert.equal(result.samePage,true)
+}))

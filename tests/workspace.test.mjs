@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { chromium, webkit } from 'playwright-core'
 import { invoiceDiagram, scoreInvoiceDiagram } from './fixtures/invoice-diagram.mjs'
 import { setHarness } from './fixtures/agent-settings.mjs'
+import { resolveDocFont, resolveTheme, resolveUiDensity } from '../src/themes.js'
 
 let browser
 before(async () => {
@@ -212,6 +213,9 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
           turnState:snapshot(s.id).turn?.state})),
         activeSession:state.prefs.activeSession || null,
         sidebarCollapsed:state.prefs.sidebarCollapsed==='true',
+        theme:resolveTheme(state.prefs.theme).id,
+        docFont:resolveDocFont(state.prefs.docFont),
+        uiDensity:resolveUiDensity(state.prefs.uiDensity),
       }
     }
     if(cmd==='upsert_session') {
@@ -242,7 +246,14 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       state.agentSettings.set(key,saved)
       return null
     }
-    if(cmd==='set_workspace_pref') { state.prefs[data.key]=data.value; return null }
+    if(cmd==='set_workspace_pref') {
+      if (!['activeSession','sidebarCollapsed','theme','docFont','uiDensity'].includes(data.key)) throw new Error('Unsupported workspace preference')
+      if (data.key==='theme' && resolveTheme(data.value).id!==data.value) throw new Error('Unknown workspace theme')
+      if (data.key==='docFont' && resolveDocFont(data.value)!==data.value) throw new Error('Unknown document heading font')
+      if (data.key==='uiDensity' && resolveUiDensity(data.value)!==data.value) throw new Error('Unknown interface density')
+      state.prefs[data.key]=data.value
+      return null
+    }
     if(cmd==='migrate_client_state') {
       const p=data.payload || {}
       for (const s of [...(p.sessions || [])].reverse()) {
@@ -271,6 +282,9 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
         }
       }
       for (const [k,v] of Object.entries(p.prefs || {})) {
+        if (k==='theme' && resolveTheme(v).id!==v) continue
+        if (k==='docFont' && resolveDocFont(v)!==v) continue
+        if (k==='uiDensity' && resolveUiDensity(v)!==v) continue
         if (!(k in state.prefs)) state.prefs[k]=v
       }
       return {ok:true}
@@ -317,7 +331,18 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       state.docReviews.set(key,next)
       return next
     }
-    if(cmd==='list_repo_documents') return {entries:[],roots:['docs']}
+    if(cmd==='list_repo_documents' || cmd==='set_repo_document_roots') {
+      const folder=state.bindings.get(sessionId)
+      assert.ok(folder)
+      assert.deepEqual(data.binding,binding(folder))
+      state.documentRoots ||= new Map()
+      if (cmd==='set_repo_document_roots') {
+        if (state.failRootsSave) throw new Error('Fixture storage failure')
+        state.documentRoots.set(folder,data.roots)
+        return data.roots
+      }
+      return {entries:[],roots:state.documentRoots.get(folder) || ['docs']}
+    }
     if(cmd==='list_workspace_documents') return {activeDocId:'default',documents:[]}
     if(cmd==='list_harnesses') return state.getHarnesses ? state.getHarnesses() : state.harnesses
     if(cmd==='list_harness_commands') return state.discoverCommands?.(state.bindings.get(sessionId),data.harness) || []
@@ -379,6 +404,131 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   await open()
   return {page,open,state,store}
 }
+
+test('Settings applies appearance choices and returns to the active session', async t=>{
+  const {page,state}=await workspace(t,false)
+  const trigger=page.locator('#settings-trigger')
+  const panel=page.getByRole('region',{name:'Settings',exact:true})
+  const current=page.locator('#settings-trigger-theme')
+  const gallery=panel.getByRole('radiogroup',{name:'Workspace theme'})
+  const option=id=>gallery.locator('[data-theme-option="'+id+'"]')
+  const html=page.locator('html')
+  assert.equal(await html.getAttribute('data-theme'),'espresso')
+  assert.equal(await current.innerText(),'Espresso Desk')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Keep this draft')
+
+  await trigger.click()
+  await panel.waitFor()
+  assert.equal(await trigger.getAttribute('aria-expanded'),'true')
+  assert.equal(await panel.evaluate(el=>el===document.activeElement),true)
+  assert.equal(await page.locator('.topbar').isHidden(),true)
+  assert.equal(await prompt.isHidden(),true)
+  assert.deepEqual(await gallery.getByRole('radio').evaluateAll(radios=>radios.map(radio=>radio.dataset.themeOption)),
+    ['espresso','editorial','obsidian','swiss','nordic','botanical'])
+  assert.equal(await gallery.locator('.theme-mini-col').count(),18)
+  assert.equal(await option('espresso').getAttribute('aria-checked'),'true')
+
+  await option('editorial').click()
+  await page.waitForFunction(()=>document.documentElement.dataset.theme==='editorial')
+  assert.equal(await html.getAttribute('data-color-scheme'),'light')
+  assert.equal(await option('editorial').getAttribute('aria-checked'),'true')
+  assert.equal(await option('espresso').getAttribute('aria-checked'),'false')
+  assert.equal(await current.innerText(),'Editorial Paper')
+  await option('editorial').press('ArrowDown')
+  await page.waitForFunction(()=>document.documentElement.dataset.theme==='obsidian')
+  assert.equal(await html.getAttribute('data-color-scheme'),'dark')
+  assert.equal(await option('obsidian').getAttribute('aria-checked'),'true')
+  assert.equal(await current.innerText(),'Obsidian Studio')
+
+  const font=panel.getByRole('radiogroup',{name:'Document headings'})
+  await font.getByRole('radio',{name:'Serif',exact:true}).click()
+  await html.and(page.locator('[data-doc-font="serif"]')).waitFor()
+  await font.getByRole('radio',{name:'Serif',exact:true}).press('ArrowRight')
+  await html.and(page.locator('[data-doc-font="sans"]')).waitFor()
+  const density=panel.getByRole('radiogroup',{name:'Interface density'})
+  await density.getByRole('radio',{name:'Compact',exact:true}).click()
+  await html.and(page.locator('[data-density="compact"]')).waitFor()
+  await density.getByRole('radio',{name:'Compact',exact:true}).press('ArrowLeft')
+  await html.and(page.locator('[data-density="comfortable"]')).waitFor()
+
+  await panel.getByRole('button',{name:'Agents',exact:true}).click()
+  const agents=panel.getByRole('region',{name:'Agents',exact:true})
+  await agents.getByText('Codex',{exact:true}).waitFor()
+  await agents.getByText('App Server',{exact:true}).waitFor()
+  await agents.getByText('Claude Code',{exact:true}).waitFor()
+  await panel.getByRole('button',{name:'Shortcuts',exact:true}).click()
+  await panel.getByText('Toggle Settings',{exact:true}).waitFor()
+  await panel.getByRole('button',{name:'Back to workspace'}).click()
+  await panel.waitFor({state:'hidden'})
+  assert.equal(await prompt.inputValue(),'Keep this draft')
+  assert.equal(await trigger.getAttribute('aria-expanded'),'false')
+  assert.equal(await trigger.evaluate(el=>el===document.activeElement),true)
+  assert.equal(state.prefs.theme,'obsidian')
+  assert.equal(state.prefs.docFont,'sans')
+  assert.equal(state.prefs.uiDensity,'comfortable')
+
+  await page.locator('.session-actions-trigger').click()
+  const modal=page.locator('#session-actions')
+  await modal.waitFor()
+  await page.keyboard.press('Meta+,')
+  assert.equal(await panel.isHidden(),true)
+  await page.keyboard.press('Escape')
+  await modal.waitFor({state:'hidden'})
+
+  await page.keyboard.press('Meta+,')
+  await panel.waitFor()
+  await page.keyboard.press('Escape')
+  await panel.waitFor({state:'hidden'})
+  await page.keyboard.press('Control+,')
+  await panel.waitFor()
+  await page.locator('.session-row[aria-current="true"]').click()
+  await panel.waitFor({state:'hidden'})
+  await prompt.waitFor()
+  await trigger.click()
+  await page.locator('#new-session').click()
+  await panel.waitFor({state:'hidden'})
+  await prompt.waitFor()
+  assert.equal(await prompt.inputValue(),'')
+})
+
+test('Workspace settings use the bound folder and preserve input when saving fails', async t=>{
+  const {page,state}=await workspace(t,false)
+  const trigger=page.locator('#settings-trigger')
+  await trigger.click()
+  await page.locator('[data-settings-section="workspace"]').click()
+  assert.equal(await page.locator('#settings-workspace-scope').textContent(),state.folder)
+  const mode=page.getByRole('radiogroup',{name:'Citation upkeep'})
+  const automatic=mode.getByRole('radio',{name:'Automatic'})
+  const manual=mode.getByRole('radio',{name:'Manual'})
+  await automatic.and(page.locator('[aria-checked="true"]')).waitFor()
+  await automatic.press('ArrowRight')
+  await manual.and(page.locator('[aria-checked="true"]')).waitFor()
+  assert.equal(state.citationModes.get(state.folder),'manual')
+
+  const roots=page.getByRole('textbox',{name:'Preferred document folders'})
+  assert.equal(await roots.inputValue(),'docs')
+  await roots.fill(' handbook  \n\ndocs/notes')
+  state.failRootsSave=true
+  const save=page.getByRole('button',{name:'Save folders'})
+  await save.click()
+  const status=page.locator('#settings-workspace-status')
+  await status.getByText(/Could not save workspace settings/).waitFor()
+  assert.equal(await roots.inputValue(),' handbook  \n\ndocs/notes')
+  state.failRootsSave=false
+  await save.click()
+  await status.getByText('Preferred folders saved.').waitFor()
+  assert.deepEqual(state.documentRoots.get(state.folder),['handbook','docs/notes'])
+
+  await page.keyboard.press('Escape')
+  await trigger.click()
+  await manual.and(page.locator('[aria-checked="true"]')).waitFor()
+  assert.equal(await roots.inputValue(),'handbook\ndocs/notes')
+  await page.locator('#new-session').click()
+  await trigger.click()
+  await page.getByText(/Select a workspace folder in the active session/).waitFor()
+  assert.equal(await roots.isHidden(),true)
+})
 
 test('the desktop document action copies the committed delivery board and its portable image', async t=>{
   const {page,state,store}=await workspace(t)
@@ -992,16 +1142,28 @@ test('the document takes most of the shared workspace while chat stays usable',a
   const composer=chat.locator('.composer-tools')
   for (const viewport of [{width:1440,height:900},{width:900,height:580}]) {
     await page.setViewportSize(viewport)
-    const [area,chatPane,docPane]=await Promise.all([layout.boundingBox(),chat.boundingBox(),doc.boundingBox()])
-    assert.ok(docPane.width>area.width/2)
+    const [area,chatPane,docPane,spacing]=await Promise.all([
+      layout.boundingBox(),chat.boundingBox(),doc.boundingBox(),
+      layout.evaluate(el=>{
+        const css=getComputedStyle(el)
+        return {gap:parseFloat(css.columnGap) || 0,padX:(parseFloat(css.paddingLeft) || 0)+(parseFloat(css.paddingRight) || 0)}
+      }),
+    ])
+    assert.ok(docPane.width>(area.width-spacing.padX-spacing.gap)/2)
     assert.ok(chatPane.width>=300)
-    assert.ok(Math.abs(chatPane.x+chatPane.width-docPane.x)<1)
+    assert.ok(Math.abs(docPane.x-(chatPane.x+chatPane.width)-spacing.gap)<1)
     assert.ok(await composer.evaluate(el=>el.scrollWidth<=el.clientWidth))
   }
   await doc.getByRole('button',{name:'Close document',exact:true}).click()
-  const [area,chatPane]=await Promise.all([layout.boundingBox(),chat.boundingBox()])
+  const [area,chatPane,spacing]=await Promise.all([
+    layout.boundingBox(),chat.boundingBox(),
+    layout.evaluate(el=>{
+      const css=getComputedStyle(el)
+      return {padX:(parseFloat(css.paddingLeft) || 0)+(parseFloat(css.paddingRight) || 0)}
+    }),
+  ])
   assert.equal(await doc.isVisible(),false)
-  assert.equal(chatPane.width,area.width)
+  assert.ok(Math.abs(chatPane.width-(area.width-spacing.padX))<1)
 })
 
 test('a Claude permission request requires a click and keeps the multiline draft intact',async t=>{
@@ -3731,12 +3893,14 @@ test('legacy localStorage sessions, drafts, references and review selections mig
   assert.equal(await prompt.inputValue(),'Review [@1] soon')
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
   assert.equal(await page.locator('#sidebar').isHidden(),true)
-  assert.equal(await page.evaluate(()=>localStorage.length),0)
+  assert.deepEqual(await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
+    {'workspace.theme':'espresso','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
   assert.equal(state.sessions.some(s=>s.id===legacyId && s.harness==='claude'),true)
   assert.deepEqual(state.docReviews.get(legacyId+':default').reviewAccepted,['4:0'])
   assert.equal(state.prefs.sidebarCollapsed,'true')
 
-  // Reloading again with completely empty localStorage preserves everything from SQLite.
+  // Reloading with an empty cache still restores the migrated state from SQLite.
+  await page.evaluate(()=>localStorage.clear())
   await page.reload()
   await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Review [@1] soon')
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
