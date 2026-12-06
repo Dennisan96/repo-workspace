@@ -1,7 +1,7 @@
 import { graphIcon } from './icons.js'
 
 const runningStates=new Set(['working','running','in_progress','pending','started','queued'])
-const attentionStates=new Set(['failed','declined','unsupported','interrupted','stopped','error','cancelled','canceled'])
+const terminalOutcomes=new Set(['failed','declined','interrupted','stopped','cancelled','unsupported','error'])
 const statusKey=item=>String(item.state || '').toLowerCase()
 export const toolIsRunning=item=>item.kind==='activity' && runningStates.has(statusKey(item))
 
@@ -25,7 +25,7 @@ export function mountToolHistory(list) {
     const body=node('div','tool-history-items')
     root.append(heading,body)
     list.append(root)
-    const group={root,count,status,body,items:new Map()}
+    const group={root,count,status,body,outcomes:new Map()}
     groups.set(root,group)
     return group
   }
@@ -55,23 +55,31 @@ export function mountToolHistory(list) {
     row.output.textContent=item.detail || ''
     row.output.hidden=!item.detail
     row.root.dataset.output=String(Boolean(item.detail))
-    row.root.dataset.state=toolIsRunning(item) ? 'running' : attentionStates.has(statusKey(item)) ? 'attention' : 'done'
-    row.group.items.set(item.id,item)
+    const state=statusKey(item)
+    const outcome=state==='canceled' ? 'cancelled' : state
+    const running=toolIsRunning(item), terminal=terminalOutcomes.has(outcome)
+    row.root.dataset.state=running ? 'running' : terminal ? 'attention' : 'done'
+    row.group.outcomes.set(item.id,running ? 'running' : terminal ? outcome : 'done')
     changed.add(row.group)
   }
 
   function refresh() {
     for (const group of changed) {
-      let running=0,attention=0
-      for (const item of group.items.values()) {
-        if (toolIsRunning(item)) running++
-        else if (attentionStates.has(statusKey(item))) attention++
+      const counts=new Map()
+      for (const outcome of group.outcomes.values()) {
+        counts.set(outcome,(counts.get(outcome) || 0)+1)
       }
-      const total=group.items.size
+      const total=group.outcomes.size
       group.count.textContent=total+(total===1 ? ' tool call' : ' tool calls')
-      const review=attention && attention+(attention===1 ? ' needs review' : ' need review')
-      group.status.textContent=[running && running+' running',review].filter(Boolean).join(' · ') || 'Done'
-      group.root.dataset.state=attention ? 'attention' : running ? 'running' : 'done'
+      const running=counts.get('running')
+      const outcomes=[]
+      for (const outcome of terminalOutcomes) {
+        const count=counts.get(outcome)
+        if (count) outcomes.push(count+'\u00a0'+(outcome==='error' && count>1 ? 'errors' : outcome))
+      }
+      const summaries=running ? [running+'\u00a0running',...outcomes] : outcomes
+      group.status.textContent=summaries.join('\u00a0· ') || 'Done'
+      group.root.dataset.state=outcomes.length ? 'attention' : running ? 'running' : 'done'
     }
     changed.clear()
   }

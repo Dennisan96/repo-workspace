@@ -1065,7 +1065,7 @@ test('structured replies restore and a follow-up resumes the same agent conversa
   assert.equal(continuation.resume,'remote-thread')
 })
 
-test('tool calls share a collapsed history that updates in place and follows transcript order',async t=>{
+test('tool history reports a failed source search among 36 calls and follows transcript order after reload',async t=>{
   const {page,state}=await workspace(t,false)
   await page.locator('#prompt').fill('Check what changed')
   await page.locator('#start').click()
@@ -1074,7 +1074,7 @@ test('tool calls share a collapsed history that updates in place and follows tra
   await state.accept(0,{remote:'tool-history',items:[
     reply('intro','I’ll check the repository.'),
     activity('a','Run command','git status --short'),
-    activity('b','read_artifact','workspace'),
+    activity('b','Run command','rg -n obsoleteTheme src'),
   ]})
 
   const groups=page.locator('#messages > .tool-history')
@@ -1087,29 +1087,75 @@ test('tool calls share a collapsed history that updates in place and follows tra
   await command.locator('summary').click()
   await command.getByText('git status --short',{exact:true}).waitFor()
 
+  const failed=activity('b','Run command','rg -n obsoleteTheme src\nProcess exited with code 1','Failed')
+  state.update(0,{items:[failed]})
+  await first.getByText('1 running · 1 failed',{exact:true}).waitFor()
+
   state.complete(0,[
     activity('a','Run command','git status --short\n M src/theme.js','Done'),
-    activity('b','read_artifact','workspace','Failed'),
+    ...Array.from({length:34},(_,i)=>activity('read-'+i,'Read source','src/theme-'+i+'.js','Done')),
     reply('middle','The theme changed. I’ll check the diff.'),
     activity('c','Run command','git diff --stat\n1 file changed','Done'),
     reply('end','One file changed.'),
   ])
 
-  await first.getByText('1 needs review',{exact:true}).waitFor()
+  await first.getByText('1 failed',{exact:true}).waitFor()
   await command.getByText('M src/theme.js',{exact:false}).waitFor()
-  assert.equal(await first.locator('.tool-history-row').count(),2)
+  assert.equal(await first.locator('.tool-history-row').count(),36)
+  assert.equal(await page.locator('.approval').count(),0)
   assert.equal(await groups.count(),2)
+  assert.equal(await groups.last().locator('.tool-history-status').textContent(),'Done')
   assert.equal(await groups.last().locator('.tool-history-row').first().isVisible(),false)
   const order=await page.locator('#messages > *').evaluateAll(elements=>elements.map(el=>
     el.querySelector('.message-body, .tool-history-count').textContent.trim()))
-  assert.deepEqual(order,['Check what changed','I’ll check the repository.','2 tool calls',
+  assert.deepEqual(order,['Check what changed','I’ll check the repository.','36 tool calls',
     'The theme changed. I’ll check the diff.','1 tool call','One file changed.'])
 
   await page.locator('#stop').waitFor({state:'hidden'})
   await page.reload()
-  await groups.first().getByText('1 needs review',{exact:true}).waitFor()
+  await first.getByText('1 failed',{exact:true}).waitFor()
   assert.equal(await groups.count(),2)
-  assert.equal(await groups.first().locator('.tool-history-row').first().isVisible(),false)
+  const failure=first.locator('.tool-history-row').nth(1)
+  assert.equal(await failure.isVisible(),false)
+  await first.locator('.tool-history-heading').press('Enter')
+  await failure.getByText('Failed',{exact:true}).waitFor()
+  await failure.locator('summary').press('Enter')
+  await failure.getByText('Process exited with code 1',{exact:false}).waitFor()
+  if (process.env.HARNESS_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'tool-history-failed-search.png')})
+  }
+})
+
+test('tool history keeps mixed terminal outcomes readable while calls are running at narrow widths',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:1280,height:800}})
+  await page.getByRole('textbox',{name:'Message'}).fill('Check the tools')
+  await page.getByRole('button',{name:'Send message'}).click()
+  const states=['Working','Queued','Failed','Declined','Interrupted','Stopped','Cancelled','Canceled','Unsupported','Error','ERROR','Done']
+  await state.accept(0,{items:states.map((state,i)=>({id:'tool-'+i,kind:'activity',title:'Tool '+(i+1),state}))})
+  const group=page.locator('#messages > .tool-history')
+  const status=group.getByText('2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',{exact:true})
+  await status.waitFor()
+  for (const width of [1280,900,390,320]) {
+    await page.setViewportSize({width,height:740})
+    const heading=await group.locator('.tool-history-heading').boundingBox()
+    const counts=await status.boundingBox()
+    assert.ok(heading.x>=0 && heading.x+heading.width<=width)
+    assert.ok(counts.x>=heading.x && counts.x+counts.width<=heading.x+heading.width)
+    const countLines=await group.locator('.tool-history-count').evaluate(el=>{
+      const range=document.createRange()
+      range.selectNodeContents(el)
+      return range.getClientRects().length
+    })
+    assert.equal(countLines,1)
+    assert.equal(await status.evaluate(el=>el.scrollWidth<=el.clientWidth),true)
+  }
+  if (process.env.HARNESS_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'tool-history-mixed-320.png')})
+  }
+  await page.reload()
+  await status.waitFor()
+  await group.locator('.tool-history-heading').press('Enter')
+  assert.deepEqual(await group.locator('.tool-history-row-status').allTextContents(),states)
 })
 
 test('Claude tool results update the same collapsed activity group',async t=>{
