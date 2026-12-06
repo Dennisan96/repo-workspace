@@ -140,3 +140,73 @@ test('diagram PNG export draws dark labels and wires on white paper from a dark 
   assert.equal(result.hasPaperWire,true)
   assert.equal(result.samePage,true)
 }))
+
+test('a review-only handler renders, describes, and selects components without a flow graph',()=>withDiagramPage(async page=>{
+  const result=await page.evaluate(async()=>{
+    const {registerDiagramHandler}=await import('/src/diagrams/registry.js')
+    const {drawLabel,labelLines,setDiagramFrame,svgElement,target}=await import('/src/diagrams/shared.js')
+    const {diagramElementInfo,describeDiagram,mountDiagramMarquee,mountDiagramNodeMove,parseDiagram,renderDiagram}=await import('/src/diagram.js')
+    const {diagramEditSummary,diagramElement,documentDiagram,documentMarkdown,hydrateDocumentDiagrams}=await import('/src/markdown.js')
+    const {prepareInlineEdit}=await import('/src/artifact-inline-edit.js')
+    const {renderDiagramPreview}=await import('/src/diagram-preview.js')
+    registerDiagramHandler({
+      type:'review-fixture',editable:false,
+      parse:object=>Array.isArray(object.components)?object:null,
+      render(svg,{components},interactive) {
+        setDiagramFrame(svg,0,0,320,120)
+        components.forEach(({id,label},index)=>{
+          const x=60+index*130
+          const part=target('node',id,label,label,interactive)
+          part.append(svgElement('rect',{x:x-36,y:28,width:72,height:44,'data-diagram-anchor':''}))
+          drawLabel(part,labelLines(label,65),x,50,14,'workspace-diagram-node-label')
+          svg.append(part)
+        })
+      },
+      describe:({components})=>components.map(({label})=>label).join(' / '),
+      elementInfo:({components},kind,id)=>kind==='node' ? components.find(component=>component.id===id) : null,
+    })
+    const raw=JSON.stringify({id:'review',type:'review-fixture',components:[
+      {id:'first',label:'First step'},{id:'second',label:'An unusually long label requiring truncation'},
+    ]})
+    const source=['```workspace-diagram',raw,'```'].join('\n')
+    const revised=source.replace('First step','New step')
+    const viewer=document.createElement('section')
+    viewer.style.width='360px'
+    viewer.innerHTML=documentMarkdown.render(source)
+    hydrateDocumentDiagrams(viewer)
+    document.body.append(viewer)
+    const diagram=documentDiagram(source,'review').diagram
+    const figure=viewer.querySelector('figure')
+    const node=figure.querySelector('[data-diagram-element="first"]')
+    const preview=await renderDiagramPreview(diagram,{panelWidth:360})
+    const move=mountDiagramNodeMove(viewer,{prepare:()=>{throw Error('Review-only node entered drag logic')}})
+    mountDiagramMarquee(viewer,{allowed:()=>true,preview:()=>{},commit:parts=>{
+      viewer.dataset.selected=parts.map(part=>part.dataset.diagramElement).join(',')
+    }})
+    return {
+      diagramType:figure.dataset.diagramType,editable:figure.dataset.diagramEditable,
+      editButton:!!renderDiagram(diagram,{editable:true}).querySelector('[data-diagram-edit]'),
+      keyshortcuts:node.getAttribute('aria-keyshortcuts'),keyboardMove:move.start(node),
+      element:diagramElement(diagram,'node','first'),info:diagramElementInfo(diagram,'node','first'),
+      summary:diagramEditSummary(source,revised,{start:1,before:raw,after:raw.replace('First step','New step')},true),
+      inlineError:prepareInlineEdit({key:'body',element:node,diagram:{diagramId:'review',elementKind:'node',elementId:'first'}},{source}).error,
+      description:describeDiagram(diagram),crossings:preview.report.signals.edgeBoxCrossings,
+      truncated:preview.report.signals.truncatedLabels,png:preview.png.slice(0,12),
+      unknown:parseDiagram(raw.replace('review-fixture','unknown')),
+      empty:parseDiagram(raw.replace('review-fixture','')),
+    }
+  })
+  assert.deepEqual(result,{
+    diagramType:'review-fixture',editable:'false',editButton:false,keyshortcuts:null,keyboardMove:false,
+    element:null,info:{id:'first',label:'First step'},summary:{diagramChanged:true},
+    inlineError:'This diagram is available for review.',
+    description:'First step / An unusually long label requiring truncation',crossings:[],
+    truncated:[{kind:'node',id:'second'}],png:'iVBORw0KGgoA',unknown:null,empty:null,
+  })
+  const svg=await page.locator('section .workspace-diagram-svg').boundingBox()
+  await page.mouse.move(svg.x+3,svg.y+5)
+  await page.mouse.down()
+  await page.mouse.move(svg.x+243,svg.y+92,{steps:5})
+  await page.mouse.up()
+  assert.equal(await page.locator('section').getAttribute('data-selected'),'first,second')
+}))

@@ -19,23 +19,15 @@ fn document_id_schema() -> Value {
     })
 }
 
-fn tools(workspace_available: bool, capture_available: bool) -> Value {
-    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
-    let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
-    let doc_id = document_id_schema();
-    let label = json!({"type":"string","maxLength":160});
-    let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
-    let version = json!({"type":"integer","minimum":1,"description":"Copy version from read_artifact, or the version identified by the user's reference."});
-    let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact."});
-    let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
-    let diagram = json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
-        "id":id,"title":label,
+fn flow_diagram_schema(id: &Value, label: &Value) -> Value {
+    json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
+        "id":id,"title":label,"type":{"const":"flow"},
         "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label,
-            "kind":{"enum":["service","database","queue","external"],"description":"Optional semantic node kind."},
+            "kind":{"enum":["service","database","queue","external","decision","terminal"],"description":"Optional semantic node kind."},
             "position":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-diagram::MAX_NODE_COORDINATE,"maximum":diagram::MAX_NODE_COORDINATE},
                 "description":"Optional [x, y] for the node center in diagram coordinates. Omit to place the node automatically. Preserve existing positions when replacing a graph unless changing its layout."}
         }}},
-        "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}},
+        "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label,"style":{"enum":["solid","dashed","bidirectional"]}}}},
         "groups":{"type":"array","maxItems":24,"description":"Labeled boundaries around nodes, such as services or trust zones. Each node may appear in one group.","items":{
             "type":"object","required":["id","label","nodes"],"additionalProperties":false,"properties":{
                 "id":id,"label":label,"nodes":{"type":"array","minItems":1,"maxItems":24,"uniqueItems":true,"items":id}
@@ -45,9 +37,26 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "main_path":{"type":"array","maxItems":23,"uniqueItems":true,"items":id,"description":"Ordered edge IDs forming a contiguous path without revisiting nodes. Aligns its steps in one column."},
             "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
         }}
-    }});
-    let mut add_node = diagram["properties"]["nodes"]["items"].clone();
-    let mut add_edge = diagram["properties"]["edges"]["items"].clone();
+    }})
+}
+
+fn diagram_schema(flow: &Value) -> Value {
+    json!({"oneOf":[flow]})
+}
+
+fn tools(workspace_available: bool, capture_available: bool) -> Value {
+    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
+    let doc_id = document_id_schema();
+    let label = json!({"type":"string","maxLength":diagram::MAX_LABEL});
+    let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
+    let version = json!({"type":"integer","minimum":1,"description":"Copy version from read_artifact, or the version identified by the user's reference."});
+    let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact."});
+    let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
+    let flow = flow_diagram_schema(&id, &label);
+    let diagram = diagram_schema(&flow);
+    let mut add_node = flow["properties"]["nodes"]["items"].clone();
+    let mut add_edge = flow["properties"]["edges"]["items"].clone();
     for (schema, name) in [(&mut add_node, "add_node"), (&mut add_edge, "add_edge")] {
         schema["required"].as_array_mut().unwrap().push(json!("op"));
         schema["properties"]["op"] = json!({"const":name});
@@ -67,7 +76,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
                     "description":"Update an existing group. Supply its label, its complete node list, or both. Omitted fields are kept.",
                     "anyOf":[{"required":["label"]},{"required":["nodes"]}],
                     "properties":{"op":{"const":"update_group"},"id":id,"label":label,
-                        "nodes":diagram["properties"]["groups"]["items"]["properties"]["nodes"]}}
+                        "nodes":flow["properties"]["groups"]["items"]["properties"]["nodes"]}}
             ]}}
         }
     });
@@ -1184,8 +1193,20 @@ mod tests {
             locate("preview_diagram")["inputSchema"]["properties"]["diagram"],
             locate("suggest_diagram")["inputSchema"]["properties"]["diagram"],
         );
-        let layout = &locate("preview_diagram")["inputSchema"]["properties"]["diagram"]
-            ["properties"]["layout"];
+        let properties = &locate("preview_diagram")["inputSchema"]["properties"];
+        let flow = &properties["diagram"]["oneOf"][0]["properties"];
+        assert_eq!(flow["type"]["const"], "flow");
+        let operations = &properties["operations"]["properties"]["edits"]["items"]["oneOf"];
+        let kinds = json!(["service", "database", "queue", "external", "decision", "terminal"]);
+        let styles = json!(["solid", "dashed", "bidirectional"]);
+        assert_eq!(flow["nodes"]["items"]["properties"]["kind"]["enum"], kinds);
+        assert_eq!(
+            flow["edges"]["items"]["properties"]["style"]["enum"],
+            styles
+        );
+        assert_eq!(operations[0]["properties"]["kind"]["enum"], kinds);
+        assert_eq!(operations[1]["properties"]["style"]["enum"], styles);
+        let layout = &flow["layout"];
         assert_eq!(layout["type"], "object");
         assert_eq!(layout["properties"]["main_path"]["uniqueItems"], true);
         assert_eq!(layout["properties"]["return_edges"]["uniqueItems"], true);
@@ -1413,6 +1434,53 @@ mod tests {
     }
 
     #[test]
+    fn suggest_and_preview_diagram_accept_the_same_flow_extensions() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created = store::create_document(&mut db, "codex", "create", "Flow", "Intro")?;
+        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        let graph = json!({
+            "id":"delivery","type":"flow",
+            "nodes":[{"id":"a","label":"Start","kind":"terminal"},{"id":"b","label":"Valid?","kind":"decision"}],
+            "edges":[{"id":"send","from":"a","to":"b","style":"dashed"},
+                {"id":"sync","from":"b","to":"a","style":"bidirectional"}]
+        });
+        let suggestion = |diagram: &Value| {
+            json!({"name":"suggest_diagram","arguments":{
+                "base_version_id":2,"operation_id":"flow-extensions","diagram":diagram
+            }})
+        };
+        preview_request(&db, None, json!({"diagram":graph}))?;
+        call(&mut db, "codex", &suggestion(&graph))?;
+        let snapshot = store::snapshot(&db)?;
+        let body = snapshot["pending"][0]["edits"][0]["value"]
+            .as_str()
+            .unwrap();
+        let proposed: Value =
+            serde_json::from_str(body.lines().find(|line| line.starts_with('{')).unwrap())?;
+        assert!(proposed.get("type").is_none());
+        assert_eq!(proposed["nodes"], graph["nodes"]);
+        assert_eq!(proposed["edges"], graph["edges"]);
+        for (field, value, error_text) in [
+            ("/type", json!("unknown"), "Supported types: flow"),
+            ("/nodes/1/kind", json!("unknown"), "unknown variant"),
+            ("/edges/0/style", json!(null), "invalid type"),
+            ("/edges/1/style", json!("unknown"), "unknown variant"),
+        ] {
+            let mut invalid = graph.clone();
+            *invalid.pointer_mut(field).unwrap() = value;
+            let error = preview_request(&db, None, json!({"diagram":invalid}))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(error_text), "{error}");
+            let mut request = suggestion(&invalid);
+            request["arguments"]["operation_id"] = json!(field);
+            let error = call(&mut db, "codex", &request).unwrap_err();
+            assert!(error.to_string().contains(error_text), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn diagram_operations_stage_atomically_and_retry_against_the_original_version() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         let graph = json!({
@@ -1432,8 +1500,8 @@ mod tests {
         let initial = created["proposal_id"].as_i64().unwrap();
         assert_eq!(store::apply(&mut db, 1, &[initial])?, 2);
         let operations = json!({"diagram_id":"delivery","edits":[
-            {"op":"add_node","id":"c","label":"Buffer","position":[-40,200]},
-            {"op":"add_edge","id":"drain","from":"c","to":"b","label":"Drain"},
+            {"op":"add_node","id":"c","label":"Buffer","kind":"decision","position":[-40,200]},
+            {"op":"add_edge","id":"drain","from":"c","to":"b","label":"Drain","style":"dashed"},
             {"op":"reconnect_edge","id":"send","from":"a","to":"c"},
             {"op":"update_group","id":"cluster","nodes":["b","c"]}
         ]});
@@ -1516,12 +1584,12 @@ mod tests {
         expected["nodes"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"id":"c","label":"Buffer","position":[-40,200]}));
+            .push(json!({"id":"c","label":"Buffer","kind":"decision","position":[-40,200]}));
         expected["edges"][0]["to"] = json!("c");
         expected["edges"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"id":"drain","from":"c","to":"b","label":"Drain"}));
+            .push(json!({"id":"drain","from":"c","to":"b","label":"Drain","style":"dashed"}));
         expected["groups"][0]["nodes"] = json!(["b", "c"]);
         let revised = body
             .strip_prefix(prefix)

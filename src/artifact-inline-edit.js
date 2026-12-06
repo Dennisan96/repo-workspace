@@ -1,3 +1,4 @@
+import { isDiagramEditable } from './diagram.js'
 import { diagramElement, documentDiagram, inlineMarkdownText, markdownTextSelection, replaceDiagramLabel } from './markdown.js'
 import { anchorRect, placeAnchoredCard, targetRect } from './artifact-selection.js'
 import { mountReferenceHighlights, referenceLabel, tokenFor } from './references.js'
@@ -6,7 +7,10 @@ export function prepareInlineEdit(item,{source,displayed,references,context,init
   const {key,quote,range,diagram}=item
   const draft={key,quote,source,version,initial,context,anchor:item,inline}
   if (diagram) {
-    if (!diagramElement(documentDiagram(source,diagram.diagramId)?.diagram,diagram.elementKind,diagram.elementId)) {
+    const definition=documentDiagram(source,diagram.diagramId)?.diagram
+    if (item.element?.closest('.workspace-diagram[data-diagram-editable="false"]') ||
+      (definition && !isDiagramEditable(definition))) return {error:'This diagram is available for review.'}
+    if (!diagramElement(definition,diagram.elementKind,diagram.elementId)) {
       return {error:'This diagram element can be edited after its draft is committed.'}
     }
     return {draft:{...draft,mode:'diagram'},value:diagram.value}

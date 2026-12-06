@@ -1,3 +1,4 @@
+import {flowExtensions} from './fixtures/flow-extensions.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -432,7 +433,7 @@ const artifact=(name,args)=>{
   return result.content
 }
 const draft=${JSON.stringify(await readFile(new URL('./fixtures/google-docs-review.md',import.meta.url),'utf8'))}
-const diagram=JSON.parse(draft.split('workspace-diagram\\n')[1].split('\\n')[0])
+const diagram=${JSON.stringify(flowExtensions)}
 
 function preview(source){
   const content=artifact('preview_diagram',{diagram})

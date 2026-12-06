@@ -1,9 +1,9 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::collections::HashMap;
 
-use super::{
-    blocks, diagram_in_fence, fence_at, line_text, validate_body, Diagram, Fence, Node, NodeKind,
-};
+use super::{blocks, diagram_in_fence, fence_at, line_text, validate_body, Diagram, Fence};
+
+use super::flow::{EdgeStyle, FlowDiagram, Node, NodeKind};
 
 const MARKER: &str = "<!-- repo-workspace-diagram:v1 ";
 const MARKER_END: &str = " -->";
@@ -25,11 +25,7 @@ fn label(text: &str) -> String {
 
 fn mermaid(diagram: &Diagram, ending: &str) -> String {
     let mut lines = vec!["```mermaid".to_owned()];
-    if let Some(title) = diagram
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
-    {
+    if let Some(title) = diagram.title().filter(|title| !title.trim().is_empty()) {
         lines.extend([
             "---".to_owned(),
             format!(
@@ -39,6 +35,14 @@ fn mermaid(diagram: &Diagram, ending: &str) -> String {
             "---".to_owned(),
         ]);
     }
+    match diagram {
+        Diagram::Flow(flow) => flow_mermaid(flow, &mut lines),
+    }
+    lines.push("```".to_owned());
+    lines.join(ending)
+}
+
+fn flow_mermaid(diagram: &FlowDiagram, lines: &mut Vec<String>) {
     lines.push("flowchart TD".to_owned());
     let nodes: HashMap<_, _> = diagram
         .nodes
@@ -52,6 +56,8 @@ fn mermaid(diagram: &Diagram, ending: &str) -> String {
             Some(NodeKind::Database) => format!("n{index}[({label})]"),
             Some(NodeKind::Queue) => format!("n{index}[[{label}]]"),
             Some(NodeKind::External) => format!("n{index}([{label}])"),
+            Some(NodeKind::Decision) => format!("n{index}{{{label}}}"),
+            Some(NodeKind::Terminal) => format!("n{index}(({label}))"),
             Some(NodeKind::Service) | None => format!("n{index}[{label}]"),
         }
     };
@@ -77,10 +83,13 @@ fn mermaid(diagram: &Diagram, ending: &str) -> String {
         let (to, _) = nodes[edge.to.as_str()];
         let text = edge.label.as_deref().filter(|text| !text.trim().is_empty());
         let label = text.map_or_else(String::new, |text| format!("|{}|", label(text)));
-        lines.push(format!("  n{from} -->{label} n{to}"));
+        let arrow = match edge.style {
+            Some(EdgeStyle::Dashed) => "-.->",
+            Some(EdgeStyle::Bidirectional) => "<-->",
+            Some(EdgeStyle::Solid) | None => "-->",
+        };
+        lines.push(format!("  n{from} {arrow}{label} n{to}"));
     }
-    lines.push("```".to_owned());
-    lines.join(ending)
 }
 
 pub(crate) fn portable_markdown(source: &str) -> String {
@@ -171,6 +180,32 @@ pub(crate) fn restore_markdown(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_extensions_round_trip_with_labeled_and_unlabeled_arrows() {
+        let graph = r#"{"type":"flow","id":"flow","nodes":[{"id":"start","label":"Start","kind":"terminal"},{"id":"check","label":"Valid?","kind":"decision"}],"edges":[{"id":"a","from":"start","to":"check","style":"dashed","label":"Check"},{"id":"b","from":"start","to":"check","style":"dashed"},{"id":"c","from":"check","to":"start","style":"bidirectional","label":"Sync"},{"id":"d","from":"check","to":"start","style":"bidirectional"}]}"#;
+        let authored = format!(
+            "```workspace-diagram
+{graph}
+```
+"
+        );
+        let portable = portable_markdown(&authored);
+        for line in [
+            r#"n0(("Start"))"#,
+            r#"n1{"Valid?"}"#,
+            r#"n0 -.->|"Check"| n1"#,
+            "n0 -.-> n1",
+            r#"n1 <-->|"Sync"| n0"#,
+            "n1 <--> n0",
+        ] {
+            assert!(
+                portable.lines().any(|candidate| candidate.trim() == line),
+                "{portable}"
+            );
+        }
+        assert_eq!(restore_markdown(&portable), authored);
+    }
 
     #[test]
     fn round_trip_preserves_original_bytes_and_leaves_edited_mermaid_untouched() {

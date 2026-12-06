@@ -1,3 +1,4 @@
+import {flowExtensions} from './fixtures/flow-extensions.mjs'
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
@@ -3029,6 +3030,89 @@ test('version history renders old diagram labels without interactive editing con
 
 const diagramFence=graph=>['```workspace-diagram',JSON.stringify(graph),'```'].join('\n')
 
+test('flowchart shapes and styles survive canvas edits and document export',async t=>{
+  const {page,store,state}=await workspace(t,false,{viewport:{width:1440,height:900}})
+  const initial=store('create_document',{title:'Flow extensions',markdown:diagramFence(flowExtensions),op:'flow-extensions'})
+  store('apply',{head:1,ids:[initial.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  const figure=page.locator('#body [data-diagram-id="flow-extensions"]')
+  const part=(scope,id)=>scope.locator('[data-diagram-element="'+id+'"]')
+  const anchor=(scope,id)=>part(scope,id).locator('[data-diagram-anchor]')
+  const wire=(scope,id)=>part(scope,id).locator('.workspace-diagram-wire')
+  assert.equal(await figure.getAttribute('data-diagram-type'),'flow')
+  assert.equal(await figure.getAttribute('data-diagram-editable'),'true')
+  assert.equal(await anchor(figure,'check').evaluate(shape=>shape.tagName),'polygon')
+  assert.equal(await anchor(figure,'start').getAttribute('rx'),'28')
+  assert.equal(await wire(figure,'accepted').evaluate(el=>getComputedStyle(el).strokeDasharray),'5px, 4px')
+  assert.equal(await wire(figure,'sync').getAttribute('marker-start'),await wire(figure,'sync').getAttribute('marker-end'))
+
+  await figure.getByRole('button',{name:'Edit diagram Request validation'}).click()
+  const editor=page.getByRole('dialog',{name:'Edit diagram · Request validation'})
+  const nodeKind=editor.getByLabel('Node kind')
+  const edgeStyle=editor.getByLabel('Edge style')
+  await anchor(editor,'start').click()
+  assert.equal(await nodeKind.inputValue(),'terminal')
+  const diamond=anchor(editor,'check')
+  const before=await diamond.getAttribute('points')
+  const box=await diamond.boundingBox()
+  const x=box.x+box.width/2,y=box.y+box.height/2
+  await page.mouse.move(x,y)
+  await page.mouse.down()
+  await page.mouse.move(x+28,y+10,{steps:5})
+  assert.notEqual(await diamond.getAttribute('points'),before)
+  await page.mouse.up()
+  await diamond.click()
+  assert.equal(await nodeKind.inputValue(),'decision')
+  await nodeKind.selectOption('service')
+  assert.equal(await anchor(editor,'check').evaluate(shape=>shape.tagName),'rect')
+  await nodeKind.selectOption('decision')
+  await anchor(editor,'accepted').click()
+  assert.equal(await edgeStyle.inputValue(),'dashed')
+  await edgeStyle.selectOption('solid')
+  assert.equal(await wire(editor,'accepted').evaluate(el=>getComputedStyle(el).strokeDasharray),'none')
+  await edgeStyle.selectOption('bidirectional')
+  assert.ok(await wire(editor,'accepted').getAttribute('marker-start'))
+  await editor.getByRole('button',{name:'Commit version',exact:true}).click()
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  const saved=JSON.parse(store('snapshot').fields.body.split('\n')[1])
+  assert.equal(saved.nodes[1].kind,'decision')
+  assert.notDeepEqual(saved.nodes[1].position,flowExtensions.nodes[1].position)
+  assert.equal(saved.edges[1].style,'bidirectional')
+  assert.ok(!Object.hasOwn(saved,'type'))
+
+  let exported
+  state.copyReview=content=>{exported=content}
+  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
+  await copy.getByRole('button',{name:'Copy version',exact:true}).click()
+  await copy.getByText('Version 3 copied.',{exact:true}).waitFor()
+  assert.match(exported.text,/Valid request\? ↔ Process request \(Accepted\)/)
+  assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
+})
+
+test('review-only diagram targets retain comments and chat references in the document toolbar',async t=>{
+  const {page,store}=await workspace(t,false)
+  const initial=store('create_document',{title:'Diagram for review',markdown:diagramFence(flowExtensions),op:'review-only'})
+  store('apply',{head:1,ids:[initial.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  const figure=page.locator('#body [data-diagram-id="flow-extensions"]')
+  // The registry's review-only renderer sets this flag. Use a saved flow
+  // in the store fixture so this test can exercise the real artifact toolbar.
+  await figure.evaluate(element=>{element.dataset.diagramEditable='false'})
+  const target=figure.locator('[data-diagram-element="start"]')
+  await target.locator('[data-diagram-anchor]').dblclick()
+  await target.press('F2')
+  assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  assert.equal(await actions.getByRole('button',{name:'Suggest edit'}).isVisible(),false)
+  assert.equal(await actions.getByRole('button',{name:'Move'}).isVisible(),false)
+  await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+  await page.getByRole('list',{name:'Document references'}).getByText(/Start request/).waitFor()
+  await target.press('Enter')
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  await page.locator('#selection-review').getByRole('textbox').waitFor()
+})
+
 for (const compact of [false,true]) {
   test('box-selects and reviews one diagram group in '+(compact?'compact':'desktop')+' Chrome',{timeout:20000},async t=>{
     const width=compact ? 420 : 1420
@@ -3036,7 +3120,7 @@ for (const compact of [false,true]) {
     const harness=compact ? 'claude' : 'codex'
     await setHarness(page,harness)
     const graph={id:'delivery',title:'Delivery routing',nodes:[
-      {id:'router',label:'Worker'},{id:'processor',label:'Worker'},
+      {id:'router',label:'Worker',kind:'terminal'},{id:'processor',label:'Worker',kind:'decision'},
       {id:'audit',label:'Audit log'},{id:'quarantine',label:'Quarantine'},{id:'ledger',label:'Ledger'},
     ],edges:[{id:'router',from:'router',to:'processor',label:'Dispatch'}],layout:{main_path:['router']}}
     const sibling={...graph,id:'retry',title:'Retry routing'}

@@ -1,7 +1,7 @@
 import geist from '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?inline'
-import {fitDocumentDiagrams, renderDiagram} from './diagram.js'
+import {fitDocumentDiagrams, isFlowDiagram, renderDiagram} from './diagram.js'
+import {svgElement} from './diagrams/shared.js'
 
-const SVG='http://www.w3.org/2000/svg'
 const IMAGE_LIMIT=1200
 const CROSSING_REPORT_LIMIT=200
 const PROPERTIES=[
@@ -9,12 +9,6 @@ const PROPERTIES=[
   'stroke-linejoin','stroke-dasharray','stroke-dashoffset','opacity','font-family',
   'font-size','font-weight','letter-spacing','text-anchor','dominant-baseline','color','paint-order',
 ]
-
-function svgElement(tag,attributes) {
-  const element=document.createElementNS(SVG,tag)
-  for (const [name,value] of Object.entries(attributes)) element.setAttribute(name,value)
-  return element
-}
 
 function waitForAsset(promise) {
   let timer
@@ -25,9 +19,11 @@ function waitForAsset(promise) {
 }
 
 function edgeBoxCrossings(svg,diagram) {
-  const boxes=[...svg.querySelectorAll('[data-diagram-kind="node"]')].map(node=>({
-    id:node.dataset.diagramElement, rect:node.querySelector('[data-diagram-anchor]').getBBox(),
-  }))
+  if (!isFlowDiagram(diagram)) return []
+  const boxes=[...svg.querySelectorAll('[data-diagram-kind="node"]')].map(node=>{
+    const shape=node.querySelector('[data-diagram-anchor]')
+    return {id:node.dataset.diagramElement,shape,rect:shape.getBBox()}
+  })
   const edges=new Map(diagram.edges.map(edge=>[edge.id,edge]))
   const crossings=[]
   for (const wire of svg.querySelectorAll('.workspace-diagram-wire')) {
@@ -42,10 +38,10 @@ function edgeBoxCrossings(svg,diagram) {
     for (let offset=step;offset<length && candidates.length;offset+=step) {
       const point=wire.getPointAtLength(offset)
       for (let index=candidates.length-1;index>=0;index--) {
-        const {id,rect}=candidates[index]
+        const {id,rect,shape}=candidates[index]
         // Inset excludes grazing touches and the parts outside the rounded corners.
         if (point.x>rect.x+3 && point.x<rect.x+rect.width-3 &&
-            point.y>rect.y+3 && point.y<rect.y+rect.height-3) {
+            point.y>rect.y+3 && point.y<rect.y+rect.height-3 && shape.isPointInFill(point)) {
           crossings.push({edgeId:edge.id,nodeId:id})
           candidates.splice(index,1)
         }

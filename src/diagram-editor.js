@@ -1,4 +1,5 @@
-import {boundDiagramPosition,diagramDrawBox,fitDocumentDiagrams,mountDiagramNodeMove,nodeKinds,parseDiagram,renderDiagram,updateDiagramCanvas} from './diagram.js'
+import {boundDiagramPosition,diagramDrawBox,edgeStyles,fitDocumentDiagrams,mountDiagramNodeMove,nodeKinds,parseDiagram,renderDiagram,updateDiagramCanvas} from './diagram.js'
+import {svgElement} from './diagrams/shared.js'
 import {graphIcon} from './icons.js'
 
 function element(tag,text,className) {
@@ -13,12 +14,6 @@ function action(label,run,style='quiet') {
   button.type='button'
   button.onclick=run
   return button
-}
-
-function svgElement(tag,attributes) {
-  const node=document.createElementNS('http://www.w3.org/2000/svg',tag)
-  for (const [key,value] of Object.entries(attributes)) node.setAttribute(key,value)
-  return node
 }
 
 /** @param {Element} part */
@@ -67,8 +62,8 @@ function updateLayout(diagram,originalLayout) {
  * @typedef {{kind:string,id:string,position?:[number,number],rename?:boolean}} DiagramEditorEntry
  */
 /**
- * @param {import('./diagram.js').WorkspaceDiagram} diagram
- * @param {{save:(draft:import('./diagram.js').WorkspaceDiagram)=>Promise<void>,onClose:()=>void,entry?:DiagramEditorEntry}} config
+ * @param {import('./diagrams/flow.js').FlowDiagram} diagram
+ * @param {{save:(draft:import('./diagrams/flow.js').FlowDiagram)=>Promise<void>,onClose:()=>void,entry?:DiagramEditorEntry}} config
  */
 export function openDiagramCanvasEditor(root,diagram,config) {
   const {save,onClose,entry}=config
@@ -110,6 +105,12 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     else delete node.kind
     redraw()
   })
+  const style=choice('Edge style',Object.entries(edgeStyles),value=>{
+    const edge=draft.edges.find(edge=>edge.id===selected.id)
+    if (value==='solid') delete edge.style
+    else edge.style=/** @type {keyof typeof edgeStyles} */ (value)
+    redraw()
+  })
   const group=choice('Group',[['','No group'],...(diagram.groups || []).map(item=>[item.id,item.label])],value=>{
     draft.groups=diagram.groups.map(original=>{
       const nodes=draft.groups?.find(item=>item.id===original.id)?.nodes.filter(id=>id!==selected.id) || []
@@ -121,7 +122,7 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     }).filter(item=>item.nodes.length)
     redraw()
   })
-  options.append(rename,move,from,to,kind.field,group.field,remove)
+  options.append(rename,move,from,to,kind.field,group.field,style.field,remove)
   context.append(selectionName,options)
 
   const instructions=element('p',null,'diagram-edit-instructions')
@@ -207,7 +208,9 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     move.disabled=saving || stale || !node
     rename.disabled=saving || stale || !item
     remove.disabled=saving || stale || !item || Boolean(node && draft.nodes.length===1)
-    kind.input.disabled=group.input.disabled=saving || stale
+    kind.input.disabled=group.input.disabled=style.input.disabled=saving || stale
+    style.field.hidden=!edge
+    if (edge) style.input.value='style' in edge ? edge.style || 'solid' : 'solid'
     kind.field.hidden=!node
     group.field.hidden=!node || !diagram.groups?.length
     if (node) {

@@ -1,3 +1,4 @@
+import {describeDiagram} from './diagram.js'
 import { diagramFromToken, documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
 import {legacyArtifactTitle,legacyDiagramDefinition} from './legacy-artifact.js'
 
@@ -9,15 +10,6 @@ function element(tag,text,style) {
   if (text) node.textContent=text
   if (style) node.setAttribute('style',style)
   return node
-}
-
-function diagramDescription({nodes,edges}) {
-  const labels=new Map(nodes.map(({id,label})=>[id,label]))
-  const connected=new Set(edges.flatMap(({from,to})=>[from,to]))
-  return [
-    ...edges.map(({from,to,label})=>labels.get(from)+' → '+labels.get(to)+(label?.trim()?' ('+label.trim()+')':'')),
-    ...nodes.filter(({id})=>!connected.has(id)).map(({label})=>label),
-  ].join(' • ')
 }
 
 function plain(node,depth=0) {
@@ -104,7 +96,7 @@ export async function prepareDocumentCopy(snapshot,drawLegacy,{includeEvidenceAp
     for (const [index,{figure,definition}] of diagrams.entries()) {
       const caption=definition.title?.trim() || 'Diagram '+(index+1)
       const label=element('p',caption,'font-style:italic;color:#454545')
-      const description=element('p',diagramDescription(definition),'font-size:10pt;color:#454545')
+      const description=element('p',describeDiagram(definition),'font-size:10pt;color:#454545')
       try {
         const {png,width}=await rasterize(figure.querySelector('svg'))
         addPicture(figure,PNG_PREFIX+png,width,caption)
