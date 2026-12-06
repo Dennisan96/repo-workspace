@@ -1,3 +1,4 @@
+import recordDiagrams from './fixtures/er-class.json' with {type:'json'}
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -3112,6 +3113,82 @@ test('review-only diagram targets retain comments and chat references in the doc
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
   await page.locator('#selection-review').getByRole('textbox').waitFor()
 })
+
+for (const [kind,graph] of Object.entries(recordDiagrams)) {
+  test(kind+' diagram references, comments, and Google Docs export use the document workflow',{timeout:30000},async t=>{
+    const {page,store,state}=await workspace(t,false,{viewport:{width:1600,height:980}})
+    const initial=store('create_document',{title:graph.title,markdown:diagramFence(graph),op:kind+'-review'})
+    store('apply',{head:1,ids:[initial.proposal_id]})
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    const figure=page.locator('#body [data-diagram-id="'+graph.id+'"]')
+    const actions=page.getByRole('group',{name:'Document review actions'})
+    const editor=page.locator('#selection-review')
+    const references=page.getByRole('list',{name:'Document references'})
+    const ids=kind==='er'?['account','account.id','bills']:['service','service.store','depends']
+    const expectedKinds=kind==='er'?['entity','field','relation']:['class','member','relation']
+    const part=id=>figure.locator('[data-diagram-element="'+id+'"]')
+    const shape=id=>part(id).locator('[data-diagram-anchor]')
+    assert.equal(await figure.getAttribute('data-diagram-editable'),'false')
+    assert.equal(await figure.locator('[data-diagram-edit]').count(),0)
+
+    for (const [index,id] of ids.entries()) {
+      await shape(id).click()
+      await actions.getByRole('button',{name:'Add to chat',exact:true}).waitFor()
+      assert.equal(await part(id).getAttribute('data-diagram-kind'),expectedKinds[index])
+      assert.equal(await part(id).getAttribute('aria-keyshortcuts'),null)
+      assert.equal(await actions.getByRole('button',{name:'Suggest edit'}).isVisible(),false)
+      assert.equal(await actions.getByRole('button',{name:'Move'}).isVisible(),false)
+      await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+    }
+    await shape(ids[1]).dblclick()
+    await part(ids[1]).press('F2')
+    assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    const single='Clarify the purpose of this entry.'
+    await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(single)
+    await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+    await references.getByText(single,{exact:true}).waitFor()
+
+    const first=await shape(ids[0]).boundingBox()
+    const second=await shape(ids[2]).boundingBox()
+    await page.mouse.move(first.x-8,first.y-8)
+    await page.mouse.down()
+    await page.mouse.move(second.x+second.width+5,
+      Math.max(second.y+second.height,first.y+first.height+36),{steps:10})
+    await page.mouse.up()
+    await actions.getByText(/components selected/).waitFor()
+    for (const id of ids) assert.equal(await part(id).getAttribute('aria-pressed'),'true')
+    assert.equal(await actions.getByRole('button',{name:'Suggest edit'}).isVisible(),false)
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    const group='Review the connection and the entries it refers to.'
+    await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(group)
+    await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+    await references.getByText(group,{exact:true}).waitFor()
+
+    let exported
+    state.copyReview=content=>{exported=content}
+    await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+    const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
+    await copy.getByRole('button',{name:'Copy version',exact:true}).click()
+    await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
+    assert.match(exported.text,kind==='er'?/Customer account.*Receives/s:/BillingService.*implements InvoiceStore/s)
+    assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    const submission=await state.accept(0)
+    const sent=submission.userItem.references
+    for (const [index,id] of ids.entries()) {
+      assert.ok(sent.some(ref=>ref.anchor.elementId===id && ref.anchor.elementKind===expectedKinds[index]))
+    }
+    assert.ok(sent.some(ref=>ref.comment===single && ref.anchor.elementId===ids[1]))
+    const members=sent.find(ref=>ref.anchor.members)?.anchor.members
+    for (const id of ids) assert.ok(members.some(item=>item.id===id))
+    const {from,to}=graph.relations.find(relation=>relation.id===ids[2])
+    assert.deepEqual(members.find(item=>item.id===ids[2]),{kind:'relation',id:ids[2],
+      label:graph.relations.find(relation=>relation.id===ids[2]).label,from,to})
+    state.complete(0)
+  })
+}
 
 for (const compact of [false,true]) {
   test('box-selects and reviews one diagram group in '+(compact?'compact':'desktop')+' Chrome',{timeout:20000},async t=>{

@@ -1,4 +1,5 @@
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
+import recordDiagrams from './fixtures/er-class.json' with {type:'json'}
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -435,11 +436,11 @@ const artifact=(name,args)=>{
 const draft=${JSON.stringify(await readFile(new URL('./fixtures/google-docs-review.md',import.meta.url),'utf8'))}
 const diagram=${JSON.stringify(flowExtensions)}
 
-function preview(source){
-  const content=artifact('preview_diagram',{diagram})
+function preview(source, graph=diagram){
+  const content=artifact('preview_diagram',{diagram:graph})
   const report=JSON.parse(content.find(item=>item.type==='text').text)
   const image=content.find(item=>item.type==='image')
-  if (report.diagramId!==diagram.id || report.widthSource!==source || image?.mimeType!=='image/png'){
+  if (report.diagramId!==graph.id || report.widthSource!==source || image?.mimeType!=='image/png'){
     throw Error('Missing diagram report, panel width source, or PNG.')
   }
   const png=Buffer.from(image.data,'base64')
@@ -486,6 +487,9 @@ createInterface({input:process.stdin}).on('line',line=>{
     try {
       if(params.input[0].text==='Create a design document.'){
         const width=preview('expected_panel')
+        for (const graph of Object.values(${JSON.stringify(recordDiagrams)})){
+          if (preview('expected_panel',graph)!==width) throw Error('Diagram types used different panel widths.')
+        }
         if (JSON.parse(artifact('read_artifact',{})[0].text)!==null) throw Error('Preview staged a document.')
         artifact('create_document',{
           title:'Delivery retry design',

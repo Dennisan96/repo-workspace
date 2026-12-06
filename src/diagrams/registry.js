@@ -1,3 +1,5 @@
+import {erHandler} from './er.js'
+import {classHandler} from './class.js'
 import {flowHandler} from './flow.js'
 import {validId,validText} from './shared.js'
 
@@ -29,6 +31,8 @@ export function registerDiagramHandler(handler) {
 }
 
 registerDiagramHandler(flowHandler)
+registerDiagramHandler(erHandler)
+registerDiagramHandler(classHandler)
 
 export function getDiagramType(diagram) {
   return diagram?.type || 'flow'

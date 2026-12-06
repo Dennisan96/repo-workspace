@@ -5,6 +5,13 @@ use std::{
     ops::Range,
 };
 
+#[path = "diagram/class_diagram.rs"]
+mod class_diagram;
+#[path = "diagram/er.rs"]
+mod er;
+use class_diagram::ClassDiagram;
+use er::ErDiagram;
+
 #[path = "diagram/flow.rs"]
 mod flow;
 pub use flow::FlowDiagram;
@@ -23,6 +30,8 @@ type NodePosition = [i32; 2];
 #[derive(PartialEq)]
 pub enum Diagram {
     Flow(FlowDiagram),
+    Er(ErDiagram),
+    Class(ClassDiagram),
 }
 
 impl<'de> Deserialize<'de> for Diagram {
@@ -35,8 +44,14 @@ impl<'de> Deserialize<'de> for Diagram {
             Some("flow") => serde_json::from_value(serde_json::Value::Object(object))
                 .map(Self::Flow)
                 .map_err(serde::de::Error::custom),
+            Some("er") => serde_json::from_value(serde_json::Value::Object(object))
+                .map(Self::Er)
+                .map_err(serde::de::Error::custom),
+            Some("class") => serde_json::from_value(serde_json::Value::Object(object))
+                .map(Self::Class)
+                .map_err(serde::de::Error::custom),
             _ => Err(serde::de::Error::custom(format!(
-                "Invalid diagram type {kind}. Supported types: flow."
+                "Invalid diagram type {kind}. Supported types: flow, er, class."
             ))),
         }
     }
@@ -47,8 +62,16 @@ impl Serialize for Diagram {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum ReviewDiagram<'a> {
+            Er(&'a ErDiagram),
+            Class(&'a ClassDiagram),
+        }
         match self {
             Self::Flow(flow) => flow.serialize(serializer),
+            Self::Er(er) => ReviewDiagram::Er(er).serialize(serializer),
+            Self::Class(class) => ReviewDiagram::Class(class).serialize(serializer),
         }
     }
 }
@@ -69,29 +92,36 @@ impl Diagram {
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::Flow(flow) => &flow.id,
+            Self::Er(diagram) => &diagram.id,
+            Self::Class(diagram) => &diagram.id,
         }
     }
 
     pub(crate) fn title(&self) -> Option<&str> {
         match self {
             Self::Flow(flow) => flow.title.as_deref(),
+            Self::Er(diagram) => diagram.title.as_deref(),
+            Self::Class(diagram) => diagram.title.as_deref(),
         }
     }
 
     pub(crate) fn kind_name(&self) -> &'static str {
         match self {
             Self::Flow(_) => "flow",
+            Self::Er(_) => "er",
+            Self::Class(_) => "class",
         }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Flow(flow) => flow.validate(),
+            Self::Er(diagram) => diagram.validate(),
+            Self::Class(diagram) => diagram.validate(),
         }
     }
 
     // These accessors also handle future diagrams without editable graph elements.
-    #[allow(unreachable_patterns)]
     pub(crate) fn as_flow(&self) -> Option<&FlowDiagram> {
         match self {
             Self::Flow(flow) => Some(flow),
@@ -99,7 +129,6 @@ impl Diagram {
         }
     }
 
-    #[allow(unreachable_patterns)]
     pub(crate) fn as_flow_mut(&mut self) -> Option<&mut FlowDiagram> {
         match self {
             Self::Flow(flow) => Some(flow),
@@ -110,6 +139,25 @@ impl Diagram {
     fn fenced(&self) -> Result<String> {
         Ok(format!("{OPEN}\n{}\n{CLOSE}", serde_json::to_string(self)?))
     }
+}
+
+// These diagram schemas accept named records and omitted optional values.
+fn record_array<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error> {
+    Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|record| {
+            serde_json::from_value(serde_json::Value::Object(record))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+fn optional_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -553,7 +601,7 @@ mod tests {
             let error = serde_json::from_value::<Diagram>(graph.clone())
                 .err()
                 .unwrap();
-            assert!(error.to_string().contains("Supported types: flow."));
+            assert!(error.to_string().contains("Supported types: flow"));
         }
         graph["type"] = json!("flow");
         for invalid_style in [json!("dotted"), json!(null), json!(true)] {
