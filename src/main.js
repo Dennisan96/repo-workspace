@@ -18,6 +18,7 @@ let savedAppearance = {
   theme: applyTheme(readCachedTheme().id).id,
   docFont: applyDocFont(readCachedDocFont()),
   uiDensity: applyUiDensity(readCachedUiDensity()),
+  busySubmitBehavior: 'queue',
 }
 let appearance = savedAppearance
 
@@ -45,6 +46,7 @@ const settingsPage = mountSettingsPage(document, {
   onThemeSelect: value => saveAppearance('theme', value),
   onDocFontSelect: value => saveAppearance('docFont', value),
   onDensitySelect: value => saveAppearance('uiDensity', value),
+  onBusySubmitSelect: value => saveAppearance('busySubmitBehavior', value),
   getWorkspaceScope: () => views.get(current?.id)?.settingsScope ?? null,
   getHarnesses: () => settingsAgents ?? harnesses(),
   onOpenChange(open) {
@@ -104,6 +106,7 @@ function readSavedAppearance(stored, revision) {
     theme: resolveTheme(stored?.theme).id,
     docFont: resolveDocFont(stored?.docFont),
     uiDensity: resolveUiDensity(stored?.uiDensity),
+    busySubmitBehavior: stored?.busySubmitBehavior === 'steer' ? 'steer' : 'queue',
   }
   showAppearance(savedAppearance)
 }

@@ -43,6 +43,10 @@ fn validate_workspace_pref(key: &str, value: &str) -> Result<()> {
         "theme" => ensure!(valid_theme(value), "Unknown workspace theme"),
         "docFont" => ensure!(valid_doc_font(value), "Unknown document heading font"),
         "uiDensity" => ensure!(valid_ui_density(value), "Unknown interface density"),
+        "busySubmitBehavior" => ensure!(
+            matches!(value, "queue" | "steer"),
+            "Unknown follow-up behavior"
+        ),
         _ => anyhow::bail!("Unsupported workspace preference"),
     }
     Ok(())
@@ -1504,6 +1508,7 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
         "theme": read_appearance_pref(db, "theme", DEFAULT_THEME)?,
         "docFont": read_appearance_pref(db, "docFont", "theme")?,
         "uiDensity": read_appearance_pref(db, "uiDensity", "comfortable")?,
+        "busySubmitBehavior": read_appearance_pref(db, "busySubmitBehavior", "queue")?,
     }))
 }
 
@@ -1646,6 +1651,29 @@ pub fn set_workspace_pref(db: &Connection, key: &str, value: &str) -> Result<()>
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
     )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn busy_submit_behavior_defaults_validates_and_survives_reopening() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = "busySubmitBehavior";
+    let db = open(dir.path())?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "queue");
+    set_workspace_pref(&db, key, "steer")?;
+    assert!(set_workspace_pref(&db, key, "send").is_err());
+    drop(db);
+
+    let db = open(dir.path())?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "steer");
+    set_workspace_pref(&db, key, "queue")?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "queue");
+    db.execute(
+        "UPDATE workspace_prefs SET value = 'invalid' WHERE key = ?",
+        [key],
+    )?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "queue");
     Ok(())
 }
 

@@ -97,6 +97,22 @@
           <section class="settings-panel" id="settings-agents" data-settings-panel="agents" aria-labelledby="settings-agents-heading" hidden>
             <h2 id="settings-agents-heading">Agents</h2>
             <div id="settings-agents-list" class="settings-card"></div>
+            <div class="settings-card">
+              <div class="settings-row settings-follow-up">
+                <h3 id="settings-busy-submit-label">Enter while agent is working</h3>
+                <div id="settings-busy-submit" class="settings-follow-up-options" role="radiogroup" aria-labelledby="settings-busy-submit-label" aria-describedby="settings-busy-submit-help">
+                  <button type="button" role="radio" data-busy-submit-option="queue" aria-labelledby="settings-busy-queue-label" aria-describedby="settings-busy-queue-help">
+                    <span id="settings-busy-queue-label">Queue message</span>
+                    <small id="settings-busy-queue-help">Wait until the current turn finishes (<kbd>⌘↵</kbd> to steer).</small>
+                  </button>
+                  <button type="button" role="radio" data-busy-submit-option="steer" aria-labelledby="settings-busy-steer-label" aria-describedby="settings-busy-steer-help">
+                    <span id="settings-busy-steer-label">Steer turn</span>
+                    <small id="settings-busy-steer-help">Redirect the active turn (<kbd>⌘↵</kbd> to queue).</small>
+                  </button>
+                </div>
+                <p id="settings-busy-submit-help"><kbd class="settings-kbd">⌘⇧↵</kbd> Steer with the oldest queued message.</p>
+              </div>
+            </div>
           </section>
           <section class="settings-panel" id="settings-shortcut-panel" data-settings-panel="shortcuts" aria-labelledby="settings-shortcuts-heading" hidden>
             <h2 id="settings-shortcuts-heading">Shortcuts</h2>
