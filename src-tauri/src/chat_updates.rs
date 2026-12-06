@@ -11,6 +11,8 @@ use std::{
 
 pub const EVENT: &str = "workspace-chat-update";
 pub const DELTA_INTERVAL: Duration = Duration::from_millis(24);
+// Measure the tail in UTF-16 code units so browser cursors can slice it directly.
+pub const OUTPUT_LIMIT: usize = 16 * 1024;
 const REPLAY_SESSIONS: usize = 64;
 const REPLAY_FRAMES: usize = 128;
 const OUTBOX_FRAMES: usize = 128;
@@ -39,6 +41,23 @@ pub enum Op {
         item_id: String,
         text: String,
     },
+    AppendOutput {
+        item_id: String,
+        text: String,
+        // Number of UTF-16 code units retained from the previous output's end.
+        keep: usize,
+        truncated: bool,
+    },
+}
+
+pub fn output_tail(text: &str, mut limit: usize) -> &str {
+    for (offset, ch) in text.char_indices().rev() {
+        if ch.len_utf16() > limit {
+            return &text[offset + ch.len_utf8()..];
+        }
+        limit -= ch.len_utf16();
+    }
+    text
 }
 
 impl Op {
@@ -330,6 +349,32 @@ impl Publisher {
 }
 
 pub fn batch(ops: &mut Vec<Op>, op: Op) {
+    if let (
+        Some(Op::AppendOutput {
+            item_id: previous_id,
+            text: previous_text,
+            keep: previous_keep,
+            truncated: previous_truncated,
+        }),
+        Op::AppendOutput {
+            item_id,
+            text,
+            keep,
+            truncated,
+        },
+    ) = (ops.last_mut(), &op)
+    {
+        if previous_id == item_id {
+            let tail = output_tail(previous_text, *keep);
+            *previous_keep = keep.saturating_sub(tail.encode_utf16().count());
+            let mut combined = String::with_capacity(tail.len() + text.len());
+            combined.push_str(tail);
+            combined.push_str(text);
+            *previous_text = combined;
+            *previous_truncated = *truncated;
+            return;
+        }
+    }
     if let (
         Some(Op::AppendText {
             item_id: previous_id,

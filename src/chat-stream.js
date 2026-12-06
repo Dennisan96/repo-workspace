@@ -54,10 +54,15 @@ export function mountChatStream(sessionId,{read,publish,invalidate,advance}) {
       (frame.kind==='checkpoint' ? frame.baseRevision!==baseline.revision : frame.durableRevision!==baseline.revision)) return false
     const items=frame.ops.length ? [...baseline.chat.items] : baseline.chat.items
     for (const op of frame.ops) {
-      const index=items.findIndex(item=>item.id===(op.type==='appendText' ? op.itemId : op.item.id))
+      const index=items.findIndex(item=>item.id===(op.itemId ?? op.item?.id))
       if (op.type==='appendText') {
         if (index<0) return false
         items[index]={...items[index],text:(items[index].text || '')+op.text}
+      } else if (op.type==='appendOutput') {
+        if (index<0) return false
+        const item=items[index], previous=item.output || ''
+        if (op.keep>previous.length) return false
+        items[index]={...item,output:previous.slice(previous.length-op.keep)+op.text,outputTruncated:op.truncated}
       } else if (index>=0 && (!op.beforeId || op.beforeId===op.item.id)) items[index]=op.item
       else {
         if (index>=0) items.splice(index,1)

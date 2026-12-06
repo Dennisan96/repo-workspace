@@ -2546,3 +2546,120 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('command output streams into an expanded tool row and reconciles on completion', {timeout:90_000}, async ()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-command-output-'))
+  const repo=join(dir,'streaming-repo')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser,server
+  try {
+    await mkdir(repo)
+    const fixture=String.raw`#!/usr/bin/env node
+const {existsSync}=require('node:fs')
+const {createInterface}=require('node:readline')
+const threadId='54c0e3ee-3eb3-470e-b33d-1e247679fa62', turnId='turn'
+const dir=__FIXTURE_DIRECTORY__
+const send=message=>process.stdout.write(JSON.stringify(message)+'\n')
+const event=(method,params)=>send({method,params:{threadId,turnId,...params}})
+const shell=(method,status,aggregatedOutput)=>event(method,{item:{
+  id:'shell',type:'commandExecution',command:'npm run build',status,aggregatedOutput
+}})
+const delta=text=>event('item/commandExecution/outputDelta',{itemId:'shell',delta:text})
+const summary=(method,delta)=>event(method,{itemId:'reason',summaryIndex:0,delta})
+createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',line=>{
+  const {id,method}=JSON.parse(line)
+  if(method==='initialize') send({id,result:{}})
+  if(method==='skills/list') send({id,result:{data:[]}})
+  if(method==='thread/start') send({id,result:{thread:{id:threadId}}})
+  if(method!=='turn/start') return
+  send({id,result:{turn:{id:turnId}}})
+  shell('item/started','inProgress',null)
+  delta('Starting build\n'+'x'.repeat(240)+'\n')
+  const progress=setInterval(()=>{
+    if (!existsSync(dir+'/progress')) return
+    clearInterval(progress)
+    delta('Compiled workspace\n')
+    delta('Bundling renderers…\n')
+    summary('item/reasoning/summaryTextDelta','Checking the ')
+    summary('item/reasoning/summaryTextDelta','generated assets.')
+    summary('item/reasoning/textDelta','PRIVATE THINKING')
+    const complete=setInterval(()=>{
+      if (!existsSync(dir+'/finish')) return
+      clearInterval(complete)
+      shell('item/completed','completed','Build complete.\n')
+      delta('STALE OUTPUT')
+      event('turn/completed',{turn:{id:turnId,status:'completed'}})
+    },20)
+  },20)
+})
+`
+    await writeFile(join(dir,'codex'),fixture.replace('__FIXTURE_DIRECTORY__',()=>JSON.stringify(dir)),{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5194,strictPort:true,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:840}})
+    const frames=[]
+    page.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+      const message=JSON.parse(String(payload))
+      if (message.event==='workspace-chat-update') frames.push(message.payload)
+    }))
+    await page.goto('http://127.0.0.1:5194')
+    await chooseWorkspacePath(page,repo)
+    const message=page.getByRole('textbox',{name:'Message',exact:true})
+    await message.fill('Build the workspace')
+    await message.press('Enter')
+    const group=page.locator('#messages > .tool-history')
+    await group.getByText('1 tool call',{exact:true}).click()
+    const row=group.locator('.tool-history-row')
+    await row.getByText('Run command',{exact:true}).click()
+    const output=row.locator('pre')
+    await output.getByText(/Starting build/).waitFor()
+    const horizontal=await output.evaluate(pre=>{
+      // Exercise scroll preservation with an unwrapped terminal line.
+      pre.style.whiteSpace='pre'
+      pre.scrollLeft=80
+      window.originalOutput=pre.firstChild
+      return pre.scrollLeft
+    })
+    assert.ok(horizontal>0)
+    await writeFile(join(dir,'progress'),'go')
+    await output.getByText(/Bundling renderers…/).waitFor()
+    assert.equal(await row.getByText('Working',{exact:true}).isVisible(),true)
+    assert.equal(await output.evaluate(pre=>pre.firstChild===window.originalOutput),true)
+    assert.equal(await output.evaluate(pre=>pre.scrollLeft),horizontal)
+    await output.evaluate(pre=>pre.style.removeProperty('white-space'))
+    await row.evaluate(element=>element.scrollIntoView({block:'nearest'}))
+    const progress=page.locator('#messages > .provider-progress')
+    await progress.getByText('Progress summary',{exact:true}).click()
+    await progress.getByText('Checking the generated assets.',{exact:true}).waitFor()
+    assert.equal(await group.locator('.tool-history-row').count(),1)
+    assert.equal(await group.getByText('1 tool call',{exact:true}).isVisible(),true)
+    assert.doesNotMatch(await page.locator('#messages').innerText(),/PRIVATE THINKING/)
+
+    const live=frames.filter(frame=>frame.kind==='delta').flatMap(frame=>frame.ops)
+    assert.ok(live.some(op=>op.type==='appendOutput' && op.text.includes('Compiled workspace')))
+    const screenshots=process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR
+    if (screenshots) await page.screenshot({path:join(screenshots,'live-command-output.png')})
+
+    await writeFile(join(dir,'finish'),'go')
+    await page.getByText('Response complete',{exact:true}).waitFor()
+    await output.getByText(/Build complete/).waitFor()
+    assert.equal(await output.textContent(),'npm run build\nBuild complete.\n')
+    assert.equal(await row.evaluate(details=>details.open),true)
+    assert.equal(await group.evaluate(details=>details.open),true)
+    await page.reload()
+    await group.getByText('1 tool call',{exact:true}).click()
+    await row.getByText('Run command',{exact:true}).click()
+    assert.equal(await output.textContent(),'npm run build\nBuild complete.\n')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if (oldPath===undefined) delete process.env.PATH
+    else process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})

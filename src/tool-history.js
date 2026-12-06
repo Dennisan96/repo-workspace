@@ -79,12 +79,49 @@ function makeRow() {
   return {root,title,status,output,group:null,item:null}
 }
 
+function updateOutput(output,item,open) {
+  const value=[item.detail,item.outputTruncated ? '… earlier output omitted …' : '',item.output]
+    .filter(Boolean).join('\n')
+  const text=output.firstChild
+  if (text instanceof Text && text.data===value) return
+  const left=output.scrollLeft
+  const top=output.scrollTop
+  const following=open && output.scrollHeight-output.clientHeight-top<=2
+  if (!(text instanceof Text)) output.append(document.createTextNode(value))
+  else if (value.startsWith(text.data)) text.appendData(value.slice(text.length))
+  else text.data=value
+  output.hidden=!value
+  output.scrollLeft=left
+  output.scrollTop=following ? output.scrollHeight : top
+}
+
 export function mountToolHistory(list) {
-  const rows=new Map()
+  const rows=new Map(), progress=new Map()
   function reconcile(items,card) {
     const children=[], used=new Set(), groups=new Set()
     let index=0
     while (index<items.length) {
+      if (items[index].kind==='progress') {
+        const item=items[index++]
+        used.add(item.id)
+        let view=progress.get(item.id)
+        if (!view) {
+          const root=node('details','chat-item provider-progress')
+          const heading=node('summary','')
+          heading.append(node('span','tool-history-row-status','Progress summary'))
+          const output=node('pre','tool-history-output')
+          root.dataset.chatItem=item.id
+          root.append(heading,output)
+          view={root,output,item:null}
+          progress.set(item.id,view)
+        }
+        if (view.item!==item) {
+          updateOutput(view.output,item,view.root.open)
+          view.item=item
+        }
+        children.push(view.root)
+        continue
+      }
       if (items[index].kind!=='activity') {
         children.push(card(items[index++]))
         continue
@@ -107,12 +144,11 @@ export function mountToolHistory(list) {
         if (live) running++
         if (warning) attention++
         if (row.item!==item) {
+          if (row.item?.title!==item.title || !row.item) row.title.textContent=item.title || 'Tool call'
+          if (row.item?.state!==item.state || !row.item) row.status.textContent=item.state || 'Done'
+          updateOutput(row.output,item,row.root.open)
           row.item=item
-          row.title.textContent=item.title || 'Tool call'
-          row.status.textContent=item.state || 'Done'
-          row.output.textContent=item.detail || ''
-          row.output.hidden=!item.detail
-          row.root.dataset.output=String(Boolean(item.detail))
+          row.root.dataset.output=String(!row.output.hidden)
           row.root.dataset.state=live ? 'running' : warning ? 'attention' : 'done'
         }
         return row.root
@@ -127,6 +163,7 @@ export function mountToolHistory(list) {
       children.push(group.root)
     }
     for (const id of rows.keys()) if (!used.has(id)) rows.delete(id)
+    for (const id of progress.keys()) if (!used.has(id)) progress.delete(id)
     reconcileChildren(list,children)
   }
   return {reconcile}
