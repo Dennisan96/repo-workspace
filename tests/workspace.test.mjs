@@ -1142,16 +1142,28 @@ test('the document takes most of the shared workspace while chat stays usable',a
   const composer=chat.locator('.composer-tools')
   for (const viewport of [{width:1440,height:900},{width:900,height:580}]) {
     await page.setViewportSize(viewport)
-    const [area,chatPane,docPane]=await Promise.all([layout.boundingBox(),chat.boundingBox(),doc.boundingBox()])
-    assert.ok(docPane.width>area.width/2)
+    const [area,chatPane,docPane,spacing]=await Promise.all([
+      layout.boundingBox(),chat.boundingBox(),doc.boundingBox(),
+      layout.evaluate(el=>{
+        const css=getComputedStyle(el)
+        return {gap:parseFloat(css.columnGap) || 0,padX:(parseFloat(css.paddingLeft) || 0)+(parseFloat(css.paddingRight) || 0)}
+      }),
+    ])
+    assert.ok(docPane.width>(area.width-spacing.padX-spacing.gap)/2)
     assert.ok(chatPane.width>=300)
-    assert.ok(Math.abs(chatPane.x+chatPane.width-docPane.x)<1)
+    assert.ok(Math.abs(docPane.x-(chatPane.x+chatPane.width)-spacing.gap)<1)
     assert.ok(await composer.evaluate(el=>el.scrollWidth<=el.clientWidth))
   }
   await doc.getByRole('button',{name:'Close document',exact:true}).click()
-  const [area,chatPane]=await Promise.all([layout.boundingBox(),chat.boundingBox()])
+  const [area,chatPane,spacing]=await Promise.all([
+    layout.boundingBox(),chat.boundingBox(),
+    layout.evaluate(el=>{
+      const css=getComputedStyle(el)
+      return {padX:(parseFloat(css.paddingLeft) || 0)+(parseFloat(css.paddingRight) || 0)}
+    }),
+  ])
   assert.equal(await doc.isVisible(),false)
-  assert.equal(chatPane.width,area.width)
+  assert.ok(Math.abs(chatPane.width-(area.width-spacing.padX))<1)
 })
 
 test('a Claude permission request requires a click and keeps the multiline draft intact',async t=>{
