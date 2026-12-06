@@ -1,6 +1,7 @@
 import { part } from './dom.js'
 import { citationId, citationKey, generatedSourceLocation } from './document-citations.js'
 import { mountCitationSourceActivity } from './citation-source-activity.js'
+import { animateIn, skeletonRows } from './motion.js'
 import './citation-check.css'
 
 const statusLabels={
@@ -75,6 +76,17 @@ function previewExcerpt(text,start,end) {
   return excerpt.join('\n')
 }
 
+function reserveContent(panel,count,status) {
+  const content=part('div','citation-popover-content','')
+  const loading=part('div','citation-popover-loading','')
+  loading.append(...skeletonRows(count))
+  const [, ...children]=panel.children
+  content.append(...children)
+  status.after(loading)
+  panel.append(content)
+  return {content,loading}
+}
+
 export function mountCitationCheck(root,invoke,showEvidence,signal) {
   const $=id=>root.querySelector('#'+id)
   const button=$('check-citations'), checkPanel=$('citation-check'), preview=$('citation-preview')
@@ -87,6 +99,8 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   const previewVersion=$('citation-preview-version')
   const checkSource=$('citation-preview-check')
   const sourceActivity=mountCitationSourceActivity($('citation-source-activity'),invoke)
+  const checkSlot=reserveContent(checkPanel,5,checkStatus)
+  const previewSlot=reserveContent(preview,4,previewStatus)
   let target, active
 
   function position() {
@@ -102,11 +116,15 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     }
     panel.style.maxWidth=Math.max(0,right-left-gap*2)+'px'
     const below=bottom-anchor.bottom-gap*2, above=anchor.top-top-gap*2
-    // Measure against the pane before choosing the side with enough room.
-    const limit=panel===checkPanel ? 420 : 300
-    panel.style.maxHeight=Math.min(limit,Math.max(0,bottom-top-gap*2))+'px'
-    const placeBelow=panel.offsetHeight<=below || below>=above
-    panel.style.maxHeight=Math.min(limit,Math.max(0,placeBelow ? below : above))+'px'
+    const width=right-left, height=bottom-top
+    // Scrolling or changing the contents never changes the attachment side.
+    if (!active.viewport || Math.abs(width-active.viewport.width)>=16 || Math.abs(height-active.viewport.height)>=16) {
+      const reserved=parseFloat(getComputedStyle(panel).getPropertyValue('--citation-popover-height'))
+      active.placeBelow=reserved<=below || below>=above
+      active.viewport={width,height}
+    }
+    const {placeBelow}=active
+    panel.style.maxHeight=Math.max(0,placeBelow ? below : above)+'px'
     panel.style.left=Math.max(left+gap,Math.min(anchor.left,right-panel.offsetWidth-gap))+'px'
     panel.style.top=(placeBelow ? anchor.bottom+gap : anchor.top-gap-panel.offsetHeight)+'px'
   }
@@ -126,6 +144,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     if (!active) return
     const previous=active
     active=null
+    animateIn(previous.panel,null)
     previous.panel.hidden=true
     previous.trigger.setAttribute('aria-expanded','false')
     if (previous.panel===preview) {
@@ -151,10 +170,13 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     active={trigger,panel,passage,pending:false,viewed:target}
     trigger.setAttribute('aria-expanded','true')
     panel.hidden=false
-    panel.scrollTop=0
+    const slot=panel===checkPanel ? checkSlot : previewSlot
+    slot.content.scrollTop=0
+    slot.loading.hidden=false
     const opened=active
     position()
     if (active!==opened) return null
+    animateIn(panel)
     heading.focus({preventScroll:true})
     return opened
   }
@@ -166,6 +188,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     opened.pending=true
     retry.setAttribute('aria-disabled','true')
     disclosure.hidden=true
+    checkSlot.loading.hidden=false
     checkStatus.textContent='Checking sources…'
     position()
     try {
@@ -196,6 +219,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     } finally {
       if (active===opened) {
         opened.pending=false
+        checkSlot.loading.hidden=true
         retry.removeAttribute('aria-disabled')
         retry.hidden=false
         position()
@@ -204,7 +228,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   }
 
   async function comparePreview(opened,href,label) {
-    if (checkSource.getAttribute('aria-disabled')==='true') return
+    if (active!==opened || checkSource.getAttribute('aria-disabled')==='true') return
     checkSource.setAttribute('aria-disabled','true')
     previewStatus.textContent='Checking source…'
     const {docId,version}=opened.viewed
@@ -247,6 +271,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
       openEvidence.textContent=permalink ? 'Open permalink' : 'Retry'
       openEvidence.hidden=false
       openEvidence.onclick=async()=>{
+        if (active!==opened || opened.pending) return
         if (!permalink) return showPreview(opened)
         try {
           await invoke('open_link',{url:href})
@@ -258,6 +283,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     }
     previewStatus.hidden=false
     previewStatus.textContent='Opening source…'
+    previewSlot.loading.hidden=false
     openEvidence.setAttribute('aria-disabled','true')
     checkSource.setAttribute('aria-disabled','true')
     position()
@@ -277,6 +303,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
       previewStatus.hidden=false
       openEvidence.textContent='Open code evidence'
       openEvidence.onclick=()=>{
+        if (active!==opened || opened.pending) return
         close(true)
         showEvidence(result,label,()=>restore(opened),viewed,href)
       }
@@ -287,6 +314,7 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
     } finally {
       if (active===opened) {
         opened.pending=false
+        previewSlot.loading.hidden=true
         openEvidence.removeAttribute('aria-disabled')
         checkSource.removeAttribute('aria-disabled')
         position()
@@ -352,8 +380,11 @@ export function mountCitationCheck(root,invoke,showEvidence,signal) {
   readingPane.addEventListener('scroll',position,{signal})
   window.addEventListener('resize',position,{signal})
   const resize=new ResizeObserver(position)
-  for (const element of [readingPane,checkPanel,preview]) resize.observe(element)
-  signal.addEventListener('abort',()=>resize.disconnect(),{once:true})
+  resize.observe(readingPane)
+  signal.addEventListener('abort',()=>{
+    resize.disconnect()
+    close()
+  },{once:true})
 
   return {
     close,

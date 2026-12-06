@@ -53,12 +53,15 @@
 }
 .quiet.citation-action:is(:hover,[aria-expanded="true"]) { background: var(--cite-bg-hover, #d8ebe9); }
 .citation-popover {
+  --citation-popover-height: 420px;
   position: fixed;
   z-index: 10;
   width: 370px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 10px 12px 12px;
+  height: var(--citation-popover-height);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   border: 1px solid var(--rim-strong, var(--border-strong));
   border-radius: var(--radius-md, 12px);
   background: var(--surface-glass, light-dark(color-mix(in srgb, var(--surface-elevated, #fffdf9) 92%, transparent), rgba(31, 26, 22, 0.92)));
@@ -74,15 +77,25 @@
 .citation-popover[hidden] { display: none; }
 .citation-popover > header {
   display: flex;
+  flex: none;
   justify-content: space-between;
   align-items: start;
   gap: 8px;
+  padding: 10px 12px 0;
 }
 .citation-popover > header h2 { margin: 4px 0 6px; font-size: 13px; font-weight: 620; }
 .citation-popover > header h2:focus { outline: none; }
 .citation-popover > header button { flex: none; margin: -2px -5px 0 0; }
 .citation-popover p { margin: 4px 0; }
-#citation-preview { width: 350px; }
+.citation-popover-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 12px 12px;
+}
+.citation-popover-loading { margin-block: 8px; }
+#citation-preview { --citation-popover-height: 300px; width: 350px; }
 #citation-preview-heading { font: 550 12px/1.45 var(--mono, monospace); }
 .citation-popover pre {
   margin: 8px 0;
@@ -107,7 +120,7 @@
 #citation-source-activity { margin-top: 5px; border-top: 1px solid var(--border-subtle, #e8e8e6); }
 .citation-activity-list { list-style: none; margin: 0 0 4px; padding: 0; }
 .citation-activity-list li + li { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle, #e8e8e6); }
-#code-evidence-dialog .code-evidence-activity { margin: 0 14px; font-size: 12px; overflow: auto; }
+#code-evidence-dialog .code-evidence-activity { flex: none; max-height: 32%; margin: 0 14px; font-size: 12px; overflow: auto; }
 #citation-check-disclosure { color: var(--cite-ink, #285c58); }
 #citation-check-results { list-style: none; margin: 1px 0; padding: 0; }
 #citation-check-results li + li { border-top: 1px solid var(--border-subtle, #e8e8e6); }

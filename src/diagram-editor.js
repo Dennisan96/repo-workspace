@@ -1,4 +1,4 @@
-import {boundDiagramPosition,diagramDrawBox,edgeStyles,fitDocumentDiagrams,mountDiagramNodeMove,nodeKinds,parseDiagram,renderDiagram,updateDiagramCanvas} from './diagram.js'
+import {boundDiagramPosition,diagramDrawBox,diagramPointerFrame,edgeStyles,fitDocumentDiagrams,mountDiagramNodeMove,nodeKinds,parseDiagram,renderDiagram,updateDiagramCanvas} from './diagram.js'
 import {svgElement} from './diagrams/shared.js'
 import {graphIcon} from './icons.js'
 
@@ -95,9 +95,11 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   const rename=action('Rename',()=>editLabel(selectedPart()))
   const remove=action('Delete',removePart)
   const context=element('div',null,'diagram-canvas-context')
-  context.setAttribute('role','group')
-  context.setAttribute('aria-label','Selection actions')
+  const selectionActions=element('div')
+  selectionActions.setAttribute('role','group')
+  selectionActions.setAttribute('aria-label','Selection actions')
   const selectionName=element('strong',null,'diagram-selection-name')
+  const contextHint=element('p','Selection actions appear here.','diagram-context-hint')
   const options=element('div',null,'diagram-canvas-options')
   const kind=choice('Node kind',[['','Unspecified'],...Object.entries(nodeKinds).map(([id,kind])=>[id,kind.label])],value=>{
     const node=draft.nodes.find(node=>node.id===selected.id)
@@ -123,7 +125,8 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     redraw()
   })
   options.append(rename,move,from,to,kind.field,group.field,style.field,remove)
-  context.append(selectionName,options)
+  selectionActions.append(selectionName,options)
+  context.append(contextHint,selectionActions)
 
   const instructions=element('p',null,'diagram-edit-instructions')
   instructions.setAttribute('aria-live','polite')
@@ -200,7 +203,8 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     select.disabled=saving || stale
     draw.disabled=saving || stale || draft.nodes.length>=24
     connect.disabled=saving || stale || draft.edges.length>=48
-    context.hidden=!showContext
+    selectionActions.hidden=!showContext
+    contextHint.hidden=showContext
     if (showContext) selectionName.textContent=part.getAttribute('aria-label')
     from.hidden=to.hidden=!edge
     from.disabled=to.disabled=saving || stale
@@ -425,8 +429,10 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   const point=event=>canvasPoint(event.clientX,event.clientY)
   const eventPart=event=>event.target.closest('[data-diagram-element]')
   const isBackground=event=>event.target===svg || event.target===stage
+  const pointerFrame=diagramPointerFrame(updatePointerPreview)
 
   function clearPreview() {
+    pointerFrame.cancel()
     target?.classList.remove('diagram-connection-target')
     target=null
     preview.remove()
@@ -488,19 +494,23 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     const {x:left,y:top}=canvasPoint(stageBox.left,stageBox.top)
     const {x:right,y:bottom}=canvasPoint(stageBox.left+stage.clientWidth,stageBox.top+stage.clientHeight)
     drawing={id:event.pointerId,start:point(event),frame:diagramDrawBox(svg,draft,{left,top,right,bottom})}
+    stage.classList.add('diagram-dragging')
     positionBox(event)
     stage.setPointerCapture(event.pointerId)
   })
-  stage.addEventListener('pointermove',event=>{
+  function updatePointerPreview(event) {
     if (drawing?.id===event.pointerId) positionBox(event)
     else if (event.pointerType!=='touch' && (source || mode==='from' || mode==='to')) {
       showPreview(eventPart(event),point(event))
     }
-  })
+  }
+  stage.addEventListener('pointermove',event=>pointerFrame.schedule(event))
   function endDrawing() {
     if (!drawing) return
+    pointerFrame.cancel()
     const {frame,id}=drawing
     drawing=null
+    stage.classList.remove('diagram-dragging')
     frame.remove()
     if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id)
   }
@@ -593,6 +603,7 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   dialog.addEventListener('close',()=>{
     observer.disconnect()
     listeners.abort()
+    pointerFrame.cancel()
     nodeMove.cancel()
     dialog.remove()
     onClose()
