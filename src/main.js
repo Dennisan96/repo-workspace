@@ -1421,7 +1421,7 @@ function makeView(record) {
     },
     locateTurn:locateChatTurn,
     pollChat() {
-      if (!initializing && !disposed) void chat.poll()
+      if (!initializing && !disposed) void chat.poll().catch(()=>{})
     },
     get running() {return chat.busy},
     get needsPoll() {return chat.busy || liveTurn(record.turnState)},
@@ -1434,7 +1434,7 @@ function makeView(record) {
       if (!initializing && bound && !folderStale) artifact.invalidate()
     },
     show() {
-      if (!initializing) {chat.show();void chat.poll()}
+      if (!initializing) {chat.show();void chat.poll().catch(()=>{})}
       trace('ui.session_selected')
       if (chat.parentAttention) exposeRequest()
       folderPicker.close()

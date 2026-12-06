@@ -1010,7 +1010,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
   async function poll(force=false) {
     if (!force && !submission?.uncertain) return stream.tick()
-    const snapshot=await readSnapshot(true)
+    const snapshot=await readSnapshot(force)
     applySnapshot(snapshot)
     return snapshot
   }
