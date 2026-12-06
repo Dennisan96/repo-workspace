@@ -408,13 +408,11 @@ impl Snapshot {
         turn.error = if steered_stop { None } else { error.clone() };
         turn.requests.clear();
         let prefix = format!("{}:", turn.run_id);
-        let notice = if steered_stop {
-            Some("Steered to next message".into())
-        } else {
-            error
-        }
-        .filter(|_| turn.accepted)
-        .map(|text| json!({"id":format!("{prefix}error"),"kind":"notice","text":text}));
+        let notice = (!steered_stop)
+            .then_some(error)
+            .flatten()
+            .filter(|_| turn.accepted)
+            .map(|text| json!({"id":format!("{prefix}error"),"kind":"notice","text":text}));
         for item in self.chat["items"].as_array_mut().expect("chat items") {
             if item["id"]
                 .as_str()
@@ -430,10 +428,7 @@ impl Snapshot {
                 );
             }
         }
-        if let Some(mut item) = notice {
-            if steered_stop {
-                item["steeredStop"] = json!(true);
-            }
+        if let Some(item) = notice {
             self.publish(item, false);
         }
     }

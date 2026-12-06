@@ -131,14 +131,14 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   })
   const steerMode=()=>findHarness(remoteHarness || record.harness)?.steerMode
   const supportsSteer=()=>['native_in_turn','interrupt_and_resume'].includes(steerMode())
-  const steerLabel=()=>steerMode()==='interrupt_and_resume' ? 'Interrupt & send' : 'Steer'
+  const steerLabel=()=>'Steer'
   const steerHint=()=>steerMode()==='interrupt_and_resume'
     ? 'Interrupt current step and continue' : 'Inject into current turn'
   function steerBlock(text,preferences) {
     if (!supportsSteer()) return 'This agent does not support steering.'
     if (!activeTurn(turn) || !turn.accepted) return 'Wait for the agent to start before steering.'
     if (turn.state==='awaiting_input') return 'Answer the pending request before steering.'
-    if (turn.pendingSteer || turn.steeredStop) return 'Steering…'
+    if (turn.pendingSteer || turn.steeredStop) return 'Wait for the current steer to finish.'
     if (stopping) return 'This turn is stopping.'
     if (steerMode()==='interrupt_and_resume' && text.trimStart().startsWith('/')) {
       return 'Send Claude slash commands in a new turn.'
@@ -232,14 +232,15 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         badge.title=detail || badge.textContent
         badges.append(badge)
       }
-      summary.append(marker,preview,badges)
+      if (queue.length>1) summary.append(marker)
+      summary.append(preview,badges)
       body.append(summary)
       const actions=document.createElement('div')
       actions.className='queue-actions'
       if (item.sending || item.reason) {
         const status=document.createElement('span')
         status.className='queue-item-status'
-        status.textContent=item.sending ? (turn?.pendingSteer?.id===item.id ? 'Steering…' : 'Sending…') : item.reason
+        status.textContent=item.sending ? 'Sending…' : item.reason
         if (item.sending || item.reason!==queuePausedReason) row.append(status)
       }
       if (queueEdit?.id===item.id) {
@@ -257,10 +258,12 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
           if (event.key==='Escape') {event.preventDefault();event.stopPropagation();cancel.click()}
         }
         const save=queueButton('Save','save',()=>void changeQueue('edit_followup',{id:item.id,text:input.value}))
+        const restore=queueButton(draftHasContent() ? 'Swap with draft' : 'Move to draft','restore',
+          ()=>void changeQueue('restore_followup',{id:item.id}))
         const cancel=queueButton('Cancel','cancel',()=>showQueueEdit(null,item.id))
-        actions.append(save,cancel)
+        actions.append(save,restore,cancel)
         editor.append(input,actions)
-        summary.replaceChildren(marker,editor,badges)
+        summary.replaceChildren(...(queue.length>1 ? [marker] : []),editor,badges)
       } else if (!item.sending) {
         const steer=queueButton('Steer','steer',()=>void promote(item))
         actions.append(steer)
@@ -269,7 +272,6 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
           void changeQueue('reorder_followup',{id:item.id,beforeId:queue[index-1].id}),'↑'))
         if (index+1<queue.length) actions.append(queueButton('Move down','down',()=>
           void changeQueue('reorder_followup',{id:item.id,beforeId:queue[index+2]?.id ?? null}),'↓'))
-        actions.append(queueButton('Move to draft','restore',()=>void changeQueue('restore_followup',{id:item.id})))
         actions.append(queueButton('Remove','remove',()=>void changeQueue('remove_followup',{id:item.id}),'×'))
         body.append(actions)
       }
@@ -587,8 +589,6 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if(!card) {
         card=node('div','chat-item '+item.kind)
         card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?labelForHarness(record.harness):item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
-        if (item.steeredStop) card.classList.add('steered-stop')
-        if (item.steered) card.insertBefore(node('span','steered-badge','Steered'),card.lastChild)
         list.append(card);cards.set(id,card)
       }
       if (item.kind==='user') chatImages.clear(card.lastChild)
@@ -927,10 +927,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   function renderState(reviewReady,{binding,enabled,canChooseAgent}) {
     const state=turn?.state
     const reviewDelivery=requiresDeliveryReview(turn)
-    const interrupted=turn?.steeredStop ? 'Steered to next message' : turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
+    const interrupted=turn?.steeredStop ? 'Working…' : turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
     const sending=Boolean(submission && (!turn || submission.id!==turn.runId))
-    const steering=turn?.pendingSteer || (activeTurn(turn) && turn?.steeredStop)
-    const label=nativeHandoff ? 'Terminal handoff active' : stopping ? 'Stopping…' : steering ? 'Steering…' : sending ? 'Starting…' : ({
+    const label=nativeHandoff ? 'Terminal handoff active' : stopping ? 'Stopping…' : sending ? 'Starting…' : ({
       starting:'Starting…',running:'Working…',awaiting_input:'Waiting for your input',
       completed:reviewReady ? 'Ready for document review' : 'Response complete',
       failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',

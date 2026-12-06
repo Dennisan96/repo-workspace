@@ -2062,10 +2062,7 @@ fn claude_steer_preserves_partial_text_and_prioritizes_the_followup_unless_stopp
             assert!(front.steer_for_run.is_none());
         } else {
             assert_eq!(finished["turn"]["steeredStop"], true);
-            assert_eq!(
-                finished["chat"]["items"][2]["text"],
-                "Steered to next message"
-            );
+            assert_eq!(finished["chat"]["items"].as_array().unwrap().len(), 2);
             assert!(finished["queuePausedReason"].is_null());
             assert_eq!(front.steer_for_run.as_deref(), Some(RUN));
             front

@@ -133,7 +133,7 @@ h1,h2,h3,p,figure {margin:0}
 .sent-images li {width:112px}
 .sent-images img {height:74px}
 .queued-followup {margin:0 0 8px;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--surface-subtle);font-size:12px}
-#queue-heading {margin:0;padding:6px 8px;color:var(--ink-soft);font-size:12px;font-weight:620}
+#queue-heading {margin:0;padding:5px 8px 4px;color:var(--muted);font-size:11px;font-weight:580}
 #queue-items {list-style:none;margin:0;padding:0;max-height:min(25dvh,180px);overflow:auto;overscroll-behavior:contain}
 .queue-item {container-type:inline-size;min-width:0;border-top:1px solid var(--line);padding:4px 7px}
 .queue-item-body {display:flex;align-items:center;gap:5px;min-width:0}
@@ -153,7 +153,8 @@ h1,h2,h3,p,figure {margin:0}
 .queue-editor textarea {flex:1;min-width:120px;min-height:32px;resize:vertical;padding:4px 6px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-elevated);color:var(--ink);font:inherit}
 #busy-actions {display:flex;flex:none;align-items:center;gap:4px;margin-inline-start:auto}
 #busy-actions button {height:34px;margin:0;white-space:nowrap}
-#queue-followup,#busy-secondary {width:auto;padding-inline:9px;font-size:12px}
+#busy-actions #stop {width:34px;padding:0;display:inline-flex;align-items:center;justify-content:center}
+#queue-followup,#busy-secondary {width:auto;padding-inline:10px;font-size:12px}
 @container (max-width: 480px) {
   .queue-item-body {flex-wrap:wrap}
   .queue-summary {flex-basis:100%}
@@ -276,11 +277,9 @@ h1,h2,h3,p,figure {margin:0}
 .chat-item {margin:0 0 var(--space-message);font-size:15px;line-height:1.58;overflow-wrap:anywhere}
 .chat-item.user {background:var(--surface-subtle);border:1px solid var(--rim);border-radius:15px 15px 5px 15px;padding:calc(var(--space-row) + 2px) var(--space-pad);max-width:86%;width:fit-content;margin-left:auto;box-shadow:var(--specular-top)}
 .byline {display:block;font-weight:620;color:var(--ink-soft);font-size:12px;margin-bottom:5px}
-.steered-badge {display:inline-block;margin-bottom:5px;padding:2px 6px;border:1px solid var(--accent-border);border-radius:var(--radius-sm);background:var(--accent-soft);color:var(--ink-soft);font-size:11px;font-weight:570}
 .user .byline {position:absolute;clip-path:inset(50%)}
 .user .message-body,.notice .message-body,.archive .message-body {white-space:pre-wrap}
 .notice {font-size:13px;color:var(--status-warn)}
-.notice.steered-stop {color:var(--ink-soft)}
 .message-body p {margin:0 0 .7em}
 .message-body > :last-child {margin-bottom:0}
 .message-body h1,.message-body h2,.message-body h3 {font-size:1.1em;line-height:1.35;letter-spacing:-.02em;margin:1em 0 .35em}
