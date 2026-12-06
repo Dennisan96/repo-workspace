@@ -1194,7 +1194,7 @@ createInterface({input:process.stdin}).on('line',line=>{
         assert.equal(draftPatched.review_location,'Document → Changes')
         assert.deepEqual(call('patch_document',draftPatchArgs),draftPatched)
         reply='Draft spec refined with patch_document.'
-      } else if(text==='Apply targeted multi-hunk revisions.'){
+      } else if(text.startsWith('Apply targeted multi-hunk revisions.')){
         const current=call('read_artifact',{})
         assert.equal(current.version,2)
         assert.match(
@@ -1241,6 +1241,16 @@ createInterface({input:process.stdin}).on('line',line=>{
         assert.ok(current.fields.body.includes('Alert if backlog exceeds 1,000 events.'))
         assert.ok(current.fields.body.includes('"id":"delivery"'))
         assert.ok(current.addressed_comments.some(c=>c.comment_id==='review-42' && c.version===4))
+        const discussion=call('list_comments',{}).comments.find(item=>item.reference.comment==='Who owns the retry budget?')
+        assert.deepEqual(discussion.replies.map(item=>[item.author_kind,item.source,item.version,item.reply]),[
+          ['agent','chat',2,'Staged three targeted hunks for review.'],
+          ['human','direct',3,'Does the pilot use the same budget?'],
+          ['human','direct',4,'Who signs off on rollout?'],
+        ])
+        const answer=call('reply_to_comment',{
+          comment_id:discussion.comment_id,operation_id:'follow-up-answer',reply:'The rollout owner signs off.',
+        })
+        assert.equal(answer.author_kind,'agent')
         const retried=call('patch_document',{
           base_version_id:2,
           operation_id:'spec-multi-hunk',
@@ -1292,6 +1302,10 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#body').getByText('Routes signed incoming events.',{exact:true}).waitFor()
 
     // Turn 2: multi-hunk patch_document + selective commit across two versions
+    await page.locator('#body').getByText('Retry three times before dead-lettering.',{exact:true}).click()
+    await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Who owns the retry budget?')
+    await page.getByRole('button',{name:'Save comment',exact:true}).click()
     await page.locator('#prompt').fill('Apply targeted multi-hunk revisions.')
     await page.locator('#start').click()
     await page.getByText('Staged three targeted hunks for review.',{exact:true}).waitFor()
@@ -1307,6 +1321,22 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
     await page.locator('#body').getByText('Retry five times before dead-lettering.',{exact:true}).waitFor()
 
+    const discussion=await page.evaluate(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      const sessionId=sessionStorage.getItem('workspace.activeSession')
+      const doc=await invoke('snapshot',{sessionId})
+      const thread=doc.comments.find(item=>item.reference.comment==='Who owns the retry budget?')
+      const args={sessionId,docId:doc.doc_id,commentId:thread.reference.id,operationId:'pilot-budget',
+        reply:'Does the pilot use the same budget?'}
+      const first=await invoke('post_comment_reply',args)
+      const retry=await invoke('post_comment_reply',args)
+      return {first,retry,args}
+    })
+    assert.equal(discussion.first.version,3)
+    assert.equal(discussion.first.author_kind,'human')
+    assert.equal(discussion.first.turn_id,null)
+    assert.deepEqual(discussion.retry,discussion.first)
+
     // Remaining two hunks stay queued and cleanly rebased on Version 3.
     await page.locator('#document-changes').click()
     await queue.getByText('Retry five times', {exact:false}).waitFor({state:'detached'})
@@ -1318,11 +1348,40 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#body').getByText('Start at 15% canary traffic.',{exact:true}).waitFor()
     await page.locator('#body').getByText('Alert if backlog exceeds 1,000 events.',{exact:false}).waitFor()
 
+    await page.reload()
+    await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+    const second=await page.evaluate(async(args)=>{
+      const {invoke}=await import('/src/transport.js')
+      return invoke('post_comment_reply',{...args,operationId:'rollout-signoff',reply:'Who signs off on rollout?'})
+    },discussion.args)
+    assert.equal(second.version,4)
+    assert.notEqual(second.reply_id,discussion.first.reply_id)
+
     // Turn 3: verify read_artifact, published comment reply, idempotent retry, and stale anchor rejection
     await page.locator('#prompt').fill('Verify committed patches and retries.')
     await page.locator('#start').click()
     await page.getByText('Verified committed patches, retries, and stale anchor rejection.',{exact:true}).waitFor()
     await page.locator('#stop').waitFor({state:'hidden'})
+    await page.locator('#document-comments').click()
+    const threadCard=page.locator('#comment-panel .comment-card').filter({hasText:'Who owns the retry budget?'})
+    await threadCard.getByText('The rollout owner signs off.',{exact:true}).waitFor()
+    assert.deepEqual(await threadCard.locator('.comment-reply-text').allTextContents().then(texts=>texts.map(text=>text.trim())),[
+      'Staged three targeted hunks for review.',
+      'Does the pilot use the same budget?',
+      'Who signs off on rollout?',
+      'The rollout owner signs off.',
+    ])
+    if (process.env.THREAD_REPLIES_SCREENSHOT_DIR) {
+      await page.screenshot({path:join(process.env.THREAD_REPLIES_SCREENSHOT_DIR,'thread-replies.png')})
+    }
+    await page.locator('#close-comments').click()
+    await page.getByRole('button',{name:'Version history',exact:true}).click()
+    await page.locator('#history-menu').getByRole('button',{name:'Version 3',exact:true}).click()
+    await page.getByText('Viewing version 3 · Read-only',{exact:true}).waitFor()
+    await page.locator('#document-comments').click()
+    await threadCard.getByText('Does the pilot use the same budget?',{exact:true}).waitFor()
+    assert.equal(await threadCard.getByText('Who signs off on rollout?',{exact:true}).count(),0)
+    assert.equal(await threadCard.getByText('The rollout owner signs off.',{exact:true}).count(),0)
   } finally {
     await browser?.close()
     await server?.close()

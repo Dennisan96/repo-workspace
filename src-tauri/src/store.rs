@@ -67,13 +67,19 @@ pub fn schema_version(db: &Connection) -> Result<i64> {
 }
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
-    if schema_version(db)? >= SCHEMA_VERSION {
+    if schema_version(db)? >= SCHEMA_VERSION && has_comment_state_history(db)? {
         return Ok(());
     }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     if schema_version(&tx)? < SCHEMA_VERSION {
         initialize_schema(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    // This migration also runs in an artifact-only store. Session migrations
+    // continue to advance user_version independently.
+    if !has_comment_state_history(&tx)? {
+        ensure_comment_reply_schema(&tx)?;
+        ensure_durable_comments_schema(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -177,8 +183,7 @@ fn initialize_schema(db: &Connection) -> Result<()> {
         "documents", "doc_versions", "doc_proposals", "doc_dismissed",
         "doc_proposal_drafts", "doc_proposal_replacements", "doc_proposal_replies",
         "doc_comments", "doc_resolved_comments", "doc_reopened_comments",
-    ])?;
-    ensure_comment_reply_schema(db)
+    ])
 }
 
 pub fn ensure_comment_reply_schema(db: &Connection) -> Result<()> {
@@ -197,7 +202,75 @@ pub fn ensure_comment_reply_schema(db: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_doc_comment_replies_thread ON doc_comment_replies(doc_id, comment_id);",
     )?;
+    let has_author_kind: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('doc_comment_replies') WHERE name='author_kind')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_author_kind {
+        db.execute_batch(
+            "ALTER TABLE doc_comment_replies ADD COLUMN author_kind TEXT NOT NULL DEFAULT 'agent'
+             CHECK(author_kind IN ('human', 'agent'));",
+        )?;
+    }
     track_artifact_tables(db, &["doc_comment_replies"])
+}
+
+fn has_comment_state_history(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                       WHERE type='table' AND name='doc_comment_state_changes')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn ensure_durable_comments_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "ALTER TABLE doc_comments ADD COLUMN fallback_version INTEGER;
+         ALTER TABLE doc_comments ADD COLUMN fallback_after_reply_id INTEGER;
+         UPDATE doc_comments
+         SET fallback_version = coalesce(
+                CASE WHEN json_valid(reference_json) THEN coalesce(
+                    CASE WHEN json_type(reference_json, '$.version') = 'integer'
+                         THEN json_extract(reference_json, '$.version') END,
+                    CASE WHEN instr(json_extract(reference_json, '$.label'), ', version ') > 0
+                         THEN nullif(cast(substr(json_extract(reference_json, '$.label'),
+                              instr(json_extract(reference_json, '$.label'), ', version ') + 10)
+                              AS INTEGER), 0) END
+                ) END,
+                (SELECT max(version) FROM doc_versions WHERE doc_id = doc_comments.doc_id)
+         )
+         WHERE fallback_reply IS NOT NULL;",
+    )?;
+    db.execute_batch(
+        "CREATE INDEX idx_doc_comments_fallback ON doc_comments(doc_id)
+            WHERE fallback_reply IS NOT NULL;
+         CREATE TABLE doc_comment_state_changes(
+                id INTEGER PRIMARY KEY,
+                doc_id TEXT NOT NULL,
+                comment_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('resolved', 'reopened'))
+             );
+             CREATE INDEX idx_doc_comment_state_changes_version
+                ON doc_comment_state_changes(doc_id, version);
+             INSERT INTO doc_comment_state_changes(doc_id, comment_id, version, state)
+                SELECT doc_id, comment_id, version, 'reopened' FROM doc_reopened_comments;
+             INSERT INTO doc_comment_state_changes(doc_id, comment_id, version, state)
+                SELECT doc_id, comment_id, version, 'resolved' FROM doc_resolved_comments;
+             CREATE TRIGGER record_comment_resolution AFTER INSERT ON doc_resolved_comments
+             BEGIN
+                INSERT INTO doc_comment_state_changes(doc_id, comment_id, version, state)
+                VALUES(NEW.doc_id, NEW.comment_id, NEW.version, 'resolved');
+             END;
+             CREATE TRIGGER record_comment_reopen AFTER INSERT ON doc_reopened_comments
+             BEGIN
+                INSERT INTO doc_comment_state_changes(doc_id, comment_id, version, state)
+                VALUES(NEW.doc_id, NEW.comment_id, NEW.version, 'reopened');
+             END;",
+    )?;
+    Ok(())
 }
 
 pub fn track_artifact_tables(db: &Connection, tables: &[&str]) -> Result<()> {
@@ -330,31 +403,55 @@ pub fn record_comment(
     if !valid_comment_id(comment_id) {
         return Ok(());
     }
-    let now = now_ms();
-    db.execute(
-        "INSERT OR IGNORE INTO doc_comments(doc_id, comment_id, session_id, turn_id, reference_json, fallback_reply, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    let fallback_reply = fallback_reply.filter(|text| !text.trim().is_empty());
+    let inserted = db.execute(
+        "INSERT OR IGNORE INTO doc_comments(
+            doc_id, comment_id, session_id, turn_id, reference_json, created_at,
+            fallback_reply, fallback_version, fallback_after_reply_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            CASE WHEN ?7 IS NOT NULL THEN (SELECT max(version) FROM doc_versions WHERE doc_id = ?1) END,
+            CASE WHEN ?7 IS NOT NULL THEN (SELECT max(id) FROM doc_comment_replies) END
+         )",
         params![
             doc_id,
             comment_id,
             session_id,
             turn_id,
             serde_json::to_string(reference)?,
+            now_ms(),
             fallback_reply,
-            now
         ],
     )?;
-    if let Some(reply) = fallback_reply.filter(|text| !text.trim().is_empty()) {
-        db.execute(
-            "UPDATE doc_comments SET fallback_reply = ?
-             WHERE doc_id = ? AND comment_id = ? AND fallback_reply IS NULL
-             AND NOT EXISTS (
-                 SELECT 1 FROM doc_comment_replies r
-                 WHERE r.doc_id=doc_comments.doc_id AND r.comment_id=doc_comments.comment_id
-             )",
-            params![reply, doc_id, comment_id],
-        )?;
+    if let Some(reply) = fallback_reply.filter(|_| inserted == 0) {
+        record_chat_fallback(db, doc_id, comment_id, reply)?;
     }
+    Ok(())
+}
+
+pub fn record_chat_fallback(
+    db: &Connection,
+    doc_id: &str,
+    comment_id: &str,
+    reply: &str,
+) -> Result<()> {
+    db.execute(
+        "UPDATE doc_comments
+         SET fallback_reply = ?,
+             fallback_version = (SELECT max(version) FROM doc_versions WHERE doc_id = ?),
+             fallback_after_reply_id = (SELECT max(id) FROM doc_comment_replies)
+         WHERE doc_id = ? AND comment_id = ? AND fallback_reply IS NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM doc_proposal_replies r JOIN doc_proposals p ON p.id = r.proposal_id
+             WHERE p.doc_id = doc_comments.doc_id AND r.comment_id = doc_comments.comment_id
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM doc_comment_replies r
+             WHERE r.doc_id = doc_comments.doc_id AND r.comment_id = doc_comments.comment_id
+               AND r.author_kind = 'agent' AND r.session_id = doc_comments.session_id
+               AND r.turn_id = doc_comments.turn_id
+         )",
+        params![reply, doc_id, doc_id, comment_id],
+    )?;
     Ok(())
 }
 
@@ -397,13 +494,49 @@ pub fn post_comment_reply(
     comment_id: &str,
     reply: &str,
 ) -> Result<Value> {
-    tx.execute(
-        "INSERT INTO doc_comment_replies(doc_id, comment_id, session_id, turn_id, author, operation_id, reply, version)
-         SELECT ?, ?, ?, ?, ?, ?, ?, max(version) FROM doc_versions WHERE doc_id = ?
-         ON CONFLICT(doc_id, session_id, author, operation_id) DO NOTHING",
-        params![doc_id, comment_id, session, run, author, operation_id, reply, doc_id],
-    )?;
-    let (id, original_comment, original_turn, original_reply, version) = tx.query_row(
+    append_comment_reply(
+        tx,
+        doc_id,
+        comment_id,
+        operation_id,
+        reply,
+        Some((session, run, author)),
+    )
+}
+
+pub fn post_human_comment_reply(
+    db: &mut Connection,
+    doc_id: &str,
+    comment_id: &str,
+    operation_id: &str,
+    reply: &str,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = append_comment_reply(&tx, doc_id, comment_id, operation_id, reply, None)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+fn append_comment_reply(
+    tx: &Transaction,
+    doc_id: &str,
+    comment_id: &str,
+    operation_id: &str,
+    reply: &str,
+    agent: Option<(&str, &str, &str)>,
+) -> Result<Value> {
+    ensure!(valid_comment_id(comment_id), "Supply an exact comment ID.");
+    ensure!(
+        !operation_id.trim().is_empty() && operation_id.len() <= 120,
+        "Supply an operation ID of up to 120 bytes."
+    );
+    ensure!(
+        !reply.trim().is_empty() && reply.len() <= 4000,
+        "Supply a nonempty reply of up to 4000 bytes."
+    );
+    let (session, run, author) = agent.unwrap_or(("", "", "You"));
+    let author_kind = if agent.is_some() { "agent" } else { "human" };
+    let original = tx.query_row(
         "SELECT id, comment_id, turn_id, reply, version FROM doc_comment_replies
          WHERE doc_id = ? AND session_id = ? AND author = ? AND operation_id = ?",
         params![doc_id, session, author, operation_id],
@@ -416,15 +549,36 @@ pub fn post_comment_reply(
                 row.get::<_, i64>(4)?,
             ))
         },
-    )?;
-    ensure!(
-        original_comment == comment_id && original_reply == reply,
-        "Operation ID already used for a different comment reply."
-    );
+    ).optional()?;
+    let (id, turn, version) = if let Some((id, original_comment, original_turn, original_reply, version)) = original {
+        ensure!(
+            original_comment == comment_id && original_reply == reply,
+            "Operation ID already used for a different comment reply."
+        );
+        (id, original_turn, version)
+    } else {
+        let (exists, resolved, version): (bool, bool, Option<i64>) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM doc_comments WHERE doc_id = ?1 AND comment_id = ?2),
+                    EXISTS(SELECT 1 FROM doc_resolved_comments WHERE doc_id = ?1 AND comment_id = ?2),
+                    (SELECT max(version) FROM doc_versions WHERE doc_id = ?1)",
+            params![doc_id, comment_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        ensure!(exists, "Comment is unavailable on this document. Use its exact ID.");
+        ensure!(agent.is_some() || !resolved, "Reopen this comment before replying.");
+        let version = version.ok_or_else(|| anyhow::anyhow!("This document has no committed version."))?;
+        let id = tx.query_row(
+            "INSERT INTO doc_comment_replies(doc_id, comment_id, session_id, turn_id, author, operation_id, reply, version, author_kind)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            params![doc_id, comment_id, session, run, author, operation_id, reply, version, author_kind],
+            |row| row.get(0),
+        )?;
+        (id, run.to_owned(), version)
+    };
     Ok(json!({
         "status": "posted", "doc_id": doc_id, "comment_id": comment_id, "reply_id": id,
-        "session_id": session, "turn_id": original_turn, "author": author, "version": version,
-        "reply": reply
+        "session_id": agent.map(|_| session), "turn_id": agent.map(|_| turn), "author": author,
+        "author_kind": author_kind, "source": "direct", "version": version, "reply": reply
     }))
 }
 
@@ -662,23 +816,42 @@ pub fn reopened_comments_in(db: &Connection, doc_id: &str) -> Result<Value> {
     Ok(json!(comments))
 }
 
+fn comment_state_changes(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT comment_id, version, state FROM doc_comment_state_changes
+         WHERE doc_id = ? ORDER BY version, id",
+    )?;
+    let changes = stmt.query_map([doc_id], |row| {
+        Ok(json!({
+            "comment_id": row.get::<_, String>(0)?,
+            "version": row.get::<_, i64>(1)?,
+            "state": row.get::<_, String>(2)?,
+        }))
+    })?;
+    Ok(changes.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn addressed_comments_in(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
-        "SELECT r.comment_id, r.version, r.reply, p.author, NULL AS reply_id, NULL, NULL
+        "SELECT r.comment_id, r.version, r.reply, coalesce(p.author, 'Agent'), NULL AS reply_id,
+                NULL, NULL, 'agent', 'proposal', -2 AS sequence, p.id AS tie
          FROM doc_proposal_replies r
-         JOIN doc_proposals p ON p.id = r.proposal_id
-         WHERE p.doc_id = ? AND r.version IS NOT NULL
+         JOIN doc_proposals p ON p.id = r.proposal_id WHERE p.doc_id = ?1 AND r.version IS NOT NULL
          UNION ALL
-         SELECT comment_id, version, NULL, NULL, NULL, NULL, NULL
-         FROM doc_resolved_comments
-         WHERE doc_id = ?
+         SELECT comment_id, version, NULL, NULL, NULL, NULL, NULL, NULL, NULL, -1, 0
+         FROM doc_resolved_comments WHERE doc_id = ?1
          UNION ALL
-         SELECT comment_id, version, reply, author, id, session_id, turn_id
-         FROM doc_comment_replies
-         WHERE doc_id = ?
-         ORDER BY version, reply_id",
+         SELECT comment_id, version, reply, author, id, nullif(session_id, ''), nullif(turn_id, ''),
+                author_kind, 'direct', id, 0
+         FROM doc_comment_replies WHERE doc_id = ?1
+         UNION ALL
+         SELECT comment_id, coalesce(fallback_version, (SELECT max(version) FROM doc_versions WHERE doc_id = ?1), 0),
+                fallback_reply, 'Agent', NULL, NULL, NULL, 'agent', 'chat',
+                coalesce(fallback_after_reply_id, 0), 1
+         FROM doc_comments WHERE doc_id = ?1 AND fallback_reply IS NOT NULL AND trim(fallback_reply) <> ''
+         ORDER BY version, sequence, tie",
     )?;
-    let replies = stmt.query_map(params![doc_id, doc_id, doc_id], |row| {
+    let replies = stmt.query_map([doc_id], |row| {
         let mut entry = json!({
             "comment_id": row.get::<_, String>(0)?,
             "version": row.get::<_, i64>(1)?,
@@ -687,8 +860,12 @@ pub fn addressed_comments_in(db: &Connection, doc_id: &str) -> Result<Vec<Value>
         });
         if let Some(id) = row.get::<_, Option<i64>>(4)? {
             entry["reply_id"] = json!(id);
-            entry["session_id"] = json!(row.get::<_, String>(5)?);
-            entry["turn_id"] = json!(row.get::<_, String>(6)?);
+            entry["session_id"] = json!(row.get::<_, Option<String>>(5)?);
+            entry["turn_id"] = json!(row.get::<_, Option<String>>(6)?);
+        }
+        if let Some(kind) = row.get::<_, Option<String>>(7)? {
+            entry["author_kind"] = json!(kind);
+            entry["source"] = json!(row.get::<_, String>(8)?);
         }
         Ok(entry)
     })?;
@@ -834,6 +1011,7 @@ pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Res
         "initial_proposal_id": initial,
         "addressed_comments": addressed_comments_in(&tx, doc_id)?,
         "reopened_comments": reopened_comments_in(&tx, doc_id)?,
+        "comment_state_changes": comment_state_changes(&tx, doc_id)?,
         "comments": document_comments(&tx, doc_id)?,
     }))
 }
@@ -2126,6 +2304,104 @@ mod tests {
         assert_eq!(reopened["addressed_comments"], json!([]));
         assert_eq!(reopened["reopened_comments"], json!({"retry-comment":2}));
         assert_eq!(committed_versions(&db)?, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn human_replies_survive_retry_reopen_and_revision_changes_in_conversation_order() -> Result<()> {
+        let mut db = open(Path::new(":memory:"))?;
+        let draft = create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
+        apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+        let reference = json!({"id":"q1","version":2,"excerpt":"retry log","comment":"Who owns it?"});
+        record_comment(&db, DEFAULT_DOC, "q1", "original-chat", "original-turn", &reference, None)?;
+        let first = post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "first", "Can it be automated?")?;
+        record_chat_fallback(&db, DEFAULT_DOC, "q1", "The reviewer owns it.")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        post_comment_reply(&tx, DEFAULT_DOC, ("other-chat", "agent-turn"), "codex", "agent-op", "q1", "Yes.")?;
+        tx.commit()?;
+        assert_eq!(snapshot(&db)?["version"], 2);
+        resolve_comment(&db, "q1", 2)?;
+        let invalidation = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT revision FROM artifact_revision WHERE id = 1", [], |row| row.get(0))?)
+        };
+        let revision = invalidation(&db)?;
+        assert_eq!(post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "first", "Can it be automated?")?, first);
+        assert_eq!(invalidation(&db)?, revision);
+        assert!(post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "first", "Different text").is_err());
+        assert!(post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "second", "When?").is_err());
+        assert!(post_human_comment_reply(&mut db, "other-doc", "q1", "other", "When?").is_err());
+
+        let draft = propose(&mut db, "codex", "move", 2, vec![Edit {
+            target: "body".into(), value: json!("Use the escalation board."),
+        }])?;
+        apply(&mut db, 2, &[draft["proposal_id"].as_i64().unwrap()])?;
+        reopen_comment(&mut db, "q1", 2)?;
+        let second = post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "second", "When?")?;
+        assert_eq!(second["version"], 3);
+        let snap = snapshot(&db)?;
+        assert_eq!(snap["version"], 3);
+        assert_eq!(snap["comments"][0]["reference"], reference);
+        assert_eq!(snap["reopened_comments"]["q1"], 3);
+        assert_eq!(snap["comment_state_changes"], json!([
+            {"comment_id":"q1","version":2,"state":"resolved"},
+            {"comment_id":"q1","version":3,"state":"reopened"},
+        ]));
+        let replies = snap["addressed_comments"].as_array().unwrap();
+        assert_eq!(replies.iter().map(|r| (&r["author_kind"], &r["source"], &r["reply"])).collect::<Vec<_>>(), vec![
+            (&json!("human"), &json!("direct"), &json!("Can it be automated?")),
+            (&json!("agent"), &json!("chat"), &json!("The reviewer owns it.")),
+            (&json!("agent"), &json!("direct"), &json!("Yes.")),
+            (&json!("human"), &json!("direct"), &json!("When?")),
+        ]);
+        assert_eq!(replies.iter().filter(|r| r["version"].as_i64().unwrap() <= 2).count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_post_retry_and_resolve_serialize() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("replies.sqlite");
+        let mut db = open(&path)?;
+        let draft = create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
+        apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+        record_comment(&db, DEFAULT_DOC, "race", "origin", "turn", &json!({"id":"race"}), None)?;
+
+        let first_db = open(&path)?;
+        let retry_db = open(&path)?;
+        let resolve_db = open(&path)?;
+        let start = std::sync::Barrier::new(3);
+        let (first, retry, resolved) = std::thread::scope(|scope| {
+            let start = &start;
+            let post = |mut db: Connection| {
+                scope.spawn(move || {
+                    start.wait();
+                    post_human_comment_reply(&mut db, DEFAULT_DOC, "race", "same", "One message")
+                })
+            };
+            let first = post(first_db);
+            let retry = post(retry_db);
+            let resolved = scope.spawn(move || {
+                start.wait();
+                resolve_comment(&resolve_db, "race", 2)
+            });
+            (first.join().unwrap(), retry.join().unwrap(), resolved.join().unwrap())
+        });
+        resolved?;
+        let entries = addressed_comments_in(&db, DEFAULT_DOC)?;
+        assert_eq!(entries[0]["reply"], Value::Null);
+        match (first, retry) {
+            (Ok(first), Ok(retry)) => {
+                assert_eq!(first, retry);
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[1]["reply_id"], first["reply_id"]);
+            }
+            (Err(first), Err(retry)) => {
+                assert_eq!(entries.len(), 1);
+                assert!(first.to_string().contains("Reopen this comment"));
+                assert!(retry.to_string().contains("Reopen this comment"));
+            }
+            result => panic!("Retry must match its original result: {result:?}"),
+        }
         Ok(())
     }
 

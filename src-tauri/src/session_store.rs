@@ -464,10 +464,10 @@ const SCHEMA_VERSION: i64 = 7;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
+    store::ensure_schema(db)?;
     if store::schema_version(db)? >= SCHEMA_VERSION {
         return Ok(());
     }
-    store::ensure_schema(db)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     let version = store::schema_version(&tx)?;
     if version < SCHEMA_VERSION {
@@ -1442,19 +1442,7 @@ fn link_chat_comment_reply(
         .map(str::to_owned)
         .or(turn_doc_id(db, session, run)?);
     if let Some(doc_id) = doc_id {
-        db.execute(
-            "UPDATE doc_comments SET fallback_reply = ?
-             WHERE doc_id = ? AND comment_id = ? AND fallback_reply IS NULL
-             AND NOT EXISTS (
-                 SELECT 1 FROM doc_proposal_replies r JOIN doc_proposals p ON p.id=r.proposal_id
-                 WHERE p.doc_id=doc_comments.doc_id AND r.comment_id=doc_comments.comment_id
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM doc_comment_replies r
-                 WHERE r.doc_id=doc_comments.doc_id AND r.comment_id=doc_comments.comment_id
-             )",
-            params![reply, doc_id, comment_id],
-        )?;
+        store::record_chat_fallback(db, &doc_id, comment_id, reply)?;
     }
     Ok(())
 }
