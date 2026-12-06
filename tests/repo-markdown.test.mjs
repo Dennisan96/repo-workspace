@@ -526,6 +526,7 @@ test('an unsaved document keeps its title, shared comments and selected agent ac
   await inDocument.click()
   const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
   await peek.getByText('Review the backfill in oldest-first order.',{exact:true}).waitFor()
+  await peek.getByText('Agent reply in chat',{exact:true}).waitFor()
   if (shots) await page.screenshot({path:join(shots,'09-draft-comment-desktop.png')})
   await button('Close comment preview').click()
   const ambiguous=['How long is the backfill window?','Should it be split by region?']

@@ -948,6 +948,12 @@ pub enum Command {
         resolved_version: i64,
         doc_id: Option<String>,
     },
+    PostCommentReply {
+        doc_id: String,
+        comment_id: String,
+        operation_id: String,
+        reply: String,
+    },
     Suggest {
         base: i64,
         op: String,
@@ -2379,6 +2385,19 @@ fn dispatch_workspace(
                 .context("No active document.")?;
             store::reopen_comment_in(&mut db, &id, &comment_id, resolved_version)?;
             Ok(Value::Null)
+        }
+        Command::PostCommentReply {
+            doc_id,
+            comment_id,
+            operation_id,
+            reply,
+        } => {
+            w.folder()?;
+            ensure!(!doc_id.is_empty(), "Supply the document ID.");
+            let mut db = w.db()?;
+            let id = resolve_doc_id(&db, w, session_id, Some(&doc_id))?
+                .context("No active document.")?;
+            store::post_human_comment_reply(&mut db, &id, &comment_id, &operation_id, &reply)
         }
         Command::Suggest {
             base,

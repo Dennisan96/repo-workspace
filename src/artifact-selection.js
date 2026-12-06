@@ -1,5 +1,4 @@
-import { textNodes } from './dom.js'
-import { indexReviewText, resolveReviewPassage } from './review-passages.js'
+import { captureReviewPassage, indexReviewField, indexReviewText, matchReviewPassages, resolveReviewPassage, reviewPassageRange } from './review-passages.js'
 import { citationRangeRects } from './document-citations.js'
 
 export function highlightKey(anchor) {
@@ -69,8 +68,79 @@ export function readProseSelection(body,title) {
   return null
 }
 
-export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarget,isExactVersion}) {
-  let reviewPassageIndex
+export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarget,isExactVersion,isHistorical,readVersion,onOriginLoaded}) {
+  const indexes=new Map()
+  let originDoc, origins=new Map()
+  const indexFor=key=>{
+    if (!indexes.has(key)) indexes.set(key,indexReviewText(key==='title' ? title : body))
+    return indexes.get(key)
+  }
+
+  function syncOriginScope() {
+    const identity=getDocument()?.doc_id
+    if (originDoc!==identity) {
+      originDoc=identity
+      origins=new Map()
+    }
+    return identity
+  }
+
+  function originIndex(version,key,interactive) {
+    const identity=syncOriginScope()
+    if (!origins.has(version)) {
+      // Many old comments can share an origin. Read and index each revision once.
+      const cache=origins
+      const origin={fields:null,indexes:new Map()}
+      cache.set(version,origin)
+      readVersion(version).then(snapshot=>{
+        if (cache!==origins || identity!==getDocument()?.doc_id) return
+        origin.fields=snapshot.fields
+        onOriginLoaded()
+      }).catch(()=>{})
+    }
+    const origin=origins.get(version)
+    if (typeof origin.fields?.[key]!=='string') return null
+    const layout=key==='title' ? key : interactive ? 'interactive body' : 'read-only body'
+    if (!origin.indexes.has(layout)) {
+      const value=key==='title' ? origin.fields.title || 'Untitled document' : origin.fields.body
+      origin.indexes.set(layout,indexReviewField(value,key==='body' && getDocument().artifact_id==='document',interactive))
+    }
+    return origin.indexes.get(layout)
+  }
+
+  function findText(anchor) {
+    if (anchor.offsetVersion===null) return null
+    const key=anchor.key==='title' ? 'title' : 'body'
+    const index=indexFor(key)
+    const version=anchor.review?.version ?? anchor.offsetVersion
+    const preview=anchor.review?.preview ?? anchor.offsetPreview
+    const sameVersion=isExactVersion(version,key,preview)
+    const oldImport=anchor.review && anchor.review.position===undefined
+    const sameLayout=!index.includesDiagram || Boolean(oldImport)===isHistorical()
+    const oldOffset=!anchor.review && version
+    if ((!sameVersion || !sameLayout) && (oldOffset || oldImport && anchor.review.multiple)) {
+      if (!version || preview || !matchReviewPassages(index,anchor.text,1).length) return null
+      const original=originIndex(version,key,!oldImport)
+      if (!original) return null
+      const review=captureReviewPassage(original,anchor.start,anchor.text,version,undefined)
+      if (!review) return null
+      anchor={...anchor,review}
+    }
+    if (anchor.review) {
+      const match=resolveReviewPassage(index,anchor,sameVersion && (anchor.review.position!==undefined || sameLayout))
+      return match && reviewPassageRange(index,match.start,match.start+match.text.length)
+    }
+
+    // Exact legacy offsets, field references and intentional replacement previews.
+    const {searchable}=index
+    let start=anchor.start ?? 0
+    if (searchable.slice(start,start+anchor.text.length)!==anchor.text) {
+      start=searchable.indexOf(anchor.text)
+      if (start<0 || searchable.indexOf(anchor.text,start+1)!==-1) return null
+    }
+    return reviewPassageRange(index,start,start+anchor.text.length)
+  }
+
   function find(anchor) {
     if (!anchor || anchor.artifact!==getDocument()?.artifact_id) return null
     if (anchor.diagramId) {
@@ -93,43 +163,16 @@ export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarg
     }
     const source=anchor.key==='title' ? title : body
     if (!anchor.text) return source
-    if (anchor.review) {
-      const sameVersion=isExactVersion(anchor.review.version)
-      reviewPassageIndex ||= indexReviewText(source)
-      const match=resolveReviewPassage(reviewPassageIndex,anchor,sameVersion)
-      if (!match) return null
-      anchor={...anchor,start:match.start,text:match.text}
-    }
-    // Preserve saved offsets while excluding labels and accessibility text from prose matches.
-    let text=source.textContent
-    if (source.querySelector('.workspace-diagram')) {
-      const fragments=[]
-      for (const node of textNodes(source)) {
-        fragments.push(node.parentElement.closest('.workspace-diagram')?'\0'.repeat(node.length):node.data)
-      }
-      text=fragments.join('')
-    }
-    let start=anchor.start ?? 0
-    if (text.slice(start,start+anchor.text.length)!==anchor.text) {
-      start=text.indexOf(anchor.text)
-      if (start<0 || text.indexOf(anchor.text,start+1)!==-1) return null
-    }
-    const end=start+anchor.text.length
-    const range=document.createRange()
-    let offset=0, found=false
-    for (const node of textNodes(source)) {
-      const next=offset+node.length
-      if (!found && start<next) {
-        range.setStart(node,start-offset)
-        found=true
-      }
-      if (found && end<=next) {
-        range.setEnd(node,end-offset)
-        return range
-      }
-      offset=next
-    }
-    return null
+    return findText(anchor)
   }
-  return {find,reset(){reviewPassageIndex=null}}
+  return {
+    find,
+    capture(key,start,text,version,preview) {
+      return captureReviewPassage(indexFor(key),start,text,version,preview)
+    },
+    reset(){
+      indexes.clear()
+      syncOriginScope()
+    },
+  }
 }

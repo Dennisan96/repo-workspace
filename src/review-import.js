@@ -1,15 +1,5 @@
 import { legacyArtifactKind } from './legacy-artifact.js'
-import {hydrateDocumentDiagrams,renderDocumentMarkdown} from './markdown.js'
-import {indexReviewText,matchReviewPassages,parseReviewNotes} from './review-passages.js'
-
-function sourceIndex(target) {
-  const template=document.createElement('template')
-  if (target.artifact==='document') {
-    template.innerHTML=renderDocumentMarkdown(target.body)
-    hydrateDocumentDiagrams(template.content,{interactive:false})
-  } else template.content.textContent=target.body
-  return indexReviewText(template.content)
-}
+import {captureReviewPassage,indexReviewField,matchReviewPassages,parseReviewNotes} from './review-passages.js'
 
 function part(tag,text,className='') {
   const node=document.createElement(tag)
@@ -30,7 +20,7 @@ export function mountReviewImport(dialog,{getTarget,enqueue,finished}) {
   const paste=$('review-import-paste'), triage=$('review-import-triage'), input=$('review-import-input')
   const preview=$('review-import-preview'), edit=$('review-import-edit'), add=$('review-import-add')
   const status=$('review-import-status'), list=$('review-import-items'), heading=$('review-import-heading')
-  let target, choices=[]
+  let target, index, choices=[]
 
   function showPaste() {
     paste.hidden=false
@@ -89,7 +79,7 @@ export function mountReviewImport(dialog,{getTarget,enqueue,finished}) {
       const notes=parseReviewNotes(input.value)
       target=getTarget()
       if (!target) throw new Error('Open a committed document before importing review notes.')
-      const index=sourceIndex(target)
+      index=indexReviewField(target.body,target.artifact==='document')
       list.replaceChildren()
       choices=notes.map((note,number)=>renderChoice(note,number,matchReviewPassages(index,note.quote,21)))
       paste.hidden=preview.hidden=true
@@ -110,7 +100,7 @@ export function mountReviewImport(dialog,{getTarget,enqueue,finished}) {
     const references=choices.map(({note,location,matches})=>{
       const match=matches[Number(location.value)]
       const anchor=match ? {key:'body',artifact:target.artifact,start:match.start,text:match.text,
-        review:{version:target.version,before:match.before,after:match.after,multiple:matches.length>1}} : null
+        review:captureReviewPassage(index,match.start,match.text,target.version,undefined)} : null
       const kind=target.artifact==='document'?'Document':legacyArtifactKind
       const placement=match?'body at rendered text offset '+match.start:'whole document'
       return {label:kind+' ('+placement+', version '+target.version+')',excerpt:note.quote,anchor,
@@ -126,6 +116,7 @@ export function mountReviewImport(dialog,{getTarget,enqueue,finished}) {
   dialog.addEventListener('close',()=>{
     if (dialog.open) return
     input.value=''
+    index=null
     list.replaceChildren()
     choices=[]
   })

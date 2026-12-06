@@ -689,8 +689,17 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 .comment-text {margin:8px 0;font-size:13px;line-height:1.5;white-space:pre-wrap}
 .comment-reply {margin:10px 0 0;padding:9px 10px;border-radius:var(--radius-sm);background:var(--surface-subtle);color:var(--ink);font-size:12px}
 .comment-reply > strong {display:block;font-size:11px;color:var(--ref-ink)}
+.comment-reply-human {background:var(--ref-bg)}
 .comment-reply-text {line-height:1.5}
 .comment-reply-text p {margin:5px 0 0}
+.comment-reply-form {display:grid;gap:5px;margin-top:10px;padding-top:9px;border-top:1px solid var(--line);scroll-margin-block:8px}
+.comment-reply-form label {color:var(--ink-soft);font-size:12px;font-weight:550}
+.comment-reply-form textarea {width:100%;min-height:54px;padding:6px 8px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-elevated);color:var(--ink);font-size:13px;line-height:1.5;resize:vertical}
+.comment-reply-form textarea:focus-visible {outline:2px solid var(--focus-ring);outline-offset:1px}
+.comment-reply-footer {display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:5px 8px}
+.comment-reply-footer button {font-size:12px}
+.comment-reply-feedback {flex:1 1 110px;margin:0;color:var(--ref-ink);font-size:12px}
+.comment-reply-feedback:empty {position:absolute}
 .comment-resolution,.comment-empty {margin:8px 0;color:var(--muted);font-size:12px}
 .comment-actions {display:flex;flex-wrap:wrap;gap:4px;margin:8px -4px -4px}
 .comment-actions button {font-size:12px}

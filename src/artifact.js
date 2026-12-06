@@ -15,7 +15,7 @@ import { preserveCitationCopy } from './document-citations.js'
 import { referenceAnchor, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 import { mountReviewImport } from './review-import.js'
 import { part } from './dom.js'
-import { mountArtifactComments } from './artifact-comments.js'
+import { isAddressedCommentReply, mountArtifactComments } from './artifact-comments.js'
 import { materializeSelectionEdit, mountSelectionEditor, prepareInlineEdit, selectionEditOffset } from './artifact-inline-edit.js'
 import { mountArtifactRenderer } from './artifact-render.js'
 import { legacyArtifactKind, mountLegacyDiagram } from './legacy-artifact.js'
@@ -49,7 +49,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     onClose:showResult=>closeChanges(showResult && doc ? $('doc-title') : undefined),
     changed:controls,proposalActions,
   })
-  let referenceFrame, highlightChangedBlocks=false
+  let referenceFrame, anchorOriginFrame, highlightChangedBlocks=false
   const changedBlocks=new Set()
   let selectedDiagramParts=new Set()
   let marqueeParts=[], keyboardMove
@@ -57,8 +57,19 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   const anchorTargets=mountArtifactTargetLookup({
     body:$('body'),title:$('artifact-title'),getDocument:()=>doc,
     findLegacyTarget:key=>legacy.findTarget(key),
-    isExactVersion:version=>version===(historical?.version ?? doc.version) &&
-      (Boolean(historical) || !displayedPreviews().size),
+    isExactVersion:(version,key,preview)=>version===(historical?.version ?? doc.version) &&
+      preview===passagePreview(key),
+    isHistorical:()=>Boolean(historical),
+    readVersion:version=>callDocument('read_version',{version}),
+    onOriginLoaded() {
+      if (signal.aborted || anchorOriginFrame!=null) return
+      anchorOriginFrame=requestAnimationFrame(()=>{
+        anchorOriginFrame=null
+        comments.render()
+        comments.renderPeek()
+        scheduleReferenceHighlights()
+      })
+    },
   })
   const referenceTarget=anchorTargets.find
   const selectionEditor=mountSelectionEditor(root,{review,reviewText,scroll,chat,referenceTarget})
@@ -503,6 +514,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const initial=draftProposalId()
     return new Set(initial?[initial]:[])
   }
+  function passagePreview(key) {
+    if (historical) return undefined
+    const previews=displayedPreviews()
+    if (!previews.size) return undefined
+    return doc.pending.filter(proposal=>previews.has(proposal.id) && proposal.edits.some(edit=>edit.target===key))
+      .map(proposal=>proposal.id).join(', ') || undefined
+  }
   function previewValue(key) {
     let value = doc.fields[key]
     const previews=displayedPreviews()
@@ -683,7 +701,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       else prefix.collapse(true)
       const start=prefix.toString().length
       if (key==='body') location+=' at rendered text offset '+start
-      anchor={...anchor,start,text:range?.toString() || element.textContent}
+      const text=range?.toString() || element.textContent
+      const review=anchorTargets.capture(key,start,text,doc.version,passagePreview(key))
+      anchor={...anchor,start,text,...(review ? {review} : {})}
     } else if (doc.artifact_id!=='document' || key==='title') {
       anchor.text=previewValue(key)
     } else {
@@ -954,13 +974,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function feedbackTarget(reference) {
     const anchor=referenceAnchor(reference)
     const edit=reference.suggestion?.editable
+    const replacementTarget=()=>{
+      const {review,offsetVersion,offsetPreview,...location}=anchor
+      return referenceTarget({...location,text:edit.replacement})
+    }
     if (anchor && edit?.mode==='suggest' && displayedPreviews().has(reference.suggestion.id)) {
-      return edit.replacement ? referenceTarget({...anchor,text:edit.replacement}) : null
+      return edit.replacement ? replacementTarget() : null
     }
     const original=referenceTarget(anchor)
     if (original || !edit) return original
     if (anchor && edit.mode==='suggest' && edit.replacement) {
-      return referenceTarget({...anchor,text:edit.replacement})
+      return replacementTarget()
     }
     if (doc.artifact_id!=='document') return legacy.findTarget(edit.key)
     return null
@@ -994,7 +1018,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const anchors=new Map()
     const peekKey=comments.anchor && highlightKey(comments.anchor)
     const markedComments=new Set([
-      ...(doc.addressed_comments || []).map(item=>item.comment_id),
+      ...(doc.addressed_comments || []).filter(item=>isAddressedCommentReply(item) || (!item.author && !item.reply))
+        .map(item=>item.comment_id),
       ...Object.keys(doc.reopened_comments || {}),
     ])
     const openThreads=historical ? [] : comments.openThreads()
@@ -1602,8 +1627,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const {general,contentChanged,inserted}=documentRenderer.draw(historical || doc,historical?.fields || fields,{
       doc,historical,annotation,anchorKey:anchor?.key,
     })
+    if (contentChanged || !general) anchorTargets.reset()
     if (contentChanged) {
-      anchorTargets.reset()
       selectionEditor.invalidateTarget()
       if (anchor?.range?.collapsed || (anchor && !anchor.element.isConnected)) hideToolbar()
       if (highlightChangedBlocks && !historical) for (const block of inserted) changedBlocks.add(block)
@@ -1649,6 +1674,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       changeQueue.dispose()
       selectionEditor.dispose()
       if (referenceFrame!=null) cancelAnimationFrame(referenceFrame)
+      if (anchorOriginFrame!=null) cancelAnimationFrame(anchorOriginFrame)
     },
     get updates(){return hasAgentChanges()},
     get agentReviewReady(){return doc?.pending.some(proposal=>proposal.author &&

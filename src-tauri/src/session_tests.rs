@@ -493,6 +493,74 @@ fn upgrade_keeps_existing_comment_replies_and_adds_agent_settings() -> Result<()
 }
 
 #[test]
+fn durable_comment_upgrade_preserves_agent_reply_and_legacy_fallback_versions() -> Result<()> {
+    for version in [5, 7] {
+        check_durable_comment_upgrade(version)?;
+    }
+    Ok(())
+}
+
+fn check_durable_comment_upgrade(version: i64) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = folders(root.path())?;
+    db.execute_batch(
+        "DROP TRIGGER record_comment_resolution;
+         DROP TRIGGER record_comment_reopen;
+         DROP TABLE doc_comment_state_changes;
+         DROP INDEX idx_doc_comments_fallback;
+         ALTER TABLE doc_comment_replies DROP COLUMN author_kind;
+         ALTER TABLE doc_comments DROP COLUMN fallback_version;
+         ALTER TABLE doc_comments DROP COLUMN fallback_after_reply_id;
+         INSERT INTO doc_versions(doc_id, version, doc) VALUES ('d', 1, '{}'), ('d', 2, '{}');
+         INSERT INTO doc_comments(doc_id, comment_id, session_id, turn_id, reference_json, fallback_reply)
+         VALUES ('d', 'q', 'original', 'run', '{\"id\":\"q\",\"label\":\"Document (body, version 1)\"}', 'Legacy answer');
+         INSERT INTO doc_comment_replies(doc_id, comment_id, session_id, turn_id, author, operation_id, reply, version)
+         VALUES ('d', 'q', 'other', 'run', 'codex', 'operation', 'Direct answer', 2);
+         INSERT INTO doc_resolved_comments VALUES ('d', 'q', 2);",
+    )?;
+    if version == 5 {
+        db.execute_batch(
+            "DROP TABLE IF EXISTS session_followups;
+             DROP TABLE IF EXISTS session_queue_state;
+             CREATE TABLE session_followups(
+                session TEXT PRIMARY KEY, run_id TEXT NOT NULL, after_run TEXT NOT NULL,
+                submission TEXT NOT NULL, draft TEXT NOT NULL, attempt_run TEXT, blocked TEXT
+             );
+             INSERT INTO session_followups
+             VALUES ('session', 'queued', 'previous', '{}', '{}', NULL, 'Paused');",
+        )?;
+    }
+    db.pragma_update(None, "user_version", version)?;
+    drop(db);
+
+    let db = store::open(&session_store::db_path(root.path()))?;
+    assert_eq!(store::schema_version(&db)?, version);
+    assert_eq!(store::addressed_comments_in(&db, "d")?[0]["version"], 1);
+    drop(db);
+
+    let mut db = folders(root.path())?;
+    if version == 5 {
+        let blocked: String = db.query_row(
+            "SELECT blocked FROM session_followups WHERE run_id = 'queued'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(blocked, "Paused");
+    }
+    store::reopen_comment_in(&mut db, "d", "q", 2)?;
+    store::post_human_comment_reply(&mut db, "d", "q", "human-op", "Follow-up")?;
+    let replies = store::addressed_comments_in(&db, "d")?;
+    assert_eq!(replies[0]["reply"], "Legacy answer");
+    assert_eq!(replies[0]["version"], 1);
+    assert_eq!(replies[0]["source"], "chat");
+    assert_eq!(replies[1]["reply"], "Direct answer");
+    assert_eq!(replies[1]["author_kind"], "agent");
+    assert_eq!(replies[2]["reply"], "Follow-up");
+    assert_eq!(replies[2]["author_kind"], "human");
+    Ok(())
+}
+
+#[test]
 fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
     let setup = folders(&fixture.data)?;
@@ -1489,6 +1557,15 @@ fn multi_chat_cross_harness_attachment_and_multi_doc_switching_preserve_shared_s
     )?;
     assert_eq!(opened_ev["evidence"]["source"]["path"], "worker.rs");
 
+    let reply = call_for(
+        chat_claude,
+        "post_comment_reply",
+        json!({"docId":spec_doc_id,"commentId":"shared-comment-1",
+               "operationId":"origin-independent","reply":"Does the new limit queue jobs?"}),
+    )?;
+    assert_eq!(reply["author_kind"], "human");
+    assert_eq!(reply["version"], 2);
+
     // Chat 2 resolves Chat 1's comment -> visible immediately in Chat 1.
     call_for(
         chat_claude,
@@ -1500,6 +1577,8 @@ fn multi_chat_cross_harness_attachment_and_multi_doc_switching_preserve_shared_s
         codex_snap["addressed_comments"][0]["comment_id"],
         "shared-comment-1"
     );
+    assert_eq!(codex_snap["addressed_comments"][1]["reply_id"], reply["reply_id"]);
+    assert_eq!(codex_snap["addressed_comments"][1]["reply"], reply["reply"]);
 
     // Chat 1 opens a SECOND document docs/rollout.md in the SAME chat (no error!).
     let rollout_open = call_for(
