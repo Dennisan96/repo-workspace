@@ -1,4 +1,6 @@
 import {flowHandler} from './flow.js'
+import {sequenceHandler} from './sequence.js'
+import {stateHandler} from './state.js'
 import {validId,validText} from './shared.js'
 
 /** @typedef {{id:string,type:string,title?:string}} ReviewDiagram */
@@ -29,6 +31,8 @@ export function registerDiagramHandler(handler) {
 }
 
 registerDiagramHandler(flowHandler)
+registerDiagramHandler(sequenceHandler)
+registerDiagramHandler(stateHandler)
 
 export function getDiagramType(diagram) {
   return diagram?.type || 'flow'

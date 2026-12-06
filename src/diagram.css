@@ -507,3 +507,74 @@
 .diagram-canvas-editor footer { justify-content: flex-end; }
 .diagram-edit-feedback { flex: 1 1 140px; margin: 0; }
 .diagram-canvas-editor footer button { flex: none; }
+
+/* Sequence & State diagrams */
+.workspace-diagram {
+  --diagram-review-muted: var(--muted,#65606b);
+  --diagram-review-error: var(--danger,var(--status-err,#ad373c));
+}
+
+.workspace-diagram[data-export-surface="paper"] {
+  --diagram-review-muted: #625b66;
+  --diagram-review-error: #9f3940;
+}
+
+.sequence-lifeline,
+.sequence-lifeline-cap,
+.sequence-block-divider {
+  stroke: var(--diagram-wire,#716c76);
+  stroke-width: 1.2;
+  pointer-events: none;
+}
+
+.sequence-lifeline,
+.sequence-block-divider {
+  stroke-dasharray: 4 5;
+  opacity: .7;
+}
+
+.sequence-block-frame,
+.state-group-frame,
+.state-group-heading {
+  pointer-events: none;
+}
+
+.sequence-block-tab {
+  fill: var(--diagram-wash,#f3ecfa);
+  pointer-events: none;
+}
+
+.sequence-block-kind,
+.state-group-label {
+  fill: var(--diagram-group-label,#62536e);
+}
+
+.workspace-diagram .sequence-note-card {
+  fill: color-mix(in srgb,var(--diagram-node-bg,#fff) 93%,var(--diagram-focus,#69459a));
+}
+
+.review-arrow-filled,
+.state-start-dot {
+  fill: var(--diagram-wire,#716c76);
+}
+
+.state-description {
+  fill: var(--diagram-review-muted);
+}
+
+.state-terminal-ring {
+  fill: none;
+  stroke: var(--diagram-wire,#716c76);
+  stroke-width: .9;
+  pointer-events: none;
+}
+
+.state-error .workspace-diagram-node-box,
+.state-error .state-error-icon,
+.state-transition-error :is(.workspace-diagram-wire,.workspace-diagram-arrow) {
+  stroke: var(--diagram-review-error);
+}
+
+.state-error .workspace-diagram-node-box {
+  fill: color-mix(in srgb,var(--diagram-node-bg,#fff) 94%,var(--diagram-review-error));
+}

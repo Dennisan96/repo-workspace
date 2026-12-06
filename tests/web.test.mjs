@@ -1,3 +1,4 @@
+import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -434,8 +435,9 @@ const artifact=(name,args)=>{
 }
 const draft=${JSON.stringify(await readFile(new URL('./fixtures/google-docs-review.md',import.meta.url),'utf8'))}
 const diagram=${JSON.stringify(flowExtensions)}
+const reviewDiagrams=${JSON.stringify([deliverySequence,deliveryState])}
 
-function preview(source){
+function preview(source,diagram){
   const content=artifact('preview_diagram',{diagram})
   const report=JSON.parse(content.find(item=>item.type==='text').text)
   const image=content.find(item=>item.type==='image')
@@ -475,7 +477,10 @@ createInterface({input:process.stdin}).on('line',line=>{
         if(!stat.size)return
         fs.unwatchFile(gate)
         let outcome
-        try { outcome='Rendered without a view at '+preview('open_panel')+' px.' } catch(error){ outcome=error.message }
+        try {
+          for (const diagram of reviewDiagrams) preview('open_panel',diagram)
+          outcome='Rendered without a view at '+preview('open_panel',diagram)+' px.'
+        } catch(error){ outcome=error.message }
         send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'preview',delta:outcome}})
         send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'completed'}}})
         fs.writeFileSync(${JSON.stringify(join(dir,'preview-outcome'))},outcome)
@@ -485,7 +490,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     let message=resumed?'Resumed after reload.':'Streaming the first turn.'
     try {
       if(params.input[0].text==='Create a design document.'){
-        const width=preview('expected_panel')
+        const width=preview('expected_panel',diagram)
         if (JSON.parse(artifact('read_artifact',{})[0].text)!==null) throw Error('Preview staged a document.')
         artifact('create_document',{
           title:'Delivery retry design',
@@ -493,7 +498,7 @@ createInterface({input:process.stdin}).on('line',line=>{
           operation_id:'web-recovery-doc'})
         message='Previewed the draft at '+width+' px.'
       } else if(params.input[0].text==='Check the layout at this width.'){
-        message='Previewed the open document at '+preview('open_panel')+' px.'
+        message='Previewed the open document at '+preview('open_panel',diagram)+' px.'
       } else if(params.input[0].text==='Clarify the delivery arrow.'){
         const current=JSON.parse(artifact('read_artifact',{})[0].text)
         artifact('suggest_diagram',{

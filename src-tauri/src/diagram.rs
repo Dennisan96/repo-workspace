@@ -7,6 +7,10 @@ use std::{
 
 #[path = "diagram/flow.rs"]
 mod flow;
+#[path = "diagram/sequence.rs"]
+mod sequence;
+#[path = "diagram/state.rs"]
+mod state;
 pub use flow::FlowDiagram;
 pub(crate) use flow::{DiagramOperations, MAX_OPERATIONS};
 
@@ -23,6 +27,8 @@ type NodePosition = [i32; 2];
 #[derive(PartialEq)]
 pub enum Diagram {
     Flow(FlowDiagram),
+    Sequence(sequence::SequenceDiagram),
+    State(state::StateDiagram),
 }
 
 impl<'de> Deserialize<'de> for Diagram {
@@ -30,13 +36,22 @@ impl<'de> Deserialize<'de> for Diagram {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let mut object = serde_json::Map::deserialize(deserializer)?;
-        let kind = object.remove("type").unwrap_or_else(|| "flow".into());
+        let kind = object.get("type").cloned().unwrap_or_else(|| "flow".into());
         match kind.as_str() {
-            Some("flow") => serde_json::from_value(serde_json::Value::Object(object))
-                .map(Self::Flow)
+            Some("flow") => {
+                object.remove("type");
+                serde_json::from_value(serde_json::Value::Object(object))
+                    .map(Self::Flow)
+                    .map_err(serde::de::Error::custom)
+            }
+            Some("sequence") => serde_json::from_value(serde_json::Value::Object(object))
+                .map(Self::Sequence)
+                .map_err(serde::de::Error::custom),
+            Some("state") => serde_json::from_value(serde_json::Value::Object(object))
+                .map(Self::State)
                 .map_err(serde::de::Error::custom),
             _ => Err(serde::de::Error::custom(format!(
-                "Invalid diagram type {kind}. Supported types: flow."
+                "Invalid diagram type {kind}. Supported types: flow, sequence, state."
             ))),
         }
     }
@@ -49,6 +64,8 @@ impl Serialize for Diagram {
     ) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Self::Flow(flow) => flow.serialize(serializer),
+            Self::Sequence(sequence) => sequence.serialize(serializer),
+            Self::State(state) => state.serialize(serializer),
         }
     }
 }
@@ -69,29 +86,36 @@ impl Diagram {
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::Flow(flow) => &flow.id,
+            Self::Sequence(sequence) => &sequence.id,
+            Self::State(state) => &state.id,
         }
     }
 
     pub(crate) fn title(&self) -> Option<&str> {
         match self {
             Self::Flow(flow) => flow.title.as_deref(),
+            Self::Sequence(sequence) => sequence.title.as_deref(),
+            Self::State(state) => state.title.as_deref(),
         }
     }
 
     pub(crate) fn kind_name(&self) -> &'static str {
         match self {
             Self::Flow(_) => "flow",
+            Self::Sequence(_) => "sequence",
+            Self::State(_) => "state",
         }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Flow(flow) => flow.validate(),
+            Self::Sequence(sequence) => sequence.validate(),
+            Self::State(state) => state.validate(),
         }
     }
 
     // These accessors also handle future diagrams without editable graph elements.
-    #[allow(unreachable_patterns)]
     pub(crate) fn as_flow(&self) -> Option<&FlowDiagram> {
         match self {
             Self::Flow(flow) => Some(flow),
@@ -99,7 +123,6 @@ impl Diagram {
         }
     }
 
-    #[allow(unreachable_patterns)]
     pub(crate) fn as_flow_mut(&mut self) -> Option<&mut FlowDiagram> {
         match self {
             Self::Flow(flow) => Some(flow),
@@ -128,6 +151,29 @@ pub(crate) fn validate_label(label: &str, allow_empty: bool) -> Result<()> {
         "Expected a single-line label up to {MAX_LABEL} characters."
     );
     Ok(())
+}
+
+// JSON objects and optional values must match the same shapes advertised to tools.
+fn diagram_objects<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|object| {
+            serde_json::from_value(serde_json::Value::Object(object))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+fn optional_field<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy)]
@@ -548,12 +594,12 @@ mod tests {
         let restyled = body.replace("dashed", "bidirectional");
         assert!(element_changes(&body, &restyled).is_none());
 
-        for invalid_type in [json!("sequence"), json!(""), json!(true), json!(null)] {
+        for invalid_type in [json!("unsupported"), json!(""), json!(true), json!(null)] {
             graph["type"] = invalid_type;
             let error = serde_json::from_value::<Diagram>(graph.clone())
                 .err()
                 .unwrap();
-            assert!(error.to_string().contains("Supported types: flow."));
+            assert!(error.to_string().contains("Invalid diagram type"));
         }
         graph["type"] = json!("flow");
         for invalid_style in [json!("dotted"), json!(null), json!(true)] {

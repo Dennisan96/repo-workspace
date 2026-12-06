@@ -1,3 +1,4 @@
+import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -3090,28 +3091,82 @@ test('flowchart shapes and styles survive canvas edits and document export',asyn
   assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
 })
 
-test('review-only diagram targets retain comments and chat references in the document toolbar',async t=>{
-  const {page,store}=await workspace(t,false)
-  const initial=store('create_document',{title:'Diagram for review',markdown:diagramFence(flowExtensions),op:'review-only'})
-  store('apply',{head:1,ids:[initial.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
-  const figure=page.locator('#body [data-diagram-id="flow-extensions"]')
-  // The registry's review-only renderer sets this flag. Use a saved flow
-  // in the store fixture so this test can exercise the real artifact toolbar.
-  await figure.evaluate(element=>{element.dataset.diagramEditable='false'})
-  const target=figure.locator('[data-diagram-element="start"]')
-  await target.locator('[data-diagram-anchor]').dblclick()
-  await target.press('F2')
-  assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
-  const actions=page.getByRole('group',{name:'Document review actions'})
-  assert.equal(await actions.getByRole('button',{name:'Suggest edit'}).isVisible(),false)
-  assert.equal(await actions.getByRole('button',{name:'Move'}).isVisible(),false)
-  await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
-  await page.getByRole('list',{name:'Document references'}).getByText(/Start request/).waitFor()
-  await target.press('Enter')
-  await actions.getByRole('button',{name:'Comment',exact:true}).click()
-  await page.locator('#selection-review').getByRole('textbox').waitFor()
-})
+for (const [diagram,edgeId,groupIds] of [
+  [deliverySequence,'submit',['client','api']],
+  [deliveryState,'retry',['validated','recorded']],
+]) {
+  test(diagram.type+' diagrams support chat references, comments, marquee and Google Docs export',async t=>{
+    const {page,store,state}=await workspace(t,false,{viewport:{width:1700,height:1100}})
+    const initial=store('create_document',{title:'Diagram for review',markdown:diagramFence(diagram),op:diagram.id})
+    store('apply',{head:1,ids:[initial.proposal_id]})
+    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    const figure=page.locator('#body [data-diagram-id="'+diagram.id+'"]')
+    await figure.waitFor()
+    assert.equal(await figure.getAttribute('data-diagram-editable'),'false')
+    assert.equal(await figure.locator('[data-diagram-edit]').count(),0)
+    const part=id=>figure.locator('[data-diagram-element="'+id+'"]')
+    const anchor=id=>part(id).locator('[data-diagram-anchor]')
+    const actions=page.getByRole('group',{name:'Document review actions'})
+    const references=page.getByRole('list',{name:'Document references'})
+    const editor=page.locator('#selection-review')
+    const edgeLabel=await part(edgeId).getAttribute('data-diagram-label')
+
+    await anchor(edgeId).dblclick()
+    await part(edgeId).press('F2')
+    assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
+    assert.equal(await actions.getByRole('button',{name:'Suggest edit'}).isVisible(),false)
+    assert.equal(await actions.getByRole('button',{name:'Move'}).isVisible(),false)
+    await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+    await references.getByText(edgeLabel,{exact:false}).waitFor()
+
+    await part(edgeId).press('Enter')
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    const comment='Check the conditions for '+edgeLabel
+    await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(comment)
+    await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+    await references.getByText(comment,{exact:true}).waitFor()
+
+    await anchor(groupIds[0]).scrollIntoViewIfNeeded()
+    const [first,last]=await Promise.all(groupIds.map(id=>anchor(id).boundingBox()))
+    await page.mouse.move(first.x-6,first.y-6)
+    await page.mouse.down()
+    await page.mouse.move(last.x+last.width+6,last.y+last.height+6,{steps:9})
+    await page.mouse.up()
+    await actions.getByText(/components selected/).waitFor()
+    for (const id of groupIds) assert.equal(await part(id).getAttribute('aria-pressed'),'true')
+    await actions.getByRole('button',{name:'Comment',exact:true}).click()
+    const groupComment='Review these components together.'
+    await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(groupComment)
+    await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+    await references.getByText(groupComment,{exact:true}).waitFor()
+    await page.reload()
+    await references.getByText(groupComment,{exact:true}).waitFor()
+    await references.getByText(comment,{exact:true}).waitFor()
+
+    let exported
+    state.copyReview=content=>{exported=content}
+    await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+    const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
+    await copy.getByRole('button',{name:'Copy version',exact:true}).click()
+    await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
+    assert.ok(exported.text.includes(edgeLabel))
+    assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
+    await copy.getByRole('button',{name:'Close copy dialog'}).click()
+    await setHarness(page,'codex')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    const submission=await state.accept(0)
+    const single=submission.userItem.references.find(reference=>reference.anchor?.elementId===edgeId)
+    const edge=(diagram.messages || diagram.transitions).find(item=>item.id===edgeId)
+    assert.equal(single.anchor.diagramId,diagram.id)
+    assert.equal(single.anchor.elementKind,diagram.type==='sequence'?'message':'transition')
+    assert.ok(submission.prompt.includes(edge.from+' → '+edge.to))
+    const group=submission.userItem.references.find(reference=>reference.anchor?.members)
+    assert.equal(group.anchor.diagramId,diagram.id)
+    assert.ok(groupIds.every(id=>group.anchor.members.some(member=>member.id===id)))
+    state.complete(0)
+    await page.locator('#stop').waitFor({state:'hidden'})
+  })
+}
 
 for (const compact of [false,true]) {
   test('box-selects and reviews one diagram group in '+(compact?'compact':'desktop')+' Chrome',{timeout:20000},async t=>{

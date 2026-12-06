@@ -1,4 +1,7 @@
 import {test} from 'node:test'
+import {writeFile} from 'node:fs/promises'
+import {join} from 'node:path'
+import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import assert from 'node:assert/strict'
 import {createServer} from 'vite'
 import {chromium} from 'playwright-core'
@@ -209,4 +212,79 @@ test('a review-only handler renders, describes, and selects components without a
   await page.mouse.move(svg.x+243,svg.y+92,{steps:5})
   await page.mouse.up()
   assert.equal(await page.locator('section').getAttribute('data-selected'),'first,second')
+}))
+
+test('sequence and state render legible selectable geometry in the live and paper palettes',()=>withDiagramPage(async page=>{
+  await page.setViewportSize({width:1200,height:1100})
+  for (const diagram of [deliverySequence,deliveryState]) {
+    const result=await page.evaluate(async diagram=>{
+      await import('/src/style.css')
+      const {parseDiagram,renderDiagram}=await import('/src/diagram.js')
+      const {renderDiagramImage,renderDiagramPreview}=await import('/src/diagram-preview.js')
+      const viewer=document.createElement('section')
+      viewer.id='diagram-inspection'
+      viewer.style.cssText='width:950px; padding:16px'
+      const figure=renderDiagram(parseDiagram(JSON.stringify(diagram)))
+      viewer.append(figure)
+      document.body.append(viewer)
+      await document.fonts.ready
+      const svg=figure.querySelector('svg')
+      const view=svg.viewBox.baseVal
+      const labels=[...svg.querySelectorAll('text')]
+      const outside=labels.filter(text=>{
+        const {x,y,width,height}=text.getBBox()
+        return x<view.x || y<view.y || x+width>view.x+view.width || y+height>view.y+view.height
+      })
+      const overflow=[...svg.querySelectorAll('[data-diagram-anchor]')].filter(anchor=>{
+        if (anchor.tagName!=='rect') return false
+        const label=anchor.parentElement.querySelector('text')
+        if (!label) return false
+        const box=anchor.getBBox(),text=label.getBBox()
+        return text.x<box.x || text.x+text.width>box.x+box.width
+      })
+      const preview=await renderDiagramPreview(diagram,{panelWidth:950})
+      const compact=await renderDiagramPreview(diagram,{panelWidth:360,scrollX:9999})
+      const paper=await renderDiagramImage(svg)
+      const invalid=diagram.type==='sequence'?[
+        draft=>{draft.blocks[0].else_before='write'},
+        draft=>{draft.messages[0].from='missing'},
+        draft=>{draft.notes[1].after_message='missing'},
+        draft=>{draft.participants[0].kind=null},
+      ]:[
+        draft=>{draft.groups.push({id:'duplicate',label:'Duplicate',states:['recorded']})},
+        draft=>{draft.transitions[0].to='missing'},
+        draft=>{draft.transitions[0].guard='x'.repeat(161)},
+        draft=>{draft.states[0].description=null},
+      ]
+      return {
+        outside:outside.map(item=>item.textContent),overflow:overflow.map(item=>item.parentElement.dataset.diagramElement),
+        truncated:preview.report.signals.truncatedLabels,clipped:preview.report.signals.clippedLabels,
+        compactScroll:compact.report.scroll,
+        invalid:invalid.map(change=>{
+          const draft=structuredClone(diagram)
+          change(draft)
+          return parseDiagram(JSON.stringify(draft))
+        }),
+        paper:paper.png,
+      }
+    },diagram)
+    assert.deepEqual(result.outside,[])
+    assert.deepEqual(result.overflow,[])
+    assert.deepEqual(result.truncated,[])
+    assert.deepEqual(result.clipped,[])
+    assert.ok(result.compactScroll.x>0)
+    assert.equal(result.compactScroll.x,result.compactScroll.maxX)
+    assert.deepEqual(result.invalid,[null,null,null,null])
+    assert.ok(result.paper.startsWith('iVBORw0KGgo'))
+    const figure=page.locator('#diagram-inspection figure')
+    const count=diagram.type==='sequence'?13:11
+    assert.equal(await figure.locator('[data-diagram-anchor]').count(),count)
+    assert.equal(await figure.locator('.workspace-diagram-part[aria-keyshortcuts], [data-diagram-edit]').count(),0)
+    if (process.env.SEQUENCE_STATE_SCREENSHOT_DIR) {
+      const destination=process.env.SEQUENCE_STATE_SCREENSHOT_DIR
+      await figure.screenshot({path:join(destination,'repo-workspace-83-'+diagram.type+'.png')})
+      await writeFile(join(destination,'repo-workspace-83-'+diagram.type+'-paper.png'),Buffer.from(result.paper,'base64'))
+    }
+    await page.locator('#diagram-inspection').evaluate(element=>element.remove())
+  }
 }))

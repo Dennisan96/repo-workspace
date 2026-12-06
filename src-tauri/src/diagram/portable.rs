@@ -23,6 +23,20 @@ fn label(text: &str) -> String {
     escaped
 }
 
+pub(super) fn escape_mermaid_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '"' | '#' | '|' | '<' | '>' | '&' | '`' | '%' | '\\' | ':' | ';' | '{' | '}'
+            | '\u{2028}' | '\u{2029}' => {
+                escaped.push_str(&format!("#{};", u32::from(character)));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped
+}
+
 fn mermaid(diagram: &Diagram, ending: &str) -> String {
     let mut lines = vec!["```mermaid".to_owned()];
     if let Some(title) = diagram.title().filter(|title| !title.trim().is_empty()) {
@@ -37,6 +51,8 @@ fn mermaid(diagram: &Diagram, ending: &str) -> String {
     }
     match diagram {
         Diagram::Flow(flow) => flow_mermaid(flow, &mut lines),
+        Diagram::Sequence(sequence) => sequence.mermaid(&mut lines),
+        Diagram::State(state) => state.mermaid(&mut lines),
     }
     lines.push("```".to_owned());
     lines.join(ending)
