@@ -536,6 +536,14 @@ fn append_comment_reply(
     );
     let (session, run, author) = agent.unwrap_or(("", "", "You"));
     let author_kind = if agent.is_some() { "agent" } else { "human" };
+    let (exists, resolved, version): (bool, bool, Option<i64>) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM doc_comments WHERE doc_id = ?1 AND comment_id = ?2),
+                EXISTS(SELECT 1 FROM doc_resolved_comments WHERE doc_id = ?1 AND comment_id = ?2),
+                (SELECT max(version) FROM doc_versions WHERE doc_id = ?1)",
+        params![doc_id, comment_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    ensure!(exists, "Comment is unavailable on this document. Use its exact ID.");
     let original = tx.query_row(
         "SELECT id, comment_id, turn_id, reply, version FROM doc_comment_replies
          WHERE doc_id = ? AND session_id = ? AND author = ? AND operation_id = ?",
@@ -557,14 +565,6 @@ fn append_comment_reply(
         );
         (id, original_turn, version)
     } else {
-        let (exists, resolved, version): (bool, bool, Option<i64>) = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM doc_comments WHERE doc_id = ?1 AND comment_id = ?2),
-                    EXISTS(SELECT 1 FROM doc_resolved_comments WHERE doc_id = ?1 AND comment_id = ?2),
-                    (SELECT max(version) FROM doc_versions WHERE doc_id = ?1)",
-            params![doc_id, comment_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        ensure!(exists, "Comment is unavailable on this document. Use its exact ID.");
         ensure!(agent.is_some() || !resolved, "Reopen this comment before replying.");
         let version = version.ok_or_else(|| anyhow::anyhow!("This document has no committed version."))?;
         let id = tx.query_row(
