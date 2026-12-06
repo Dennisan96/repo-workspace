@@ -378,6 +378,13 @@ function openSessionActions(record,anchor) {
   renderSessionAction()
   sessionDialog.showModal()
 }
+function closeSessionActions() {
+  sessionDialog.close()
+  // Return focus before the user can move to another control.
+  const currentTrigger=Array.from($('sessions').querySelectorAll('button.session-actions-trigger')).find(item=>item.getAttribute('data-actions')===managedSession?.id)
+  const target=sessionActionAnchor?.isConnected ? sessionActionAnchor : currentTrigger || $('new-session')
+  target.focus({preventScroll:true})
+}
 function renderSessionAction(kind) {
   sessionOperation=kind
   const confirm=$('session-action-confirm')
@@ -427,7 +434,7 @@ async function submitSessionAction(kind) {
   try {
     const operation=kind==='rename' ? {kind,title:renameInput.value} : {kind}
     await changeSession(managedSession,operation)
-    sessionDialog.close()
+    closeSessionActions()
   } catch (error) {
     const status=$('session-action-error')
     status.textContent=error.message || String(error)
@@ -441,12 +448,10 @@ $('session-actions-menu').onclick=event=>{
   else void submitSessionAction(kind)
 }
 $('session-actions-form').onsubmit=event=>{event.preventDefault();void submitSessionAction(sessionOperation)}
-$('session-action-cancel').onclick=()=>{if (!managingSession) sessionDialog.close()}
-sessionDialog.oncancel=event=>{if (managingSession) event.preventDefault()}
-sessionDialog.onclose=()=>{
-  const currentTrigger=Array.from($('sessions').querySelectorAll('button.session-actions-trigger')).find(item=>item.getAttribute('data-actions')===managedSession?.id)
-  const target=sessionActionAnchor?.isConnected ? sessionActionAnchor : currentTrigger || $('new-session')
-  target.focus({preventScroll:true})
+$('session-action-cancel').onclick=()=>{if (!managingSession) closeSessionActions()}
+sessionDialog.oncancel=event=>{
+  event.preventDefault()
+  if (!managingSession) closeSessionActions()
 }
 function activate(record) {
   settingsPage.close(false)

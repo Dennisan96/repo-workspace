@@ -3521,6 +3521,108 @@ test('a committed suggestion linked in chat becomes a reference and leaves other
   assert.equal(await editor.getByRole('textbox').inputValue(),'Check the frequency after applying [@1].')
 })
 
+for (const touch of [false,true]) {
+  test('first diagram box stays at its '+(touch?'touch':'pointer')+' placement in the editor',async t=>{
+    const {page,store}=await workspace(t,false,{
+      viewport:{width:touch?390:1360,height:900},
+      hasTouch:touch,
+    })
+    const graph={id:'delivery',title:'Delivery path',nodes:[{id:'api',label:'Delivery API',kind:'service'}],edges:[]}
+    const slightOverflow={...graph,id:'minor-overflow',title:'Minor overflow',nodes:[{...graph.nodes[0],position:[295,58]}]}
+    const markdown=touch ? diagramFence(graph)+'\n\n'+diagramFence(slightOverflow) : diagramFence(graph)
+    const initial=store('create_document',{title:'Delivery flow',markdown,op:'first-box-placement'})
+    store('apply',{head:1,ids:[initial.proposal_id]})
+    const figure=page.locator('#body [data-diagram-id="delivery"]')
+    const editor=page.getByRole('dialog',{name:'Edit diagram · Delivery path'})
+    const button=(label,scope=editor)=>scope.getByRole('button',{name:label,exact:true})
+    const stage=editor.locator('.workspace-diagram-stage')
+    const label=editor.getByRole('textbox',{name:'Node label'})
+    const shots=process.env.DIAGRAM_PLACEMENT_SCREENSHOTS
+    const capture=async name=>{
+      if (shots) await page.screenshot({path:join(shots,(touch?'touch-':'desktop-')+name+'.png')})
+    }
+    const near=(actual,expected)=>
+      assert.ok(Math.abs(actual.x-expected.x)<=1 && Math.abs(actual.y-expected.y)<=1,
+        JSON.stringify({actual,expected}))
+    const center=async locator=>{
+      const {x,y,width,height}=await locator.boundingBox()
+      return {x:x+width/2,y:y+height/2}
+    }
+
+    for (const gesture of touch ? ['tap'] : ['click','drag','edge','collision']) {
+      await button('Edit diagram Delivery path',figure).click()
+      if (touch) {
+        await button('Connect').tap()
+        await button('Delivery API').tap()
+        await editor.getByText('Choose a destination box, or use Select to cancel.',{exact:true}).waitFor()
+        await capture('cancel-connection')
+        await button('Select').tap()
+        assert.equal(await editor.locator('[data-diagram-kind="edge"]').count(),0)
+        await button('Add box').tap()
+        await editor.getByText('Tap or drag on empty canvas to place a box.',{exact:true}).waitFor()
+      } else await button('Add box').click()
+      const bounds=await stage.evaluate(el=>{
+        const {left,top}=el.getBoundingClientRect()
+        return {left,top,right:left+el.clientWidth,bottom:top+el.clientHeight}
+      })
+      const point={x:bounds.right-240,y:bounds.top+168}
+      if (touch || gesture==='collision') point.x=(bounds.left+bounds.right)/2
+      if (gesture==='collision') point.y=bounds.top+90
+      if (gesture==='edge') {
+        point.x=bounds.left+5
+        point.y=bounds.bottom-5
+      }
+      let placed=point
+      if (touch) {
+        await page.touchscreen.tap(point.x,point.y)
+      } else {
+        const drag=gesture==='drag'
+        await page.mouse.move(point.x-(drag?22:0),point.y-(drag?15:0))
+        await page.mouse.down()
+        if (drag) await page.mouse.move(point.x+22,point.y+15,{steps:5})
+        const outline=editor.locator('.diagram-draw-box')
+        placed=await center(outline)
+        if (gesture==='collision') assert.ok(placed.y>point.y)
+        else if (gesture!=='edge') near(placed,point)
+        const fullOutline=await outline.boundingBox()
+        assert.ok(fullOutline.x>=bounds.left && fullOutline.x+fullOutline.width<=bounds.right)
+        assert.ok(await outline.evaluate(el=>{
+          const {left,right,top,bottom}=el.getBoundingClientRect()
+          return [left+2,right-2].every(x=>[top+8,bottom-8].every(y=>document.elementFromPoint(x,y)===el.ownerSVGElement))
+        }))
+        await capture(gesture+'-preview')
+        await page.mouse.up()
+      }
+      await label.waitFor()
+      const newBox=editor.locator('[data-diagram-kind="node"][aria-pressed="true"] [data-diagram-anchor]')
+      near(await center(newBox),placed)
+      near(await center(label),placed)
+      if (touch) assert.equal(await button('Scroll diagram right').isVisible(),false)
+      await capture(gesture+'-label')
+      await label.fill('Delivery queue')
+      await label.press('Enter')
+      near(await center(newBox),placed)
+      if (touch) {
+        await editor.getByText('Drag to move the box. Use Rename to edit its label.',{exact:true}).waitFor()
+        await capture('rename')
+        await button('Rename').tap()
+        await label.waitFor()
+        assert.equal(await label.inputValue(),'Delivery queue')
+        await button('Cancel').tap()
+      } else await button('Cancel').click()
+      await editor.waitFor({state:'hidden'})
+    }
+    if (touch) {
+      await button('Edit diagram Minor overflow',page).tap()
+      const narrow=page.getByRole('dialog',{name:'Edit diagram · Minor overflow'})
+      const excess=await narrow.locator('.workspace-diagram-stage').evaluate(el=>el.scrollWidth-el.clientWidth)
+      assert.equal(excess,2,'The fixture must overflow by exactly two CSS pixels')
+      assert.equal(await narrow.getByText('Scroll sideways to see the full diagram').isVisible(),false)
+      await capture('minor-overflow')
+    }
+  })
+}
+
 test('a webhook diagram exposes overflow, clear ports and full selected labels',async t=>{
   const {page,store}=await workspace(t,false)
   await page.setViewportSize({width:1310,height:900})
@@ -3597,9 +3699,19 @@ test('a webhook diagram exposes overflow, clear ports and full selected labels',
   assert.equal(await stage.getAttribute('tabindex'),'0')
   const above=await hint.evaluate(el=>el.getBoundingClientRect().bottom<=el.parentElement.nextElementSibling.getBoundingClientRect().top)
   assert.ok(above)
-  await figure.getByRole('button',{name:'Scroll diagram right',exact:true}).click()
+  const left=figure.getByRole('button',{name:'Scroll diagram left',exact:true})
+  const right=figure.getByRole('button',{name:'Scroll diagram right',exact:true})
+  assert.equal(await left.isDisabled(),true)
+  assert.equal(await right.isEnabled(),true)
+  await right.click()
   await page.waitForFunction(()=>document.querySelector('#body .workspace-diagram-stage').scrollLeft>0)
+  await left.locator(':scope:enabled').waitFor()
+  await stage.evaluate(el=>{el.scrollLeft=el.scrollWidth})
+  await right.locator(':scope:disabled').waitFor()
+  assert.equal(await left.isEnabled(),true)
   await stage.evaluate(el=>{el.scrollLeft=0})
+  await left.locator(':scope:disabled').waitFor()
+  assert.equal(await right.isEnabled(),true)
   await stage.focus()
   await page.keyboard.press('ArrowRight')
   await page.waitForFunction(()=>document.querySelector('#body .workspace-diagram-stage').scrollLeft>0)
@@ -3978,7 +4090,12 @@ test('the desktop bridge renames, archives, and restores the selected chat and i
   const dialog=page.locator('#session-actions')
   const button=(name,scope=page)=>scope.getByRole('button',{name,exact:true})
   await prompt.fill('Draft for tomorrow')
-  await button('Actions for Draft for tomorrow',sidebar).press('Enter')
+  const actions=button('Actions for Draft for tomorrow',sidebar)
+  await actions.press('Enter')
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(await actions.evaluate(element=>element===document.activeElement),true)
+  await page.keyboard.press('Enter')
   await button('Rename',dialog).press('Enter')
   await dialog.getByRole('textbox',{name:'Session name'}).fill('Tomorrow’s discussion')
   await button('Save name',dialog).press('Enter')
@@ -3986,14 +4103,28 @@ test('the desktop bridge renames, archives, and restores the selected chat and i
   await button('Tomorrow’s discussion',sidebar).waitFor()
   await button('Actions for Tomorrow’s discussion',sidebar).press('Enter')
   await button('Archive…',dialog).press('Enter')
+  // Move focus as soon as the modal stops blocking the page. Its close event
+  // is dispatched later and must not take focus back from the next control.
+  await dialog.evaluate(modal=>{
+    const observer=new MutationObserver(()=>{
+      if (modal.open) return
+      observer.disconnect()
+      document.querySelector('#session-archives').focus()
+    })
+    observer.observe(modal,{attributes:true,attributeFilter:['open']})
+    modal.addEventListener('close',()=>{modal.dataset.closed='true'},{once:true})
+  })
   await button('Archive session',dialog).press('Enter')
-  await dialog.waitFor({state:'hidden'})
+  await page.locator('#session-actions[data-closed="true"]').waitFor({state:'attached'})
   assert.equal(state.sessions.find(session=>session.title==='Tomorrow’s discussion').archivedAt>0,true)
-  await button('Archived').press('Enter')
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'session-archives')
+  await page.keyboard.press('Enter')
   await button('Tomorrow’s discussion',sidebar).press('Enter')
   await button('Restore session').waitFor()
   assert.equal(await prompt.isVisible(),false)
-  await button('Restore session').press('Enter')
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'restore-session')
+  await page.keyboard.press('Enter')
   await prompt.waitFor()
+  assert.equal(await prompt.evaluate(element=>element===document.activeElement),true)
   assert.equal(await prompt.inputValue(),'Draft for tomorrow')
 })
