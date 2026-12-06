@@ -32,12 +32,44 @@ function codex(message) {
     const payload={threadId:thread,turnId:'turn'}
     send({id,result:{turn:{id:'turn'}}})
     send({method:'item/agentMessage/delta',params:{...payload,itemId:'answer',delta:'Codex accepted the message.'}})
+    if (params.input[0].text==='Hold for approval') {
+      send({id:71,method:'item/tool/requestUserInput',params:{...payload,
+        questions:[{id:'detail',header:'Detail',question:'Which detail should I check?',isOther:true}]}})
+    }
     respond(params.input,()=>send({method:'turn/completed',params:{...payload,turn:{id:'turn',status:'completed'}}}))
+  }
+  if (method==='turn/steer') {
+    const text=params.input[0].text
+    if (text==='Keep this rejected draft') {
+      const gate=setInterval(()=>{
+        if (!existsSync(join(__dirname,'reject-steer'))) return
+        clearInterval(gate)
+        send({id,error:{message:'This review turn cannot be steered.'}})
+      },25)
+      return
+    }
+    if (text==='Queue a second pass') {
+      send({id,error:{message:'No active turn to steer.'}})
+      send({method:'turn/completed',params:{threadId:thread,turn:{id:params.expectedTurnId,status:'completed'}}})
+      return
+    }
+    send({id,result:{turnId:params.expectedTurnId}})
+    send({method:'item/agentMessage/delta',params:{threadId:thread,turnId:params.expectedTurnId,
+      itemId:'reply-'+id,delta:'Codex continued after steering.'}})
+  }
+  if (method==='turn/interrupt') {
+    send({id,result:{}})
+    send({method:'turn/completed',params:{threadId:thread,turn:{id:'turn',status:'interrupted'}}})
   }
 }
 function claude(message) {
   if (message.type==='control_request' && message.request.subtype==='initialize') {
     send({type:'control_response',response:{subtype:'success',request_id:message.request_id,response:{commands:[],models:[]}}})
+  }
+  if (message.type==='control_request' && message.request.subtype==='interrupt') {
+    send({type:'control_response',response:{subtype:'success',request_id:message.request_id,response:{}}})
+    send({type:'assistant',session_id:thread,message:{id:'final-part',content:[{type:'text',text:'Claude saved the final partial response.'}]}})
+    send({type:'result',subtype:'success',is_error:false})
   }
   if (message.type==='user') {
     const index=process.argv.indexOf('--resume')

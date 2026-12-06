@@ -83,7 +83,7 @@ function mountRadioGroup(group, option, onSelect) {
 }
 
 export function mountSettingsPage(root, {
-  onThemeSelect, onDocFontSelect, onDensitySelect, getWorkspaceScope, getHarnesses, onOpenChange,
+  onThemeSelect, onDocFontSelect, onDensitySelect, onBusySubmitSelect, getWorkspaceScope, getHarnesses, onOpenChange,
 }) {
   const $ = id => root.getElementById(id)
   const trigger = $('settings-trigger')
@@ -98,6 +98,7 @@ export function mountSettingsPage(root, {
   const themeGroup = mountRadioGroup(gallery, 'themeOption', onThemeSelect)
   const fontGroup = mountRadioGroup($('settings-doc-font'), 'docFontOption', onDocFontSelect)
   const densityGroup = mountRadioGroup($('settings-ui-density'), 'densityOption', onDensitySelect)
+  const busySubmitGroup = mountRadioGroup($('settings-busy-submit'), 'busySubmitOption', onBusySubmitSelect)
   const upkeepGroup = mountRadioGroup($('settings-citation-upkeep'), 'upkeepOption', mode => {
     void saveWorkspace('set_citation_upkeep', {mode}, result => upkeepGroup.sync(result.mode), 'Citation upkeep saved.')
   })
@@ -114,12 +115,13 @@ export function mountSettingsPage(root, {
   let workspaceRequest = 0
   let pendingWrite
 
-  function syncAppearance({theme, docFont, uiDensity}) {
+  function syncAppearance({theme, docFont, uiDensity, busySubmitBehavior}) {
     const selectedTheme = resolveTheme(theme)
     $('settings-trigger-theme').textContent = selectedTheme.name
     themeGroup.sync(selectedTheme.id)
     fontGroup.sync(docFont)
     densityGroup.sync(uiDensity)
+    busySubmitGroup.sync(busySubmitBehavior)
   }
 
   const isOpen = () => !page.hidden

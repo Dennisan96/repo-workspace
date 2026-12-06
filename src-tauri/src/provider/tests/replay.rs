@@ -522,9 +522,9 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
     assert_eq!(
         catalog(),
         json!([
-            {"id":"codex","label":"Codex","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
-            {"id":"claude","label":"Claude Code","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
-            {"id":"fixture-stream","label":"Fixture Stream","canDiscoverCommands":false,"canListSessions":false,"canResumeInTerminal":false}
+            {"id":"codex","label":"Codex","steerMode":"native_in_turn","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
+            {"id":"claude","label":"Claude Code","steerMode":"interrupt_and_resume","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
+            {"id":"fixture-stream","label":"Fixture Stream","steerMode":"native_in_turn","canDiscoverCommands":false,"canListSessions":false,"canResumeInTerminal":false}
         ])
     );
     assert_eq!(
@@ -741,4 +741,314 @@ fn claude_replays_streamed_tool_input_and_authoritative_tool_results() {
     assert!(!append);
     assert_eq!(summary["kind"], "progress");
     assert_eq!(summary["output"], "Checked the command result.");
+}
+
+fn steer_input(id: &str) -> SteerInput {
+    SteerInput {
+        id: id.into(),
+        prompt: "Check the second attachment".into(),
+        images: Vec::new(),
+        skills: Vec::new(),
+    }
+}
+
+fn codex_before_acceptance() -> (Provider, Vec<Value>) {
+    let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), Some("untrusted"));
+    let replay = fixture(include_str!("fixtures/codex.ndjson"));
+    codex_initialized(&mut provider);
+    for message in &replay[1..4] {
+        provider.receive(message.clone());
+    }
+    (provider, replay)
+}
+
+#[test]
+fn codex_steers_the_confirmed_turn_with_rich_input_and_ignores_the_echo() {
+    let (mut provider, replay) = codex_before_acceptance();
+    provider.receive(replay[6].clone());
+    let mut steer = steer_input("follow-up");
+    steer.prompt = "/review the second attachment".into();
+    steer.skills = vec![SkillInput {
+        name: "review".into(),
+        path: "/missing/SKILL.md".into(),
+    }];
+    assert!(provider.steer(steer).err().unwrap().contains("unavailable"));
+
+    let mut steer = steer_input("follow-up");
+    steer.prompt = "/review the second attachment".into();
+    steer.skills = vec![SkillInput {
+        name: "review".into(),
+        path: "/repo/.agents/skills/review/SKILL.md".into(),
+    }];
+    steer.images = vec![crate::session_images::Image {
+        mime: "image/png".into(),
+        base64: "aW1hZ2U=".into(),
+    }];
+    let actions = provider.steer(steer).unwrap();
+    let message = write(&actions);
+    let id = message["id"].as_str().expect("string RPC id");
+    assert_eq!(
+        message,
+        &json!({"id":id,"method":"turn/steer","params":{
+            "threadId": CODEX_THREAD, "expectedTurnId": "fixture-turn",
+            "clientUserMessageId":"follow-up",
+            "input":[
+                {"type":"text","text":"/review the second attachment","text_elements":[]},
+                {"type":"skill","name":"review","path":"/repo/.agents/skills/review/SKILL.md"},
+                {"type":"image","url":"data:image/png;base64,aW1hZ2U="}
+            ]
+        }})
+    );
+    assert!(provider.steer(steer_input("while-pending")).is_err());
+    assert!(provider
+        .receive(json!({"id":"unrelated","result":{"turnId":"fixture-turn"}}))
+        .is_empty());
+    assert!(provider.receive(json!({"method":"item/completed","params":{
+        "threadId": CODEX_THREAD, "turnId":"fixture-turn",
+        "item":{"id":"provider-user-item","type":"userMessage","content":message["params"]["input"]}
+    }})).is_empty());
+    assert_eq!(
+        provider.receive(json!({"id":id,"result":{"turnId":"fixture-turn"}})),
+        [Action::SteerAccepted {
+            id: "follow-up".into()
+        }]
+    );
+    assert!(provider
+        .receive(json!({"id":id,"result":{"turnId":"fixture-turn"}}))
+        .is_empty());
+
+    let mut steer = steer_input("manual");
+    steer.prompt = "/review the second attachment".into();
+    let next = provider.steer(steer).unwrap();
+    assert_ne!(write(&next)["id"], id);
+    assert_eq!(
+        write(&next)["params"]["input"][1],
+        message["params"]["input"][1]
+    );
+}
+
+#[test]
+fn codex_only_retries_steer_rejections_from_a_turn_race() {
+    let (mut provider, replay) = codex_before_acceptance();
+    provider.receive(replay[6].clone());
+    for (reason, retry_as_next_turn) in [
+        (
+            "expected active turn id `fixture-turn` but found `new-turn`",
+            true,
+        ),
+        ("no active turn to steer", true),
+        ("cannot steer a review turn", false),
+        ("cannot steer a compact turn", false),
+        ("expectedTurnId must not be empty", false),
+    ] {
+        let actions = provider.steer(steer_input("follow-up")).unwrap();
+        let response = json!({"id":write(&actions)["id"],"error":{"code":-32600,"message":reason}});
+        assert_eq!(
+            provider.receive(response),
+            [Action::SteerRejected {
+                id: "follow-up".into(),
+                reason: reason.into(),
+                retry_as_next_turn,
+            }]
+        );
+    }
+    let actions = provider.steer(steer_input("follow-up")).unwrap();
+    assert_eq!(
+        provider.receive(json!({"id":write(&actions)["id"],"result":{}})),
+        [Action::SteerRejected {
+            id: "follow-up".into(),
+            reason: "Codex did not confirm the steer.".into(),
+            retry_as_next_turn: false,
+        }]
+    );
+}
+
+#[test]
+fn steer_requires_acceptance_and_waits_for_input_and_stops() {
+    let (mut provider, replay) = codex_before_acceptance();
+    assert!(provider.steer(steer_input("early")).is_err());
+    provider.receive(replay[6].clone());
+    provider.receive(replay[7].clone());
+    assert_eq!(
+        provider.steer(steer_input("needs-approval")).unwrap_err(),
+        "Answer the pending request before steering."
+    );
+    provider.interrupt().unwrap();
+    assert_eq!(
+        provider.steer(steer_input("stopping")).unwrap_err(),
+        "This turn is stopping."
+    );
+
+    let (mut provider, replay) = codex_before_acceptance();
+    provider.receive(replay[6].clone());
+    provider.receive(json!({"method":"turn/completed","params":{
+        "threadId":CODEX_THREAD,"turn":{"id":"fixture-turn","status":"completed"}
+    }}));
+    assert!(provider.steer(steer_input("late")).is_err());
+}
+
+// Claude graceful interrupt hardening.
+
+#[test]
+fn claude_interrupt_preserves_streamed_text_and_tool_results_until_terminal_result() {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), Some("plan"));
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    provider.start("Review the design").unwrap();
+    let initialized = provider.receive(replay[1].clone());
+    assert!(initialized.contains(&Action::Identity(CLAUDE_SESSION.into())));
+    assert!(provider
+        .receive(replay[0].clone())
+        .contains(&Action::Accepted));
+    let mut tool = replay[7].clone();
+    tool["message"]["content"] = json!([
+        {"type":"tool_use","id":"tool-edit","name":"Edit","input":{"file_path":"/repo/README.md"}}
+    ]);
+    assert_eq!(
+        item(&provider.receive(tool), "tool-edit").0["state"],
+        "Working"
+    );
+
+    let stopped = provider.interrupt().unwrap();
+    let id = &write(&stopped)["request_id"];
+    assert!(provider
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success","request_id":id}})
+        )
+        .is_empty());
+    let partial = provider.receive(replay[2].clone());
+    let (entry, append) = item(&partial, "msg_01:0");
+    assert_eq!(entry["text"], "Reviewing ");
+    assert!(append);
+
+    let tool = provider.receive(replay[6].clone());
+    assert_eq!(item(&tool, "tool-edit").0["state"], "Failed");
+    assert!(provider
+        .receive(json!({
+            "type":"assistant","is_api_error_message":true,"error":"aborted",
+            "message":{"id":"abort","content":[{"type":"text","text":"Request aborted"}]}
+        }))
+        .is_empty());
+    let result = provider.receive(json!({
+        "type":"result","subtype":"error_during_execution","is_error":true,
+        "session_id":CLAUDE_SESSION,"errors":["Request aborted"]
+    }));
+    assert_eq!(
+        result,
+        vec![Action::Finished {
+            error: Some("Turn stopped.".into())
+        }]
+    );
+    assert_eq!(provider.context.identity.as_deref(), Some(CLAUDE_SESSION));
+}
+
+#[test]
+fn claude_interrupt_immediately_answers_late_controls_without_opening_requests() {
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    for identified in [false, true] {
+        let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+        provider.start("Review the design").unwrap();
+        if identified {
+            provider.receive(replay[1].clone());
+            let opened = provider.receive(replay[5].clone());
+            let id = request(&opened)["id"].as_str().unwrap();
+            let stop = provider.interrupt().unwrap();
+            assert!(stop.contains(&Action::RequestClosed(id.into())));
+            assert!(provider.answer(id, json!({})).is_err());
+        } else {
+            provider.interrupt().unwrap();
+        }
+
+        let approval = provider.receive(replay[3].clone());
+        assert_eq!(
+            approval,
+            vec![Action::Write(json!({
+                "type":"control_response","response":{"subtype":"success","request_id":"request-read",
+                    "response":{"behavior":"deny","message":"Turn stopped."}}
+            }))]
+        );
+        for (control, id) in [
+            (replay[5].clone(), "request-question"),
+            (
+                json!({"type":"control_request","request_id":"other","request":{"subtype":"other"}}),
+                "other",
+            ),
+        ] {
+            assert_eq!(
+                provider.receive(control),
+                vec![Action::Write(json!({
+                    "type":"control_response","response":{"subtype":"error","request_id":id,"error":"Turn stopped."}
+                }))]
+            );
+        }
+        assert!(provider.context.requests.is_empty());
+        assert_eq!(
+            error(&provider.receive(replay[12].clone())),
+            "Turn stopped."
+        );
+    }
+}
+
+#[test]
+fn claude_interrupt_closes_active_and_late_child_subagents_and_their_tools() {
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    provider.start("Delegate a review").unwrap();
+    provider.receive(replay[1].clone());
+    for (id, name) in [("done", "Agent"), ("active", "Task"), ("paused", "Agent")] {
+        provider.receive(json!({
+            "type":"assistant","message":{"id":id,"content":[{"type":"tool_use","id":id,"name":name,"input":{}}]}
+        }));
+        provider.receive(
+            json!({"type":"system","subtype":"task_started","task_id":id,"tool_use_id":id}),
+        );
+    }
+    let status = |id, state| json!({"type":"system","subtype":"task_updated","task_id":id,"patch":{"status":state}});
+    provider.receive(status("done", "completed"));
+    provider.receive(status("paused", "paused"));
+    let child_tool = |tool: &str| {
+        json!({
+            "type":"assistant","parent_tool_use_id":"active",
+            "message":{"id":tool,"content":[{"type":"tool_use","id":tool,"name":"Read","input":{}}]}
+        })
+    };
+    provider.receive(child_tool("read"));
+    provider.receive(child_tool("completed-read"));
+    provider.receive(json!({
+        "type":"user","parent_tool_use_id":"active",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"completed-read","content":"Read complete"}]}
+    }));
+
+    let stopped = provider.interrupt().unwrap();
+    for id in [
+        r#"subagent:"active""#,
+        r#"subagent:"paused""#,
+        r#"subagent:"active":entry:"read""#,
+    ] {
+        assert_eq!(item(&stopped, id).0["state"], "Interrupted");
+    }
+    assert_eq!(stopped.len(), 4); // One interrupt write and three changed items.
+    assert!(provider.receive(status("active", "running")).is_empty());
+    let late_tool = provider.receive(child_tool("late-read"));
+    assert_eq!(
+        late_tool.last(),
+        Some(&Action::Item {
+            item: json!({"id":r#"subagent:"active":entry:"late-read""#,"kind":"activity",
+            "state":"Interrupted","childId":r#"subagent:"active""#}),
+            append: false,
+        })
+    );
+
+    let late_agent = provider.receive(json!({
+        "type":"assistant","message":{"id":"late","content":[{"type":"tool_use","id":"late","name":"Agent","input":{}}]}
+    }));
+    assert!(late_agent
+        .iter()
+        .any(|action| matches!(action, Action::Item {item,..}
+        if item["id"] == r#"subagent:"late""# && item["state"] == "Interrupted")));
+    assert_eq!(
+        provider.receive(replay[12].clone()).last(),
+        Some(&Action::Finished {
+            error: Some("Turn stopped.".into())
+        })
+    );
 }

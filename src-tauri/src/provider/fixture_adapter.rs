@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) static REGISTRATION: Registration = Registration {
+    steer_mode: SteerMode::NativeInTurn,
     terminal_resume: None,
     confirm_resume: None,
     id: "fixture-stream",
@@ -38,7 +39,21 @@ impl Adapter for Fixture {
             cx.accept(out);
         }
         if let Some(fragment) = string(&message["fragment"]) {
-            cx.items.text("reply", fragment, true, false, out);
+            let id = string(&message["fragmentId"]).unwrap_or("reply");
+            cx.items.text(id, fragment, true, false, out);
+        }
+        if let Some(id) = string(&message["steerAck"]) {
+            out.push(Action::SteerAccepted { id: id.into() });
+        }
+        if let (Some(id), Some(reason)) = (
+            string(&message["steerError"]["id"]),
+            string(&message["steerError"]["reason"]),
+        ) {
+            out.push(Action::SteerRejected {
+                id: id.into(),
+                reason: reason.into(),
+                retry_as_next_turn: message["steerError"]["retryAsNextTurn"] == true,
+            });
         }
         if let Some(request) = message.get("confirm") {
             cx.approve(
@@ -59,6 +74,18 @@ impl Adapter for Fixture {
 
     fn interrupt(&mut self, _: &Context, out: &mut Vec<Action>) {
         out.push(Action::Write(json!({"stop":true})));
+    }
+
+    fn steer(
+        &mut self,
+        _: &mut Context,
+        steer: SteerInput,
+        out: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        out.push(Action::Write(
+            json!({"steer":steer.id,"prompt":steer.prompt}),
+        ));
+        Ok(())
     }
 }
 

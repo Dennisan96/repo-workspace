@@ -1,10 +1,20 @@
 use super::{claude, codex, Adapter};
 use anyhow::{bail, Result};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderKind(&'static str);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerMode {
+    #[allow(dead_code)] // Available for providers without either steering mode.
+    None,
+    NativeInTurn,
+    InterruptAndResume,
+}
 
 type Discover = fn(&Path, &Path) -> Result<Value>;
 type NativeList = fn(&Path, &Path, Option<&str>) -> Result<Value>;
@@ -24,6 +34,7 @@ pub(super) struct Registration {
     pub(super) different_session: &'static str,
     pub(super) valid_resume_id: fn(&str) -> bool,
     pub(super) permission_modes: &'static [(&'static str, &'static str)],
+    pub(super) steer_mode: SteerMode,
     pub(super) adapter: fn() -> Box<dyn Adapter>,
     pub(super) terminal_resume: Option<&'static [&'static str]>,
     pub(super) confirm_resume: Option<ConfirmResume>,
@@ -46,6 +57,7 @@ pub fn catalog() -> Value {
             json!({
                 "id": provider.id,
                 "label": provider.label,
+                "steerMode": kind.steer_mode(),
                 "canDiscoverCommands": provider.discover_commands.is_some(),
                 "canListSessions": provider.sessions.is_some(),
                 "canResumeInTerminal": provider.terminal_resume.is_some(),
@@ -70,6 +82,10 @@ impl ProviderKind {
 
     pub fn label(self) -> &'static str {
         self.registration().label
+    }
+
+    pub fn steer_mode(self) -> SteerMode {
+        self.registration().steer_mode
     }
 
     pub fn terminal_resume(self) -> Result<&'static [&'static str]> {

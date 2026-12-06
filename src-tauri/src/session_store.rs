@@ -44,6 +44,10 @@ fn validate_workspace_pref(key: &str, value: &str) -> Result<()> {
         "theme" => ensure!(valid_theme(value), "Unknown workspace theme"),
         "docFont" => ensure!(valid_doc_font(value), "Unknown document heading font"),
         "uiDensity" => ensure!(valid_ui_density(value), "Unknown interface density"),
+        "busySubmitBehavior" => ensure!(
+            matches!(value, "queue" | "steer"),
+            "Unknown follow-up behavior"
+        ),
         _ => anyhow::bail!("Unsupported workspace preference"),
     }
     Ok(())
@@ -162,12 +166,51 @@ pub struct Turn {
     pub uncertain_acknowledged: bool,
     pub requests: Vec<Value>,
     pub user_item: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steered_items: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_steer: Option<PendingSteer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_steer_error: Option<SteerRejection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered_stop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Value>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub requested_settings: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     provisional_identity: Option<ProvisionalIdentity>,
+}
+
+impl Turn {
+    fn user_items(&self) -> impl Iterator<Item = (&str, &Value)> {
+        std::iter::once((self.run_id.as_str(), &self.user_item)).chain(
+            self.steered_items
+                .iter()
+                .filter_map(|item| Some((item["id"].as_str()?, item))),
+        )
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSteer {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_version: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerRejection {
+    pub id: String,
+    pub reason: String,
+    pub retry_as_next_turn: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -184,6 +227,8 @@ pub struct Snapshot {
     pub turn: Option<Turn>,
     #[serde(rename = "streamCursor", skip_serializing_if = "Option::is_none")]
     pub stream_cursor: Option<Cursor>,
+    #[serde(rename = "pendingSteer", skip_serializing_if = "Option::is_none")]
+    pub pending_steer: Option<PendingSteer>,
     #[serde(rename = "nativeHandoff", skip_serializing_if = "std::ops::Not::not")]
     pub native_handoff: bool,
     #[serde(skip)]
@@ -206,6 +251,41 @@ impl Snapshot {
 
     pub fn turn_mut(&mut self) -> &mut Turn {
         self.turn.as_mut().expect("claimed turn")
+    }
+
+    pub fn steer_pending(&mut self, pending: PendingSteer) {
+        self.pending_steer = Some(pending.clone());
+        let turn = self.turn_mut();
+        turn.pending_steer = Some(pending);
+        turn.last_steer_error = None;
+    }
+
+    fn steer_clear_pending(&mut self) {
+        self.pending_steer = None;
+        self.turn_mut().pending_steer = None;
+    }
+
+    pub fn steer_accept(&mut self, id: &str, mut item: Value) -> Op {
+        self.steer_clear_pending();
+        let turn = self.turn_mut();
+        item["id"] = json!(id);
+        item["steered"] = json!(true);
+        item["turnRunId"] = json!(turn.run_id);
+        turn.steered_items.push(item.clone());
+        self.chat["items"]
+            .as_array_mut()
+            .expect("chat items")
+            .push(item.clone());
+        Op::upsert(item)
+    }
+
+    pub fn steer_reject(&mut self, id: String, reason: String, retry_as_next_turn: bool) {
+        self.steer_clear_pending();
+        self.turn_mut().last_steer_error = Some(SteerRejection {
+            id,
+            reason,
+            retry_as_next_turn,
+        });
     }
 
     // The harness can allocate an ID before it accepts a prompt. Journal it
@@ -372,6 +452,13 @@ impl Snapshot {
     }
 
     pub fn finish(&mut self, status: Status, error: Option<String>) -> Vec<Op> {
+        if let Some(pending) = &self.pending_steer {
+            self.steer_reject(
+                pending.id.clone(),
+                "The turn ended before the agent confirmed the steer.".into(),
+                status == Status::Completed,
+            );
+        }
         if status == Status::Uncertain {
             self.promote_identity();
         } else {
@@ -379,10 +466,13 @@ impl Snapshot {
         }
         let turn = self.turn_mut();
         turn.state = status;
-        turn.error = error.clone();
+        let steered_stop = turn.steered_stop && status == Status::Interrupted;
+        turn.error = if steered_stop { None } else { error.clone() };
         turn.requests.clear();
         let prefix = format!("{}:", turn.run_id);
-        let notice = error
+        let notice = (!steered_stop)
+            .then_some(error)
+            .flatten()
             .filter(|_| turn.accepted)
             .map(|text| json!({"id":format!("{prefix}error"),"kind":"notice","text":text}));
         let mut ops = Vec::new();
@@ -442,7 +532,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 7;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
@@ -467,6 +557,15 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
             tx.execute_batch(
                 "ALTER TABLE session_drafts ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
             )?;
+        }
+        ensure_followup_schema(&tx)?;
+        let has_steer_target: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_followups') WHERE name='steer_for_run')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_steer_target {
+            tx.execute_batch("ALTER TABLE session_followups ADD COLUMN steer_for_run TEXT")?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -537,15 +636,6 @@ fn initialize_schema(db: &Connection) -> Result<()> {
             draft INTEGER NOT NULL,
             added_at INTEGER NOT NULL,
             PRIMARY KEY(session,id)
-         );
-         CREATE TABLE IF NOT EXISTS session_followups(
-            session TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            after_run TEXT NOT NULL,
-            submission TEXT NOT NULL,
-            draft TEXT NOT NULL,
-            attempt_run TEXT,
-            blocked TEXT
          );
          CREATE TABLE IF NOT EXISTS pending_submissions(
             run_id TEXT PRIMARY KEY,
@@ -631,6 +721,58 @@ fn initialize_schema(db: &Connection) -> Result<()> {
              BEGIN SELECT RAISE(ABORT,'This session was deleted.'); END;"
         ))?;
     }
+    Ok(())
+}
+
+fn ensure_followup_schema(db: &Connection) -> Result<()> {
+    const QUEUE_SCHEMA: &str = "
+        CREATE TABLE IF NOT EXISTS session_followups(
+            session TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            after_run TEXT NOT NULL,
+            submission TEXT NOT NULL,
+            draft TEXT NOT NULL,
+            attempt_run TEXT,
+            blocked TEXT,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(session, run_id)
+        );
+        CREATE TABLE IF NOT EXISTS session_queue_state(
+            session TEXT PRIMARY KEY,
+            paused_reason TEXT NOT NULL
+        );";
+    let ordered: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_followups') WHERE name='position')",
+        [],
+        |row| row.get(0),
+    )?;
+    if ordered {
+        return Ok(());
+    }
+    let legacy = legacy_table_exists(db, "session_followups")?;
+    if legacy {
+        db.execute_batch("ALTER TABLE session_followups RENAME TO legacy_session_followups;")?;
+    }
+    db.execute_batch(QUEUE_SCHEMA)?;
+    if legacy {
+        db.execute_batch(
+            "INSERT INTO session_followups
+             SELECT session,run_id,1,after_run,submission,draft,attempt_run,blocked,0
+             FROM legacy_session_followups;
+             INSERT INTO session_queue_state SELECT session,blocked FROM legacy_session_followups
+             WHERE blocked IS NOT NULL;
+             DROP TABLE legacy_session_followups;",
+        )?;
+    }
+    db.execute_batch(
+        "CREATE INDEX session_followups_order ON session_followups(session,position);
+         CREATE TRIGGER reset_empty_session_queue AFTER DELETE ON session_followups
+         WHEN NOT EXISTS(SELECT 1 FROM session_followups WHERE session=old.session)
+         BEGIN
+             DELETE FROM session_queue_state WHERE session=old.session;
+         END;",
+    )?;
     Ok(())
 }
 
@@ -1238,23 +1380,31 @@ fn sync_turn_comments(db: &Connection, session: &str, turn: &Turn, chat: &Value)
     if !turn.accepted {
         return Ok(());
     }
-    sync_comment_item(db, session, &turn.run_id, &turn.user_item, || {
-        let prefix = format!("{}:", turn.run_id);
-        chat["items"]
-            .as_array()?
-            .iter()
-            .rev()
-            .take_while(|item| {
-                item["id"]
+    for (id, item) in turn.user_items() {
+        sync_comment_item(db, session, id, item, || {
+            latest_segment_reply(chat, &turn.run_id, id)
+        })?;
+    }
+    Ok(())
+}
+
+fn latest_segment_reply<'a>(chat: &'a Value, run: &str, user_item_id: &str) -> Option<&'a str> {
+    let items = chat["items"].as_array()?;
+    let start = items.iter().position(|item| item["id"] == user_item_id)?;
+    let prefix = format!("{run}:");
+    items[start + 1..]
+        .iter()
+        .take_while(|item| item["kind"] != "user")
+        .filter(|item| {
+            item["kind"] == "assistant"
+                && item["childId"].is_null()
+                && item["id"]
                     .as_str()
-                    .is_some_and(|id| id == turn.run_id || id.starts_with(&prefix))
-            })
-            .find_map(|item| {
-                (item["kind"] == "assistant")
-                    .then(|| item["text"].as_str())
-                    .flatten()
-            })
-    })
+                    .is_some_and(|id| id.starts_with(&prefix))
+        })
+        .filter_map(|item| item["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .last()
 }
 
 fn sync_comment_item<'a>(
@@ -1280,7 +1430,7 @@ fn sync_comment_item<'a>(
     } else {
         None
     };
-    let pinned = turn_doc_id(db, session, turn_id)?;
+    let pinned = turn_doc_id(db, session, item["turnRunId"].as_str().unwrap_or(turn_id))?;
     let active = active_doc_id(db, session)?;
     for reference in comment_refs {
         let Some(comment_id) = reference["id"].as_str() else {
@@ -1355,19 +1505,7 @@ fn link_chat_comment_reply(
     ) else {
         return Ok(());
     };
-    let prefix = format!("{run}:");
-    let reply = chat["items"].as_array().and_then(|items| {
-        items.iter().rev().find_map(|item| {
-            (item["kind"] == "assistant"
-                && item["childId"].is_null()
-                && item["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(&prefix)))
-            .then(|| item["text"].as_str())
-            .flatten()
-            .filter(|text| !text.trim().is_empty())
-        })
-    });
+    let reply = latest_segment_reply(chat, run, user_item["id"].as_str().unwrap_or(run));
     let Some(reply) = reply else {
         return Ok(());
     };
@@ -1575,6 +1713,7 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
         "theme": read_appearance_pref(db, "theme", DEFAULT_THEME)?,
         "docFont": read_appearance_pref(db, "docFont", "theme")?,
         "uiDensity": read_appearance_pref(db, "uiDensity", "comfortable")?,
+        "busySubmitBehavior": read_appearance_pref(db, "busySubmitBehavior", "queue")?,
     }))
 }
 
@@ -1717,6 +1856,29 @@ pub fn set_workspace_pref(db: &Connection, key: &str, value: &str) -> Result<()>
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
     )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn busy_submit_behavior_defaults_validates_and_survives_reopening() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = "busySubmitBehavior";
+    let db = open(dir.path())?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "queue");
+    set_workspace_pref(&db, key, "steer")?;
+    assert!(set_workspace_pref(&db, key, "send").is_err());
+    drop(db);
+
+    let db = open(dir.path())?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "steer");
+    set_workspace_pref(&db, key, "queue")?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "queue");
+    db.execute(
+        "UPDATE workspace_prefs SET value = 'invalid' WHERE key = ?",
+        [key],
+    )?;
+    assert_eq!(list_sessions(&db, dir.path())?[key], "queue");
     Ok(())
 }
 
@@ -2352,11 +2514,13 @@ pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
         Some(progress) => (Some(progress.turn), progress.stream_cursor),
         None => (None, None),
     };
+    let pending_steer = turn.as_ref().and_then(|turn| turn.pending_steer.clone());
     Ok(Snapshot {
         revision,
         chat,
         turn,
         stream_cursor,
+        pending_steer,
         native_handoff,
         delivery,
     })
@@ -2604,8 +2768,13 @@ pub fn claim(
         uncertain_acknowledged: false,
         requests: Vec::new(),
         user_item: intent.submission.user_item.clone(),
+        steered_items: Vec::new(),
+        pending_steer: None,
+        last_steer_error: None,
+        steered_stop: false,
         error: None,
         settings: None,
+        requested_settings: intent.submission.settings.clone(),
         provisional_identity: None,
     };
     let mut stored_intent = serde_json::to_value(intent)?;
@@ -2633,6 +2802,7 @@ pub fn claim(
     current.revision = revision;
     current.turn = Some(turn);
     current.stream_cursor = stream_cursor;
+    current.pending_steer = None;
     current.delivery = false;
     Ok((current, ops))
 }
@@ -2646,8 +2816,19 @@ pub fn update(
     if previous == snapshot {
         return Ok(());
     }
-    let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    update_in(&tx, session, previous, snapshot)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn update_in(
+    tx: &rusqlite::Transaction<'_>,
+    session: &str,
+    previous: &Snapshot,
+    snapshot: &mut Snapshot,
+) -> Result<()> {
+    let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
     ensure!(
         tx.execute(
             "UPDATE chat_heads SET revision=revision+1 WHERE session=? AND revision=? AND run=?",
@@ -2671,18 +2852,47 @@ pub fn update(
         "The agent turn is unavailable."
     );
     if turn.accepted && !previous.turn.as_ref().is_some_and(|turn| turn.accepted) {
-        crate::session_images::set_draft(&tx, session, &turn.user_item, false)?;
+        crate::session_images::set_draft(tx, session, &turn.user_item, false)?;
         tx.execute(
             "DELETE FROM session_followups WHERE session=? AND attempt_run=?",
             params![session, turn.run_id],
         )?;
     }
+    let prior = previous.turn.as_ref();
+    if prior.is_some_and(|turn| turn.steered_stop) && !turn.steered_stop {
+        crate::session_followup::cancel_steer_stop(tx, session, &turn.run_id)?;
+    }
+    if let Some(reason) = crate::session_followup::failure_reason(turn.state)
+        .filter(|_| !turn.steered_stop || turn.state != Status::Interrupted)
+    {
+        if previous
+            .turn
+            .as_ref()
+            .is_none_or(|prior| prior.state != turn.state)
+        {
+            crate::session_followup::pause(tx, session, reason)?;
+        }
+    }
     if previous.chat != snapshot.chat {
+        let previous_steer_count = previous
+            .turn
+            .as_ref()
+            .map_or(0, |turn| turn.steered_items.len());
+        for item in turn.steered_items.iter().skip(previous_steer_count) {
+            if let Some(pending) = previous
+                .pending_steer
+                .as_ref()
+                .filter(|pending| item["id"] == pending.id)
+            {
+                crate::session_followup::accept_steer(tx, session, pending)?;
+            }
+            crate::session_images::set_draft(tx, session, item, false)?;
+        }
         tx.execute(
             "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
             params![session, serde_json::to_string(&snapshot.chat)?],
         )?;
-        sync_turn_comments(&tx, session, turn, &snapshot.chat)?;
+        sync_turn_comments(tx, session, turn, &snapshot.chat)?;
         let title = snapshot.chat["title"].as_str();
         let harness = snapshot.chat["harness"].as_str();
         let remote = snapshot.chat["remote"].as_str();
@@ -2754,9 +2964,10 @@ pub fn update(
             .as_ref()
             .is_some_and(|turn| turn.state.active())
     {
-        link_chat_comment_reply(&tx, session, &turn.run_id, &turn.user_item, &snapshot.chat)?;
+        for (_, item) in turn.user_items() {
+            link_chat_comment_reply(tx, session, &turn.run_id, item, &snapshot.chat)?;
+        }
     }
-    tx.commit()?;
     snapshot.revision = previous.revision + 1;
     Ok(())
 }

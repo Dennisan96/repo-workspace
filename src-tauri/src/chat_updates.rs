@@ -115,8 +115,13 @@ pub enum Body {
     rename_all_fields = "camelCase"
 )]
 pub enum Scope {
-    Draft { draft_version: String },
-    Followup { followup: Value },
+    Draft {
+        draft_version: String,
+    },
+    Followup {
+        #[serde(flatten)]
+        view: crate::session_followup::QueueView,
+    },
     Snapshot,
     Catalog,
 }
@@ -280,6 +285,15 @@ impl Publisher {
         // Serialize enqueue with the publish path and other invalidations.
         let _history = self.history.lock().unwrap();
         self.send(self.invalidation(session, revision, scope));
+    }
+
+    pub fn queue_updated(&self, db: &rusqlite::Connection, session: &str, revision: i64) {
+        // Read and enqueue together so overlapping updates cannot publish an older queue last.
+        let _history = self.history.lock().unwrap();
+        match crate::session_followup::view(db, session) {
+            Ok(view) => self.send(self.invalidation(session, revision, Scope::Followup { view })),
+            Err(error) => eprintln!("Could not read queued messages: {error}"),
+        }
     }
 
     fn send(&self, frame: Arc<Frame>) {
@@ -490,13 +504,9 @@ mod tests {
         for seq in 2..=OUTBOX_FRAMES as u64 + 5 {
             delta(&publisher, "a", "run", seq);
         }
-        publisher.invalidate(
-            "a",
-            3,
-            Scope::Followup {
-                followup: Value::Null,
-            },
-        );
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::session_store::open(root.path()).unwrap();
+        publisher.queue_updated(&db, "a", 3);
         unblock.send(()).unwrap();
         for _ in 0..=OUTBOX_FRAMES {
             assert_eq!(
@@ -510,5 +520,7 @@ mod tests {
         let sideband = receive.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(sideband["scope"], "followup");
         assert_eq!(sideband.get("followup"), Some(&json!(null)));
+        assert_eq!(sideband["queue"], json!([]));
+        assert_eq!(sideband.get("queuePausedReason"), Some(&json!(null)));
     }
 }

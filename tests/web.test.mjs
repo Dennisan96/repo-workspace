@@ -2482,30 +2482,44 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
 
     const submit=await first.evaluate(()=>window.chatFixtureSubmission)
     const queuedId='d0000000-0000-4000-8000-000000000001'
+    const nextId='d0000000-0000-4000-8000-000000000002'
     const draftVersion='fixture-followup-draft'
-    await first.evaluate(async ({sessionId,request,queuedId,draftVersion,runId})=>{
+    const queueItem=(id,text,version)=>first.evaluate(async ({sessionId,request,id,text,version,runId})=>{
       const {invoke}=window.chatFixtureTransport
-      const text='Queued fixture follow-up'
-      await invoke('save_session_draft',{sessionId,text,textId:queuedId,references:[],version:draftVersion})
-      await invoke('queue_followup',{sessionId,afterRun:runId,draftVersion,submission:{
-        ...request.args,runId:queuedId,prompt:text,userItem:{id:queuedId,kind:'user',text},
+      await invoke('save_session_draft',{sessionId,text,textId:id,references:[],version})
+      await invoke('queue_followup',{sessionId,afterRun:runId,draftVersion:version,submission:{
+        ...request.args,runId:id,prompt:text,userItem:{id,kind:'user',text},
       }})
-    },{...submit,queuedId,draftVersion,runId:before.turn.runId})
-    await peer.waitForFunction(id=>window.chatFixtureFrames.some(({frame})=>
-      frame.scope==='followup'&&frame.followup?.id===id),queuedId)
-    await peer.locator('#queued-followup').getByText('Queued fixture follow-up',{exact:true}).waitFor()
+    },{...submit,id,text,version,runId:before.turn.runId})
+    const queue=peer.getByRole('region',{name:'Queue tray'})
+    const queueRows=queue.getByRole('listitem')
+    const expectQueue=async ids=>{
+      await peer.waitForFunction(ids=>{
+        const latest=window.chatFixtureFrames.findLast(({frame})=>frame.scope==='followup')?.frame
+        return latest?.queue?.map(item=>item.id).join(',')===ids.join(',') &&
+          (latest?.followup?.id ?? null)===(ids[0] ?? null)
+      },ids)
+      await peer.waitForFunction(ids=>Array.from(document.querySelectorAll('#queue-items > [data-id]'),
+        row=>row.dataset.id).join(',')===ids.join(','),ids)
+    }
+    await queueItem(queuedId,'Queued fixture follow-up',draftVersion)
+    await queueItem(nextId,'Second fixture follow-up','fixture-next-draft')
+    await expectQueue([queuedId,nextId])
+    await queueRows.first().getByText('Queued fixture follow-up',{exact:true}).waitFor()
+    await queueRows.last().getByText('Second fixture follow-up',{exact:true}).waitFor()
     const draftFrame=await peer.evaluate(version=>window.chatFixtureFrames.find(({frame})=>
       frame.scope==='draft'&&frame.draftVersion===version)?.frame,draftVersion)
     assert.deepEqual(Object.keys(draftFrame).sort(),
       ['draftVersion','durableRevision','hostEpoch','kind','runId','scope','seq','sessionId','v'])
-    await first.evaluate(({sessionId,queuedId})=>
-      window.chatFixtureTransport.invoke('restore_followup',{sessionId,id:queuedId}),{sessionId,queuedId})
-    await peer.waitForFunction(id=>{
-      const frames=window.chatFixtureFrames.map(({frame})=>frame)
-      const queued=frames.findIndex(frame=>frame.scope==='followup'&&frame.followup?.id===id)
-      return queued>=0&&frames.slice(queued+1).some(frame=>frame.scope==='followup'&&frame.followup===null)
-    },queuedId)
-    await peer.locator('#queued-followup').waitFor({state:'hidden'})
+    await first.evaluate(({sessionId,nextId,queuedId})=>window.chatFixtureTransport.invoke('reorder_followup',
+      {sessionId,id:nextId,beforeId:queuedId}),{sessionId,nextId,queuedId})
+    await expectQueue([nextId,queuedId])
+    await first.evaluate(({sessionId,nextId})=>
+      window.chatFixtureTransport.invoke('restore_followup',{sessionId,id:nextId}),{sessionId,nextId})
+    await expectQueue([queuedId])
+    await first.evaluate(sessionId=>window.chatFixtureTransport.invoke('clear_queue',{sessionId}),sessionId)
+    await expectQueue([])
+    await queue.waitFor({state:'hidden'})
 
     await writeFile(join(dir,'overflow'),'go')
     // The peer must have automatically restored its subscription to receive this.

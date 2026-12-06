@@ -226,6 +226,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
         theme:resolveTheme(state.prefs.theme).id,
         docFont:resolveDocFont(state.prefs.docFont),
         uiDensity:resolveUiDensity(state.prefs.uiDensity),
+        busySubmitBehavior:state.prefs.busySubmitBehavior ?? 'queue',
       }
     }
     if(cmd==='upsert_session') {
@@ -257,10 +258,11 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return null
     }
     if(cmd==='set_workspace_pref') {
-      if (!['activeSession','sidebarCollapsed','theme','docFont','uiDensity'].includes(data.key)) throw new Error('Unsupported workspace preference')
+      if (!['activeSession','sidebarCollapsed','theme','docFont','uiDensity','busySubmitBehavior'].includes(data.key)) throw new Error('Unsupported workspace preference')
       if (data.key==='theme' && resolveTheme(data.value).id!==data.value) throw new Error('Unknown workspace theme')
       if (data.key==='docFont' && resolveDocFont(data.value)!==data.value) throw new Error('Unknown document heading font')
       if (data.key==='uiDensity' && resolveUiDensity(data.value)!==data.value) throw new Error('Unknown interface density')
+      if (data.key==='busySubmitBehavior' && !['queue','steer'].includes(data.value)) throw new Error('Unknown follow-up behavior')
       state.prefs[data.key]=data.value
       return null
     }
@@ -628,6 +630,33 @@ test('Settings applies appearance choices and returns to the active session', as
   await panel.waitFor({state:'hidden'})
   await prompt.waitFor()
   assert.equal(await prompt.inputValue(),'')
+})
+
+test('Agents settings default to queue, support arrow keys, and restore follow-up behavior after reload', async t=>{
+  const {page,state}=await workspace(t,false)
+  const group=page.getByRole('radiogroup',{name:'Enter while agent is working'})
+  const queue=group.getByRole('radio',{name:'Queue message',exact:true})
+  const steer=group.getByRole('radio',{name:'Steer turn',exact:true})
+  async function openAgents() {
+    await page.locator('#settings-trigger').click()
+    await page.getByRole('button',{name:'Agents',exact:true}).click()
+  }
+
+  await openAgents()
+  assert.equal(await queue.getAttribute('aria-checked'),'true')
+  assert.equal(await queue.getAttribute('tabindex'),'0')
+  await queue.press('ArrowRight')
+  await steer.and(page.locator('[aria-checked="true"]:focus')).waitFor()
+  assert.equal(await queue.getAttribute('tabindex'),'-1')
+  assert.equal(await steer.getAttribute('tabindex'),'0')
+  assert.equal(state.prefs.busySubmitBehavior,'steer')
+
+  await page.reload()
+  await openAgents()
+  await steer.and(page.locator('[aria-checked="true"]')).waitFor()
+  await steer.press('ArrowLeft')
+  await queue.and(page.locator('[aria-checked="true"]:focus')).waitFor()
+  assert.equal(state.prefs.busySubmitBehavior,'queue')
 })
 
 test('Workspace settings use the bound folder and preserve input when saving fails', async t=>{

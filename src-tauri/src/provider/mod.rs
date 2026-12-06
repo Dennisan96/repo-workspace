@@ -7,7 +7,7 @@ mod fixture_adapter;
 mod registry;
 mod subagent;
 
-pub use registry::{catalog, ProviderKind};
+pub use registry::{catalog, ProviderKind, SteerMode};
 
 #[cfg(test)]
 #[path = "tests/replay.rs"]
@@ -33,14 +33,27 @@ pub enum Action {
     Identity(String),
     Commands(Value),
     Accepted,
-    Item { item: Value, append: bool },
+    SteerAccepted {
+        id: String,
+    },
+    SteerRejected {
+        id: String,
+        reason: String,
+        retry_as_next_turn: bool,
+    },
+    Item {
+        item: Value,
+        append: bool,
+    },
     Request(Value),
     RequestClosed(String),
     Settings(Value),
     // The harness explicitly rejected the prompt before accepting it.
     Rejected(String),
     Interrupted(String),
-    Finished { error: Option<String> },
+    Finished {
+        error: Option<String>,
+    },
 }
 
 // Adapters own native messages. Context tracks the shared turn and request lifecycle.
@@ -49,6 +62,14 @@ trait Adapter: Send {
     fn start(&mut self, context: &mut Context, prompt: &str, out: &mut Vec<Action>);
     fn receive(&mut self, context: &mut Context, message: Value, out: &mut Vec<Action>);
     fn interrupt(&mut self, context: &Context, out: &mut Vec<Action>);
+    fn steer(
+        &mut self,
+        _cx: &mut Context,
+        _steer: SteerInput,
+        _out: &mut Vec<Action>,
+    ) -> Result<(), String> {
+        Err("This harness does not support mid-turn steering.".into())
+    }
 }
 
 pub struct Provider {
@@ -60,6 +81,13 @@ pub struct Provider {
 pub struct SkillInput {
     pub name: String,
     pub path: String,
+}
+
+pub struct SteerInput {
+    pub id: String,
+    pub prompt: String,
+    pub images: Vec<crate::session_images::Image>,
+    pub skills: Vec<SkillInput>,
 }
 
 impl Provider {
@@ -198,6 +226,22 @@ impl Provider {
         } else {
             self.adapter.interrupt(context, &mut out);
         }
+        Ok(out)
+    }
+
+    pub fn steer(&mut self, steer: SteerInput) -> Result<Vec<Action>, String> {
+        let cx = &mut self.context;
+        if cx.stopping {
+            return Err("This turn is stopping.".into());
+        }
+        if !cx.requests.is_empty() {
+            return Err("Answer the pending request before steering.".into());
+        }
+        if cx.phase != Phase::Accepted {
+            return Err("The agent needs to accept a turn before it can be steered.".into());
+        }
+        let mut out = Vec::new();
+        self.adapter.steer(cx, steer, &mut out)?;
         Ok(out)
     }
 }

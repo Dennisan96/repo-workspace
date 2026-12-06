@@ -23,7 +23,7 @@ function chosenOption(options,value) {
   return options?.find(option=>option.value===value)
 }
 
-export function mountAgentSettings(root,record,call,syncChannel) {
+export function mountAgentSettings(root,record,call,syncChannel,preferencesChanged) {
   const $=id=>root.querySelector('#'+id)
   const trigger=$('agent-settings-trigger'), panel=$('agent-settings')
   const title=$('agent-settings-label'), status=$('agent-settings-status'), retry=$('retry-agent-settings')
@@ -44,9 +44,11 @@ export function mountAgentSettings(root,record,call,syncChannel) {
     if (writeError) throw new Error(writeError)
     const result=await call('read_agent_settings',{binding,harness})
     if (request===readRequest && !disposed) {
+      const changed=fields.some(({key})=>preferences[key]!==result[key])
       preferences=result
       readError=''
       paint()
+      if (changed) preferencesChanged()
     }
     if (requestedScope!==scope || disposed) {
       throw new Error('The agent or workspace changed. Review your settings before sending.')
@@ -139,6 +141,7 @@ export function mountAgentSettings(root,record,call,syncChannel) {
     readRequest++
     writeError=''
     preferences={...preferences,[key]:value}
+    preferencesChanged()
     writes=writes.then(async()=>{
       try {
         await call('set_agent_setting',{binding,harness,field:key,value})
@@ -204,6 +207,7 @@ export function mountAgentSettings(root,record,call,syncChannel) {
   return {
     open,
     close,
+    get preferences(){return preferences},
     dispose() {
       disposed=true
       close()

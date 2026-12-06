@@ -4,8 +4,8 @@ import { getChatStreamState, replayChatUpdates, subscribeChatSession, subscribeC
 // cursor separate from its durable revision, including during routine saves.
 export function mountChatStream(sessionId,{read,publish,invalidate,advance}) {
   let baseline, cursor, generation, epoch, unsubscribe
-  let sideband=0, supported=false, disposed=false, syncing, needsSync=false, buffered=[]
-  const snapshotNotices=new Map()
+  let supported=false, disposed=false, syncing, needsSync=false, buffered=[]
+  const sidebands=new Map(), snapshotNotices=new Map()
   let retryAt=0
 
   function apply(snapshot) {
@@ -35,8 +35,10 @@ export function mountChatStream(sessionId,{read,publish,invalidate,advance}) {
         snapshotNotices.set(frame.runId,frame.seq)
         return false
       }
-      if (frame.seq<=sideband) return true
-      sideband=frame.seq
+      // Backpressure coalesces invalidations independently, so a newer draft
+      // or catalog frame can arrive before the latest queue frame.
+      if (frame.seq<=(sidebands.get(frame.scope) || 0)) return true
+      sidebands.set(frame.scope,frame.seq)
       invalidate(frame)
       return true
     }
@@ -105,7 +107,7 @@ export function mountChatStream(sessionId,{read,publish,invalidate,advance}) {
       }
       const usePush=unsubscribe && current.healthy && snapshot.streamAvailable!==false
       if (!baseline || snapshot.revision>=baseline.revision) replace(snapshot,!usePush)
-      if (epoch!==current.hostEpoch) {sideband=0;snapshotNotices.clear()}
+      if (epoch!==current.hostEpoch) {sidebands.clear();snapshotNotices.clear()}
       epoch=current.hostEpoch
       generation=current.generation
       supported=false
@@ -120,7 +122,7 @@ export function mountChatStream(sessionId,{read,publish,invalidate,advance}) {
           needsSync=true
           return snapshot
         }
-        if (epoch!==replay.hostEpoch) {sideband=0;snapshotNotices.clear()}
+        if (epoch!==replay.hostEpoch) {sidebands.clear();snapshotNotices.clear()}
         epoch=replay.hostEpoch
         supported=true
         const live=buffered
