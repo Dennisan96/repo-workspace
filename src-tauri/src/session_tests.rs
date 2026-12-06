@@ -2074,6 +2074,22 @@ fn claude_steer_preserves_partial_text_and_prioritizes_the_followup_unless_stopp
 }
 
 #[test]
+fn existing_v7_workspace_can_finish_a_turn_after_the_output_image_upgrade() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let db = folders(&fixture.data)?;
+    db.execute_batch("DROP TABLE preview_receipts; PRAGMA user_version=7;")?;
+    drop(db);
+
+    let (mut db, _claim, previous) = fixture.claim(&submission(&fixture, RUN, 0))?;
+    let mut next = previous.clone();
+    next.accept("codex", false);
+    next.finish(session_store::Status::Completed, None);
+    session_store::update(&mut db, CHAT, &previous, &mut next)?;
+    assert_eq!(fixture.snapshot()?["turn"]["state"], "completed");
+    Ok(())
+}
+
+#[test]
 fn output_image_slots_survive_rollback_replay_source_rename_and_restart() -> Result<()> {
     use crate::output_images::{Content, Output, Part, Source, Unavailable};
     use base64::{engine::general_purpose::STANDARD, Engine};

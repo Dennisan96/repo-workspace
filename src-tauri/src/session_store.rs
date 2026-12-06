@@ -460,7 +460,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
@@ -495,6 +495,21 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
         if !has_steer_target {
             tx.execute_batch("ALTER TABLE session_followups ADD COLUMN steer_for_run TEXT")?;
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS preview_receipts(
+                session TEXT NOT NULL,
+                run TEXT NOT NULL REFERENCES turn_runs(run) ON DELETE CASCADE,
+                receipt TEXT NOT NULL,
+                call_id TEXT,
+                owner TEXT,
+                report TEXT NOT NULL,
+                png BLOB NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                PRIMARY KEY(run,receipt),
+                UNIQUE(run,call_id)
+             );",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -564,19 +579,6 @@ fn initialize_schema(db: &Connection) -> Result<()> {
             draft INTEGER NOT NULL,
             added_at INTEGER NOT NULL,
             PRIMARY KEY(session,id)
-         );
-         CREATE TABLE IF NOT EXISTS preview_receipts(
-            session TEXT NOT NULL,
-            run TEXT NOT NULL REFERENCES turn_runs(run) ON DELETE CASCADE,
-            receipt TEXT NOT NULL,
-            call_id TEXT,
-            owner TEXT,
-            report TEXT NOT NULL,
-            png BLOB NOT NULL,
-            width INTEGER NOT NULL,
-            height INTEGER NOT NULL,
-            PRIMARY KEY(run,receipt),
-            UNIQUE(run,call_id)
          );
          CREATE TABLE IF NOT EXISTS pending_submissions(
             run_id TEXT PRIMARY KEY,
