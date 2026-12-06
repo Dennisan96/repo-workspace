@@ -109,8 +109,12 @@
   font-size: 17px;
 }
 
-.workspace-diagram-overflow button:hover {
+.workspace-diagram-overflow button:enabled:hover {
   background: var(--diagram-wash,#f3ecfa);
+}
+
+.workspace-diagram-overflow button:disabled {
+  opacity: .4;
 }
 
 .workspace-diagram [role="button"] {
@@ -421,6 +425,21 @@
   position: relative;
   max-height: 48dvh;
   overscroll-behavior: contain;
+}
+
+.diagram-canvas-editor .workspace-diagram-svg {
+  margin-inline: 0;
+  width: var(--diagram-width,100%);
+  min-width: 0;
+}
+
+.diagram-canvas-editor .workspace-diagram-overflow {
+  border-top: 1px solid var(--diagram-line,#dedbd6);
+  border-bottom: 0;
+}
+
+@media (max-width: 360px), (max-width: 420px) and (pointer: fine) {
+  .diagram-edit-instructions { min-height: 2lh; }
 }
 
 .diagram-canvas-editor[data-tool="draw"] .workspace-diagram-stage {

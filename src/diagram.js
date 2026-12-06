@@ -10,7 +10,10 @@ const ROW_GAP=106
 const GUTTER=30
 const BADGE_RADIUS=5
 const MAX_NODE_COORDINATE=8192
+const MIN_HORIZONTAL_OVERFLOW=2
 const figureDiagrams=new WeakMap()
+const editorFrames=new WeakMap()
+const overflowArrows=new WeakMap()
 export const nodeKinds={
   service:{label:'Service',path:'M -6 -5 H 6 V 5 H -6 Z M -6 -1 H 6 M -3 2 H -1'},
   database:{label:'Database',path:'M -6 -4 C -6 -7 6 -7 6 -4 S -6 -1 -6 -4 V 4 C -6 7 6 7 6 4 V -4 M -6 0 C -6 3 6 3 6 0'},
@@ -465,6 +468,41 @@ function drawGroup(scene,group,positions,bounds) {
   scene.append(element)
 }
 
+function setDiagramFrame(svg,left,top,width,height,scale=1) {
+  svg.setAttribute('viewBox',`${left} ${top} ${width} ${height}`)
+  svg.setAttribute('width',width)
+  svg.setAttribute('height',height)
+  svg.style.setProperty('--diagram-width',width*scale+'px')
+  svg.style.setProperty('--diagram-readable-width',Math.round(width*.8)+'px')
+}
+
+function fitEditorFrame(stage,svg,frame) {
+  const {left,top,right,bottom}=frame.bounds
+  const stageWidth=stage.offsetWidth
+  if (!stageWidth) return
+  const viewportChanged=stageWidth!==frame.stageWidth
+  if (viewportChanged) {
+    frame.stageWidth=stageWidth
+    frame.scale=Math.max(.8,Math.min(1,stage.clientWidth/(right-left)))
+  }
+  const {scale}=frame
+  const width=stage.clientWidth/scale
+  const previous=svg.viewBox.baseVal
+  const visibleLeft=viewportChanged ? left-Math.max(0,(width-(right-left))/2) : previous.x+stage.scrollLeft/scale
+  const visibleTop=viewportChanged ? top : previous.y+stage.scrollTop/scale
+  // Keep the current viewport anchored in diagram coordinates as the drawing
+  // grows. Empty space in the editor uses the same scale as the nodes.
+  const x=Math.min(left,viewportChanged ? visibleLeft : previous.x)
+  const y=Math.min(top,viewportChanged ? visibleTop : previous.y)
+  const nextWidth=Math.max(right,visibleLeft+width)-x
+  const nextHeight=Math.max(bottom,visibleTop+stage.clientHeight/scale)-y
+  if (viewportChanged || previous.x!==x || previous.y!==y || previous.width!==nextWidth || previous.height!==nextHeight) {
+    setDiagramFrame(svg,x,y,nextWidth,nextHeight,scale)
+    stage.scrollLeft=(visibleLeft-x)*scale
+    stage.scrollTop=(visibleTop-y)*scale
+  }
+}
+
 function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}) {
   const mainEdges=new Set(diagram.layout?.main_path)
   const returnEdges=new Set(diagram.layout?.return_edges)
@@ -487,9 +525,10 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}
     if (!groups.has(key)) groups.set(key,[])
     groups.get(key).push(edge.id)
   }
-  const bounds=[{x:0,y:0},{x:width,y:editable?Math.max(280,height+88):height}]
-  for (const group of diagram.groups || []) drawGroup(scene,group,positions,bounds)
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
+  const canvasRight=editable ? Math.max(320,...occupied.map(node=>node.x+NODE_WIDTH/2+GUTTER)) : width
+  const bounds=[{x:0,y:0},{x:canvasRight,y:editable?Math.max(280,height+88):height}]
+  for (const group of diagram.groups || []) drawGroup(scene,group,positions,bounds)
   const leftNode=Math.min(0,...occupied.map(node=>node.x-NODE_WIDTH/2-GUTTER))
   const rightNode=Math.max(width,...occupied.map(node=>node.x+NODE_WIDTH/2+GUTTER))
   for (const node of occupied) {
@@ -570,11 +609,9 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}
     defs.append(clip)
   }
   if (!keepFrame) {
-    svg.setAttribute('viewBox',`${left} ${top} ${viewWidth} ${viewHeight}`)
-    svg.setAttribute('width',viewWidth)
-    svg.setAttribute('height',viewHeight)
-    svg.style.setProperty('--diagram-width',viewWidth+'px')
-    svg.style.setProperty('--diagram-readable-width',Math.round(viewWidth*.8)+'px')
+    const editorFrame=editorFrames.get(svg)
+    if (editorFrame) editorFrame.bounds={left,top,right:left+viewWidth,bottom:top+viewHeight}
+    else setDiagramFrame(svg,left,top,viewWidth,viewHeight)
   }
 }
 
@@ -604,6 +641,7 @@ export function renderDiagram(diagram,{interactive=true,editable=false}={}) {
   const stage=document.createElement('div')
   stage.className='workspace-diagram-stage'
   const svg=svgElement('svg',{class:'workspace-diagram-svg',role:interactive?'group':'img','aria-label':diagram.title?.trim() || 'Diagram'})
+  if (editable) editorFrames.set(svg,{})
   drawDiagram(svg,diagram,interactive,{editable})
   const hint=document.createElement('div')
   hint.className='workspace-diagram-overflow'
@@ -621,9 +659,17 @@ export function renderDiagram(diagram,{interactive=true,editable=false}={}) {
       behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
     return button
   })
+  const updateArrows=()=>{
+    const remaining=stage.scrollWidth-stage.clientWidth-stage.scrollLeft
+    buttons[0].disabled=stage.scrollLeft<=1
+    buttons[1].disabled=remaining<=1
+  }
+  overflowArrows.set(stage,updateArrows)
+  stage.addEventListener('scroll',updateArrows,{passive:true})
   hint.append(buttons[0],text,buttons[1])
   stage.append(svg)
-  figure.append(hint,stage)
+  if (editable) figure.append(stage,hint)
+  else figure.append(hint,stage)
   return figure
 }
 
@@ -634,7 +680,7 @@ export function updateDiagramCanvas(figure,diagram) {
 
 // Nodes use a fixed footprint. Preview that footprint at a free position in
 // the resulting layout so adding an unconnected node cannot cover a neighbor.
-export function diagramDrawBox(svg,diagram) {
+export function diagramDrawBox(svg,diagram,viewport) {
   const frame=svgElement('rect',{class:'diagram-draw-box','aria-hidden':'true',width:NODE_WIDTH,height:NODE_HEIGHT,rx:9})
   const newNode={id:crypto.randomUUID(),label:'New node'}
   const positions=layout({...diagram,nodes:[...diagram.nodes,newNode]},new Set(diagram.layout?.main_path),
@@ -642,8 +688,11 @@ export function diagramDrawBox(svg,diagram) {
   positions.delete(newNode.id)
   const occupied=[...positions.values()]
   svg.append(frame)
-  function place(x,y) {
-    const [cx,cy]=boundDiagramPosition(x,y)
+  function nearest(x,y,limits) {
+    const {left=-MAX_NODE_COORDINATE,right=MAX_NODE_COORDINATE,top=-MAX_NODE_COORDINATE,bottom=MAX_NODE_COORDINATE}=limits || {}
+    if (left>right || top>bottom) return
+    const [requestedX,requestedY]=boundDiagramPosition(x,y)
+    const cx=Math.max(left,Math.min(right,requestedX)), cy=Math.max(top,Math.min(bottom,requestedY))
     // A free rectangle's nearest center is either the requested center or
     // aligned with a neighboring rectangle's expanded boundary on each axis.
     const xs=new Set([cx]),ys=new Set([cy])
@@ -651,14 +700,24 @@ export function diagramDrawBox(svg,diagram) {
       xs.add(Math.ceil(node.x+NODE_WIDTH+6)).add(Math.floor(node.x-NODE_WIDTH-6))
       ys.add(Math.ceil(node.y+NODE_HEIGHT+6)).add(Math.floor(node.y-NODE_HEIGHT-6))
     }
-    let position=[cx,cy],distance=Infinity
+    let position,distance=Infinity
     for (const px of xs) for (const py of ys) {
-      const d=(px-cx)**2+(py-cy)**2
-      if (d>=distance || Math.max(Math.abs(px),Math.abs(py))>MAX_NODE_COORDINATE) continue
+      const d=(px-requestedX)**2+(py-requestedY)**2
+      if (d>=distance || px<left || px>right || py<top || py>bottom) continue
       if (occupied.some(node=>Math.abs(node.x-px)<NODE_WIDTH+6 && Math.abs(node.y-py)<NODE_HEIGHT+6)) continue
       position=[px,py]
       distance=d
     }
+    return position
+  }
+  const limits=viewport && {
+    left:Math.max(-MAX_NODE_COORDINATE,Math.ceil(viewport.left+NODE_WIDTH/2+4)),
+    right:Math.min(MAX_NODE_COORDINATE,Math.floor(viewport.right-NODE_WIDTH/2-4)),
+    top:Math.max(-MAX_NODE_COORDINATE,Math.ceil(viewport.top+NODE_HEIGHT/2+4)),
+    bottom:Math.min(MAX_NODE_COORDINATE,Math.floor(viewport.bottom-NODE_HEIGHT/2-4)),
+  }
+  function place(x,y) {
+    const position=nearest(x,y,limits) || nearest(x,y) || boundDiagramPosition(x,y)
     frame.setAttribute('x',position[0]-NODE_WIDTH/2)
     frame.setAttribute('y',position[1]-NODE_HEIGHT/2)
     return position
@@ -930,12 +989,16 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
 export function fitDocumentDiagrams(container) {
   for (const figure of container.querySelectorAll('.workspace-diagram')) {
     const stage=figure.querySelector('.workspace-diagram-stage')
-    const overflow=stage.clientWidth>0 && stage.scrollWidth>stage.clientWidth+1
+    const svg=stage.querySelector('svg')
+    const frame=editorFrames.get(svg)
+    if (frame) fitEditorFrame(stage,svg,frame)
+    const overflow=stage.clientWidth>0 && stage.scrollWidth-stage.clientWidth>MIN_HORIZONTAL_OVERFLOW
     figure.querySelector('.workspace-diagram-overflow').hidden=!overflow
     if (overflow) {
       stage.tabIndex=0
       stage.setAttribute('role','region')
-      stage.setAttribute('aria-label',stage.querySelector('svg').getAttribute('aria-label')+' · Scroll sideways')
+      stage.setAttribute('aria-label',svg.getAttribute('aria-label')+' · Scroll sideways')
+      overflowArrows.get(stage)()
     } else {
       stage.removeAttribute('tabindex')
       stage.removeAttribute('role')

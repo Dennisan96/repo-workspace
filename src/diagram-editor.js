@@ -75,6 +75,7 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   const initial=JSON.stringify(diagram)
   const draft=structuredClone(diagram)
   const listeners=new AbortController()
+  const touch=matchMedia('(pointer: coarse)')
   let selected=entry && {kind:entry.kind,id:entry.id}
   let mode='select', source, target, drawing, labelEdit, moving=false, keyboardMoving=false, saving=false, stale=false
   if (entry?.position) draft.nodes.find(node=>node.id===entry.id).position=entry.position
@@ -220,12 +221,14 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     }
     instructions.textContent=({
       move:'Use arrow keys to move the box. Enter keeps the move. Escape cancels.',
-      draw:'Click or drag on empty canvas, or press Enter to place a box.',
-      connect:source ? 'Choose a destination box. Escape cancels the arrow.' : 'Choose the box where the arrow starts.',
-      from:'Choose a new source box. Escape cancels the change.',
-      to:'Choose a new destination box. Escape cancels the change.',
+      draw:touch.matches ? 'Tap or drag on empty canvas to place a box.' : 'Click or drag on empty canvas, or press Enter to place a box.',
+      connect:source ? 'Choose a destination box, or use Select to cancel.' : 'Choose a source box, or use Select to cancel.',
+      from:'Choose a new source box, or use Select to cancel.',
+      to:'Choose a new destination box, or use Select to cancel.',
     })[keyboardMoving?'move':mode] || (item
-      ? (node ? 'Drag the box to move it. Press F2 to rename it.' : 'Press F2 to label the arrow.')
+      ? (node
+        ? touch.matches ? 'Drag to move the box. Use Rename to edit its label.' : 'Drag the box to move it. Press F2 to rename it.'
+        : touch.matches ? 'Use Rename to edit the arrow label.' : 'Press F2 to label the arrow.')
       : 'Select a box or arrow to edit it.')
     syncHandle()
     cancel.disabled=saving
@@ -343,13 +346,7 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     labelEdit={id:item.id,kind:selected.kind,input}
     syncHandle()
     stage.append(input)
-    const bounds=stage.getBoundingClientRect()
-    const box=part.querySelector('[data-diagram-anchor]').getBoundingClientRect()
-    const width=Math.min(stage.clientWidth-8,Math.max(150,box.width))
-    const left=Math.max(4,Math.min(stage.clientWidth-width-4,box.left-bounds.left+(box.width-width)/2))
-    input.style.width=width+'px'
-    input.style.left=left+stage.scrollLeft+'px'
-    input.style.top=box.top-bounds.top+(box.height-input.offsetHeight)/2+stage.scrollTop+'px'
+    positionLabel()
     input.onkeydown=event=>{
       if (event.isComposing || !['Enter','Escape'].includes(event.key)) return
       event.preventDefault()
@@ -363,6 +360,18 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     }
     input.focus({preventScroll:true})
     input.select()
+  }
+
+  function positionLabel() {
+    if (!labelEdit) return
+    const {input,id,kind}=labelEdit
+    const bounds=stage.getBoundingClientRect()
+    const box=diagramPart(kind,id).querySelector('[data-diagram-anchor]').getBoundingClientRect()
+    const width=Math.min(stage.clientWidth-8,Math.max(150,box.width))
+    const left=Math.max(4,Math.min(stage.clientWidth-width-4,box.left-bounds.left+(box.width-width)/2))
+    input.style.width=width+'px'
+    input.style.left=left+stage.scrollLeft+'px'
+    input.style.top=box.top-bounds.top+(box.height-input.offsetHeight)/2+stage.scrollTop+'px'
   }
 
   function finishLabel(apply=true) {
@@ -409,7 +418,8 @@ export function openDiagramCanvasEditor(root,diagram,config) {
       redraw(true)
     },
   })
-  const point=event=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
+  const canvasPoint=(x,y)=>new DOMPoint(x,y).matrixTransform(svg.getScreenCTM().inverse())
+  const point=event=>canvasPoint(event.clientX,event.clientY)
   const eventPart=event=>event.target.closest('[data-diagram-element]')
   const isBackground=event=>event.target===svg || event.target===stage
 
@@ -471,7 +481,10 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   stage.addEventListener('pointerdown',event=>{
     if (mode!=='draw' || !isBackground(event) || !event.isPrimary || event.button!==0) return
     event.preventDefault()
-    drawing={id:event.pointerId,start:point(event),frame:diagramDrawBox(svg,draft)}
+    const stageBox=stage.getBoundingClientRect()
+    const {x:left,y:top}=canvasPoint(stageBox.left,stageBox.top)
+    const {x:right,y:bottom}=canvasPoint(stageBox.left+stage.clientWidth,stageBox.top+stage.clientHeight)
+    drawing={id:event.pointerId,start:point(event),frame:diagramDrawBox(svg,draft,{left,top,right,bottom})}
     positionBox(event)
     stage.setPointerCapture(event.pointerId)
   })
@@ -570,7 +583,10 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   dialog.addEventListener('focusin',event=>{
     if (keyboardMoving && !svg.contains(event.target)) nodeMove.cancel()
   })
-  const observer=new ResizeObserver(()=>fitDocumentDiagrams(dialog))
+  const observer=new ResizeObserver(()=>{
+    fitDocumentDiagrams(dialog)
+    positionLabel()
+  })
   dialog.addEventListener('close',()=>{
     observer.disconnect()
     listeners.abort()
@@ -580,7 +596,9 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   },{once:true})
   svg.setAttribute('tabindex','-1')
   dialog.showModal()
+  fitDocumentDiagrams(dialog)
   observer.observe(figure)
+  touch.addEventListener('change',sync,{signal:listeners.signal})
   sync()
   if (entry) {
     const part=selectedPart()
