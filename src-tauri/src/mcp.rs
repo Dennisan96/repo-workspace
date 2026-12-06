@@ -19,23 +19,15 @@ fn document_id_schema() -> Value {
     })
 }
 
-fn tools(workspace_available: bool, capture_available: bool) -> Value {
-    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
-    let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
-    let doc_id = document_id_schema();
-    let label = json!({"type":"string","maxLength":160});
-    let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
-    let version = json!({"type":"integer","minimum":1,"description":"Copy version from read_artifact, or the version identified by the user's reference."});
-    let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact."});
-    let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
-    let diagram = json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
-        "id":id,"title":label,
+fn flow_diagram_schema(id: &Value, label: &Value) -> Value {
+    json!({"type":"object","description":"An editable graph with stable IDs. When staging, a matching diagram ID replaces the graph in place. A new ID appends a graph.","required":["id","nodes","edges"],"additionalProperties":false,"properties":{
+        "id":id,"title":label,"type":{"const":"flow"},
         "nodes":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":label,
-            "kind":{"enum":["service","database","queue","external"],"description":"Optional semantic node kind."},
+            "kind":{"enum":["service","database","queue","external","decision","terminal"],"description":"Optional semantic node kind."},
             "position":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-diagram::MAX_NODE_COORDINATE,"maximum":diagram::MAX_NODE_COORDINATE},
                 "description":"Optional [x, y] for the node center in diagram coordinates. Omit to place the node automatically. Preserve existing positions when replacing a graph unless changing its layout."}
         }}},
-        "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label}}},
+        "edges":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{"id":id,"from":id,"to":id,"label":label,"style":{"enum":["solid","dashed","bidirectional"]}}}},
         "groups":{"type":"array","maxItems":24,"description":"Labeled boundaries around nodes, such as services or trust zones. Each node may appear in one group.","items":{
             "type":"object","required":["id","label","nodes"],"additionalProperties":false,"properties":{
                 "id":id,"label":label,"nodes":{"type":"array","minItems":1,"maxItems":24,"uniqueItems":true,"items":id}
@@ -45,9 +37,146 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "main_path":{"type":"array","maxItems":23,"uniqueItems":true,"items":id,"description":"Ordered edge IDs forming a contiguous path without revisiting nodes. Aligns its steps in one column."},
             "return_edges":{"type":"array","maxItems":48,"uniqueItems":true,"items":id,"description":"Edge IDs for feedback or retry routes. Excludes them from row ordering. These IDs cannot appear on the main path."}
         }}
-    }});
-    let mut add_node = diagram["properties"]["nodes"]["items"].clone();
-    let mut add_edge = diagram["properties"]["edges"]["items"].clone();
+    }})
+}
+
+fn sequence_diagram_schema(id: &Value, label: &Value) -> Value {
+    let required_label =
+        json!({"type":"string","minLength":1,"maxLength":diagram::MAX_LABEL,"pattern":"\\S"});
+    json!({"type":"object","description":"A sequence diagram with ordered messages and optional frames and notes. Supply the complete diagram to stage a revision.","required":["type","id","participants","messages"],"additionalProperties":false,"properties":{
+        "type":{"const":"sequence"},"id":id,"title":label,
+        "participants":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{
+            "id":id,"label":required_label,"kind":{"enum":["actor","service","database","queue","external"]}
+        }}},
+        "messages":{"type":"array","minItems":1,"maxItems":40,"items":{"type":"object","required":["id","from","to","label"],"additionalProperties":false,"properties":{
+            "id":id,"from":id,"to":id,"label":required_label,"kind":{"enum":["sync","async","reply"]}
+        }}},
+        "blocks":{"type":"array","maxItems":12,"description":"Inclusive message ranges must be disjoint or nested. An alt divider precedes a message inside the range after the first message.","items":{
+            "type":"object","required":["id","kind","label","from_message","to_message"],"additionalProperties":false,
+            "if":{"properties":{"kind":{"const":"alt"}}},"else":{"not":{"anyOf":[{"required":["else_before"]},{"required":["else_label"]}]}},
+            "properties":{"id":id,"kind":{"enum":["alt","opt","loop","par"]},"label":required_label,"from_message":id,"to_message":id,"else_before":id,"else_label":label}
+        }},
+        "notes":{"type":"array","maxItems":16,"items":{"type":"object","required":["id","participant","label"],"additionalProperties":false,"properties":{
+            "id":id,"participant":id,"after_message":id,"label":required_label
+        }}}
+    }})
+}
+
+fn state_diagram_schema(id: &Value, label: &Value) -> Value {
+    let required_label =
+        json!({"type":"string","minLength":1,"maxLength":diagram::MAX_LABEL,"pattern":"\\S"});
+    json!({"type":"object","description":"A state machine with optional guards and composite groups. Supply the complete diagram to stage a revision.","required":["type","id","states","transitions"],"additionalProperties":false,"properties":{
+        "type":{"const":"state"},"id":id,"title":label,
+        "states":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{
+            "id":id,"label":required_label,"kind":{"enum":["initial","normal","terminal","error"]},"description":label
+        }}},
+        "transitions":{"type":"array","maxItems":48,"items":{"type":"object","required":["id","from","to"],"additionalProperties":false,"properties":{
+            "id":id,"from":id,"to":id,"label":label,"guard":label,"kind":{"enum":["normal","error","return"]}
+        }}},
+        "groups":{"type":"array","maxItems":12,"description":"Each state can belong to one composite group.","items":{"type":"object","required":["id","label","states"],"additionalProperties":false,"properties":{
+            "id":id,"label":required_label,"states":{"type":"array","minItems":1,"maxItems":24,"uniqueItems":true,"items":id}
+        }}}
+    }})
+}
+
+fn er_diagram_schema(id: &Value, label: &Value) -> Value {
+    let name =
+        json!({"type":"string","minLength":1,"maxLength":diagram::MAX_LABEL,"pattern":"\\S"});
+    let cardinality = json!({"enum":["one","zero_or_one","many","one_or_many"]});
+    json!({"type":"object","description":"Entity-relationship diagram with selectable entities, fields and relations.","required":["type","id","entities","relations"],"additionalProperties":false,"properties":{
+        "type":{"const":"er"},"id":id,"title":label,
+        "entities":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{
+            "id":id,"label":name,"fields":{"type":"array","maxItems":20,"items":{"type":"object","required":["id","name"],"additionalProperties":false,"properties":{
+                "id":id,"name":name,"field_type":label,"key":{"enum":["pk","fk","uk"]},"nullable":{"type":"boolean"}
+            }}}
+        }}},
+        "relations":{"type":"array","maxItems":32,"items":{"type":"object","required":["id","from","to","from_cardinality","to_cardinality"],"additionalProperties":false,"properties":{
+            "id":id,"from":id,"to":id,"from_cardinality":cardinality,"to_cardinality":cardinality,"label":label,"identifying":{"type":"boolean","default":true}
+        }}}
+    }})
+}
+
+fn class_diagram_schema(id: &Value, label: &Value) -> Value {
+    let name =
+        json!({"type":"string","minLength":1,"maxLength":diagram::MAX_LABEL,"pattern":"\\S"});
+    json!({"type":"object","description":"Class and interface diagram with selectable classes, members and relations.","required":["type","id","classes","relations"],"additionalProperties":false,"properties":{
+        "type":{"const":"class"},"id":id,"title":label,
+        "classes":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{
+            "id":id,"label":name,"stereotype":{"enum":["interface","abstract","struct","enum","service"]},
+            "members":{"type":"array","maxItems":20,"items":{"type":"object","required":["id","label"],"additionalProperties":false,"properties":{
+                "id":id,"label":name,"kind":{"enum":["field","method"]},"visibility":{"enum":["public","private","protected"]}
+            }}}
+        }}},
+        "relations":{"type":"array","maxItems":32,"items":{"type":"object","required":["id","from","to","kind"],"additionalProperties":false,"properties":{
+            "id":id,"from":id,"to":id,"kind":{"enum":["inherits","implements","composes","aggregates","associates","depends"]},"label":label
+        }}}
+    }})
+}
+
+fn gantt_diagram_schema(id: &Value, label: &Value) -> Value {
+    let name = json!({"type":"string","maxLength":label["maxLength"],"pattern":"\\S"});
+    let time = json!({"type":"number","minimum":0,"maximum":365});
+    json!({"type":"object","description":"A rollout timeline. Items use offsets in the chosen unit from start_date or the first timeline unit.","required":["type","id","sections","tasks"],"additionalProperties":false,"properties":{
+        "type":{"const":"gantt"},"id":id,"title":label,
+        "unit":{"enum":["hour","day","week","sprint","phase"],"default":"week"},
+        "start_date":{"type":"string","format":"date","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "sections":{"type":"array","minItems":1,"maxItems":10,"items":{
+            "type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":name}
+        }},
+        "tasks":{"type":"array","minItems":1,"maxItems":36,"items":{
+            "type":"object","required":["id","section","label","start","duration"],"additionalProperties":false,
+            "properties":{"id":id,"section":id,"label":name,"start":time,"duration":time,
+                "kind":{"enum":["task","milestone"]},"status":{"enum":["planned","active","done","critical"]},
+                "depends_on":{"type":"array","maxItems":35,"uniqueItems":true,"items":id}},
+            "if":{"required":["kind"],"properties":{"kind":{"const":"milestone"}}},
+            "else":{"properties":{"duration":{"exclusiveMinimum":0}}}
+        }}
+    }})
+}
+
+fn chart_diagram_schema(id: &Value, label: &Value) -> Value {
+    let name = json!({"type":"string","maxLength":label["maxLength"],"pattern":"\\S"});
+    json!({"type":"object","description":"A bar or line chart with one value per category in each series.","required":["type","id","chart_kind","categories","series"],"additionalProperties":false,"properties":{
+        "type":{"const":"chart"},"id":id,"title":label,"chart_kind":{"enum":["bar","line"]},
+        "x_label":label,"y_label":label,"y_unit":{"type":"string","maxLength":24},
+        "y_min":{"type":"number"},"y_max":{"type":"number"},
+        "categories":{"type":"array","minItems":1,"maxItems":24,"items":name},
+        "series":{"type":"array","minItems":1,"maxItems":6,"items":{
+            "type":"object","required":["id","label","values"],"additionalProperties":false,
+            "properties":{"id":id,"label":name,"values":{"type":"array","minItems":1,"maxItems":24,"items":{"type":"number"}}}
+        }},
+        "thresholds":{"type":"array","maxItems":4,"items":{
+            "type":"object","required":["id","label","value"],"additionalProperties":false,
+            "properties":{"id":id,"label":name,"value":{"type":"number"},"tone":{"enum":["warning","critical","target"]}}
+        }}
+    }})
+}
+
+fn diagram_schema(flow: &Value, id: &Value, label: &Value) -> Value {
+    json!({"oneOf":[
+        flow,
+        sequence_diagram_schema(id, label),
+        state_diagram_schema(id, label),
+        er_diagram_schema(id, label),
+        class_diagram_schema(id, label),
+        gantt_diagram_schema(id, label),
+        chart_diagram_schema(id, label),
+    ]})
+}
+
+fn tools(workspace_available: bool, capture_available: bool) -> Value {
+    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"});
+    let doc_id = document_id_schema();
+    let label = json!({"type":"string","maxLength":diagram::MAX_LABEL});
+    let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
+    let version = json!({"type":"integer","minimum":1,"description":"Copy version from read_artifact, or the version identified by the user's reference."});
+    let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact."});
+    let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
+    let flow = flow_diagram_schema(&id, &label);
+    let diagram = diagram_schema(&flow, &id, &label);
+    let mut add_node = flow["properties"]["nodes"]["items"].clone();
+    let mut add_edge = flow["properties"]["edges"]["items"].clone();
     for (schema, name) in [(&mut add_node, "add_node"), (&mut add_edge, "add_edge")] {
         schema["required"].as_array_mut().unwrap().push(json!("op"));
         schema["properties"]["op"] = json!({"const":name});
@@ -67,7 +196,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
                     "description":"Update an existing group. Supply its label, its complete node list, or both. Omitted fields are kept.",
                     "anyOf":[{"required":["label"]},{"required":["nodes"]}],
                     "properties":{"op":{"const":"update_group"},"id":id,"label":label,
-                        "nodes":diagram["properties"]["groups"]["items"]["properties"]["nodes"]}}
+                        "nodes":flow["properties"]["groups"]["items"]["properties"]["nodes"]}}
             ]}}
         }
     });
@@ -1184,8 +1313,20 @@ mod tests {
             locate("preview_diagram")["inputSchema"]["properties"]["diagram"],
             locate("suggest_diagram")["inputSchema"]["properties"]["diagram"],
         );
-        let layout = &locate("preview_diagram")["inputSchema"]["properties"]["diagram"]
-            ["properties"]["layout"];
+        let properties = &locate("preview_diagram")["inputSchema"]["properties"];
+        let flow = &properties["diagram"]["oneOf"][0]["properties"];
+        assert_eq!(flow["type"]["const"], "flow");
+        let operations = &properties["operations"]["properties"]["edits"]["items"]["oneOf"];
+        let kinds = json!(["service", "database", "queue", "external", "decision", "terminal"]);
+        let styles = json!(["solid", "dashed", "bidirectional"]);
+        assert_eq!(flow["nodes"]["items"]["properties"]["kind"]["enum"], kinds);
+        assert_eq!(
+            flow["edges"]["items"]["properties"]["style"]["enum"],
+            styles
+        );
+        assert_eq!(operations[0]["properties"]["kind"]["enum"], kinds);
+        assert_eq!(operations[1]["properties"]["style"]["enum"], styles);
+        let layout = &flow["layout"];
         assert_eq!(layout["type"], "object");
         assert_eq!(layout["properties"]["main_path"]["uniqueItems"], true);
         assert_eq!(layout["properties"]["return_edges"]["uniqueItems"], true);
@@ -1413,6 +1554,216 @@ mod tests {
     }
 
     #[test]
+    fn suggest_and_preview_diagram_accept_the_same_flow_extensions() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created = store::create_document(&mut db, "codex", "create", "Flow", "Intro")?;
+        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        let graph = json!({
+            "id":"delivery","type":"flow",
+            "nodes":[{"id":"a","label":"Start","kind":"terminal"},{"id":"b","label":"Valid?","kind":"decision"}],
+            "edges":[{"id":"send","from":"a","to":"b","style":"dashed"},
+                {"id":"sync","from":"b","to":"a","style":"bidirectional"}]
+        });
+        let suggestion = |diagram: &Value| {
+            json!({"name":"suggest_diagram","arguments":{
+                "base_version_id":2,"operation_id":"flow-extensions","diagram":diagram
+            }})
+        };
+        preview_request(&db, None, json!({"diagram":graph}))?;
+        call(&mut db, "codex", &suggestion(&graph))?;
+        let snapshot = store::snapshot(&db)?;
+        let body = snapshot["pending"][0]["edits"][0]["value"]
+            .as_str()
+            .unwrap();
+        let proposed: Value =
+            serde_json::from_str(body.lines().find(|line| line.starts_with('{')).unwrap())?;
+        assert!(proposed.get("type").is_none());
+        assert_eq!(proposed["nodes"], graph["nodes"]);
+        assert_eq!(proposed["edges"], graph["edges"]);
+        for (field, value, error_text) in [
+            ("/type", json!("unknown"), "Supported types: flow"),
+            ("/nodes/1/kind", json!("unknown"), "unknown variant"),
+            ("/edges/0/style", json!(null), "invalid type"),
+            ("/edges/1/style", json!("unknown"), "unknown variant"),
+        ] {
+            let mut invalid = graph.clone();
+            *invalid.pointer_mut(field).unwrap() = value;
+            let error = preview_request(&db, None, json!({"diagram":invalid}))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(error_text), "{error}");
+            let mut request = suggestion(&invalid);
+            request["arguments"]["operation_id"] = json!(field);
+            let error = call(&mut db, "codex", &request).unwrap_err();
+            assert!(error.to_string().contains(error_text), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_and_state_share_tool_validation_and_stage_typed_diagrams() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created = store::create_document(&mut db, "codex", "create", "Diagrams", "Intro")?;
+        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        let listed = tools(true, true);
+        let preview = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "preview_diagram")
+            .unwrap();
+        let schemas = preview["inputSchema"]["properties"]["diagram"]["oneOf"]
+            .as_array()
+            .unwrap();
+        for (graph, invalid_path, error) in [
+            (
+                json!({
+                    "type":"sequence","id":"delivery","participants":[{"id":"a","label":"Service"}],
+                    "messages":[{"id":"loop","from":"a","to":"a","label":"Inspect receipt"}]
+                }),
+                "/messages/0/from",
+                "Unknown endpoint",
+            ),
+            (
+                json!({
+                    "type":"state","id":"delivery","states":[{"id":"a","label":"Ready"}],
+                    "transitions":[{"id":"loop","from":"a","to":"a"}]
+                }),
+                "/transitions/0/from",
+                "Unknown endpoint",
+            ),
+        ] {
+            let kind = graph["type"].as_str().unwrap();
+            let schema = schemas
+                .iter()
+                .find(|schema| schema["properties"]["type"]["const"] == kind)
+                .unwrap();
+            assert!(schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("type")));
+            assert_eq!(schema["additionalProperties"], false);
+            let version = store::snapshot(&db)?["version"].as_i64().unwrap();
+            let request = |value: &Value, op: String| {
+                json!({
+                    "name":"suggest_diagram","arguments":{"base_version_id":version,"operation_id":op,"diagram":value}
+                })
+            };
+            let mut invalid = graph.clone();
+            *invalid.pointer_mut(invalid_path).unwrap() = json!("missing");
+            let request_for_preview = preview_request(&db, None, json!({"diagram":invalid}))?;
+            let preview_error = diagram_preview::render(
+                &db,
+                "chat",
+                None,
+                request_for_preview,
+                Path::new("."),
+                "run",
+            )
+            .err()
+            .unwrap();
+            assert!(preview_error.to_string().contains(error));
+            let suggest_error = call(
+                &mut db,
+                "codex",
+                &request(&invalid, format!("{kind}-invalid")),
+            )
+            .unwrap_err();
+            assert!(suggest_error.to_string().contains(error));
+            preview_request(&db, None, json!({"diagram":graph}))?;
+            let receipt = call(&mut db, "codex", &request(&graph, kind.to_owned()))?;
+            store::apply(
+                &mut db,
+                version,
+                &[receipt["proposal_id"].as_i64().unwrap()],
+            )?;
+            let snapshot = store::snapshot(&db)?;
+            let proposed: Value = serde_json::from_str(
+                snapshot["fields"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .find(|line| line.starts_with('{'))
+                    .unwrap(),
+            )?;
+            assert_eq!(proposed, graph);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_and_chart_suggestions_keep_the_discriminator_and_validate_components() -> Result<()>
+    {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let created = store::create_document(&mut db, "codex", "create", "Rollout", "Intro")?;
+        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        let available = tools(true, false);
+        let definitions = available.as_array().unwrap();
+        let schema = |name| {
+            &definitions
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap()["inputSchema"]["properties"]["diagram"]
+        };
+        assert_eq!(schema("preview_diagram"), schema("suggest_diagram"));
+        for (diagram, field, invalid_value, error) in [
+            (
+                json!({"type":"gantt","id":"rollout","sections":[{"id":"release","label":"Release"}],
+                "tasks":[{"id":"canary","section":"release","label":"Canary","start":0,"duration":1}]}),
+                "/tasks/0/duration",
+                json!(0),
+                "positive duration",
+            ),
+            (
+                json!({"type":"chart","id":"latency","chart_kind":"line","categories":["Canary"],
+                "series":[{"id":"search","label":"Search","values":[125]}]}),
+                "/series/0/values",
+                json!([]),
+                "one finite value per category",
+            ),
+        ] {
+            let kind = diagram["type"].as_str().unwrap();
+            let type_schema = schema("suggest_diagram")["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["properties"]["type"]["const"] == kind)
+                .unwrap();
+            assert_eq!(type_schema["additionalProperties"], false);
+            assert!(type_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("type")));
+            preview_request(&db, None, json!({"diagram":diagram}))?;
+            let suggestion = |graph: &Value, op: &str| {
+                json!({"name":"suggest_diagram","arguments":{
+                    "base_version_id":2,"operation_id":op,"diagram":graph
+                }})
+            };
+            let result = call(&mut db, "codex", &suggestion(&diagram, kind))?;
+            let snapshot = store::snapshot(&db)?;
+            let pending = snapshot["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|pending| pending["id"] == result["proposal_id"])
+                .unwrap();
+            let body = pending["edits"][0]["value"].as_str().unwrap();
+            let saved: Value =
+                serde_json::from_str(body.lines().find(|line| line.starts_with('{')).unwrap())?;
+            assert_eq!(saved["type"], kind);
+            assert_eq!(saved["id"], diagram["id"]);
+            let mut invalid = diagram;
+            *invalid.pointer_mut(field).unwrap() = invalid_value;
+            let err = call(&mut db, "codex", &suggestion(&invalid, field)).unwrap_err();
+            assert!(err.to_string().contains(error), "{err}");
+            invalid["extra"] = json!(true);
+            assert!(preview_request(&db, None, json!({"diagram":invalid})).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn diagram_operations_stage_atomically_and_retry_against_the_original_version() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         let graph = json!({
@@ -1432,8 +1783,8 @@ mod tests {
         let initial = created["proposal_id"].as_i64().unwrap();
         assert_eq!(store::apply(&mut db, 1, &[initial])?, 2);
         let operations = json!({"diagram_id":"delivery","edits":[
-            {"op":"add_node","id":"c","label":"Buffer","position":[-40,200]},
-            {"op":"add_edge","id":"drain","from":"c","to":"b","label":"Drain"},
+            {"op":"add_node","id":"c","label":"Buffer","kind":"decision","position":[-40,200]},
+            {"op":"add_edge","id":"drain","from":"c","to":"b","label":"Drain","style":"dashed"},
             {"op":"reconnect_edge","id":"send","from":"a","to":"c"},
             {"op":"update_group","id":"cluster","nodes":["b","c"]}
         ]});
@@ -1516,12 +1867,12 @@ mod tests {
         expected["nodes"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"id":"c","label":"Buffer","position":[-40,200]}));
+            .push(json!({"id":"c","label":"Buffer","kind":"decision","position":[-40,200]}));
         expected["edges"][0]["to"] = json!("c");
         expected["edges"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"id":"drain","from":"c","to":"b","label":"Drain"}));
+            .push(json!({"id":"drain","from":"c","to":"b","label":"Drain","style":"dashed"}));
         expected["groups"][0]["nodes"] = json!(["b", "c"]);
         let revised = body
             .strip_prefix(prefix)
@@ -1543,6 +1894,84 @@ mod tests {
                 .contains("duplicate node ID")
         );
         assert_eq!(store::snapshot(&db)?["pending"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn er_and_class_suggestions_validate_and_replace_the_same_diagram() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/er-class.json"))?;
+        let listed = tools(true, true);
+        let variants = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "preview_diagram")
+            .unwrap()["inputSchema"]["properties"]["diagram"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let created = call(
+            &mut db,
+            "codex",
+            &json!({"name":"create_document","arguments":{
+                "title":"Billing","markdown":"Billing design.","operation_id":"create"
+            }}),
+        )?;
+        let mut head = store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        for (kind, key) in [("er", "entities"), ("class", "classes")] {
+            let schema = variants
+                .iter()
+                .find(|schema| schema["properties"]["type"]["const"] == kind)
+                .unwrap();
+            assert!(schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("type")));
+            assert_eq!(schema["properties"][key]["maxItems"], 16);
+            assert_eq!(schema["properties"]["relations"]["maxItems"], 32);
+            assert_eq!(
+                schema["properties"]["relations"]["items"]["additionalProperties"],
+                false
+            );
+
+            let mut graph = fixture[kind].clone();
+            let invalid = |graph: &Value| {
+                json!({"name":"suggest_diagram","arguments":{
+                    "base_version_id":head,"diagram":graph,"operation_id":"invalid"
+                }})
+            };
+            graph["relations"][0]["to"] = json!("missing");
+            assert!(call(&mut db, "codex", &invalid(&graph)).is_err());
+            graph = fixture[kind].clone();
+            graph.as_object_mut().unwrap().remove("type");
+            assert!(call(&mut db, "codex", &invalid(&graph)).is_err());
+
+            graph = fixture[kind].clone();
+            for title in ["Original", "Revised"] {
+                graph["title"] = json!(format!("{kind} {title}"));
+                assert!(preview_request(&db, None, json!({"diagram":graph})).is_ok());
+                let proposal = call(
+                    &mut db,
+                    "codex",
+                    &json!({"name":"suggest_diagram","arguments":{
+                        "base_version_id":head,"diagram":graph,"operation_id":format!("{kind}-{title}")
+                    }}),
+                )?;
+                head = store::apply(&mut db, head, &[proposal["proposal_id"].as_i64().unwrap()])?;
+            }
+            let current = call(&mut db, "codex", &json!({"name":"read_artifact"}))?;
+            let body = current["fields"]["body"].as_str().unwrap();
+            assert!(body.contains("Billing design."));
+            assert!(body.contains(&format!("{kind} Revised")));
+            assert!(!body.contains(&format!("{kind} Original")));
+            assert_eq!(body.matches(&format!("\"type\":\"{kind}\"")).count(), 1);
+            let operations = json!({"name":"suggest_diagram","arguments":{
+                "base_version_id":head,"operation_id":"flow-only",
+                "operations":{"diagram_id":graph["id"],"edits":[{"op":"add_node","id":"new","label":"New node"}]}
+            }});
+            assert!(call(&mut db, "codex", &operations).is_err());
+        }
         Ok(())
     }
 

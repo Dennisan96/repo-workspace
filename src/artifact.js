@@ -1,8 +1,8 @@
 import {mountDocumentSource} from './document-source.js'
 import {mountDocumentNavigation} from './document-navigation.js'
 import {mountDocumentHistory} from './document-history.js'
-import { diagramEditSummary, diagramElement, documentDiagram, markdown, replaceDiagramStructure } from './markdown.js'
-import { fitDocumentDiagrams, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
+import { diagramEditSummary, documentDiagram, markdown, replaceDiagramStructure } from './markdown.js'
+import { diagramElementInfo, fitDocumentDiagrams, isDiagramEditable, isFlowDiagram, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
 import { openDiagramCanvasEditor } from './diagram-editor.js'
 import { graphIcon } from './icons.js'
 import { labelForHarness } from './harness-catalog.js'
@@ -647,9 +647,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function diagramMember(element,diagram) {
     const {diagramKind:kind,diagramElement:id}=element.dataset
-    const definition=diagramElement(diagram,kind,id)
-    return {kind,id,label:definition?.label || element.dataset.diagramLabel,
-      ...(kind==='edge' && definition?{from:definition.from,to:definition.to}:{})}
+    const definition=diagramElementInfo(diagram,kind,id)
+    return {kind,id,label:definition?.label ?? element.dataset.diagramLabel ?? '',
+      ...(definition?.from && definition.to?{from:definition.from,to:definition.to}:{})}
   }
   function diagramSelection(target) {
     const element=target?.closest('[data-diagram-element]')
@@ -799,8 +799,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const members=item.diagram?.members
     context.hidden=!members && (!item.diagram || !item.element.hasAttribute('data-diagram-truncated'))
     context.textContent=members?members.length+' components selected':context.hidden?'':item.diagram.label
-    $('selection-suggest').hidden=$('selection-add').hidden=!!members
-    $('selection-move').hidden=item.diagram?.elementKind!=='node' || !canEditDiagram()
+    const reviewOnly=item.element.closest('.workspace-diagram[data-diagram-editable="false"]')!==null
+    $('selection-add').hidden=!!members && !reviewOnly
+    $('selection-suggest').hidden=!!members || reviewOnly
+    $('selection-move').hidden=reviewOnly || item.diagram?.elementKind!=='node' || !canEditDiagram()
     $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
     positionToolbar()
   }
@@ -1229,7 +1231,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   /** @param {import('./diagram-editor.js').DiagramEditorEntry} [entry] */
   function editDiagramCanvas(trigger,entry) {
     if (!canEditDiagram() || nodeMove.active) return false
-    const figure=trigger.closest('.workspace-diagram')
+    const figure=trigger.closest('.workspace-diagram[data-diagram-editable="true"]')
+    if (!figure) return false
     const {diagramId}=figure.dataset
     const initial=draftProposalId()
     const source=initial ? doc.pending.find(item=>item.id===initial)?.edits.find(edit=>edit.target==='body')?.value
@@ -1239,6 +1242,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       status.textContent='This diagram is available in a suggestion. Commit it before editing the canvas.'
       return false
     }
+    if (!isDiagramEditable(diagram) || !isFlowDiagram(diagram)) return false
     const displayed=previewValue('body')
     if (source!==displayed && JSON.stringify(diagram)!==JSON.stringify(documentDiagram(displayed,diagramId)?.diagram)) {
       status.textContent='Turn off the suggestion preview to edit the saved diagram.'

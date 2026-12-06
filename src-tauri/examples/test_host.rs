@@ -37,6 +37,12 @@ enum Request {
         #[serde(rename = "revisionNote")]
         revision_note: Option<String>,
     },
+    CommitDiagramEdit {
+        base: i64,
+        operation: String,
+        body: String,
+        draft: Option<i64>,
+    },
     ReadVersion {
         version: i64,
     },
@@ -95,6 +101,19 @@ fn main() -> Result<()> {
             picks,
             revision_note,
         } => json!(review_queue::commit_doc(&mut db, store::DEFAULT_DOC, head, &operation, picks, revision_note.as_deref())?),
+        Request::CommitDiagramEdit {
+            base,
+            operation,
+            body,
+            draft,
+        } => json!(store::commit_diagram_edit(
+            &mut db,
+            store::DEFAULT_DOC,
+            base,
+            &operation,
+            body,
+            draft,
+        )?),
         Request::ReadVersion { version } => store::committed_version(&db, version)?,
         Request::ReadCopyVersion { version } => store::revision_for_copy(&db, version)?,
         Request::ResolveComment {

@@ -1,5 +1,5 @@
 import MarkdownIt from 'markdown-it'
-import { parseDiagram, renderDiagram } from './diagram.js'
+import { isFlowDiagram, parseDiagram, renderDiagram } from './diagram.js'
 import { textNodes } from './dom.js'
 
 export const markdown=new MarkdownIt({html:false,linkify:false,breaks:false}).disable(['image'])
@@ -143,7 +143,8 @@ export function documentDiagram(source,id) {
 }
 
 export function diagramElement(diagram,kind,id) {
-  const elements=kind==='node' ? diagram?.nodes : diagram?.edges
+  if (!isFlowDiagram(diagram)) return null
+  const elements=kind==='node' ? diagram.nodes : diagram.edges
   return elements?.find(element=>element.id===id)
 }
 
@@ -163,7 +164,7 @@ export function diagramEditSummary(source,proposed,delta,currentBase) {
     delta.before.includes('\n') || delta.after.includes('\n')) return fallback
   const before=diagramFromToken(oldBlock)
   const after=diagramFromToken(newBlock)
-  if (before.id!==after.id) return fallback
+  if (!isFlowDiagram(before) || !isFlowDiagram(after) || before.id!==after.id) return fallback
   const edits=[]
   for (const [kind,list] of [['node','nodes'],['edge','edges']]) {
     for (const element of before[list]) {
