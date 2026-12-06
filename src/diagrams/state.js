@@ -115,28 +115,39 @@ function routeTransitions(transitions,positions,right) {
     bands.set(band,slots)
     return {band,index}
   }
-  function port(node,side) {
+  function port(node,side,targetX) {
     const key=node.id+':'+side
     const offsets=ports.get(key) || []
-    const endpoint={node,side,x:node.x}
+    const endpoint={node,side,x:node.x,targetX}
     offsets.push(endpoint)
     ports.set(key,offsets)
     return endpoint
   }
-  const routes=transitions.map(edge=>{
+  const ordered=transitions.map((edge,index)=>{
     const from=positions.get(edge.from),to=positions.get(edge.to)
+    const direct=from===to || (Math.abs(to.rank-from.rank)<=1 && edge.kind!=='return')
+    return {edge,index,from,to,direct,span:Math.abs(to.x-from.x)}
+  })
+  // Reserve wider direct fan-out edges first so their higher horizontal channel
+  // stays outside shorter sibling transitions leaving the same state.
+  ordered.sort((a,b)=>(b.direct-a.direct) || (b.direct ? b.span-a.span : 0) || a.index-b.index)
+  const routed=new Array(transitions.length)
+  for (const {edge,index,from,to,direct} of ordered) {
     const label=transitionLabel(edge)
     const lines=label?labelLines(label,212):[]
     const width=label?Math.max(...lines.map(textWidth))+22:18
     const direction=Math.sign(to.rank-from.rank)
-    const a=port(from,direction===1?1:-1)
-    const b=port(to,direction===-1?1:-1)
-    const startBand=from.rank+(a.side===1?1:0)
-    const endBand=to.rank+(b.side===1?1:0)
-    if (from===to || (Math.abs(to.rank-from.rank)<=1 && edge.kind!=='return')) {
+    const startSide=direction===1?1:-1
+    const endSide=direction===-1?1:-1
+    const startBand=from.rank+(startSide===1?1:0)
+    const endBand=to.rank+(endSide===1?1:0)
+    if (direct) {
+      const a=port(from,startSide,to.x)
+      const b=port(to,endSide,from.x)
       const center=(from.x+to.x)/2
       const slot=reserve(startBand,Math.min(from.x,to.x,center-width/2)-35,Math.max(from.x,to.x,center+width/2)+35)
-      return {edge,from,to,label,lines,width,a,b,slot}
+      routed[index]={edge,from,to,label,lines,width,a,b,slot}
+      continue
     }
     const side=(from.x+to.x)/2<(GUTTER+right)/2?'left':'right'
     const ranges=lanes[side]
@@ -148,6 +159,8 @@ function routeTransitions(transitions,positions,right) {
     }
     ranges[lane].push([first,last])
     const x=side==='left'?GUTTER-39-lane*23:right+39+lane*23
+    const a=port(from,startSide,x)
+    const b=port(to,endSide,x)
     const reserveEnd=firstSlot=>reserve(endBand,Math.min(x,to.x),Math.max(x,to.x),firstSlot)
     const reserveStart=firstSlot=>reserve(startBand,Math.min(x,from.x),Math.max(x,from.x),firstSlot)
     let slot,endSlot
@@ -158,9 +171,11 @@ function routeTransitions(transitions,positions,right) {
       endSlot=reserveEnd(0)
       slot=reserveStart(startBand===endBand?endSlot.index+1:0)
     }
-    return {edge,from,to,label,lines,width,a,b,slot,endSlot,x,side}
-  })
+    routed[index]={edge,from,to,label,lines,width,a,b,slot,endSlot,x,side}
+  }
+  const routes=routed
   for (const endpoints of ports.values()) {
+    endpoints.sort((a,b)=>a.targetX-b.targetX)
     const step=Math.min(31,128/Math.max(1,endpoints.length-1))
     endpoints.forEach((endpoint,index)=>{endpoint.x+=(index-(endpoints.length-1)/2)*step})
   }

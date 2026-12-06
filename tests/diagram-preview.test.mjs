@@ -326,9 +326,10 @@ test('Gantt and quantitative charts render full dark and paper images with bound
         return box.x>=0 && box.x+box.width<=view.width && box.y>=0 && box.y+box.height<=view.height
       })
       const thresholdBoxes=[...svg.querySelectorAll('.diagram-chart-threshold-badge')].map(badge=>badge.getBBox().y)
+      const milestoneLabels=[...svg.querySelectorAll('.diagram-gantt-milestone-label')].map(node=>node.textContent)
       const dark=await renderDiagramPreview(diagram,{panelWidth:view.width+2})
       const paper=await renderDiagramImage(svg)
-      figures.push({parts,laidOut,thresholdBoxes,dark,paper,editable:figure.dataset.diagramEditable})
+      figures.push({parts,laidOut,thresholdBoxes,milestoneLabels,dark,paper,editable:figure.dataset.diagramEditable})
     }
     const extreme={...lineFixture,categories:['Negative','Positive'],thresholds:[],
       series:[{id:'extreme',label:'Extreme values',values:[-Number.MAX_VALUE,Number.MAX_VALUE]}]}
@@ -338,6 +339,7 @@ test('Gantt and quantitative charts render full dark and paper images with bound
   },{ganttFixture,barFixture,lineFixture})
   assert.equal(result.acceptsInvalid,false)
   assert.equal(result.invalidCoordinates,false)
+  assert.deepEqual(result.figures[0].milestoneLabels,['Feb 5, 12:00'])
   for (const {parts,laidOut,thresholdBoxes,dark,paper,editable} of result.figures) {
     assert.equal(editable,'false')
     assert.equal(laidOut,true)
@@ -357,6 +359,42 @@ test('Gantt and quantitative charts render full dark and paper images with bound
       await writeFile('/tmp/repo-workspace-85-'+name+'.png',Buffer.from(png,'base64'))
     }
   }
+}))
+
+test('state fan-out transitions order ports left-to-right and keep outer spans above inner spans',()=>withDiagramPage(async page=>{
+  const layout=await page.evaluate(async ()=>{
+    await import('/src/style.css')
+    const {parseDiagram,renderDiagram}=await import('/src/diagram.js')
+    const diagram=parseDiagram(JSON.stringify({
+      type:'state',id:'fanout',title:'Inventory allocation',
+      states:[
+        {id:'intake',label:'Intake',kind:'initial'},
+        {id:'reserving',label:'Reserving'},
+        {id:'waiting',label:'Waiting'},
+        {id:'rejected',label:'Rejected',kind:'error'},
+        {id:'reserved',label:'Reserved',kind:'terminal'},
+      ],
+      transitions:[
+        {id:'enter',from:'intake',to:'reserving'},
+        {id:'shortage',from:'reserving',to:'waiting',label:'Shortage'},
+        {id:'retry',from:'waiting',to:'reserving',guard:'retry due',kind:'return'},
+        {id:'deny',from:'reserving',to:'rejected',label:'Final denial',kind:'error'},
+        {id:'hold',from:'reserving',to:'reserved',label:'Stock held'},
+      ],
+      groups:[{id:'alloc',label:'Allocation',states:['reserving','waiting']}],
+    }))
+    const figure=renderDiagram(diagram)
+    document.body.append(figure)
+    const info=id=>{
+      const part=figure.querySelector('[data-diagram-element="'+id+'"]')
+      const d=part.querySelector('.workspace-diagram-wire').getAttribute('d')
+      const match=d.match(/^M ([\d.-]+) ([\d.-]+) Q ([\d.-]+) ([\d.-]+)/)
+      return {startX:Number(match[1]),channelY:Number(match[4])}
+    }
+    return {shortage:info('shortage'),deny:info('deny'),hold:info('hold')}
+  })
+  assert.ok(layout.shortage.startX<layout.deny.startX && layout.deny.startX<layout.hold.startX)
+  assert.ok(layout.hold.channelY<layout.deny.channelY)
 }))
 
 test('ER and class diagrams render semantic cards, obstacle-free wires, and Paper exports',()=>withDiagramPage(async page=>{
