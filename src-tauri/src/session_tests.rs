@@ -116,8 +116,12 @@ fn workspace_theme_defaults_persists_and_rejects_unsupported_values() -> Result<
     let set = |key: &str, value: &str| {
         fixture.call("set_workspace_pref", json!({"key":key,"value":value}))
     };
-    assert_eq!(read()?["theme"], "espresso");
+    assert_eq!(read()?["theme"], "manuscript");
 
+    set("theme", "espresso")?;
+    assert_eq!(read()?["theme"], "espresso");
+    set("theme", "manuscript")?;
+    assert_eq!(read()?["theme"], "manuscript");
     set("theme", "obsidian")?;
     assert_eq!(read()?["theme"], "obsidian");
     set("theme", "editorial")?;
@@ -130,7 +134,7 @@ fn workspace_theme_defaults_persists_and_rejects_unsupported_values() -> Result<
         "UPDATE workspace_prefs SET value = 'unknown' WHERE key = 'theme'",
         [],
     )?;
-    assert_eq!(read()?["theme"], "espresso");
+    assert_eq!(read()?["theme"], "manuscript");
     Ok(())
 }
 
@@ -146,11 +150,11 @@ fn workspace_theme_migration_ignores_invalid_values_and_preserves_saved_selectio
     };
     migrate(json!("unknown"))?;
     migrate(json!(true))?;
+    assert_eq!(read()?["theme"], "manuscript");
+    migrate(json!("espresso"))?;
     assert_eq!(read()?["theme"], "espresso");
-    migrate(json!("botanical"))?;
-    assert_eq!(read()?["theme"], "botanical");
     migrate(json!("swiss"))?;
-    assert_eq!(read()?["theme"], "botanical");
+    assert_eq!(read()?["theme"], "espresso");
     Ok(())
 }
 

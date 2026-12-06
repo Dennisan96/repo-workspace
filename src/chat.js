@@ -439,6 +439,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         const details=node('details','sent-references')
         const count=item.references.length
         const hasCode=item.references.some(reference=>reference.codeEvidenceId)
+        const wasOpen=card.querySelector('.sent-references')?.hasAttribute('open')
+        details.open=wasOpen ?? (document.documentElement.dataset.theme==='manuscript' &&
+          item.references.some(reference=>referenceAnchor(reference)))
         details.append(node('summary','',count+(hasCode?' attached ':' document ')+(count===1?'reference':'references')))
         for (const reference of item.references) {
           const row=node('div','sent-reference')
@@ -451,6 +454,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
             const source=node('button','code-evidence-chat-source',referenceLabel(reference))
             source.type='button'
             source.setAttribute('aria-label','Open code evidence '+referenceLabel(reference))
+            source.onclick=()=>locateReference(reference)
+            row.append(source)
+          } else if (referenceAnchor(reference)) {
+            const source=node('button','sent-reference-source',reference.excerpt || referenceLabel(reference))
+            source.type='button'
+            source.title=reference.excerpt || referenceLabel(reference)
+            source.setAttribute('aria-label','Find '+tokenFor(reference.number)+' in document: '+source.title)
             source.onclick=()=>locateReference(reference)
             row.append(source)
           } else row.append(node('span','',referenceLabel(reference)))

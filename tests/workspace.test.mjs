@@ -418,8 +418,8 @@ test('Settings applies appearance choices and returns to the active session', as
   const gallery=panel.getByRole('radiogroup',{name:'Workspace theme'})
   const option=id=>gallery.locator('[data-theme-option="'+id+'"]')
   const html=page.locator('html')
-  assert.equal(await html.getAttribute('data-theme'),'espresso')
-  assert.equal(await current.innerText(),'Espresso Desk')
+  assert.equal(await html.getAttribute('data-theme'),'manuscript')
+  assert.equal(await current.innerText(),'Manuscript')
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   await prompt.fill('Keep this draft')
 
@@ -430,15 +430,15 @@ test('Settings applies appearance choices and returns to the active session', as
   assert.equal(await page.locator('.topbar').isHidden(),true)
   assert.equal(await prompt.isHidden(),true)
   assert.deepEqual(await gallery.getByRole('radio').evaluateAll(radios=>radios.map(radio=>radio.dataset.themeOption)),
-    ['espresso','editorial','obsidian','swiss','nordic','botanical'])
-  assert.equal(await gallery.locator('.theme-mini-col').count(),18)
-  assert.equal(await option('espresso').getAttribute('aria-checked'),'true')
+    ['manuscript','espresso','editorial','obsidian','swiss','nordic','botanical'])
+  assert.equal(await gallery.locator('.theme-mini-col').count(),21)
+  assert.equal(await option('manuscript').getAttribute('aria-checked'),'true')
 
   await option('editorial').click()
   await page.waitForFunction(()=>document.documentElement.dataset.theme==='editorial')
   assert.equal(await html.getAttribute('data-color-scheme'),'light')
   assert.equal(await option('editorial').getAttribute('aria-checked'),'true')
-  assert.equal(await option('espresso').getAttribute('aria-checked'),'false')
+  assert.equal(await option('manuscript').getAttribute('aria-checked'),'false')
   assert.equal(await current.innerText(),'Editorial Paper')
   await option('editorial').press('ArrowDown')
   await page.waitForFunction(()=>document.documentElement.dataset.theme==='obsidian')
@@ -619,7 +619,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
         })}
     })
     assert.equal(layout.scroll,0,'horizontal scroll at '+width)
-    assert.deepEqual(layout.ids,expectedIds)
+    assert.deepEqual(layout.ids,width<=800 ? expectedIds.map(id=>id==='expand-doc'?'document-chat':id) : expectedIds)
     assert.equal(layout.labels[layout.ids.indexOf('document-copy')],'Export')
     assert.ok(layout.fit,'all targets fit at viewport '+width)
   }
@@ -1214,7 +1214,7 @@ test('the document takes most of the shared workspace while chat stays usable',a
     ])
     assert.ok(docPane.width>(area.width-spacing.padX-spacing.gap)/2)
     assert.ok(chatPane.width>=300)
-    assert.ok(Math.abs(docPane.x-(chatPane.x+chatPane.width)-spacing.gap)<1)
+    assert.ok(Math.abs(chatPane.x-(docPane.x+docPane.width)-spacing.gap)<1)
     assert.ok(await composer.evaluate(el=>el.scrollWidth<=el.clientWidth))
   }
   await doc.getByRole('button',{name:'Close document',exact:true}).click()
@@ -3349,10 +3349,14 @@ for (const compact of [false,true]) {
       await page.screenshot({path:join(process.env.DOC12_SCREENSHOT_DIR,'diagram-group-'+width+'-editor.png')})
     }
     await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+    const showUnsent=page.getByRole('button',{name:'Show 1 unsent feedback item in chat',exact:true})
+    if (compact) await showUnsent.click()
     await page.getByText('Unsent · 1 comment · Sends with your message',{exact:true}).waitFor()
     await page.reload()
     const edit=editor.getByRole('textbox',{name:'Edit unsent comment'})
+    if (compact) await showUnsent.click()
     await references.getByText('Explain how these components share delivery ownership.',{exact:true}).waitFor()
+    if (compact) await references.getByRole('button',{name:'Find [@1] in document',exact:true}).click()
     await page.locator('.document-feedback-badge').waitFor()
     assert.equal(await page.locator('.document-reference-highlight').count(),3)
     assert.equal(await page.locator('.document-feedback-badge').count(),1)
@@ -3362,8 +3366,8 @@ for (const compact of [false,true]) {
     const note='Describe who owns retries across this delivery group.'
     await edit.fill(note)
     await editor.getByRole('button',{name:'Save changes',exact:true}).click()
+    if (compact) await showUnsent.click()
     await references.getByText(note,{exact:true}).waitFor()
-    if (compact) await page.getByRole('button',{name:'Close document',exact:true}).click()
     await page.getByRole('button',{name:'Send message',exact:true}).click()
     const submission=await state.accept(0,{remote:'review-group'})
     assert.equal(submission.harness,harness)
@@ -3393,7 +3397,11 @@ for (const compact of [false,true]) {
     ],comment_replies:[{comment_id:reference.id,reply}]}).proposal_id
     store('apply',{head:2,ids:[updated]})
     await page.reload()
-    if (compact) await page.getByRole('button',{name:'Document',exact:true}).click()
+    if (compact) {
+      const toggle=page.getByRole('button',{name:'Document',exact:true})
+      await toggle.waitFor()
+      if (await toggle.getAttribute('aria-expanded')==='false') await toggle.click()
+    }
     const marker=page.getByRole('button',{name:/Read addressed comment on 3 diagram components/})
     const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
     await marker.click()
@@ -4287,7 +4295,7 @@ test('legacy localStorage sessions, drafts, references and review selections mig
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
   assert.equal(await page.locator('#sidebar').isHidden(),true)
   assert.deepEqual(await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-    {'workspace.theme':'espresso','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+    {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
   assert.equal(state.sessions.some(s=>s.id===legacyId && s.harness==='claude'),true)
   assert.deepEqual(state.docReviews.get(legacyId+':default').reviewAccepted,['4:0'])
   assert.equal(state.prefs.sidebarCollapsed,'true')

@@ -1,8 +1,15 @@
-export const DEFAULT_THEME = 'espresso'
+export const DEFAULT_THEME = 'manuscript'
 export const DEFAULT_DOC_FONT = 'theme'
 export const DEFAULT_UI_DENSITY = 'comfortable'
 
 export const THEMES = [
+  {
+    id: DEFAULT_THEME,
+    name: 'Manuscript',
+    mode: 'light',
+    description: 'Ivory reading page, serif text, warm margin notes',
+    preview: { frame: '#f1eee4', side: '#f1eee4', chat: '#f7f4ea', doc: '#fbf8ef', ink: '#342c24', sideInk: '#342c24', accent: '#985336', cite: '#316346' },
+  },
   {
     id: 'espresso',
     name: 'Espresso Desk',
