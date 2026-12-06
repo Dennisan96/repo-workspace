@@ -196,6 +196,16 @@ export function mountCommandPicker(prompt,menu,record,call,reportSelection) {
 
   return {
     refresh,
+    openSkillShortcut(selections) {
+      if (record.harness!=='codex' || prompt.value.trimEnd()!=='/skills') return false
+      if (selections.some(skill=>skill.name==='skills' && skill.folder===record.folder && skill.start===0)) return false
+      dismissed=false
+      prompt.focus()
+      prompt.setSelectionRange('/skills'.length,'/skills'.length)
+      refresh()
+      menu.querySelector('button')?.focus()
+      return true
+    },
     get commands(){return commands.length ? commands : discovery?.commands || []},
     submitted(){
       dismiss()

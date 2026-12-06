@@ -798,6 +798,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   prompt.oninput=()=>updatePrompt()
   async function submit(binding,queue=false) {
     if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
+    if (commandPicker.openSkillShortcut(draft.skills)) return
     if (queue && !activeTurn(turn)) {
       operationError='The current turn ended. Your draft is ready to send.'
       changed()
