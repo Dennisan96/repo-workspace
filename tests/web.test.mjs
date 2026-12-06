@@ -2308,3 +2308,214 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('chat push streams before SQLite checkpoints, isolates subscriptions, and recovers across reconnects', {timeout:90_000}, async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-chat-stream-'))
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const repo=join(dir,'streaming-repo'), thread='54c0e3ee-3eb3-470e-b33d-1e247679fa62'
+  const otherSession='c0000000-0000-4000-8000-000000000001'
+  const outputPattern=/\[(\d+):(\d+)\]/g
+  let browser, server
+  async function start(port) {
+    server=await createServer({configFile:'vite.web.config.js',server:{port,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    return server.httpServer.address().port
+  }
+  try {
+    await mkdir(repo)
+    await writeFile(join(dir,'codex'),`#!/usr/bin/env node
+const {existsSync,appendFileSync,writeFileSync}=require('node:fs')
+const {createInterface}=require('node:readline')
+const thread=${JSON.stringify(thread)}
+const dir=${JSON.stringify(dir)}
+const send=message=>process.stdout.write(JSON.stringify(message)+'\\n')
+const delta=(delta,itemId='reply')=>send({method:'item/agentMessage/delta',params:{threadId:thread,itemId,delta}})
+createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',line=>{
+  const {id,method}=JSON.parse(line)
+  if(method==='initialize') send({id,result:{}})
+  if(method==='skills/list') send({id,result:{data:[]}})
+  if(method==='thread/start'||method==='thread/resume') send({id,result:{thread:{id:thread}}})
+  if(method!=='turn/start') return
+  appendFileSync(dir+'/submissions','submitted\\n')
+  writeFileSync(dir+'/host-pid',String(process.ppid))
+  send({id,result:{turn:{id:'turn'}}})
+  delta('Live partial. ')
+  let i=0
+  const timer=setInterval(()=>{
+    if(i<36){
+      if(i>=18&&!existsSync(dir+'/continue')) return
+      delta('['+i+':'+Date.now()+']')
+      i++
+    }else if(existsSync(dir+'/overflow')){
+      clearInterval(timer)
+      delta('Large frame '+ 'x'.repeat(288*1024),'large')
+    }
+  },11)
+})
+`,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    const port=await start(5298)
+    const url='http://127.0.0.1:'+port
+    browser=await chromium.launch({channel:'chrome'})
+    async function openPage() {
+      const context=await browser.newContext()
+      const page=await context.newPage()
+      await page.addInitScript(()=>{
+        window.WebSocket=class extends window.WebSocket {
+          constructor(url,protocols) {
+            super(url,protocols)
+            if (new URL(url).pathname==='/api/workspace') window.chatFixtureSocket=this
+          }
+          send(data) {
+            const message=JSON.parse(data)
+            if (message.request?.command==='turn_submit') window.chatFixtureSubmission=message
+            super.send(data)
+          }
+        }
+      })
+      await page.goto(url)
+      return page
+    }
+    const first=await openPage()
+    await chooseWorkspacePath(first,repo)
+    const sessionId=await first.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+    assert.ok(sessionId)
+    const [peer,isolated]=await Promise.all([openPage(),openPage()])
+    async function subscribe(page,id) {
+      await page.evaluate(async id=>{
+        const transport=await import('/src/transport.js')
+        window.chatFixtureTransport=transport
+        window.chatFixtureFrames=[]
+        await transport.subscribeChatUpdates(frame=>window.chatFixtureFrames.push({frame,at:Date.now()}))
+        await transport.subscribeChatSession(id)
+      },id)
+      await page.waitForFunction(()=>window.chatFixtureTransport.getChatStreamState().healthy)
+    }
+    await Promise.all([subscribe(first,sessionId),subscribe(peer,sessionId),subscribe(isolated,otherSession)])
+    const read=page=>page.evaluate(async sessionId=>{
+      const {invoke}=await import('/src/transport.js')
+      return invoke('turn_snapshot',{sessionId})
+    },sessionId)
+
+    const message=first.getByRole('textbox',{name:'Message',exact:true})
+    await message.fill('Exercise the chat stream')
+    await message.press('Enter')
+    for (const page of [first,peer]) {
+      await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+        frame.kind==='delta'&&frame.ops.some(op=>op.item?.text?.includes('Live partial.'))))
+    }
+    assert.equal((await read(peer)).turn.state,'running')
+    await first.getByText(/Live partial\./).waitFor()
+    const screenshot=process.env.CHAT_STREAM_SCREENSHOT
+    if (screenshot) await first.screenshot({path:screenshot})
+    assert.ok(await isolated.evaluate(sessionId=>window.chatFixtureFrames.some(({frame})=>
+      frame.sessionId===sessionId&&frame.kind==='invalidate'&&frame.scope==='catalog'),sessionId))
+    assert.deepEqual(await isolated.evaluate(()=>window.chatFixtureFrames
+      .filter(({frame})=>frame.kind!=='invalidate'||frame.scope!=='catalog')),[])
+
+    for (const page of [first,peer]) {
+      await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+        frame.kind==='delta'&&frame.ops.some(op=>op.text?.includes('[17:'))))
+    }
+    const before=await read(peer)
+    assert.equal(before.streamCursor.runId,before.turn.runId)
+    const generation=await peer.evaluate(async()=>{
+      const transport=await import('/src/transport.js')
+      const {generation}=transport.getChatStreamState()
+      window.chatFixtureSocket.close()
+      return generation
+    })
+    await writeFile(join(dir,'continue'),'go')
+    await peer.waitForFunction(old=>{
+      const state=window.chatFixtureTransport.getChatStreamState()
+      return state.healthy&&state.generation>old
+    },generation)
+    await first.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+      frame.kind==='delta'&&frame.ops.some(op=>op.text?.includes('[35:'))))
+    const replay=await peer.evaluate(async ({sessionId,before})=>{
+      const {replayChatUpdates}=await import('/src/transport.js')
+      return replayChatUpdates(sessionId,before.streamCursor,before.revision)
+    },{sessionId,before})
+    assert.equal(replay.hostEpoch,before.streamCursor.hostEpoch)
+    assert.ok(replay.frames.some(frame=>frame.kind==='delta'),JSON.stringify({cursor:before.streamCursor,replay}))
+    for (let i=0;i<replay.frames.length;i++) {
+      assert.equal(replay.frames[i].seq,before.streamCursor.throughSeq+i+1)
+    }
+    for (const page of [first,peer]) {
+      const captured=await page.evaluate(()=>window.chatFixtureFrames)
+      const samples=captured.flatMap(({at,frame})=>frame.kind==='delta'
+        ?frame.ops.flatMap(op=>Array.from((op.text??op.item?.text??'').matchAll(/\[(\d+):(\d+)\]/g),match=>at-Number(match[2])))
+        :[]).sort((a,b)=>a-b)
+      assert.ok(samples.length>=18)
+      const p95=samples[Math.ceil(samples.length*.95)-1]
+      t.diagnostic(`provider fixture to browser p95: ${p95} ms (${samples.length} samples)`)
+      assert.ok(p95<100)
+    }
+    assert.match((await read(first)).chat.items.find(item=>item.id.endsWith(':reply')).text,outputPattern)
+
+    const submit=await first.evaluate(()=>window.chatFixtureSubmission)
+    const queuedId='d0000000-0000-4000-8000-000000000001'
+    const draftVersion='fixture-followup-draft'
+    await first.evaluate(async ({sessionId,request,queuedId,draftVersion,runId})=>{
+      const {invoke}=window.chatFixtureTransport
+      const text='Queued fixture follow-up'
+      await invoke('save_session_draft',{sessionId,text,textId:queuedId,references:[],version:draftVersion})
+      await invoke('queue_followup',{sessionId,afterRun:runId,draftVersion,submission:{
+        ...request.args,runId:queuedId,prompt:text,userItem:{id:queuedId,kind:'user',text},
+      }})
+    },{...submit,queuedId,draftVersion,runId:before.turn.runId})
+    await peer.waitForFunction(id=>window.chatFixtureFrames.some(({frame})=>
+      frame.scope==='followup'&&frame.followup?.id===id),queuedId)
+    const draftFrame=await peer.evaluate(version=>window.chatFixtureFrames.find(({frame})=>
+      frame.scope==='draft'&&frame.draftVersion===version)?.frame,draftVersion)
+    assert.deepEqual(Object.keys(draftFrame).sort(),
+      ['draftVersion','durableRevision','hostEpoch','kind','runId','scope','seq','sessionId','v'])
+    await first.evaluate(({sessionId,queuedId})=>
+      window.chatFixtureTransport.invoke('restore_followup',{sessionId,id:queuedId}),{sessionId,queuedId})
+    await peer.waitForFunction(id=>{
+      const frames=window.chatFixtureFrames.map(({frame})=>frame)
+      const queued=frames.findIndex(frame=>frame.scope==='followup'&&frame.followup?.id===id)
+      return queued>=0&&frames.slice(queued+1).some(frame=>frame.scope==='followup'&&frame.followup===null)
+    },queuedId)
+
+    await writeFile(join(dir,'overflow'),'go')
+    // The peer must have automatically restored its subscription to receive this.
+    for (const page of [first,peer]) {
+      await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+        frame.kind==='invalidate'&&frame.scope==='snapshot'))
+    }
+    const durableDeadline=Date.now()+5_000
+    while (!(await read(peer)).chat.items.some(item=>item.text?.length>288*1024)) {
+      assert.ok(Date.now()<durableDeadline,'The overflowed frame never became durable.')
+      await new Promise(resolve=>setTimeout(resolve,50))
+    }
+    assert.ok(await isolated.evaluate(()=>window.chatFixtureFrames.every(({frame})=>frame.scope==='catalog')))
+
+    const hostPid=Number(await readFile(join(dir,'host-pid'),'utf8'))
+    assert.ok(hostPid>1&&hostPid!==process.pid)
+    process.kill(hostPid,'SIGKILL')
+    await peer.waitForFunction(oldEpoch=>{
+      const state=window.chatFixtureTransport.getChatStreamState()
+      return state.healthy&&state.hostEpoch!==oldEpoch
+    },replay.hostEpoch)
+    const recovered=await read(peer)
+    assert.equal(recovered.streamCursor,undefined)
+    assert.equal(recovered.turn.state,'interrupted')
+    assert.equal(recovered.turn.runId,before.turn.runId)
+    assert.ok(recovered.chat.items.some(item=>item.text?.startsWith('Live partial.')))
+    const duplicate=await peer.evaluate(async ({sessionId,request})=>{
+      const {invoke}=await import('/src/transport.js')
+      return invoke(request.command,{sessionId,...request.args})
+    },submit)
+    assert.equal(duplicate.turn.state,'interrupted')
+    assert.equal(await readFile(join(dir,'submissions'),'utf8'),'submitted\n')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
