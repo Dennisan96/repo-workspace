@@ -150,7 +150,7 @@ function render(svg,diagram,interactive) {
         : svgElement('rect',{x,y:y-7,width:right-x,height:14,rx:6,class:'diagram-gantt-mark','data-diagram-anchor':''}))
       if (milestone) {
         part.append(svgElement('text',{x:x+13,y,class:'diagram-plot-label diagram-gantt-milestone-label'},
-          shorten(task.label,width-x-23)))
+          shorten(taskTiming(diagram,task),width-x-23)))
       }
       decoration.append(svgElement('line',{x1:0,x2:width,y1:rowY,y2:rowY,class:'diagram-plot-grid'}))
       svg.append(part)

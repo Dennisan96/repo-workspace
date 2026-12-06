@@ -51,9 +51,8 @@ fn sequence_diagram_schema(id: &Value, label: &Value) -> Value {
         "messages":{"type":"array","minItems":1,"maxItems":40,"items":{"type":"object","required":["id","from","to","label"],"additionalProperties":false,"properties":{
             "id":id,"from":id,"to":id,"label":required_label,"kind":{"enum":["sync","async","reply"]}
         }}},
-        "blocks":{"type":"array","maxItems":12,"description":"Inclusive message ranges must be disjoint or nested. An alt divider precedes a message inside the range after the first message.","items":{
+        "blocks":{"type":"array","maxItems":12,"description":"Inclusive message ranges must be disjoint or nested. An alt divider precedes a message inside the range after the first message; else_before and else_label are only valid for alt blocks.","items":{
             "type":"object","required":["id","kind","label","from_message","to_message"],"additionalProperties":false,
-            "if":{"properties":{"kind":{"const":"alt"}}},"else":{"not":{"anyOf":[{"required":["else_before"]},{"required":["else_label"]}]}},
             "properties":{"id":id,"kind":{"enum":["alt","opt","loop","par"]},"label":required_label,"from_message":id,"to_message":id,"else_before":id,"else_label":label}
         }},
         "notes":{"type":"array","maxItems":16,"items":{"type":"object","required":["id","participant","label"],"additionalProperties":false,"properties":{
@@ -123,13 +122,11 @@ fn gantt_diagram_schema(id: &Value, label: &Value) -> Value {
         "sections":{"type":"array","minItems":1,"maxItems":10,"items":{
             "type":"object","required":["id","label"],"additionalProperties":false,"properties":{"id":id,"label":name}
         }},
-        "tasks":{"type":"array","minItems":1,"maxItems":36,"items":{
+        "tasks":{"type":"array","minItems":1,"maxItems":36,"description":"Tasks require duration > 0; milestones allow duration 0.","items":{
             "type":"object","required":["id","section","label","start","duration"],"additionalProperties":false,
             "properties":{"id":id,"section":id,"label":name,"start":time,"duration":time,
                 "kind":{"enum":["task","milestone"]},"status":{"enum":["planned","active","done","critical"]},
-                "depends_on":{"type":"array","maxItems":35,"uniqueItems":true,"items":id}},
-            "if":{"required":["kind"],"properties":{"kind":{"const":"milestone"}}},
-            "else":{"properties":{"duration":{"exclusiveMinimum":0}}}
+                "depends_on":{"type":"array","maxItems":35,"uniqueItems":true,"items":id}}
         }}
     }})
 }
@@ -1706,6 +1703,9 @@ mod tests {
                 .unwrap()["inputSchema"]["properties"]["diagram"]
         };
         assert_eq!(schema("preview_diagram"), schema("suggest_diagram"));
+        let serialized_schema = serde_json::to_string(schema("suggest_diagram"))?;
+        assert!(!serialized_schema.contains("\"if\""));
+        assert!(!serialized_schema.contains("\"else\""));
         for (diagram, field, invalid_value, error) in [
             (
                 json!({"type":"gantt","id":"rollout","sections":[{"id":"release","label":"Release"}],
