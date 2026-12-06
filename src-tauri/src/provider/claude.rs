@@ -600,6 +600,14 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
             "Done"
         };
         items.activity(id, None, "", state, out);
+        if state == "Done" && items.preview_tools.contains(id) {
+            out.push(Action::Output {
+                item_id: id.into(),
+                output: crate::output_images::Output::Preview(
+                    crate::preview_receipts::Completion::from_content(None, &result["content"]),
+                ),
+            });
+        }
     }
 }
 
@@ -689,6 +697,9 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
             }
             Some("tool_use") => {
                 if let (Some(id), Some(name)) = (string(&part["id"]), string(&part["name"])) {
+                    if name == "mcp__workspace_artifacts__preview_diagram" {
+                        items.preview_tools.insert(id.into());
+                    }
                     let input = &part["input"];
                     let (title, detail) = if matches!(name, "Agent" | "Task") {
                         (
