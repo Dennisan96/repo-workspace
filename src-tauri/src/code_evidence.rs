@@ -461,6 +461,7 @@ fn store_evidence(db: &Connection, folder: &Path, evidence: &Evidence) -> Result
     Ok(id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn capture(
     db: &Connection,
     repo: EvidenceRepo<'_>,
