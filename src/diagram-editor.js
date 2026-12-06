@@ -1,11 +1,4 @@
-import {nodeKinds,parseDiagram} from './diagram.js'
-
-let nextField=0
-
-const operations=[
-  ['add-node','Add node'], ['remove-node','Remove node'],
-  ['add-edge','Add edge'], ['remove-edge','Remove edge'], ['reconnect-edge','Reconnect edge'],
-]
+import {boundDiagramPosition,diagramDrawBox,fitDocumentDiagrams,mountDiagramNodeMove,nodeKinds,parseDiagram,renderDiagram,updateDiagramCanvas} from './diagram.js'
 
 function element(tag,text,className) {
   const node=document.createElement(tag)
@@ -14,41 +7,26 @@ function element(tag,text,className) {
   return node
 }
 
-function addField(fields,name,control) {
-  const row=element('div',null,'diagram-edit-field')
-  const label=element('label',name)
-  control.id='diagram-edit-field-'+(++nextField)
-  label.htmlFor=control.id
-  row.append(label,control)
-  fields.append(row)
-  return control
+function action(label,run,style='quiet') {
+  const button=element('button',label,style)
+  button.type='button'
+  button.onclick=run
+  return button
 }
 
-function select(choices,value) {
+function choice(label,options,change) {
+  const field=element('label',label,'diagram-edit-field')
   const input=element('select')
-  input.replaceChildren(...choices.map(([id,label])=>new Option(label,id)))
-  if (value!==undefined) input.value=value
-  return input
+  input.replaceChildren(...options.map(([id,name])=>new Option(name,id)))
+  input.onchange=()=>change(input.value)
+  field.append(input)
+  return {field,input}
 }
 
-function textInput(required=false) {
-  const input=element('input')
-  input.maxLength=160
-  input.required=required
-  return input
-}
-
-function availableId(items,label,fallback) {
-  const existing=new Set(items.map(item=>item.id))
-  const base=label.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,56) || fallback
-  let id=base
-  for (let suffix=2;existing.has(id);suffix++) id=base+'-'+suffix
-  return id
-}
-
-function updateLayout(diagram) {
-  if (!diagram.layout) return
-  const {layout,edges}=diagram
+function updateLayout(diagram,originalLayout) {
+  if (!originalLayout) return
+  const layout=diagram.layout=structuredClone(originalLayout)
+  const {edges}=diagram
   const byId=new Map(edges.map(edge=>[edge.id,edge]))
   if (layout.return_edges) layout.return_edges=layout.return_edges.filter(id=>byId.has(id))
   if (layout.main_path) {
@@ -65,143 +43,347 @@ function updateLayout(diagram) {
   }
 }
 
-export function openDiagramStructureEditor(root,diagram,{save,review}) {
-  const dialog=element('dialog',null,'diagram-structure-editor')
-  dialog.setAttribute('aria-label','Edit diagram structure')
-  const form=element('form')
+/** @param {import('./diagram.js').WorkspaceDiagram} diagram */
+export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
+  const initial=JSON.stringify(diagram)
+  const draft=structuredClone(diagram)
+  const listeners=new AbortController()
+  let selected, mode, drawing, labelEdit, saving=false, stale=false
+
+  const dialog=element('dialog',null,'diagram-canvas-editor')
+  const title='Edit diagram'+(diagram.title?.trim() ? ' · '+diagram.title : '')
+  dialog.setAttribute('aria-label',title)
   const header=element('header')
-  header.append(element('h2','Edit diagram structure'))
-  const close=element('button','Close','quiet')
-  close.type='button'
-  close.onclick=()=>dialog.close()
-  header.append(close)
-  const fields=element('div',null,'diagram-edit-fields')
-  const operation=addField(form,'Edit operation',select(operations))
-  const action=element('button','Review change','secondary')
-  action.type='submit'
-  const feedback=element('p',null,'diagram-edit-feedback')
-  feedback.setAttribute('role','status')
-  const footer=element('footer')
-  footer.append(feedback,action)
-  form.prepend(header)
-  form.append(fields,footer)
-  dialog.append(form)
-  root.append(dialog)
-  dialog.addEventListener('close',()=>dialog.remove())
-  let apply, saving=false
-  dialog.addEventListener('cancel',event=>{if (saving) event.preventDefault()})
-
-  const nodeChoices=diagram.nodes.map(node=>[node.id,node.label])
-  const nodeNames=new Map(nodeChoices)
-  const edgeChoices=diagram.edges.map(edge=>{
-    const endpoints=nodeNames.get(edge.from)+' → '+nodeNames.get(edge.to)
-    return [edge.id,(edge.label ? edge.label+' · ' : '')+endpoints]
+  header.append(element('h2',title))
+  const tools=element('div',null,'diagram-canvas-tools')
+  const draw=action('Draw box',()=>toggleMode('draw'))
+  const connect=action('Connect',()=>toggleMode('connect'))
+  const from=action('Change source',()=>toggleMode('from'))
+  const to=action('Change target',()=>toggleMode('to'))
+  const move=action('Move',()=>nodeMove.start(selectedPart()))
+  const rename=action('Rename',()=>editLabel(selectedPart()))
+  const remove=action('Delete',removePart)
+  tools.append(draw,connect,from,to,move,rename,remove)
+  const options=element('div',null,'diagram-canvas-options')
+  const kind=choice('Node kind',[['','Unspecified'],...Object.entries(nodeKinds).map(([id,kind])=>[id,kind.label])],value=>{
+    const node=draft.nodes.find(node=>node.id===selected.id)
+    if (Object.hasOwn(nodeKinds,value)) node.kind=/** @type {keyof typeof nodeKinds} */ (value)
+    else delete node.kind
+    redraw()
   })
-  const canEdit={
-    'add-node':diagram.nodes.length<24,
-    'remove-node':diagram.nodes.length>1,
-    'add-edge':diagram.edges.length<48,
-    'remove-edge':diagram.edges.length>0,
-    'reconnect-edge':diagram.edges.length>0,
-  }
-  for (const option of operation.options) option.disabled=!canEdit[option.value]
-  operation.value=operations.find(([id])=>canEdit[id])[0]
+  const group=choice('Group',[],value=>{
+    if (!draft.groups) return
+    draft.groups=diagram.groups.map(original=>{
+      const nodes=draft.groups.find(item=>item.id===original.id)?.nodes.filter(id=>id!==selected.id) || []
+      if (original.id===value) nodes.push(selected.id)
+      // Keep original members in their stored order if a group change is reversed.
+      const members=new Set(nodes)
+      const ordered=original.nodes.filter(id=>members.delete(id))
+      return {...original,nodes:[...ordered,...members]}
+    }).filter(item=>item.nodes.length)
+    redraw()
+  })
+  options.append(kind.field,group.field)
 
-  function renderFields() {
-    fields.replaceChildren()
-    feedback.textContent=''
-    switch (operation.value) {
-      case 'add-node': {
-        const label=addField(fields,'Node label',textInput(true))
-        const kind=addField(fields,'Node kind',select([['','Unspecified'],...Object.entries(nodeKinds).map(([id,kind])=>[id,kind.label])]))
-        const group=diagram.groups?.length && addField(fields,'Group',select([['','No group'],...diagram.groups.map(({id,label})=>[id,label])]))
-        apply=draft=>{
-          const text=label.value.trim()
-          const id=availableId(draft.nodes,text,'node')
-          draft.nodes.push({id,label:text,...(kind.value ? {kind:kind.value} : {})})
-          if (group?.value) draft.groups.find(item=>item.id===group.value).nodes.push(id)
-        }
-        break
-      }
-      case 'remove-node': {
-        const node=addField(fields,'Node',select(nodeChoices))
-        const showAffected=()=>{
-          const count=diagram.edges.filter(edge=>edge.from===node.value || edge.to===node.value).length
-          feedback.textContent=count ? 'This also removes '+count+' connected '+(count===1?'edge.':'edges.') : ''
-        }
-        node.onchange=showAffected
-        showAffected()
-        apply=draft=>{
-          draft.nodes=draft.nodes.filter(item=>item.id!==node.value)
-          draft.edges=draft.edges.filter(item=>item.from!==node.value && item.to!==node.value)
-          if (draft.groups) {
-            for (const group of draft.groups) group.nodes=group.nodes.filter(id=>id!==node.value)
-            draft.groups=draft.groups.filter(group=>group.nodes.length)
-          }
-        }
-        break
-      }
-      case 'remove-edge': {
-        const edge=addField(fields,'Edge',select(edgeChoices))
-        apply=draft=>{ draft.edges=draft.edges.filter(item=>item.id!==edge.value) }
-        break
-      }
-      case 'add-edge':
-      case 'reconnect-edge': {
-        const edge=operation.value==='reconnect-edge' && addField(fields,'Edge',select(edgeChoices))
-        const from=addField(fields,'From',select(nodeChoices))
-        const to=addField(fields,'To',select(nodeChoices,diagram.nodes.at(1)?.id ?? diagram.nodes[0].id))
-        if (edge) {
-          const syncEndpoints=()=>{
-            const current=diagram.edges.find(item=>item.id===edge.value)
-            from.value=current.from
-            to.value=current.to
-          }
-          edge.onchange=syncEndpoints
-          syncEndpoints()
-          apply=draft=>Object.assign(draft.edges.find(item=>item.id===edge.value),{from:from.value,to:to.value})
-        } else {
-          const label=addField(fields,'Edge label (optional)',textInput())
-          apply=draft=>{
-            const id=availableId(draft.edges,from.value+'-'+to.value,'edge')
-            const text=label.value.trim()
-            draft.edges.push({id,from:from.value,to:to.value,...(text ? {label:text} : {})})
-          }
-        }
-        break
-      }
+  const instructions=element('p',null,'diagram-edit-instructions')
+  instructions.setAttribute('aria-live','polite')
+  const figure=renderDiagram(draft,{editable:true})
+  const stage=/** @type {HTMLDivElement} */ (figure.querySelector('.workspace-diagram-stage'))
+  const svg=stage.querySelector('svg')
+  const footer=element('footer')
+  const status=element('p',null,'diagram-edit-feedback')
+  status.setAttribute('role','status')
+  const cancel=action('Cancel',()=>dialog.close())
+  const commit=action('Commit version',commitDraft,'secondary')
+  footer.append(status,cancel,commit)
+  dialog.append(header,tools,options,instructions,figure,footer)
+  root.append(dialog)
+
+  /** @param {{kind:string,id:string}} [part] */
+  function selection(part=selected) {
+    if (!part) return null
+    return (part.kind==='node' ? draft.nodes : draft.edges).find(item=>item.id===part.id)
+  }
+
+  function selectedPart() {
+    return selected && svg.querySelector('[data-diagram-kind="'+selected.kind+'"][data-diagram-element="'+selected.id+'"]')
+  }
+
+  function focusPart(part) {
+    if (!part) return
+    part.focus({preventScroll:true})
+    part.scrollIntoView({block:'nearest',inline:'nearest'})
+  }
+
+  function sync() {
+    const item=selection()
+    const node=selected?.kind==='node' && draft.nodes.find(node=>node.id===selected.id)
+    const edge=selected?.kind==='edge' && item
+    for (const part of svg.querySelectorAll('[data-diagram-element]')) {
+      part.setAttribute('aria-pressed',String(part===selectedPart()))
+    }
+    draw.disabled=saving || stale || draft.nodes.length>=24
+    connect.disabled=saving || stale || !node || draft.edges.length>=48
+    from.hidden=to.hidden=!edge
+    from.disabled=to.disabled=saving || stale
+    move.disabled=saving || stale || !node
+    rename.disabled=saving || stale || !item
+    remove.disabled=saving || stale || !item || Boolean(node && draft.nodes.length===1)
+    kind.input.disabled=group.input.disabled=saving || stale
+    kind.field.hidden=!node
+    group.field.hidden=!node || !diagram.groups?.length
+    if (node) {
+      kind.input.value=node.kind || ''
+      group.input.replaceChildren(new Option('No group',''),...(diagram.groups || []).map(item=>new Option(item.label,item.id)))
+      group.input.value=draft.groups?.find(item=>item.nodes.includes(node.id))?.id || ''
+    }
+    for (const [name,button] of [['draw',draw],['connect',connect],['from',from],['to',to]]) {
+      button.setAttribute('aria-pressed',String(mode===name))
+    }
+    instructions.textContent=({
+      draw:'Drag across empty canvas to draw a box, or press Enter to add one.',
+      connect:'Choose the destination node.',
+      from:'Choose a new source node.',
+      to:'Choose a new destination node.',
+    })[mode] || (item
+      ? (node ? 'Drag to move this node. Press F2 or double-click its label to rename it.' : 'Press F2 or double-click the edge to rename it.')
+      : 'Draw a box or select a node or edge to edit it.')
+    const changed=JSON.stringify(draft)!==initial
+    commit.disabled=saving || stale || !changed
+    cancel.disabled=saving
+    if (stale) cancel.textContent='Close editor'
+    else status.textContent=saving ? 'Saving version…' : changed ? 'Unsaved changes' : ''
+  }
+
+  function redraw(focus=false) {
+    updateDiagramCanvas(figure,draft)
+    fitDocumentDiagrams(dialog)
+    sync()
+    if (focus) focusPart(selectedPart())
+  }
+
+  function selectPart(part) {
+    selected=part ? {kind:part.dataset.diagramKind,id:part.dataset.diagramElement} : null
+    sync()
+  }
+
+  function toggleMode(next) {
+    if (!finishLabel()) return
+    mode=mode===next ? null : next
+    sync()
+    if (mode==='draw') svg.focus({preventScroll:true})
+    else if (mode) {
+      const candidate=svg.querySelector('.workspace-diagram-node')
+      focusPart(mode==='connect' ? selectedPart() : candidate)
     }
   }
 
-  operation.onchange=renderFields
-  renderFields()
-  form.onsubmit=async event=>{
-    event.preventDefault()
-    if (saving) return
-    const draft=structuredClone(diagram)
-    apply(draft)
-    updateLayout(draft)
-    const json=JSON.stringify(draft)
-    if (!parseDiagram(json)) {
-      feedback.textContent='Enter a one-line label of up to 160 characters.'
+  function addNode(x,y) {
+    const id='node-'+crypto.randomUUID()
+    draft.nodes.push({id,label:'New node',position:boundDiagramPosition(x,y)})
+    selected={kind:'node',id}
+    mode=null
+    redraw()
+    editLabel(selectedPart())
+  }
+
+  function choosePart(part) {
+    if (saving || stale || !finishLabel() || !part) return
+    if (mode==='draw') return
+    if (mode) {
+      if (part.dataset.diagramKind!=='node') return
+      const id=part.dataset.diagramElement
+      if (mode==='connect') {
+        const edge={id:'edge-'+crypto.randomUUID(),from:selected.id,to:id}
+        draft.edges.push(edge)
+        selected={kind:'edge',id:edge.id}
+      } else {
+        selection()[mode]=id
+        updateLayout(draft,diagram.layout)
+      }
+      mode=null
+      redraw(true)
       return
     }
-    if (json===JSON.stringify(diagram)) {
-      feedback.textContent='Choose a different endpoint to reconnect this edge.'
+    selectPart(part)
+  }
+
+  function removePart() {
+    if (!finishLabel() || remove.disabled) return
+    const {kind,id}=selected
+    if (kind==='node') {
+      draft.nodes=draft.nodes.filter(node=>node.id!==id)
+      draft.edges=draft.edges.filter(edge=>edge.from!==id && edge.to!==id)
+      if (draft.groups) {
+        for (const item of draft.groups) item.nodes=item.nodes.filter(node=>node!==id)
+        draft.groups=draft.groups.filter(item=>item.nodes.length)
+      }
+    } else {
+      draft.edges=draft.edges.filter(edge=>edge.id!==id)
+    }
+    updateLayout(draft,diagram.layout)
+    selected=mode=null
+    redraw()
+    svg.focus({preventScroll:true})
+  }
+
+  function editLabel(part) {
+    if (saving || stale || mode || !part || !finishLabel()) return
+    selectPart(part)
+    const item=selection()
+    const input=element('input',null,'diagram-inline-label')
+    input.setAttribute('aria-label',selected.kind==='node' ? 'Node label' : 'Edge label')
+    input.maxLength=160
+    input.value=item.label ?? ''
+    labelEdit={id:item.id,kind:selected.kind,input}
+    stage.append(input)
+    const bounds=stage.getBoundingClientRect()
+    const box=part.querySelector('[data-diagram-anchor]').getBoundingClientRect()
+    const width=Math.min(stage.clientWidth-8,Math.max(150,box.width))
+    const left=Math.max(4,Math.min(stage.clientWidth-width-4,box.left-bounds.left+(box.width-width)/2))
+    input.style.width=width+'px'
+    input.style.left=left+stage.scrollLeft+'px'
+    input.style.top=box.top-bounds.top+(box.height-input.offsetHeight)/2+stage.scrollTop+'px'
+    input.onkeydown=event=>{
+      if (event.isComposing || !['Enter','Escape'].includes(event.key)) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (finishLabel(event.key==='Enter')) focusPart(selectedPart())
+    }
+    input.onblur=()=>finishLabel()
+    input.oninput=()=>input.setCustomValidity('')
+    input.focus({preventScroll:true})
+    input.select()
+  }
+
+  function finishLabel(apply=true) {
+    if (!labelEdit) return true
+    const {input,kind,id}=labelEdit
+    const item=selection({kind,id})
+    const label=input.value.trim()
+    if (apply && ((kind==='node' && !label) || /\p{Cc}/u.test(label))) {
+      input.setCustomValidity('Enter a one-line label for this '+kind+'.')
+      input.reportValidity()
+      input.focus({preventScroll:true})
+      return false
+    }
+    labelEdit=null
+    input.remove()
+    if (apply && label!==(item.label ?? '')) {
+      if (label) item.label=label
+      else delete item.label
+      redraw()
+    }
+    return true
+  }
+
+  const nodeMove=mountDiagramNodeMove(figure,{
+    signal:listeners.signal,
+    prepare:part=>!saving && !stale && !mode && !labelEdit ? part.dataset.diagramElement : null,
+    started:(id,keyboard,part)=>selectPart(part),
+    preview:part=>{if (document.activeElement===part) focusPart(part)},
+    ended:()=>{},
+    commit(id,position) {
+      draft.nodes.find(node=>node.id===id).position=position
+      redraw(true)
+    },
+  })
+  const point=event=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
+  const drawBounds=(start,end)=>new DOMRect(Math.min(start.x,end.x),Math.min(start.y,end.y),
+    Math.abs(start.x-end.x),Math.abs(start.y-end.y))
+
+  stage.addEventListener('pointerdown',event=>{
+    if (mode!=='draw' || event.target!==svg || !event.isPrimary || event.button!==0) return
+    event.preventDefault()
+    drawing={id:event.pointerId,start:point(event),frame:diagramDrawBox(svg)}
+    stage.setPointerCapture(event.pointerId)
+  })
+  stage.addEventListener('pointermove',event=>{
+    if (drawing?.id===event.pointerId) drawing.frame.update(drawBounds(drawing.start,point(event)))
+  })
+  function endDrawing() {
+    if (!drawing) return
+    const {frame,id}=drawing
+    drawing=null
+    frame.remove()
+    if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id)
+  }
+  stage.addEventListener('pointerup',event=>{
+    if (drawing?.id!==event.pointerId) return
+    const {x,y,width,height}=drawBounds(drawing.start,point(event))
+    endDrawing()
+    addNode(x+width/2,y+height/2)
+  })
+  stage.addEventListener('pointercancel',endDrawing)
+  stage.addEventListener('lostpointercapture',endDrawing)
+
+  const eventPart=event=>event.target.closest('[data-diagram-element]')
+  svg.addEventListener('click',event=>choosePart(eventPart(event)))
+  svg.addEventListener('dblclick',event=>editLabel(eventPart(event)))
+  svg.addEventListener('keydown',event=>{
+    if (nodeMove.active || saving || stale) return
+    const part=eventPart(event)
+    if (event.key==='F2' && part) editLabel(part)
+    else if (event.key==='Delete' && part && !mode) {
+      selectPart(part)
+      removePart()
+    } else if (['Enter',' '].includes(event.key)) {
+      if (mode==='draw') {
+        const box=svg.viewBox.baseVal
+        const visible=new DOMPoint(stage.getBoundingClientRect().left+stage.clientWidth/2,
+          stage.getBoundingClientRect().top+stage.clientHeight/2).matrixTransform(svg.getScreenCTM().inverse())
+        stage.scrollTop=stage.scrollHeight
+        addNode(visible.x,box.y+box.height-46)
+      } else choosePart(part)
+    } else return
+    event.preventDefault()
+  })
+
+  async function commitDraft() {
+    if (saving || stale || !finishLabel() || commit.disabled) return
+    if (!parseDiagram(JSON.stringify(draft))) {
+      status.textContent='Check the labels and connections before committing.'
       return
     }
     saving=true
-    action.disabled=close.disabled=true
+    mode=null
+    endDrawing()
+    nodeMove.cancel()
+    sync()
     try {
       await save(draft)
       dialog.close()
-      review()
     } catch (error) {
-      feedback.textContent=error.message || String(error)
       saving=false
-      action.disabled=close.disabled=false
+      stale=error.stale===true
+      sync()
+      status.textContent=error.message || String(error)
+      if (stale) cancel.focus()
     }
   }
+
+  dialog.addEventListener('cancel',event=>{
+    if (saving) event.preventDefault()
+    else if (mode) {
+      event.preventDefault()
+      endDrawing()
+      mode=null
+      sync()
+    }
+  })
+  const observer=new ResizeObserver(()=>fitDocumentDiagrams(dialog))
+  dialog.addEventListener('close',()=>{
+    observer.disconnect()
+    listeners.abort()
+    nodeMove.cancel()
+    dialog.remove()
+    onClose()
+    if (trigger?.isConnected) trigger.focus({preventScroll:true})
+  },{once:true})
+  svg.setAttribute('tabindex','-1')
   dialog.showModal()
-  operation.focus()
+  observer.observe(figure)
+  sync()
+  draw.focus()
+  return dialog
 }
