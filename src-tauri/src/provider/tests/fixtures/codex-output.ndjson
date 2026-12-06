@@ -1,0 +1,13 @@
+{"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"fixture-thread"}}}
+{"method":"item/started","params":{"threadId":"fixture-thread","turnId":"parent-turn","item":{"id":"shell","type":"commandExecution","command":"printf parent","status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"child","turnId":"child-turn","item":{"id":"shell","type":"commandExecution","command":"printf child","status":"inProgress"}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"fixture-thread","turnId":"parent-turn","itemId":"shell","delta":"parent\n"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"child","turnId":"child-turn","itemId":"shell","delta":"child\n"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"fixture-thread","turnId":"parent-turn","itemId":"reason","summaryIndex":0,"delta":"Checking build output."}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"fixture-thread","turnId":"parent-turn","itemId":"reason","contentIndex":0,"delta":"private text"}}
+{"method":"item/completed","params":{"threadId":"fixture-thread","turnId":"parent-turn","item":{"id":"reason","type":"reasoning","summary":["Checked build output."],"content":["private text"]}}}
+{"method":"item/completed","params":{"threadId":"fixture-thread","turnId":"parent-turn","item":{"id":"shell","type":"commandExecution","status":"completed","aggregatedOutput":"authoritative parent\n"}}}
+{"method":"item/completed","params":{"threadId":"child","turnId":"child-turn","item":{"id":"shell","type":"commandExecution","status":"declined","aggregatedOutput":""}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"fixture-thread","turnId":"parent-turn","itemId":"shell","delta":"late parent"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"child","turnId":"child-turn","itemId":"shell","delta":"late child"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"fixture-thread","turnId":"parent-turn","itemId":"reason","summaryIndex":0,"delta":"late summary"}}

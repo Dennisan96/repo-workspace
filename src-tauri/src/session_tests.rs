@@ -1612,3 +1612,69 @@ fn deleting_a_chat_keeps_the_shared_document_and_rejects_stale_writes() -> Resul
     assert_eq!(store::snapshot_doc(&db, document, false)?, before);
     Ok(())
 }
+
+#[test]
+fn command_output_batches_keep_a_bounded_unicode_tail_and_freeze_terminal_rows() -> Result<()> {
+    use crate::chat_updates::{batch, Op, OUTPUT_LIMIT};
+
+    let fixture = WorkspaceFixture::new()?;
+    let (_, _claim, mut snapshot) = fixture.claim(&submission(&fixture, RUN, 0))?;
+    let id = format!("{RUN}:tool");
+    let delta = |text: &str| json!({"id":id,"kind":"activity","state":"Working","output":text});
+    assert!(snapshot.publish(delta("unmatched"), true).is_none());
+    snapshot.publish(
+        json!({"id":id,"kind":"activity","state":"Working","detail":"printf output"}),
+        false,
+    );
+
+    let mut ops = Vec::new();
+    let wide = format!("A🌿{}", "x".repeat(OUTPUT_LIMIT - 3));
+    for text in [wide.as_str(), "BC"] {
+        batch(&mut ops, snapshot.publish(delta(text), true).unwrap());
+    }
+    let tail = format!("{}BC", "x".repeat(OUTPUT_LIMIT - 3));
+    assert_eq!(
+        ops,
+        vec![Op::AppendOutput {
+            item_id: id.clone(),
+            text: tail.clone(),
+            keep: 0,
+            truncated: true
+        }]
+    );
+    assert_eq!(snapshot.chat["items"][0]["output"], tail);
+    assert_eq!(snapshot.chat["items"][0]["detail"], "printf output");
+    assert_eq!(snapshot.chat["items"][0]["outputTruncated"], true);
+
+    for state in ["Done", "Failed", "Declined", "Interrupted"] {
+        let completion = json!({"id":id,"kind":"activity","state":state,"output":"canonical","outputTruncated":false});
+        assert!(matches!(
+            snapshot.publish(completion, false),
+            Some(Op::UpsertItem { .. })
+        ));
+        assert!(snapshot.publish(delta("late"), true).is_none());
+        assert_eq!(snapshot.chat["items"][0]["state"], state);
+        assert_eq!(snapshot.chat["items"][0]["output"], "canonical");
+        assert_eq!(snapshot.chat["items"][0]["outputTruncated"], false);
+    }
+
+    let summary_id = format!("{RUN}:progress");
+    let summary =
+        json!({"id":summary_id,"kind":"progress","state":"Working","output":"Public summary."});
+    assert!(matches!(
+        snapshot.publish(summary.clone(), true),
+        Some(Op::UpsertItem { .. })
+    ));
+    assert_eq!(
+        snapshot.chat["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "activity")
+            .count(),
+        1
+    );
+    snapshot.finish(session_store::Status::Completed, None);
+    assert!(snapshot.publish(summary, true).is_none());
+    Ok(())
+}

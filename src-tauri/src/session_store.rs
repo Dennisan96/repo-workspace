@@ -1,4 +1,4 @@
-use crate::chat_updates::{Cursor, Op};
+use crate::chat_updates::{output_tail, Cursor, Op, OUTPUT_LIMIT};
 use crate::{provider::ProviderKind, store};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{
@@ -237,10 +237,46 @@ impl Snapshot {
     pub fn publish(&mut self, mut item: Value, append: bool) -> Option<Op> {
         let id = item["id"].as_str()?.to_owned();
         let items = self.chat["items"].as_array_mut().expect("chat items");
+        let output = append && item["output"].is_string();
         let Some(previous) = items.iter_mut().find(|entry| entry["id"] == id) else {
+            if output {
+                if item["kind"] != "progress" {
+                    return None;
+                }
+                let text = item["output"].as_str()?;
+                let tail = output_tail(text, OUTPUT_LIMIT);
+                let truncated = item["outputTruncated"] == true || tail.len() < text.len();
+                let tail = tail.to_owned();
+                set_output(&mut item, tail, truncated);
+            }
             items.push(item.clone());
             return Some(Op::upsert(item));
         };
+        if output {
+            if previous["kind"] != item["kind"] || !activity_running(previous) {
+                return None;
+            }
+            let delta = item["output"].as_str()?;
+            let text = output_tail(delta, OUTPUT_LIMIT);
+            let delta_truncated = item["outputTruncated"] == true || text.len() < delta.len();
+            let old = previous["output"].as_str().unwrap_or_default();
+            let retained = if delta_truncated {
+                ""
+            } else {
+                output_tail(old, OUTPUT_LIMIT - text.encode_utf16().count())
+            };
+            let keep = retained.encode_utf16().count();
+            let truncated = previous["outputTruncated"] == true
+                || retained.len() < old.len()
+                || delta_truncated;
+            set_output(previous, [retained, text].concat(), truncated);
+            return Some(Op::AppendOutput {
+                item_id: id,
+                text: text.into(),
+                keep,
+                truncated,
+            });
+        }
         let previous = previous.as_object_mut()?;
         let item = item.as_object_mut()?;
         let mut appended = None;
@@ -373,6 +409,22 @@ impl Snapshot {
     }
 }
 
+fn set_output(item: &mut Value, output: String, truncated: bool) {
+    item["output"] = Value::String(output);
+    item["outputTruncated"] = Value::Bool(truncated);
+}
+
+fn activity_running(item: &Value) -> bool {
+    matches!(
+        item["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "working" | "running" | "in_progress" | "pending" | "started" | "queued"
+    )
+}
+
 fn close_activity(item: &mut Value, state: &str) -> bool {
     if item["kind"] == "subagent"
         && matches!(
@@ -383,16 +435,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
         item["state"] = json!("Tracking ended");
         return true;
     }
-    if item["kind"] != "activity"
-        || !matches!(
-            item["state"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "working" | "running" | "in_progress" | "pending" | "started" | "queued"
-        )
-    {
+    if !matches!(item["kind"].as_str(), Some("activity" | "progress")) || !activity_running(item) {
         return false;
     }
     item["state"] = json!(state);

@@ -490,6 +490,8 @@ struct Items {
     showed_text: bool,
     ended_activities: HashMap<String, String>,
     completed_activity_details: HashSet<String>,
+    streaming_activity: HashSet<String>,
+    completed_summaries: HashSet<String>,
 }
 
 impl Items {
@@ -518,6 +520,19 @@ impl Items {
         state: &str,
         out: &mut Vec<Action>,
     ) {
+        self.activity_with_output(id, title, detail, state, None, out);
+    }
+
+    fn activity_with_output(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        detail: &str,
+        state: &str,
+        output: Option<&str>,
+        out: &mut Vec<Action>,
+    ) {
+        let late_start = self.ended_activities.contains_key(id) && !is_terminal(state);
         let preserve_details = !is_terminal(state) && self.completed_activity_details.contains(id);
         let state = match self.ended_activities.get(id) {
             Some(ended) if !is_terminal(state) => ended,
@@ -526,6 +541,7 @@ impl Items {
         .to_owned();
         if is_terminal(&state) {
             self.ended_activities.insert(id.into(), state.clone());
+            self.streaming_activity.remove(id);
             if !detail.is_empty() {
                 self.completed_activity_details.insert(id.into());
             }
@@ -537,17 +553,44 @@ impl Items {
         if !detail.is_empty() && !preserve_details {
             item["detail"] = json!(detail);
         }
+        if let Some(output) = output.filter(|_| !late_start) {
+            replace_output(&mut item, output);
+        }
         out.push(Action::Item {
             item,
             append: false,
         });
     }
+
+    fn output_delta(&self, id: &str, kind: &str, delta: &str, out: &mut Vec<Action>) {
+        if !delta.is_empty() && !self.ended_activities.contains_key(id) {
+            let mut item = json!({"id":id,"kind":kind,"state":"Working"});
+            replace_output(&mut item, delta);
+            out.push(Action::Item { item, append: true });
+        }
+    }
+}
+
+fn replace_output(item: &mut Value, text: &str) {
+    use crate::chat_updates::{output_tail, OUTPUT_LIMIT};
+    let tail = output_tail(text, OUTPUT_LIMIT);
+    item["output"] = json!(tail);
+    item["outputTruncated"] = json!(tail.len() < text.len());
+}
+
+fn progress_summary(id: String, summary: &str, out: &mut Vec<Action>) {
+    let mut item = json!({"id":id,"kind":"progress","state":"Done"});
+    replace_output(&mut item, summary);
+    out.push(Action::Item {
+        item,
+        append: false,
+    });
 }
 
 fn is_terminal(state: &str) -> bool {
     matches!(
         state,
-        "Done" | "Failed" | "Declined" | "Interrupted" | "Unsupported"
+        "Done" | "Failed" | "Declined" | "Interrupted" | "Unsupported" | "Ended"
     )
 }
 
