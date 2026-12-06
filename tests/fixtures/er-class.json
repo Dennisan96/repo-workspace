@@ -1,0 +1,66 @@
+{
+  "er": {
+    "type": "er",
+    "id": "billing-model",
+    "title": "Billing data model",
+    "entities": [
+      {"id":"account","label":"Customer account","fields":[
+        {"id":"id","name":"account_id","field_type":"uuid","key":"pk"},
+        {"id":"email","name":"billing_email","field_type":"varchar(254)","key":"uk"},
+        {"id":"tax","name":"tax_number","field_type":"text","nullable":true}
+      ]},
+      {"id":"invoice","label":"Invoice","fields":[
+        {"id":"id","name":"invoice_id","field_type":"uuid","key":"pk"},
+        {"id":"account","name":"account_id","field_type":"uuid","key":"fk"},
+        {"id":"issued","name":"issued_at","field_type":"timestamp"},
+        {"id":"status","name":"status","field_type":"invoice_state"}
+      ]},
+      {"id":"line","label":"Invoice line","fields":[
+        {"id":"id","name":"line_id","field_type":"uuid","key":"pk"},
+        {"id":"invoice","name":"invoice_id","field_type":"uuid","key":"fk"},
+        {"id":"price","name":"unit_price","field_type":"decimal"}
+      ]},
+      {"id":"payment","label":"Payment","fields":[
+        {"id":"id","name":"payment_id","field_type":"uuid","key":"pk"},
+        {"id":"invoice","name":"invoice_id","field_type":"uuid","key":"fk"},
+        {"id":"received","name":"received_at","field_type":"timestamp","nullable":true}
+      ]}
+    ],
+    "relations": [
+      {"id":"bills","from":"account","to":"invoice","from_cardinality":"one","to_cardinality":"many","label":"Receives"},
+      {"id":"lines","from":"invoice","to":"line","from_cardinality":"one","to_cardinality":"one_or_many","label":"Contains"},
+      {"id":"settles","from":"invoice","to":"payment","from_cardinality":"one","to_cardinality":"zero_or_one","label":"Settled by","identifying":false},
+      {"id":"parent","from":"account","to":"account","from_cardinality":"zero_or_one","to_cardinality":"many","label":"Parent account","identifying":false}
+    ]
+  },
+  "class": {
+    "type": "class",
+    "id": "billing-design",
+    "title": "Billing service design",
+    "classes": [
+      {"id":"service","label":"BillingService","stereotype":"service","members":[
+        {"id":"store","label":"store: InvoiceStore","kind":"field","visibility":"private"},
+        {"id":"issue","label":"issue(invoice: Invoice)","kind":"method","visibility":"public"},
+        {"id":"retry","label":"retry(invoice: Invoice)","kind":"method","visibility":"protected"}
+      ]},
+      {"id":"store","label":"InvoiceStore","stereotype":"interface","members":[
+        {"id":"save","label":"save(invoice: Invoice)","kind":"method","visibility":"public"},
+        {"id":"find","label":"find(id: UUID): Invoice","kind":"method","visibility":"public"}
+      ]},
+      {"id":"repository","label":"SqlInvoiceStore","members":[
+        {"id":"client","label":"client: SqlClient","kind":"field","visibility":"private"},
+        {"id":"save","label":"save(invoice: Invoice)","kind":"method","visibility":"public"}
+      ]},
+      {"id":"invoice","label":"Invoice","stereotype":"struct","members":[
+        {"id":"id","label":"id: UUID","kind":"field","visibility":"public"},
+        {"id":"amount","label":"amount: Money","kind":"field","visibility":"public"}
+      ]}
+    ],
+    "relations": [
+      {"id":"implements","from":"repository","to":"store","kind":"implements","label":"Persists through"},
+      {"id":"depends","from":"service","to":"store","kind":"depends","label":"Uses"},
+      {"id":"issues","from":"service","to":"invoice","kind":"composes","label":"Creates"},
+      {"id":"aggregates","from":"repository","to":"invoice","kind":"aggregates","label":"Stores"}
+    ]
+  }
+}

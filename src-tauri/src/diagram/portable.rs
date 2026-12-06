@@ -62,6 +62,8 @@ fn mermaid(diagram: &Diagram, ending: &str) -> String {
         Diagram::Flow(flow) => flow_mermaid(flow, &mut lines),
         Diagram::Sequence(sequence) => sequence.mermaid(&mut lines),
         Diagram::State(state) => state.mermaid(&mut lines),
+        Diagram::Er(er) => er.mermaid(&mut lines),
+        Diagram::Class(class) => class.mermaid(&mut lines),
         Diagram::Gantt(gantt) => gantt.mermaid(&mut lines),
         Diagram::Chart(chart) => chart.mermaid(&mut lines),
     }
@@ -235,6 +237,55 @@ mod tests {
             assert!(markdown.contains(part), "{part} missing from {markdown}");
         }
         assert_eq!(restore_markdown(&markdown), body);
+    }
+
+    #[test]
+    fn er_and_class_mermaid_round_trip_with_annotations_and_labels() -> anyhow::Result<()> {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/er-class.json"))?;
+        fixture["class"]["relations"].as_array_mut().unwrap().extend([
+            serde_json::json!({"id":"alias","from":"invoice","to":"store","kind":"associates"}),
+            serde_json::json!({"id":"inherits","from":"service","to":"service","kind":"inherits","label":"Use \"quotes\" | # and braces: {}"})
+        ]);
+        fixture["er"]["entities"][0]["label"] = serde_json::json!("Customer \"account\"");
+        let authored = format!("Intro.\r\n\r\n```workspace-diagram\r\n{}\r\n```\r\n\r\n```workspace-diagram\r\n{}\r\n```",
+            fixture["er"], fixture["class"]);
+        let portable = portable_markdown(&authored);
+        for line in [
+            "erDiagram",
+            "classDiagram",
+            r#"e0["Customer #34;account#34;"] {"#,
+            "uuid account_id PK",
+            "varchar(254) billing_email UK",
+            "uuid account_id FK",
+            r#"text tax_number "nullable""#,
+            r#"e0 ||--o{ e1 : "Receives""#,
+            r#"e1 ||--|{ e2 : "Contains""#,
+            r#"e1 ||..o| e3 : "Settled by""#,
+            r#"e0 |o..o{ e0 : "Parent account""#,
+            r#"class c1["InvoiceStore"] {"#,
+            "<<interface>>",
+            "#retry(invoice: Invoice)",
+            "c2 ..|> c1 : Persists through",
+            "c0 ..> c1 : Uses",
+            "c0 *-- c3 : Creates",
+            "c2 o-- c3 : Stores",
+            "c3 --> c1",
+            "c0 --|> c0 : Use #34;quotes#34; #124; #35; and braces#58; #123;#125;",
+        ] {
+            assert!(
+                portable.lines().any(|candidate| candidate.trim() == line),
+                "{line} missing:\n{portable}"
+            );
+        }
+        assert_eq!(restore_markdown(&portable), authored);
+        assert_eq!(
+            restore_markdown(&portable.replace("Contains", "Holds"))
+                .matches("```workspace-diagram")
+                .count(),
+            1
+        );
+        Ok(())
     }
 
     #[test]

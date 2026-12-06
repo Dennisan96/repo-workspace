@@ -729,3 +729,109 @@
 .workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="6"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="6"]) {
   opacity: .34;
 }
+
+/* ER & Class diagrams */
+.workspace-diagram:is([data-diagram-type="er"],[data-diagram-type="class"]) {
+  --diagram-record-header: color-mix(in srgb,var(--diagram-node-bg,#fff) 88%,var(--diagram-ink,#292929));
+  --diagram-record-detail: color-mix(in srgb,var(--diagram-ink,#292929) 74%,var(--diagram-node-bg,#fff));
+  --diagram-record-key: color-mix(in srgb,var(--diagram-node-bg,#fff) 84%,var(--diagram-focus,#69459a));
+}
+
+.workspace-diagram[data-export-surface="paper"] {
+  --diagram-record-header: #f4f1f5;
+  --diagram-record-detail: #5f5a63;
+  --diagram-record-key: #f0eaf6;
+}
+
+.workspace-diagram-record-card {
+  fill: var(--diagram-node-bg,#fff);
+  stroke: var(--diagram-node-stroke,#bdb7bf);
+  stroke-width: 1.3;
+}
+
+.workspace-diagram-record-header {
+  fill: var(--diagram-record-header);
+  stroke: var(--diagram-node-stroke,#bdb7bf);
+  stroke-width: 1.2;
+}
+
+.workspace-diagram-record-divider {
+  stroke: var(--diagram-node-stroke,#bdb7bf);
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.workspace-diagram-record-row {
+  fill: transparent;
+  stroke: transparent;
+}
+
+.workspace-diagram-record-text,
+.workspace-diagram-record-key-label {
+  fill: var(--diagram-ink,#292929);
+  dominant-baseline: central;
+  pointer-events: none;
+}
+
+.workspace-diagram-record-title {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.workspace-diagram-record-mono,
+.workspace-diagram-record-key-label {
+  font-family: var(--font-mono,monospace);
+  font-size: 11.5px;
+}
+
+.workspace-diagram-record-detail {
+  fill: var(--diagram-record-detail);
+  font-size: 11px;
+}
+
+.workspace-diagram-record-key {
+  fill: var(--diagram-record-key);
+  pointer-events: none;
+}
+
+.workspace-diagram-record-key-label {
+  text-anchor: middle;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.workspace-diagram-record-marker {
+  fill: none;
+  stroke: var(--diagram-wire,#716c76);
+  stroke-width: 1.45;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.workspace-diagram-record-marker-hollow {
+  fill: var(--diagram-bg,#fff);
+}
+
+.workspace-diagram-record-marker-filled {
+  fill: var(--diagram-wire,#716c76);
+}
+
+.workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"])
+  :is(.workspace-diagram-record-header,.workspace-diagram-record-row) {
+  fill: var(--diagram-wash,#f3ecfa);
+  stroke: var(--diagram-focus,#69459a);
+  stroke-width: 1.5;
+}
+
+.workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-record-marker {
+  stroke: var(--diagram-focus,#69459a);
+}
+
+.workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-record-marker-filled {
+  fill: var(--diagram-focus,#69459a);
+}
+
+.workspace-diagram-relation .workspace-diagram-edge-hit {
+  stroke-width: 12;
+}

@@ -1,6 +1,7 @@
 import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {ganttFixture,barFixture} from './fixtures/gantt-chart.mjs'
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
+import recordDiagrams from './fixtures/er-class.json' with {type:'json'}
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -495,6 +496,9 @@ createInterface({input:process.stdin}).on('line',line=>{
     try {
       if(params.input[0].text==='Create a design document.'){
         const width=preview('expected_panel',diagram)
+        for (const graph of Object.values(${JSON.stringify(recordDiagrams)})){
+          if (preview('expected_panel',graph)!==width) throw Error('Diagram types used different panel widths.')
+        }
         if (JSON.parse(artifact('read_artifact',{})[0].text)!==null) throw Error('Preview staged a document.')
         artifact('create_document',{
           title:'Delivery retry design',

@@ -1,5 +1,6 @@
 import {writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
+import recordDiagrams from './fixtures/er-class.json' with {type:'json'}
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'vite'
@@ -354,6 +355,97 @@ test('Gantt and quantitative charts render full dark and paper images with bound
     for (const [name,png] of [['gantt',gantt.dark.png],['gantt-paper',gantt.paper.png],
       ['bar',bar.dark.png],['line-paper',line.paper.png]]) {
       await writeFile('/tmp/repo-workspace-85-'+name+'.png',Buffer.from(png,'base64'))
+    }
+  }
+}))
+
+test('ER and class diagrams render semantic cards, obstacle-free wires, and Paper exports',()=>withDiagramPage(async page=>{
+  await page.evaluate(async graphs=>{
+    await import('/src/style.css')
+    const {applyTheme}=await import('/src/themes.js')
+    const {renderDiagram,parseDiagram}=await import('/src/diagram.js')
+    applyTheme('espresso')
+    Object.assign(document.body.style,{display:'block',width:'760px',height:'auto',overflow:'auto',margin:'auto'})
+    for (const graph of Object.values(graphs)) {
+      const diagram=parseDiagram(JSON.stringify(graph))
+      const figure=renderDiagram(diagram)
+      document.body.append(figure)
+    }
+  },recordDiagrams)
+  for (const [kind,graph] of Object.entries(recordDiagrams)) {
+    const result=await page.evaluate(async ({kind,graph})=>{
+      const {describeDiagram,diagramElementInfo,parseDiagram}=await import('/src/diagram.js')
+      const {renderDiagramImage,renderDiagramPreview}=await import('/src/diagram-preview.js')
+      const diagram=parseDiagram(JSON.stringify(graph))
+      const figure=document.querySelector('[data-diagram-id="'+graph.id+'"]')
+      const svg=figure.querySelector('svg')
+      const cards=[...svg.querySelectorAll('.workspace-diagram-record-card')].map(card=>card.getBBox())
+      const hasCrossing=[...svg.querySelectorAll('.workspace-diagram-wire')].some(wire=>{
+        const length=wire.getTotalLength()
+        for (let offset=1;offset<length;offset+=2) {
+          const {x,y}=wire.getPointAtLength(offset)
+          if (cards.some(card=>x>card.x+.1 && x<card.x+card.width-.1 && y>card.y+.1 && y<card.y+card.height-.1)) return true
+        }
+        return false
+      })
+      const part=id=>svg.querySelector('[data-diagram-element="'+id+'"]')
+      const hasShape=(id,selector)=>!!part(id).querySelector(selector)
+      const semantic=kind==='er' ? {
+        keys:[...svg.querySelectorAll('.workspace-diagram-record-key-label')].map(el=>el.textContent),
+        nullable:part('account.tax').querySelector('text').textContent,
+        nonIdentifying:hasShape('settles','.workspace-diagram-wire-dashed'),
+        zeroOrOne:hasShape('settles','circle.workspace-diagram-record-marker-hollow'),
+        crowFoot:part('bills').querySelectorAll('.workspace-diagram-record-marker path')[1].getAttribute('d'),
+        defaultFields:parseDiagram('{"id":"empty","type":"er","entities":[{"id":"empty","label":"Empty"}],"relations":[]}').entities[0].fields,
+      } : {
+        parentIsAboveChild:part('store').getBBox().y<part('repository').getBBox().y,
+        interface:part('store').textContent.includes('«interface»'),
+        privateLabel:part('service.store').querySelector('text').textContent,
+        implements:hasShape('implements','.workspace-diagram-wire-dashed') && hasShape('implements','.workspace-diagram-record-marker-hollow'),
+        composes:hasShape('issues','.workspace-diagram-record-marker-filled'),
+        aggregates:hasShape('aggregates','.workspace-diagram-record-marker-hollow'),
+      }
+      const bad=mutate=>{
+        const copy=structuredClone(graph)
+        mutate(copy)
+        return parseDiagram(JSON.stringify(copy))===null
+      }
+      const invalid=[
+        bad(copy=>{delete copy.type}),
+        bad(copy=>{copy.title=null}),
+        bad(copy=>{copy.relations[0].to='missing'}),
+        bad(copy=>{copy.relations[1].id=copy.relations[0].id}),
+        bad(copy=>{copy.relations[0].unknown=true}),
+        bad(copy=>{copy.relations[0]=Object.values(copy.relations[0])}),
+        kind==='er'?bad(copy=>{copy.entities[0].fields[0].key='primary'}):bad(copy=>{copy.classes[0].members[0].visibility='package'}),
+      ]
+      return {semantic,invalid,hasCrossing,description:describeDiagram(diagram),
+        info:diagramElementInfo(diagram,'relation',graph.relations[0].id),
+        preview:await renderDiagramPreview(diagram,{panelWidth:760}),paper:await renderDiagramImage(svg)}
+    },{kind,graph})
+    assert.deepEqual(result.invalid,Array(7).fill(true))
+    assert.equal(result.hasCrossing,false)
+    assert.equal(result.preview.report.diagramId,graph.id)
+    assert.match(result.preview.png,/^iVBORw0KGgo/)
+    assert.match(result.paper.png,/^iVBORw0KGgo/)
+    const {label,from,to}=graph.relations[0]
+    assert.deepEqual(result.info,{label,from,to})
+    if (kind==='er') {
+      assert.deepEqual([...new Set(result.semantic.keys)],['PK','UK','FK'])
+      assert.equal(result.semantic.nullable,'tax_number?')
+      assert.equal(result.semantic.nonIdentifying,true)
+      assert.equal(result.semantic.zeroOrOne,true)
+      assert.deepEqual(result.semantic.defaultFields,[])
+      assert.match(result.semantic.crowFoot,/^M 1 -6 L 9 0 L 1 6$/)
+      assert.match(result.description,/Customer account \(one\) — Invoice \(zero or many\) · Receives/)
+    } else {
+      assert.deepEqual(result.semantic,{parentIsAboveChild:true,interface:true,privateLabel:'- store: InvoiceStore',
+        implements:true,composes:true,aggregates:true})
+      assert.match(result.description,/SqlInvoiceStore implements InvoiceStore · Persists through/)
+    }
+    if (process.env.ER_CLASS_CAPTURE_PREFIX) {
+      await page.locator('[data-diagram-id="'+graph.id+'"]').screenshot({path:process.env.ER_CLASS_CAPTURE_PREFIX+'-'+kind+'.png'})
+      await writeFile(process.env.ER_CLASS_CAPTURE_PREFIX+'-'+kind+'-paper.png',Buffer.from(result.paper.png,'base64'))
     }
   }
 }))

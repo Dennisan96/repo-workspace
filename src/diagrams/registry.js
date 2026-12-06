@@ -1,6 +1,8 @@
 import {chartHandler} from './chart.js'
-import {ganttHandler} from './gantt.js'
+import {classHandler} from './class.js'
+import {erHandler} from './er.js'
 import {flowHandler} from './flow.js'
+import {ganttHandler} from './gantt.js'
 import {sequenceHandler} from './sequence.js'
 import {stateHandler} from './state.js'
 import {validId,validText} from './shared.js'
@@ -35,6 +37,8 @@ export function registerDiagramHandler(handler) {
 registerDiagramHandler(flowHandler)
 registerDiagramHandler(sequenceHandler)
 registerDiagramHandler(stateHandler)
+registerDiagramHandler(erHandler)
+registerDiagramHandler(classHandler)
 registerDiagramHandler(ganttHandler)
 registerDiagramHandler(chartHandler)
 

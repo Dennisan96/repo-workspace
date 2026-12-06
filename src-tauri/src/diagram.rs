@@ -5,6 +5,13 @@ use std::{
     ops::Range,
 };
 
+#[path = "diagram/class_diagram.rs"]
+mod class_diagram;
+#[path = "diagram/er.rs"]
+mod er;
+use class_diagram::ClassDiagram;
+use er::ErDiagram;
+
 #[path = "diagram/flow.rs"]
 mod flow;
 #[path = "diagram/sequence.rs"]
@@ -36,6 +43,8 @@ pub enum Diagram {
     Flow(FlowDiagram),
     Sequence(sequence::SequenceDiagram),
     State(state::StateDiagram),
+    Er(ErDiagram),
+    Class(ClassDiagram),
     Gantt(GanttDiagram),
     Chart(ChartDiagram),
 }
@@ -59,6 +68,18 @@ impl<'de> Deserialize<'de> for Diagram {
             Some("state") => serde_json::from_value(serde_json::Value::Object(object))
                 .map(Self::State)
                 .map_err(serde::de::Error::custom),
+            Some("er") => {
+                object.remove("type");
+                serde_json::from_value(serde_json::Value::Object(object))
+                    .map(Self::Er)
+                    .map_err(serde::de::Error::custom)
+            }
+            Some("class") => {
+                object.remove("type");
+                serde_json::from_value(serde_json::Value::Object(object))
+                    .map(Self::Class)
+                    .map_err(serde::de::Error::custom)
+            }
             Some("gantt") => {
                 object.remove("type");
                 serde_json::from_value(serde_json::Value::Object(object))
@@ -72,7 +93,7 @@ impl<'de> Deserialize<'de> for Diagram {
                     .map_err(serde::de::Error::custom)
             }
             _ => Err(serde::de::Error::custom(format!(
-                "Invalid diagram type {kind}. Supported types: flow, sequence, state, gantt, chart."
+                "Invalid diagram type {kind}. Supported types: flow, sequence, state, er, class, gantt, chart."
             ))),
         }
     }
@@ -87,6 +108,8 @@ impl Serialize for Diagram {
             Self::Flow(flow) => flow.serialize(serializer),
             Self::Sequence(sequence) => sequence.serialize(serializer),
             Self::State(state) => state.serialize(serializer),
+            Self::Er(er) => tagged("er", er, serializer),
+            Self::Class(class) => tagged("class", class, serializer),
             Self::Gantt(gantt) => tagged("gantt", gantt, serializer),
             Self::Chart(chart) => tagged("chart", chart, serializer),
         }
@@ -132,6 +155,8 @@ impl Diagram {
             Self::Flow(flow) => &flow.id,
             Self::Sequence(sequence) => &sequence.id,
             Self::State(state) => &state.id,
+            Self::Er(diagram) => &diagram.id,
+            Self::Class(diagram) => &diagram.id,
             Self::Gantt(gantt) => &gantt.id,
             Self::Chart(chart) => &chart.id,
         }
@@ -142,6 +167,8 @@ impl Diagram {
             Self::Flow(flow) => flow.title.as_deref(),
             Self::Sequence(sequence) => sequence.title.as_deref(),
             Self::State(state) => state.title.as_deref(),
+            Self::Er(diagram) => diagram.title.as_deref(),
+            Self::Class(diagram) => diagram.title.as_deref(),
             Self::Gantt(gantt) => gantt.title.as_deref(),
             Self::Chart(chart) => chart.title.as_deref(),
         }
@@ -152,6 +179,8 @@ impl Diagram {
             Self::Flow(_) => "flow",
             Self::Sequence(_) => "sequence",
             Self::State(_) => "state",
+            Self::Er(_) => "er",
+            Self::Class(_) => "class",
             Self::Gantt(_) => "gantt",
             Self::Chart(_) => "chart",
         }
@@ -162,6 +191,8 @@ impl Diagram {
             Self::Flow(flow) => flow.validate(),
             Self::Sequence(sequence) => sequence.validate(),
             Self::State(state) => state.validate(),
+            Self::Er(diagram) => diagram.validate(),
+            Self::Class(diagram) => diagram.validate(),
             Self::Gantt(gantt) => gantt.validate(),
             Self::Chart(chart) => chart.validate(),
         }
@@ -185,6 +216,25 @@ impl Diagram {
     fn fenced(&self) -> Result<String> {
         Ok(format!("{OPEN}\n{}\n{CLOSE}", serde_json::to_string(self)?))
     }
+}
+
+// These diagram schemas accept named records and omitted optional values.
+fn record_array<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error> {
+    Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|record| {
+            serde_json::from_value(serde_json::Value::Object(record))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+fn optional_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
