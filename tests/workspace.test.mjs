@@ -2361,6 +2361,7 @@ test('shared comment follow-ups survive retry, view refresh and reload',{timeout
   assert.equal(store('snapshot').version,2)
   await button('View document').click()
   assert.equal(await scroll.evaluate(el=>el.scrollTop),before)
+  await button('Read comment on Delivery contract').waitFor()
   await button('Comments').click()
   await reply(sibling).click()
   await input(sibling).fill('Can the retention policy be made explicit?')

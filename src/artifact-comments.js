@@ -5,6 +5,10 @@ import { part } from './dom.js'
 import { referenceAnchor } from './references.js'
 import { diagramStage, highlightKey, placeAnchoredCard, targetRect } from './artifact-selection.js'
 
+export function isAddressedCommentReply({reply,author_kind,source}) {
+  return Boolean(reply && author_kind!=='human' && source!=='chat')
+}
+
 function reconcileChildren(container,nodes) {
   const keep=new Set(nodes)
   for (const child of [...container.childNodes]) {
@@ -105,7 +109,7 @@ export function mountArtifactComments(root,{
         : addresses.find(item=>!item.author && !item.reply)
       const fallback=historical || canonicalAgentReplies.has(thread.reference.id) ? null : thread.reply
       return {...thread,addresses,resolution,fallback,
-        answered:addresses.some(item=>item.reply && item.author_kind!=='human'),
+        answered:addresses.some(isAddressedCommentReply),
         reopened:reopenedVersion!=null && reopenedVersion<=version}
     })
   }
@@ -167,8 +171,9 @@ export function mountArtifactComments(root,{
     for (const {reply,author,author_kind,version,source} of addresses) {
       if (!reply) continue
       const human=author_kind==='human'
-      const label=human ? 'You' : source==='chat' ? 'Agent reply in chat' : labelForHarness(author)
-      responses.push([label+' · Version '+version,reply,human])
+      const authorLabel=human ? 'You' : labelForHarness(author)
+      const label=source==='chat' ? 'Agent reply in chat' : authorLabel+' · Version '+version
+      responses.push([label,reply,human])
     }
     entry.responses=responses.map(([label,text,human],index)=>{
       const previous=entry.responses[index]

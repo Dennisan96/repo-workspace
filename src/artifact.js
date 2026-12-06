@@ -13,7 +13,7 @@ import { preserveCitationCopy } from './document-citations.js'
 import { referenceAnchor, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 import { mountReviewImport } from './review-import.js'
 import { part } from './dom.js'
-import { mountArtifactComments } from './artifact-comments.js'
+import { isAddressedCommentReply, mountArtifactComments } from './artifact-comments.js'
 import { materializeSelectionEdit, mountSelectionEditor, prepareInlineEdit, selectionEditOffset } from './artifact-inline-edit.js'
 import { mountArtifactRenderer } from './artifact-render.js'
 import { legacyArtifactKind, mountLegacyDiagram } from './legacy-artifact.js'
@@ -898,7 +898,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const anchors=new Map()
     const peekKey=comments.anchor && highlightKey(comments.anchor)
     const markedComments=new Set([
-      ...(doc.addressed_comments || []).map(item=>item.comment_id),
+      ...(doc.addressed_comments || []).filter(item=>isAddressedCommentReply(item) || (!item.author && !item.reply))
+        .map(item=>item.comment_id),
       ...Object.keys(doc.reopened_comments || {}),
     ])
     const openThreads=historical ? [] : comments.openThreads()
