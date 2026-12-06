@@ -1602,7 +1602,7 @@ test('authored diagram drag previews, preserves anchors and reviews competing mo
   }
 })
 
-test('Appearance syncs across browser tabs and restores the SQLite theme after a cache-free reload', {timeout:90_000}, async () => {
+test('Appearance syncs across browser tabs and restores SQLite preferences after a cache-free reload', {timeout:90_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-theme-'))
   const oldData=process.env.REPO_WORKSPACE_WEB_DATA
   let browser, server
@@ -1615,7 +1615,7 @@ test('Appearance syncs across browser tabs and restores the SQLite theme after a
     const context=await browser.newContext({viewport:{width:1280,height:840}})
     const first=await context.newPage()
     const peer=await context.newPage()
-    const trigger=page=>page.locator('#theme-settings-trigger')
+    const trigger=page=>page.locator('#settings-trigger')
     for (const page of [first,peer]) {
       await page.goto(url)
       await page.locator('#prompt').waitFor()
@@ -1626,11 +1626,21 @@ test('Appearance syncs across browser tabs and restores the SQLite theme after a
     await first.getByRole('radio',{name:/Editorial Paper/}).click()
     await peer.locator('html[data-theme="editorial"][data-color-scheme="light"]').waitFor()
     assert.equal(await peer.getByRole('radio',{name:/Editorial Paper/}).getAttribute('aria-checked'),'true')
-    assert.equal(await peer.locator('#theme-settings-current').innerText(),'Editorial Paper')
+    assert.equal(await peer.locator('#settings-trigger-theme').innerText(),'Editorial Paper')
 
-    await peer.getByRole('radio',{name:/Obsidian Studio/}).click()
-    await first.locator('html[data-theme="obsidian"][data-color-scheme="dark"]').waitFor()
-    assert.equal(await first.getByRole('radio',{name:/Obsidian Studio/}).getAttribute('aria-checked'),'true')
+    const font=page=>page.getByRole('radiogroup',{name:'Document headings'})
+    const density=page=>page.getByRole('radiogroup',{name:'Interface density'})
+    await Promise.all([
+      peer.getByRole('radio',{name:/Obsidian Studio/}).click(),
+      font(first).getByRole('radio',{name:'Serif',exact:true}).click(),
+    ])
+    await density(peer).getByRole('radio',{name:'Compact',exact:true}).click()
+    for (const page of [first,peer]) {
+      await page.locator('html[data-theme="obsidian"][data-color-scheme="dark"][data-doc-font="serif"][data-density="compact"]').waitFor()
+      assert.equal(await page.getByRole('radio',{name:/Obsidian Studio/}).getAttribute('aria-checked'),'true')
+      assert.equal(await font(page).getByRole('radio',{name:'Serif',exact:true}).getAttribute('aria-checked'),'true')
+      assert.equal(await density(page).getByRole('radio',{name:'Compact',exact:true}).getAttribute('aria-checked'),'true')
+    }
     const screenshotDir=process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR
     if (screenshotDir) await first.screenshot({path:join(screenshotDir,'appearance-obsidian.png')})
 
@@ -1639,8 +1649,14 @@ test('Appearance syncs across browser tabs and restores the SQLite theme after a
     await first.reload()
     await first.locator('#prompt').waitFor()
     assert.equal(await first.locator('html').getAttribute('data-theme'),'obsidian')
-    assert.equal(await first.locator('#theme-settings-current').innerText(),'Obsidian Studio')
-    assert.equal(await first.evaluate(()=>localStorage.getItem('workspace.theme')),'obsidian')
+    assert.equal(await first.locator('#settings-trigger-theme').innerText(),'Obsidian Studio')
+    await first.locator('html[data-doc-font="serif"][data-density="compact"]').waitFor()
+    assert.deepEqual(await first.evaluate(()=>Object.fromEntries(Object.entries(localStorage))), {
+      'workspace.theme':'obsidian','workspace.docFont':'serif','workspace.uiDensity':'compact',
+    })
+    await trigger(first).click()
+    assert.equal(await font(first).getByRole('radio',{name:'Serif',exact:true}).getAttribute('aria-checked'),'true')
+    assert.equal(await density(first).getByRole('radio',{name:'Compact',exact:true}).getAttribute('aria-checked'),'true')
   } finally {
     await browser?.close()
     await server?.close()
@@ -1733,7 +1749,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.getByRole('button', {name:'Save comment', exact:true}).click()
     await firstPage.locator('#prompt').fill('Unsent draft stored only in SQLite')
 
-    assert.deepEqual(await firstPage.evaluate(()=>Object.entries(localStorage)), [['workspace.theme','espresso']])
+    assert.deepEqual(await firstPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
+      {'workspace.theme':'espresso','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
     await firstPage.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const {activeSession}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
@@ -1752,7 +1769,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     secondPage.setDefaultTimeout(30_000)
     await secondPage.goto(url)
     await secondPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
-    assert.deepEqual(await secondPage.evaluate(()=>Object.entries(localStorage)), [['workspace.theme','espresso']])
+    assert.deepEqual(await secondPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
+      {'workspace.theme':'espresso','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
     await secondPage.waitForFunction(()=>document.querySelector('#prompt')?.value==='Unsent draft stored only in SQLite')
     await secondPage.getByRole('button', {name:'Edit unsent comment: Keep alpha crisp.', exact:true}).waitFor()
     await secondPage.locator('#document-changes').click()

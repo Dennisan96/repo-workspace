@@ -29,10 +29,14 @@ import router from 'lucide-static/icons/git-fork.svg?raw'
 import code from 'lucide-static/icons/code-xml.svg?raw'
 import paperclip from 'lucide-static/icons/paperclip.svg?raw'
 import search from 'lucide-static/icons/search.svg?raw'
+import settings from 'lucide-static/icons/settings.svg?raw'
+import arrowLeft from 'lucide-static/icons/arrow-left.svg?raw'
+import cpu from 'lucide-static/icons/cpu.svg?raw'
+import keyboard from 'lucide-static/icons/keyboard.svg?raw'
 import palette from 'lucide-static/icons/palette.svg?raw'
 
 const icons = {plus, sidebar, close, send, chat, folder, 'folder-open':folderOpen, home, file, book, panel, switch:toggle, layers, drive, history, workflow,
-  move, cursor, at, check, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette}
+  move, cursor, at, check, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette, settings, 'arrow-left':arrowLeft, cpu, keyboard}
 export function paintIcons(root) {
  for (const slot of root.querySelectorAll('[data-icon]')) {
   slot.innerHTML = icons[slot.dataset.icon]
