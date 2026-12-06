@@ -3110,8 +3110,9 @@ for (const compact of [false,true]) {
     await actions.getByRole('button',{name:'Suggest edit',exact:true}).waitFor()
     assert.deepEqual(await selected(),['node:router'])
     await member('node','router').press('F2')
-    await editor.getByRole('textbox',{name:'Edit node label',exact:true}).waitFor()
-    await editor.getByRole('button',{name:'Cancel',exact:true}).click()
+    const canvas=page.getByRole('dialog',{name:/^Edit diagram/})
+    await canvas.getByRole('textbox',{name:'Node label',exact:true}).locator(':scope:focus').waitFor()
+    await canvas.getByRole('button',{name:'Cancel',exact:true}).click()
 
     await drag(...(compact ? [end,start] : [start,end]))
     await frame.waitFor()
@@ -3658,7 +3659,7 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   await edge.getByText('Queue delivery job',{exact:true}).waitFor()
 })
 
-test('inline prose and diagram edits stay reviewable alongside overlapping agent drafts',{timeout:30000},async t=>{
+test('inline prose and explicit diagram suggestions stay reviewable alongside overlapping agent drafts',{timeout:30000},async t=>{
   const {page,store,state}=await workspace(t,false,{viewport:{width:1260,height:920}})
   const graph={id:'receipts',title:'Receipt delivery',nodes:[
     {id:'inbox',label:'Inbox'},{id:'worker',label:'Worker'}
@@ -3737,16 +3738,20 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   assert.equal(store('snapshot').fields.body,combined)
 
   const part=id=>body.locator('[data-diagram-element="'+id+'"]')
-  await part('inbox').press('F2')
+  const suggestLabel=async id=>{
+    await part(id).locator('[data-diagram-anchor]').click()
+    await page.getByRole('button',{name:'Suggest edit',exact:true}).click()
+  }
+  await suggestLabel('inbox')
   const nodeLabel=editor.getByRole('textbox',{name:'Edit node label',exact:true})
   await nodeLabel.fill('Abandon this rename')
-  await nodeLabel.press('Escape')
+  await editor.getByRole('button',{name:'Cancel',exact:true}).click()
   await editor.waitFor({state:'hidden'})
   assert.deepEqual(store('snapshot').pending,[])
   assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Inbox')
-  await part('inbox').press('F2')
+  await suggestLabel('inbox')
   await nodeLabel.fill('Receipt intake')
-  await nodeLabel.press('Enter')
+  await save()
   await body.getByRole('button',{name:'Receipt intake',exact:true}).waitFor()
   await openChanges(page)
   const nodeSummary=queue.getByRole('article').filter({hasText:'Node label · inbox'})
@@ -3755,7 +3760,7 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   assert.doesNotMatch(await nodeSummary.innerText(),/"nodes":/)
   await queue.getByRole('button',{name:'View document',exact:true}).click()
 
-  await part('send').locator('[data-diagram-anchor]').dblclick()
+  await suggestLabel('send')
   const edgeLabel=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
   await edgeLabel.fill('Queue receipt')
   await save()
@@ -3843,6 +3848,7 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   await part('send').locator('tspan').getByText('Send receipt',{exact:true}).waitFor()
   await part('send').locator('[data-diagram-anchor]').dblclick()
   assert.equal(await editor.isVisible(),false)
+  assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
 })
 
 test('uncertain delivery shows the pinned transcript and explicitly enables a later send',async t=>{
