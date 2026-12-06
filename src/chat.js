@@ -2,6 +2,7 @@ import { markdown } from './markdown.js'
 import { mountAgentSettings } from './agent-settings.js'
 import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
+import { mountCommandPicker, remapDraftSkills } from './command-picker.js'
 import { graphIcon } from './icons.js'
 import { readImageFile, mountChatImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
@@ -46,11 +47,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   }
   const subagents=mountSubagents(root,openLink)
   const localSubmissions=new Map()
-  let turn=null,remote=null,remoteHarness,commands=[],settings={},revision,follow=true,nativeHandoff=false
+  let turn=null,remote=null,remoteHarness,settings={},revision,follow=true,nativeHandoff=false
   /** @type {{id:string,references:{id:string}[],uncertain?:boolean} | null} */
   let submission=null
   let stopping,polling,connectionProblem='',operationError=''
-  let draft={text:record.draft || '',textId:'initial',references:record.references || [],version:''}
+  let draft={text:record.draft || '',textId:'initial',references:record.references || [],skills:[],version:''}
   let images=[], imagePending=false, followup, queueMutation=false
   let saveDraftPromise=Promise.resolve(), savingDraftCount=0, draftSaveError='', preparingSubmit=false
   const dirty=new Set()
@@ -168,9 +169,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   $('restore-followup').onclick=()=>void changeFollowup(false)
   $('send-followup').onclick=()=>void changeFollowup(true)
 
-  function saveDraft() {
-    draft={text:record.draft,references:record.references,textId:draft.textId,version:crypto.randomUUID()}
-    const payload={text:draft.text,textId:draft.textId,references:draft.references,version:draft.version}
+  function saveDraft(selectedSkill=undefined,caret=undefined) {
+    const retained=remapDraftSkills(draft.skills,draft.text,record.draft,caret)
+    const skills=selectedSkill ? [...retained.filter(skill=>skill.start!==selectedSkill.start),selectedSkill] : retained
+    draft={text:record.draft,references:record.references,skills,textId:draft.textId,version:crypto.randomUUID()}
+    const payload={text:draft.text,textId:draft.textId,references:draft.references,skills,version:draft.version}
     const run=()=>call('save_session_draft',payload)
       .then(()=>{
         if (draft.version===payload.version && draftSaveError) {
@@ -197,7 +200,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const numbers=new Map(record.references.map(item=>[item.number,
       compacted.items.find(reference=>reference.id===item.id)?.number ?? null]))
     const selection=[prompt.selectionStart,prompt.selectionEnd,prompt.selectionDirection]
-    draft={text:compacted.value,references:compacted.items,textId:next.textId || 'initial',version:next.version || ''}
+    draft={text:compacted.value,references:compacted.items,textId:next.textId || 'initial',version:next.version || '',
+      skills:remapDraftSkills(next.skills || [],next.text || '',compacted.value)}
     record.draft=draft.text
     record.references=draft.references
     if (prompt.value!==draft.text) {
@@ -205,7 +209,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       prompt.setSelectionRange(...selection)
     }
     renderReferences()
-    refreshCommands()
+    commandPicker.refresh()
     referencesChanged(numbers)
   }
 
@@ -498,52 +502,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     for (const request of expected.values()) if (!requests.has(request.id)) showRequest(next.runId,request)
   }
 
-  const menu=$('commands')
-  let commandDiscovery,commandsDismissed=false
-  function refreshCommands(){
-    const query=prompt.value
-    menu.replaceChildren()
-    if(!commandsDismissed && /^\/[^\s]*$/.test(query)) {
-      let available=commands
-      if(findHarness(record.harness)?.canDiscoverCommands && !commands.length && record.folder) {
-        if(commandDiscovery?.folder!==record.folder || commandDiscovery?.harness!==record.harness) {
-          const request={folder:record.folder,harness:record.harness,commands:[]}
-          commandDiscovery=request
-          call('list_harness_commands',{harness:request.harness}).then(list=>{
-            request.commands=list
-            if(commandDiscovery===request)refreshCommands()
-          }).catch(()=>{request.failed=true})
-        }
-        available=commandDiscovery.commands
-      }
-      for(const command of available.filter(c=>('/'+c.name).startsWith(query)).slice(0,12)){
-        const pick=node('button','','/'+command.name)
-        pick.type='button'
-        pick.onclick=()=>{prompt.value='/'+command.name+' ';prompt.oninput();menu.hidden=true;prompt.focus()}
-        menu.append(pick)
-      }
-    }
-    menu.hidden=!menu.childElementCount
-  }
-  prompt.addEventListener('input',()=>{
-    commandsDismissed=false
-    if(commandDiscovery?.failed && !prompt.value.startsWith('/'))commandDiscovery=null
-    refreshCommands()
-  })
-  prompt.addEventListener('keydown',e=>{
-    if (e.defaultPrevented || e.isComposing) return
-    if(!menu.hidden && e.key==='ArrowDown'){e.preventDefault();menu.firstChild.focus()}
-    if(e.key==='Escape'){commandsDismissed=true;menu.hidden=true}
-  })
-  menu.onkeydown=e=>{
-    if(e.key==='Escape'){commandsDismissed=true;menu.hidden=true;prompt.focus()}
-    if(e.key==='ArrowDown'||e.key==='ArrowUp'){
-      e.preventDefault()
-      const next=e.key==='ArrowDown'?e.target.nextElementSibling:e.target.previousElementSibling
-      const target=next || prompt
-      target.focus()
-    }
-  }
+  const commandPicker=mountCommandPicker(prompt,$('commands'),record,call,updatePrompt)
   function questionInput(card,question) {
     const {question:title,options,isOther,isSecret,multiSelect}=question
     if (!options?.length || isSecret) {
@@ -664,6 +623,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     const compacted=compactDraft(before.filter(reference=>retained.has(reference)).map(reference=>
       original(reference) ? {...reference,reused:true} : reference),text)
     const next={text:compacted.value,references:compacted.items,
+      skills:remapDraftSkills(draft.skills,draft.text,compacted.value),
       textId:clearText ? crypto.randomUUID() : draft.textId,version:crypto.randomUUID()}
     if (next.text!==draft.text || !sameValue(next.references,draft.references)) {
       applyDraft(next)
@@ -705,11 +665,6 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     remote=chat.remote
     remoteHarness=remote ? chat.harness : undefined
     settings=turn?.settings?.harness ? turn.settings : chat.settings || {}
-    if (!sameValue(commands,chat.commands || [])) {
-      commands=chat.commands || []
-      refreshCommands()
-    }
-
     const metadata={}
     if (chat.harness && record.harness!==chat.harness) metadata.harness=chat.harness
     if (!record.customTitle && chat.title && record.title!==chat.title) metadata.title=chat.title
@@ -723,6 +678,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       Object.assign(record,metadata)
       saveRecord(metadata)
     }
+    commandPicker.setCommands(chat.commands || [])
 
     const receivedIds=parentItems.map(item=>item.id)
     if ([...entries.keys()].some((id,index)=>id!==receivedIds[index])) {
@@ -833,14 +789,16 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     agentSettings.render({effective,binding,canChooseAgent,enabled:enabled && !connectionProblem})
   }
 
-  prompt.oninput=()=>{
+  function updatePrompt(selectedSkill=undefined) {
     if (record.draft!==prompt.value) draft.textId=crypto.randomUUID()
     record.draft=prompt.value
-    saveDraft()
+    saveDraft(selectedSkill,prompt.selectionStart)
     changed()
   }
+  prompt.oninput=()=>updatePrompt()
   async function submit(binding,queue=false) {
     if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
+    if (commandPicker.openSkillShortcut(draft.skills)) return
     if (queue && !activeTurn(turn)) {
       operationError='The current turn ended. Your draft is ready to send.'
       changed()
@@ -900,9 +858,15 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       ...(contextItems.length ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {}),
       ...(images.length ? {images:[...images]} : {}),
       ...(images.length && !draftText && !contextItems.length ? {displayText:''} : {})}
+    const skills=[]
+    if (record.harness==='codex') {
+      for (const {name,path,folder} of [...draft.skills].sort((a,b)=>a.start-b.start)) {
+        if (folder===binding.folder && !skills.some(skill=>skill.name===name && skill.path===path)) skills.push({name,path})
+      }
+    }
     const payload={runId:id,harness:record.harness,resume:remote,
       external:record.external===true,prompt:value,userItem,binding,
-      commands:commands.length ? commands : commandDiscovery?.commands || [],expectedRevision,
+      commands:commandPicker.commands,skills,expectedRevision,
       ...(Object.keys(settings).length ? {settings} : {})}
     if (queue) {
       queueMutation=true
@@ -922,7 +886,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     submission={id,references}
     localSubmissions.set(id,sent)
     follow=true
-    commandsDismissed=true;menu.hidden=true
+    commandPicker.submitted()
     operationError=''
     renderReferences()
     trace('chat.submit',{harness:record.harness,characters:value.length},id)
@@ -1020,10 +984,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       insertReference(editor,reference.number)
       return reference
     },
-    submit,refreshCommands,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
+    submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
     dispose() {
       disposed=true
       agentSettings.dispose()
+      commandPicker.dispose()
       disposeHighlights()
       chatImages.dispose()
       syncChannel?.removeEventListener('message',draftChangedElsewhere)
@@ -1031,7 +996,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     async setDocumentHarness(harness,binding) {
       applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
     },
-    commandScopeChanged(){commands=[];settings={};commandDiscovery=null;refreshCommands()},
+    commandScopeChanged(){settings={};commandPicker.reset()},
     async restore() {
       await syncDraft(true)
       const snapshot=await poll(true).catch(()=>null)

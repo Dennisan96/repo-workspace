@@ -927,7 +927,7 @@ function makeView(record) {
     controls()
     try {
       await showBinding(await call('use_folder',{sourceId:record.id}))
-      if (!record.started) chat.commandScopeChanged()
+      chat.commandScopeChanged()
       status.textContent=archived
         ? 'The session folder is unavailable or has changed. The saved conversation and document are available.'
         : 'Folder refreshed. Review your draft before sending.'

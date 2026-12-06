@@ -400,6 +400,119 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
   }
 })
 
+test('Codex skills are discovered before the first turn and submitted by exact path', {timeout:90_000}, async()=>{
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'workspace-codex-skills-')))
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const north=join(dir,'north'), south=join(dir,'south'), empty=join(dir,'empty')
+  let server, browser
+  const audit=async()=>(await readFile(join(dir,'protocol.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
+  try {
+    await Promise.all([mkdir(north),mkdir(south),mkdir(empty)])
+    await writeFile(join(dir,'codex'),await readFile(new URL('./fixtures/codex-skills.cjs',import.meta.url)),{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5319,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:800}})
+    const connecting=page.waitForEvent('websocket',socket=>new URL(socket.url()).pathname==='/api/workspace')
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    const socket=await connecting
+    await setHarness(page,'codex')
+    await chooseWorkspacePath(page,empty)
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+    const menu=page.locator('#commands')
+    await prompt.fill('/')
+    await menu.getByText('No enabled Codex skills in this folder.').waitFor()
+    await chooseWorkspacePath(page,north)
+    await prompt.fill('/north')
+    await menu.getByText('Finding Codex skills…').waitFor()
+    await chooseWorkspacePath(page,south)
+    await prompt.fill('/skills')
+    const staleResponse=socket.waitForEvent('framereceived',frame=>frame.payload.toString().includes('north-only'))
+    await writeFile(join(dir,'release-north'),'1')
+    await staleResponse
+    await menu.getByText(/Could not load Codex skills.*Fixture discovery unavailable/).waitFor()
+    await menu.getByRole('button',{name:'Retry skill discovery'}).click()
+    await menu.getByRole('button',{name:/release-check/}).waitFor()
+    await prompt.press('Enter')
+    await page.waitForFunction(()=>document.querySelector('#commands button')===document.activeElement,undefined,{timeout:3000})
+    assert.equal(await prompt.inputValue(),'/skills')
+    await page.keyboard.press('Escape')
+    await page.getByRole('button',{name:'Send message',exact:true}).click()
+    await page.waitForFunction(()=>document.querySelector('#commands button')===document.activeElement,undefined,{timeout:3000})
+    assert.equal((await audit()).filter(entry=>entry.method==='skills/list' && entry.cwd===north).length,1)
+    assert.equal((await audit()).filter(entry=>/^thread\/|^turn\//.test(entry.method)).length,0)
+    assert.equal(await menu.getByText(/north-only|release-hidden|other-folder/).count(),0)
+
+    const screenshots=process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR
+    if (screenshots) await page.screenshot({path:join(screenshots,'codex-skills-desktop.png')})
+    await page.setViewportSize({width:390,height:720})
+    const bounds=await menu.boundingBox()
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390 && bounds.y+bounds.height<=720)
+    if (screenshots) {
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
+      await page.screenshot({path:join(screenshots,'codex-skills-compact.png')})
+    }
+    await page.setViewportSize({width:1280,height:800})
+
+    await prompt.fill('/skills release-no')
+    assert.equal(await menu.getByRole('button').count(),2)
+    const selected=menu.getByRole('button',{name:/tools\/skills\/release-notes/})
+    await selected.click()
+    assert.equal(await prompt.inputValue(),'/release-notes ')
+    await prompt.press('End')
+    await page.keyboard.insertText('for the service')
+    await page.waitForFunction(async()=>{
+      const {invoke}=await import('/src/transport.js')
+      const sessionId=sessionStorage.getItem('workspace.activeSession')
+      const draft=await invoke('read_session_draft',{sessionId})
+      return draft.text==='/release-notes for the service'
+    },undefined,{polling:100})
+    await page.reload()
+    await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='/release-notes for the service')
+    assert.equal(await prompt.inputValue(),'/release-notes for the service')
+    const send=page.getByRole('button',{name:'Send message',exact:true})
+    await send.click()
+    const toolsSkill=join(south,'tools/skills/release-notes/SKILL.md')
+    await page.getByText('Attached release-notes at '+toolsSkill,{exact:true}).waitFor()
+
+    await prompt.fill('Use $release-ch tomorrow.')
+    await prompt.press('Home')
+    for (let index=0;index<'Use $release-ch'.length;index++) await prompt.press('ArrowRight')
+    await menu.getByRole('button',{name:/release-check/}).waitFor()
+    await prompt.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    assert.deepEqual(await prompt.evaluate(el=>[el.value,el.selectionStart]),[
+      'Use $release-check tomorrow.','Use $release-check '.length,
+    ])
+    await send.click()
+    const checkSkill=join(south,'.agents/skills/release-check/SKILL.md')
+    await page.getByText('Attached release-check at '+checkSkill,{exact:true}).waitFor()
+
+    await prompt.fill('Use $release-no')
+    await menu.getByRole('button',{name:/tools\/skills\/release-notes/}).click()
+    await prompt.fill('Budget $20 for ordinary text.')
+    await prompt.press('Enter')
+    await page.getByText('Received an ordinary message.',{exact:true}).waitFor()
+    const entries=await audit()
+    assert.equal(entries.filter(entry=>entry.method==='thread/start').length,1)
+    assert.equal(entries.filter(entry=>entry.method==='thread/resume').length,2)
+    assert.deepEqual(entries.filter(entry=>entry.method==='turn/start').map(entry=>entry.params.input),[
+      [{type:'text',text:'/release-notes for the service',text_elements:[]},{type:'skill',name:'release-notes',path:toolsSkill}],
+      [{type:'text',text:'Use $release-check tomorrow.',text_elements:[]},{type:'skill',name:'release-check',path:checkSkill}],
+      [{type:'text',text:'Budget $20 for ordinary text.',text_elements:[]}],
+    ])
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('the browser bridge resumes a chat, previews an unsaved diagram, and recovers the saved document', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-web-test-'))
   const repo = join(dir, 'delivery-service')
