@@ -145,6 +145,7 @@
           <div class="conversation-status">
             <div id="turn-state" role="status" hidden></div>
             <button id="open-native-handoff" type="button" class="quiet" aria-label="Continue in terminal" title="Continue in terminal" aria-haspopup="dialog" hidden><span data-icon="terminal"></span><span id="native-handoff-return" hidden>Return to chat</span></button>
+            <button id="jump-to-latest" class="quiet chat-jump" type="button" hidden><span data-icon="down"></span>Jump to latest</button>
           </div>
           <div id="turn-message" role="status" hidden></div>
           <div class="turn-recovery" hidden>
@@ -237,6 +238,7 @@
             <p class="subagent-empty"></p>
             <div class="subagent-entries"></div>
           </div>
+          <button class="quiet chat-jump subagent-jump" type="button" hidden><span data-icon="down"></span>Jump to latest</button>
           <div class="subagent-requests" aria-live="polite" hidden></div>
           <p class="subagent-error" role="status" hidden></p>
         </section>

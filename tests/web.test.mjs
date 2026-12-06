@@ -283,8 +283,8 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
       let homeRequest,draftRequest
       socket.onMessage(message=>{
         const {id,request}=JSON.parse(message)
-        if (holdHome && request.command==='list_folders' && request.args.path==='~') homeRequest=id
-        if (waitingForDraft && request.command==='read_session_draft') draftRequest=id
+        if (holdHome && request?.command==='list_folders' && request.args.path==='~') homeRequest=id
+        if (waitingForDraft && request?.command==='read_session_draft') draftRequest=id
         upstream.send(message)
       })
       upstream.onMessage(message=>{
@@ -649,18 +649,22 @@ createInterface({input:process.stdin}).on('line',line=>{
     const page = await browserContext.newPage()
     page.setDefaultTimeout(30000)
     page.on('dialog', dialog => dialog.accept())
-    let pausePolls=false
+    let primarySocket,holdChatUpdates=false
     let reviewGate=null
-    const blockedPolls=[]
+    const blockedUpdates=[]
     await page.routeWebSocket('**/api/workspace', socket=>{
+      primarySocket=socket
       const upstream=socket.connectToServer()
       socket.onMessage(message=>{
         const {request}=JSON.parse(message)
-        if (pausePolls && request.command==='turn_snapshot' && request.args.since!==undefined) {
-          blockedPolls.push(()=>upstream.send(message))
-        } else if (reviewGate && request.command==='list_changes') {
+        if (reviewGate && request?.command==='list_changes') {
           reviewGate.promise.then(()=>upstream.send(message))
         } else upstream.send(message)
+      })
+      upstream.onMessage(message=>{
+        if (holdChatUpdates && JSON.parse(message).event==='workspace-chat-update') {
+          blockedUpdates.push(message)
+        } else socket.send(message)
       })
     })
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
@@ -741,7 +745,8 @@ createInterface({input:process.stdin}).on('line',line=>{
       await activityTab.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'11-restored-attention.png')})
     }
     await activityTab.close()
-    pausePolls=true
+    // Simulate a stale approval while allowing its forced recovery snapshot.
+    holdChatUpdates=true
     try {
       await secondAllow.click()
       await secondAllow.waitFor({state:'hidden'})
@@ -753,8 +758,8 @@ createInterface({input:process.stdin}).on('line',line=>{
         await page.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'stale-approval-closed.png')})
       }
     } finally {
-      pausePolls=false
-      for (const forward of blockedPolls.splice(0)) forward()
+      holdChatUpdates=false
+      for (const message of blockedUpdates.splice(0)) primarySocket.send(message)
       await writeFile(join(dir,'finish-approval'),'')
     }
     await page.locator('#stop').waitFor({state:'hidden'})
@@ -800,7 +805,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       peerSocket=socket
       const upstream=socket.connectToServer()
       socket.onMessage(message=>{
-        if (JSON.parse(message).request.command==='snapshot') peerSnapshots++
+        if (JSON.parse(message).request?.command==='snapshot') peerSnapshots++
         upstream.send(message)
       })
       upstream.onMessage(message=>{
@@ -1511,7 +1516,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
       if (!socket.url().endsWith('/api/workspace')) return
       workspaceSocket=socket
       socket.on('framesent',({payload})=>{
-        if (JSON.parse(payload).request.command==='snapshot') artifactReads++
+        if (JSON.parse(payload).request?.command==='snapshot') artifactReads++
       })
     })
     const nextArtifactPush=()=>workspaceSocket.waitForEvent('framereceived',{
@@ -2359,10 +2364,13 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     const port=await start(5298)
     const url='http://127.0.0.1:'+port
     browser=await chromium.launch({channel:'chrome'})
-    async function openPage() {
+    async function openPage(preferred) {
       const context=await browser.newContext()
       const page=await context.newPage()
-      await page.addInitScript(()=>{
+      page.setDefaultTimeout(20_000)
+      await page.addInitScript(sessionId=>{
+        if (sessionId) sessionStorage.setItem('workspace.activeSession',sessionId)
+        window.chatFixtureSnapshots=0
         window.WebSocket=class extends window.WebSocket {
           constructor(url,protocols) {
             super(url,protocols)
@@ -2371,10 +2379,11 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
           send(data) {
             const message=JSON.parse(data)
             if (message.request?.command==='turn_submit') window.chatFixtureSubmission=message
+            if (message.request?.command==='turn_snapshot') window.chatFixtureSnapshots++
             super.send(data)
           }
         }
-      })
+      },preferred)
       await page.goto(url)
       return page
     }
@@ -2382,7 +2391,12 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     await chooseWorkspacePath(first,repo)
     const sessionId=await first.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
     assert.ok(sessionId)
-    const [peer,isolated]=await Promise.all([openPage(),openPage()])
+    await first.evaluate(async id=>{
+      const {invoke}=await import('/src/transport.js')
+      await invoke('upsert_session',{sessionId:id,session:{title:'Isolated session',harness:'codex'}})
+    },otherSession)
+    const [peer,isolated]=await Promise.all([openPage(sessionId),openPage(otherSession)])
+    await isolated.locator('#session-title').getByText('Isolated session',{exact:true}).waitFor()
     async function subscribe(page,id) {
       await page.evaluate(async id=>{
         const transport=await import('/src/transport.js')
@@ -2399,6 +2413,8 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
       return invoke('turn_snapshot',{sessionId})
     },sessionId)
 
+    await peer.locator('#repo').filter({hasText:'streaming-repo'}).waitFor()
+    const pollCounts=await Promise.all([first,peer].map(page=>page.evaluate(()=>window.chatFixtureSnapshots)))
     const message=first.getByRole('textbox',{name:'Message',exact:true})
     await message.fill('Exercise the chat stream')
     await message.press('Enter')
@@ -2406,8 +2422,11 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
       await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
         frame.kind==='delta'&&frame.ops.some(op=>op.item?.text?.includes('Live partial.'))))
     }
+    for (const page of [first,peer]) await page.locator('#messages .assistant').getByText(/Live partial\./).waitFor()
+    // The fixture is still holding the turn open. Give both fallback timers a chance to run.
+    await first.waitForTimeout(1300)
+    assert.deepEqual(await Promise.all([first,peer].map(page=>page.evaluate(()=>window.chatFixtureSnapshots))),pollCounts)
     assert.equal((await read(peer)).turn.state,'running')
-    await first.getByText(/Live partial\./).waitFor()
     const screenshot=process.env.CHAT_STREAM_SCREENSHOT
     if (screenshot) await first.screenshot({path:screenshot})
     assert.ok(await isolated.evaluate(sessionId=>window.chatFixtureFrames.some(({frame})=>
@@ -2434,6 +2453,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     },generation)
     await first.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
       frame.kind==='delta'&&frame.ops.some(op=>op.text?.includes('[35:'))))
+    await peer.locator('#messages .assistant').getByText(/\[35:/).waitFor()
     const replay=await peer.evaluate(async ({sessionId,before})=>{
       const {replayChatUpdates}=await import('/src/transport.js')
       return replayChatUpdates(sessionId,before.streamCursor,before.revision)
@@ -2468,6 +2488,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     },{...submit,queuedId,draftVersion,runId:before.turn.runId})
     await peer.waitForFunction(id=>window.chatFixtureFrames.some(({frame})=>
       frame.scope==='followup'&&frame.followup?.id===id),queuedId)
+    await peer.locator('#queued-followup').getByText('Queued fixture follow-up',{exact:true}).waitFor()
     const draftFrame=await peer.evaluate(version=>window.chatFixtureFrames.find(({frame})=>
       frame.scope==='draft'&&frame.draftVersion===version)?.frame,draftVersion)
     assert.deepEqual(Object.keys(draftFrame).sort(),
@@ -2479,6 +2500,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
       const queued=frames.findIndex(frame=>frame.scope==='followup'&&frame.followup?.id===id)
       return queued>=0&&frames.slice(queued+1).some(frame=>frame.scope==='followup'&&frame.followup===null)
     },queuedId)
+    await peer.locator('#queued-followup').waitFor({state:'hidden'})
 
     await writeFile(join(dir,'overflow'),'go')
     // The peer must have automatically restored its subscription to receive this.

@@ -1,3 +1,4 @@
+import { setPopoverOpen } from './motion.js'
 import { labelForHarness } from './harness-catalog.js'
 
 const catalogs=new Map()
@@ -72,8 +73,7 @@ export function mountAgentSettings(root,record,call,syncChannel) {
 
   function close(restoreFocus=false) {
     if (panel.hidden) return
-    panel.hidden=true
-    trigger.setAttribute('aria-expanded','false')
+    setPopoverOpen(panel,trigger,false)
     document.removeEventListener('pointerdown',outside,true)
     document.removeEventListener('focusin',outside,true)
     if (restoreFocus) trigger.focus()
@@ -85,8 +85,7 @@ export function mountAgentSettings(root,record,call,syncChannel) {
 
   function open() {
     if (!panel.hidden || trigger.disabled) return
-    panel.hidden=false
-    trigger.setAttribute('aria-expanded','true')
+    setPopoverOpen(panel,trigger,true)
     document.addEventListener('pointerdown',outside,true)
     document.addEventListener('focusin',outside,true)
     panel.focus()
