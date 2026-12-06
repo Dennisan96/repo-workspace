@@ -970,7 +970,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (pending) return pending
     const request=(async()=>{
       try {
-        void syncDraft(false)
+        if (!restoring) void syncDraft(false)
         const uncertain=submission?.uncertain ? submission : null
         const epoch=queueEpoch
         const snapshot=await call('turn_snapshot',force || uncertain || revision===undefined ? {} : {since:revision})
