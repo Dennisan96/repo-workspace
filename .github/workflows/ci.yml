@@ -55,4 +55,5 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run test:ui
+      - run: cargo build --manifest-path src-tauri/Cargo.toml --bin repo-workspace
       - run: npm run test:web
