@@ -472,10 +472,10 @@ for (const theme of ['manuscript','editorial']) {
     assert.equal(await separator.getAttribute('aria-orientation'),'vertical')
     assert.equal(await separator.getAttribute('tabindex'),'0')
     assert.equal(Math.sign((await doc.boundingBox()).x-(await chat.boundingBox()).x),expected)
+    await frames()
     const start=await center()
     const originalChatWidth=(await chat.boundingBox()).width
     const originalGraph=await graph.getAttribute('viewBox')
-    await frames()
     state.previewWidths=[]
 
     await page.mouse.move(start.x,start.y)
