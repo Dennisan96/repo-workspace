@@ -212,6 +212,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return storeSnapshot(sessionId,current.chat,{...current.turn,uncertainAcknowledged:true})
     }
     if(cmd==='list_sessions') {
+      await state.beforeCatalogRead?.()
       return {
         sessions:state.sessions.map(s=>({...s,draft:state.drafts.get(s.id)?.text ?? s.draft ?? '',
           turnState:snapshot(s.id).turn?.state})),
@@ -703,11 +704,14 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     assert.ok(layout.prompt>=160 && layout.reading>=180 && layout.toolRows<=2,JSON.stringify(layout))
     assert.match(await documentToggle.innerText(),/Document\s*Changes/)
   }
-  const sidebar=page.getByRole('complementary',{name:'Agent sessions'})
-  await sidebar.waitFor()
+  const sidebar=page.getByRole('dialog',{name:'Agent sessions'})
+  const openDrawer=()=>button('Show sessions').tap()
+  const savedCollapse=state.prefs.sidebarCollapsed
+  await page.locator('#sidebar').waitFor({state:'hidden'})
   await assertCompactNavigation()
   const draft='Follow up on fallback ownership.'
   await prompt.fill(draft)
+  await openDrawer()
   await sidebar.getByRole('button',{name:'New agent session'}).tap()
   await page.locator('#open').tap()
   const picker=page.getByRole('dialog',{name:'Recent workspaces'})
@@ -718,6 +722,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await picker.waitFor({state:'hidden'})
   const otherTitle='Inspect settlement alert routing and reviewer notifications'
   await prompt.fill(otherTitle)
+  await openDrawer()
   const sessions=sidebar.getByRole('navigation',{name:'Sessions'})
   for (const title of [originalTitle,otherTitle]) {
     const label=sessions.getByRole('button',{name:title,exact:true}).locator('span')
@@ -728,17 +733,28 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   assert.equal(await prompt.inputValue(),draft)
   await page.getByText('Delivery retries keep one dispatch record per delivery.',{exact:false}).waitFor()
   await assertCompactNavigation()
+  await openDrawer()
+  assert.equal(await page.locator('.main').evaluate(main=>main.inert),true)
   if (process.env.DOC01_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'compact-chat-with-sessions.png')})
   }
-  await button('Hide sessions').tap()
-  await sidebar.waitFor({state:'hidden'})
-  assert.equal(state.prefs.sidebarCollapsed,'true')
+  await sidebar.getByRole('button',{name:'Close sessions'}).tap()
+  await page.locator('#sidebar').waitFor({state:'hidden'})
+  assert.equal(state.prefs.sidebarCollapsed,savedCollapse)
   await button('New agent session').waitFor()
   await assertCompactNavigation()
-  await button('Show sessions').tap()
+  await openDrawer()
   await sidebar.waitFor()
-  assert.equal(state.prefs.sidebarCollapsed,'false')
+  await page.keyboard.press('Escape')
+  await page.locator('#sidebar').waitFor({state:'hidden'})
+  assert.equal(state.prefs.sidebarCollapsed,savedCollapse)
+  assert.equal(await page.locator('#sidebar-toggle:focus').count(),1)
+  await openDrawer()
+  await sidebar.getByRole('button',{name:/^Settings/}).tap()
+  await page.getByRole('region',{name:'Settings',exact:true}).waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('#sidebar-toggle:focus').count(),1)
+  assert.equal(await prompt.inputValue(),draft)
 
   await documentToggle.tap()
   await changes.getByRole('button',{name:'View document'}).tap()
@@ -772,9 +788,21 @@ test('saved sessions preview without launching an agent and continue by their or
   const open=page.getByRole('button',{name:'Open existing session',exact:true})
   const picker=page.getByRole('dialog',{name:'Open existing session'})
   const proceed=picker.getByRole('button',{name:'Continue session'})
+  let releaseListing
+  const firstListing=new Promise(resolve=>{releaseListing=resolve})
+  const listExternal=state.listExternal
+  state.listExternal=async args=>{await firstListing;return listExternal(args)}
   await open.click()
+  await picker.locator('[aria-busy="true"] .skeleton-row').first().waitFor()
+  const frame=()=>picker.evaluate(dialog=>{
+    const size=element=>[element.offsetWidth,element.offsetHeight,element.offsetTop]
+    return [dialog,...dialog.querySelectorAll('.existing-session-header,.existing-session-footer')].map(size)
+  })
+  const loadingFrame=await frame()
+  releaseListing()
   await picker.getByRole('button',{name:/Running analysis/}).click()
   await picker.getByText(/This session is in use/).waitFor()
+  assert.deepEqual(await frame(),loadingFrame)
   assert.equal(await proceed.isDisabled(),true)
   await picker.getByRole('button',{name:'Saved sessions'}).click()
   await picker.getByRole('button',{name:'More sessions'}).click()
@@ -928,15 +956,31 @@ test('editing a preview starts from the visible wording and selects the revision
 })
 
 test('collapse the session list and create a new chat at the minimum window size',async t=>{
-  const {page}=await workspace(t)
+  const {page,state}=await workspace(t)
   await page.setViewportSize({width:900,height:580})
   await page.locator('#close-doc').click()
   await page.locator('#sidebar-toggle').click()
   assert.equal(await page.locator('#sidebar').isVisible(),false)
+  await page.waitForFunction(()=>localStorage.getItem('workspace.sidebarCollapsed.cache')==='true')
+  let releaseCatalog
+  const pendingCatalog=new Promise(resolve=>{releaseCatalog=resolve})
+  state.beforeCatalogRead=()=>pendingCatalog
+  await page.reload()
+  await page.locator('#sidebar-toggle[aria-expanded="false"]').waitFor()
+  assert.equal(await page.locator('#sidebar').isHidden(),true)
+  assert.equal(await page.evaluate(()=>document.body.classList.contains('sidebar-transition')),false)
+  releaseCatalog()
   await page.locator('#compact-new').click()
   assert.equal(await page.locator('#repo').innerText(),'Select workspace')
   await page.locator('#sidebar-toggle').click()
   assert.equal(await page.locator('.session-row').count(),2)
+  const row=page.locator('.session-row').first()
+  await row.focus()
+  const node=await row.elementHandle()
+  Object.assign(state.sessions[0],{title:'Renamed during refresh',customTitle:true})
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await row.getByText('Renamed during refresh',{exact:true}).waitFor()
+  assert.equal(await node.evaluate(element=>element.isConnected && element===document.activeElement),true)
   assert.equal(await page.evaluate(()=>document.body.scrollWidth<=innerWidth),true)
 })
 
@@ -4295,7 +4339,7 @@ test('legacy localStorage sessions, drafts, references and review selections mig
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
   assert.equal(await page.locator('#sidebar').isHidden(),true)
   assert.deepEqual(await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-    {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+    {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable','workspace.sidebarCollapsed.cache':'true'})
   assert.equal(state.sessions.some(s=>s.id===legacyId && s.harness==='claude'),true)
   assert.deepEqual(state.docReviews.get(legacyId+':default').reviewAccepted,['4:0'])
   assert.equal(state.prefs.sidebarCollapsed,'true')

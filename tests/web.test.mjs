@@ -1841,6 +1841,7 @@ test('Appearance syncs across browser tabs and restores SQLite preferences after
     await first.locator('html[data-doc-font="serif"][data-density="compact"]').waitFor()
     assert.deepEqual(await first.evaluate(()=>Object.fromEntries(Object.entries(localStorage))), {
       'workspace.theme':'obsidian','workspace.docFont':'serif','workspace.uiDensity':'compact',
+      'workspace.sidebarCollapsed.cache':'false',
     })
     await trigger(first).click()
     assert.equal(await font(first).getByRole('radio',{name:'Serif',exact:true}).getAttribute('aria-checked'),'true')
@@ -1946,7 +1947,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#prompt').fill('Unsent draft stored only in SQLite')
 
     assert.deepEqual(await firstPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable','workspace.sidebarCollapsed.cache':'false'})
     await firstPage.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const {activeSession}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
@@ -1966,7 +1967,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await secondPage.goto(url)
     await secondPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
     assert.deepEqual(await secondPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable','workspace.sidebarCollapsed.cache':'false'})
     await secondPage.waitForFunction(()=>document.querySelector('#prompt')?.value==='Unsent draft stored only in SQLite')
     await secondPage.getByRole('button', {name:'Edit unsent comment: Keep alpha crisp.', exact:true}).waitFor()
     await secondPage.locator('#document-changes').click()

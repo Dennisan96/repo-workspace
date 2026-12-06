@@ -31,7 +31,7 @@
   #header-actions { flex: none; }
 
   .sidebar { border-inline-end: 1px solid var(--line); }
-  .conversation { background: var(--surface-canvas); container: conversation / inline-size; }
+  .conversation { order: 1; background: var(--surface-canvas); container: conversation / inline-size; }
 
   .has-document .document {
     flex: 1;

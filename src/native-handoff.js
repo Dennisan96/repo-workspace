@@ -1,3 +1,4 @@
+import { showButtonFeedback } from './motion.js'
 import { labelForHarness } from './harness-catalog.js'
 
 export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocument}) {
@@ -7,11 +8,13 @@ export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocu
   const status=$('native-handoff-status'), shell=$('native-handoff-shell'), documentPath=$('native-handoff-path')
   const copyCommand=$('native-copy-command'), copyPath=$('native-copy-path'), save=$('native-save-document')
   let availability={}, current, busy=false, reading=false, generation=0, canEnd=false
+  const currentRequest=request=>request===generation && dialog.open && root.isConnected
 
   function draw() {
     const started=Boolean(current?.command)
     heading.textContent=started ? 'Terminal handoff' : 'Continue in terminal'
     $('native-handoff-identity').hidden=!current
+    $('native-handoff-identity-placeholder').hidden=!reading
     $('native-handoff-id').textContent=current?.upstreamId || ''
     $('native-handoff-intro').hidden=started
     $('native-handoff-command').hidden=!started
@@ -35,18 +38,19 @@ export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocu
     trigger.title=label
     trigger.toggleAttribute('data-active',chat.nativeHandoff)
     $('native-handoff-return').hidden=!chat.nativeHandoff
-    if (dialog.open) draw()
+    if (dialog.open && !next.commandReady) dialog.close()
+    else if (dialog.open) draw()
   }
 
   async function loadDocument(request) {
     const docId=getDocumentId()
     if (!docId) return
     const section=$('native-handoff-document'), note=$('native-handoff-document-note')
-    section.hidden=false
+    section.setAttribute('aria-busy','true')
     note.textContent='Checking the repository file…'
     try {
       const result=await call('repo_document_status',{docId})
-      if (request!==generation) return
+      if (!currentRequest(request) || getDocumentId()!==docId) return
       const saved=Boolean(result.saved && result.path && !result.conflict)
       note.textContent=saved ? 'Give the agent this path from the selected folder.'
         : 'Save the committed document so the terminal agent can read it.'
@@ -55,20 +59,25 @@ export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocu
       copyPath.hidden=!saved
       save.hidden=saved
     } catch(error) {
-      if (request!==generation) return
+      if (!currentRequest(request) || getDocumentId()!==docId) return
       note.textContent=error.message || String(error)
       save.hidden=false
+    } finally {
+      if (currentRequest(request)) section.setAttribute('aria-busy','false')
     }
   }
 
   trigger.onclick=async()=>{
+    if (dialog.open) return
     const request=++generation
+    busy=false
     reading=true
     canEnd=false
     current=null
     dialog.returnValue=''
     $('native-handoff-scope').textContent=labelForHarness(record.harness)+' · '+record.folder
-    $('native-handoff-document').hidden=true
+    $('native-handoff-document').hidden=!getDocumentId()
+    $('native-handoff-document-note').textContent='Checking the repository file…'
     documentPath.hidden=copyPath.hidden=save.hidden=true
     status.textContent='Checking the saved conversation…'
     draw()
@@ -76,13 +85,13 @@ export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocu
     void loadDocument(request)
     try {
       const result=await call('native_handoff',{action:'inspect'})
-      if (request!==generation) return
+      if (!currentRequest(request)) return
       current=result
       status.textContent=''
     } catch(error) {
-      if (request===generation) status.textContent=error.message || String(error)
+      if (currentRequest(request)) status.textContent=error.message || String(error)
     } finally {
-      if (request===generation) {
+      if (currentRequest(request)) {
         reading=false
         draw()
       }
@@ -91,11 +100,13 @@ export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocu
 
   async function perform(next) {
     if (busy || reading) return
+    const request=generation
     busy=true
     status.textContent=next==='prepare' ? 'Checking the provider session…' : 'Checking the terminal and conversation…'
     draw()
     try {
       const result=await call('native_handoff',{action:next,handoffId:current?.handoffId})
+      if (!currentRequest(request)) return
       if (next==='prepare') {
         current=result
         status.textContent=''
@@ -107,29 +118,37 @@ export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocu
       }
       await chat.poll(true).catch(()=>{})
     } catch(error) {
+      if (!currentRequest(request)) return
       const message=error.message || String(error)
       canEnd=next==='return' && !/in use|close its terminal|close the terminal|newer terminal handoff/i.test(message)
       status.textContent=message
     } finally {
-      busy=false
-      draw()
-      if (dialog.open) (next==='prepare' && current?.command ? copyCommand : action).focus()
+      if (currentRequest(request)) {
+        busy=false
+        draw()
+        if (!dialog.contains(document.activeElement) || document.activeElement===action) {
+          (next==='prepare' && current?.command ? copyCommand : action).focus()
+        }
+      }
     }
   }
 
-  async function copy(text,success) {
+  async function copy(button,text,success) {
+    const request=generation
     try {
       await navigator.clipboard.writeText(text)
+      if (!currentRequest(request)) return
       status.textContent=success
+      showButtonFeedback(button,'Copied')
     } catch {
-      status.textContent='Select and copy the text above.'
+      if (currentRequest(request)) status.textContent='Select and copy the text above.'
     }
   }
 
   action.onclick=()=>void perform(current?.command ? 'return' : 'prepare')
   end.onclick=()=>void perform('end')
-  copyCommand.onclick=()=>void copy(shell.textContent,'Command copied.')
-  copyPath.onclick=()=>void copy(documentPath.textContent,'Path copied.')
+  copyCommand.onclick=()=>void copy(copyCommand,shell.textContent,'Command copied.')
+  copyPath.onclick=()=>void copy(copyPath,documentPath.textContent,'Path copied.')
   save.onclick=()=>{
     dialog.close('save')
     saveDocument()
@@ -137,10 +156,11 @@ export function mountNativeHandoff(root,{call,chat,record,getDocumentId,saveDocu
   close.onclick=()=>dialog.close('close')
   dialog.addEventListener('cancel',event=>{if (busy) event.preventDefault()})
   dialog.addEventListener('close',()=>{
+    if (dialog.open) return
     generation++
     if (dialog.returnValue==='save') return
     if (dialog.returnValue==='returned') $('prompt').focus({preventScroll:true})
     else trigger.focus({preventScroll:true})
   })
-  return {setAvailability}
+  return {setAvailability,close:()=>{if (dialog.open) dialog.close()}}
 }

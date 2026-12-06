@@ -1,3 +1,4 @@
+import { animateIn } from './motion.js'
 import { paintIcons } from './icons.js'
 import { resolveTheme, THEMES } from './themes.js'
 
@@ -124,13 +125,17 @@ export function mountSettingsPage(root, {
   const isOpen = () => !page.hidden
   function select(next) {
     if (!sections.some(item => item.dataset.settingsSection === next)) return
-    if (section !== next) canvas.scrollTop = 0
+    const changed = section !== next
+    if (changed) canvas.scrollTop = 0
     section = next
     for (const item of sections) {
       if (item.dataset.settingsSection === section) item.setAttribute('aria-current', 'page')
       else item.removeAttribute('aria-current')
     }
-    for (const panel of panels) panel.hidden = panel.dataset.settingsPanel !== section
+    for (const panel of panels) {
+      panel.hidden = panel.dataset.settingsPanel !== section
+      if (changed && isOpen()) animateIn(panel, panel.hidden ? null : 'fade')
+    }
     if (section === 'workspace') void refreshWorkspace()
     else {
       workspaceRequest++
@@ -145,6 +150,8 @@ export function mountSettingsPage(root, {
     page.hidden = !open
     trigger.setAttribute('aria-expanded', String(open))
     onOpenChange?.(open)
+    animateIn(open ? workspace : page, null)
+    animateIn(open ? page : workspace, 'fade')
   }
 
   function open(next = section) {
@@ -163,7 +170,7 @@ export function mountSettingsPage(root, {
     setOpen(false)
     if (restoreFocus) {
       const target = !trigger.closest('[hidden]') ? trigger
-        : previousFocus instanceof HTMLElement && previousFocus.isConnected ? previousFocus
+        : previousFocus instanceof HTMLElement && previousFocus.isConnected && !previousFocus.closest('[hidden]') ? previousFocus
         : $('sidebar-toggle')
       target.focus({preventScroll: true})
     }

@@ -1,3 +1,4 @@
+import { setPopoverOpen } from './motion.js'
 import { graphIcon } from './icons.js'
 import { browserMode } from './transport.js'
 
@@ -19,8 +20,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
 
   function showMenu(open) {
     if (menu.hidden===open) trace('ui.folder_menu',{open})
-    menu.hidden=!open
-    trigger.setAttribute('aria-expanded',String(open))
+    setPopoverOpen(menu,trigger,open)
   }
 
   function close() {
@@ -107,15 +107,16 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
     loading=true
     feedback.textContent='Loading folders…'
     syncChooser()
-    let loaded=false
+    let loaded=false, restoreEntriesFocus=false
     try {
       const next=await call('list_folders',{path:destination})
-      if (browsing!==request) return
+      if (browsing!==request || !dialog.open) return
       listing=next
       path.placeholder=next.path
       locationText=path.value
       // Changing the value during editing can collapse the selection before a paste.
       if (document.activeElement!==path) showLocationPath()
+      restoreEntriesFocus=focusEntries && entries.contains(document.activeElement)
       entries.replaceChildren(...next.folders.map((name,index)=>{
         const button=document.createElement('button')
         button.type='button'
@@ -131,7 +132,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
       feedback.textContent=next.folders.length ? '' : 'No subfolders'
       loaded=true
     } catch (error) {
-      if (browsing!==request) return
+      if (browsing!==request || !dialog.open) return
       feedback.textContent=error.message || String(error)
     } finally {
       if (browsing===request) {
@@ -139,7 +140,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
         syncChooser()
       }
     }
-    if (loaded && focusEntries) (entries.firstElementChild || confirm).focus()
+    if (loaded && restoreEntriesFocus) (entries.firstElementChild || confirm).focus()
     return loaded
   }
 

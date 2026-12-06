@@ -178,11 +178,11 @@ body.viewing-settings #workspace { display: none }
   color: var(--ink);
   box-shadow: var(--specular-top);
   text-align: start;
-  transition: transform .16s, border-color .16s, box-shadow .16s;
+  transition: var(--interaction-colors), transform var(--dur-fast) var(--ease-standard), translate var(--dur-press) var(--ease-standard);
 }
 
 .theme-gallery .theme-card:hover {
-  transform: translateY(-2px);
+  transform: translateY(calc(-1 * var(--offset-press)));
   border-color: var(--rim-strong);
   box-shadow: var(--shadow-sm), var(--specular-top);
 }
