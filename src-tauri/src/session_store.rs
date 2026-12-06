@@ -371,7 +371,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
@@ -397,6 +397,7 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
                 "ALTER TABLE session_drafts ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
             )?;
         }
+        ensure_followup_schema(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -466,15 +467,6 @@ fn initialize_schema(db: &Connection) -> Result<()> {
             draft INTEGER NOT NULL,
             added_at INTEGER NOT NULL,
             PRIMARY KEY(session,id)
-         );
-         CREATE TABLE IF NOT EXISTS session_followups(
-            session TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            after_run TEXT NOT NULL,
-            submission TEXT NOT NULL,
-            draft TEXT NOT NULL,
-            attempt_run TEXT,
-            blocked TEXT
          );
          CREATE TABLE IF NOT EXISTS pending_submissions(
             run_id TEXT PRIMARY KEY,
@@ -560,6 +552,58 @@ fn initialize_schema(db: &Connection) -> Result<()> {
              BEGIN SELECT RAISE(ABORT,'This session was deleted.'); END;"
         ))?;
     }
+    Ok(())
+}
+
+fn ensure_followup_schema(db: &Connection) -> Result<()> {
+    const QUEUE_SCHEMA: &str = "
+        CREATE TABLE IF NOT EXISTS session_followups(
+            session TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            after_run TEXT NOT NULL,
+            submission TEXT NOT NULL,
+            draft TEXT NOT NULL,
+            attempt_run TEXT,
+            blocked TEXT,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(session, run_id)
+        );
+        CREATE TABLE IF NOT EXISTS session_queue_state(
+            session TEXT PRIMARY KEY,
+            paused_reason TEXT NOT NULL
+        );";
+    let ordered: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_followups') WHERE name='position')",
+        [],
+        |row| row.get(0),
+    )?;
+    if ordered {
+        return Ok(());
+    }
+    let legacy = legacy_table_exists(db, "session_followups")?;
+    if legacy {
+        db.execute_batch("ALTER TABLE session_followups RENAME TO legacy_session_followups;")?;
+    }
+    db.execute_batch(QUEUE_SCHEMA)?;
+    if legacy {
+        db.execute_batch(
+            "INSERT INTO session_followups
+             SELECT session,run_id,1,after_run,submission,draft,attempt_run,blocked,0
+             FROM legacy_session_followups;
+             INSERT INTO session_queue_state SELECT session,blocked FROM legacy_session_followups
+             WHERE blocked IS NOT NULL;
+             DROP TABLE legacy_session_followups;",
+        )?;
+    }
+    db.execute_batch(
+        "CREATE INDEX session_followups_order ON session_followups(session,position);
+         CREATE TRIGGER reset_empty_session_queue AFTER DELETE ON session_followups
+         WHEN NOT EXISTS(SELECT 1 FROM session_followups WHERE session=old.session)
+         BEGIN
+             DELETE FROM session_queue_state WHERE session=old.session;
+         END;",
+    )?;
     Ok(())
 }
 
@@ -2562,6 +2606,15 @@ pub fn update(
             "DELETE FROM session_followups WHERE session=? AND attempt_run=?",
             params![session, turn.run_id],
         )?;
+    }
+    if let Some(reason) = crate::session_followup::failure_reason(turn.state) {
+        if previous
+            .turn
+            .as_ref()
+            .is_none_or(|prior| prior.state != turn.state)
+        {
+            crate::session_followup::pause(&tx, session, reason)?;
+        }
     }
     if previous.chat != snapshot.chat {
         tx.execute(

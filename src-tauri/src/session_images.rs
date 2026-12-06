@@ -201,3 +201,27 @@ pub fn touch_draft(db: &Connection, session: &str) -> Result<()> {
     )?;
     Ok(())
 }
+
+pub fn delete_if_unused(db: &Connection, session: &str, item: &Value) -> Result<()> {
+    for image in item["images"].as_array().into_iter().flatten() {
+        db.execute(
+            "DELETE FROM session_images AS image WHERE image.session=? AND image.id=? AND image.draft=0
+             AND NOT EXISTS(
+                SELECT 1 FROM session_followups q, json_each(q.submission,'$.userItem.images') i
+                WHERE q.session=image.session AND json_extract(i.value,'$.id')=image.id
+             )
+             AND NOT EXISTS(
+                SELECT 1 FROM turn_runs r, json_each(r.progress,'$.userItem.images') i
+                WHERE r.session=image.session AND json_extract(i.value,'$.id')=image.id
+                  AND (json_extract(r.progress,'$.accepted')=1
+                    OR json_extract(r.progress,'$.state') IN ('starting','running','awaiting_input'))
+             )
+             AND NOT EXISTS(
+                SELECT 1 FROM chats c, json_each(c.data,'$.items') item, json_each(item.value,'$.images') i
+                WHERE c.session=image.session AND json_extract(i.value,'$.id')=image.id
+             )",
+            params![session, image["id"].as_str()],
+        )?;
+    }
+    Ok(())
+}

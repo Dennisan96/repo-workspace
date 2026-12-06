@@ -862,6 +862,7 @@ function makeView(record) {
     el('start').hidden=chat.busy
     el('queue-followup').hidden=!chat.busy
     const queueButton=/** @type {HTMLButtonElement} */ (el('queue-followup'))
+    queueButton.title=chat.queueFull ? 'Queue is full (16 messages)' : 'Queue message (Enter)'
     queueButton.disabled=archived || folderStale || !agent || !chat.canSubmit || !chat.canQueue || choosing || initializing || artifact.savingFeedback || feedbackEditDirty
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop

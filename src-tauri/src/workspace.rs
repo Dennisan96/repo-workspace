@@ -750,9 +750,25 @@ pub enum Command {
     QueueFollowup(session_followup::Request),
     RestoreFollowup {
         id: String,
+        #[serde(default)]
+        swap: bool,
+        replacement: Option<session_followup::Replacement>,
     },
-    SendFollowup {
+    EditFollowup {
         id: String,
+        text: String,
+    },
+    RemoveFollowup {
+        id: String,
+    },
+    ReorderFollowup {
+        id: String,
+        before_id: Option<String>,
+    },
+    ResumeQueue {},
+    ClearQueue {},
+    SendFollowup {
+        id: Option<String>,
         run_id: String,
     },
     TurnSnapshot {
@@ -1189,17 +1205,16 @@ fn submit(
         submission.expected_revision == current.revision,
         "The chat changed. Refresh it before sending."
     );
-    if followup.is_none() {
-        let queued = session_followup::queued(&db, session)?;
+    if followup.is_none()
+        && current
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.state == session_store::Status::Completed)
+    {
         ensure!(
-            !queued.is_some_and(|queued| queued.attempt_run.is_none()
-                && queued.blocked.is_none()
-                && current
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.run_id == queued.after_run
-                        && turn.state == session_store::Status::Completed)),
-            "This chat is sending its queued message."
+            session_followup::paused_reason(&db, session)?.is_some()
+                || session_followup::queued(&db, session, None)?.is_none(),
+            "This chat is sending its queued messages."
         );
     }
     session_followup::validate_item(&submission)?;
@@ -1299,39 +1314,57 @@ fn submit(
 fn continue_followup(root: &Path, state: &Shared, session: &str) {
     if let Err(error) = with(state, session, |w| {
         let mut db = folders(root)?;
-        let Some(queued) = session_followup::queued(&db, session)? else {
-            return Ok(());
-        };
-        if queued.attempt_run.is_some()
-            || queued.blocked.is_some()
+        if session_followup::paused_reason(&db, session)?.is_some()
             || crate::session_management::require_open(&db, session).is_err()
         {
             return Ok(());
         }
+        let Some(queued) = session_followup::queued(&db, session, None)? else {
+            return Ok(());
+        };
         let snapshot = session_store::recover(&mut db, root, session)?;
-        if !snapshot.turn.as_ref().is_some_and(|turn| {
-            turn.run_id == queued.after_run && turn.state == session_store::Status::Completed
-        }) {
+        let Some(turn) = &snapshot.turn else {
+            return Ok(());
+        };
+        if let Some(reason) = session_followup::failure_reason(turn.state) {
+            // Includes legacy queues whose preceding turn ended before pause state was introduced.
+            session_followup::pause(&db, session, reason)?;
             return Ok(());
         }
-        let id = queued.submission.run_id.clone();
-        if snapshot.native_handoff {
-            session_followup::block(
-                &db,
+        if turn.state != session_store::Status::Completed
+            || session_followup::paused_reason(&db, session)?.is_some()
+        {
+            return Ok(());
+        }
+        let next_run = if queued.attempt_run.is_some() {
+            queue_run_id(&db)?
+        } else {
+            queued.submission.run_id.clone()
+        };
+        let result = if snapshot.native_handoff {
+            Err(anyhow!("Return from the terminal to resume the queue."))
+        } else {
+            dispatch_followup(
+                root,
+                state,
+                w,
                 session,
-                &id,
-                "Return from the terminal to send your queued message.",
-            )?;
-            return Ok(());
-        }
-        let mut submission = queued.submission.clone();
-        submission.expected_revision = snapshot.revision;
-        let claim = queued.claim(&id);
-        if let Err(error) = submit(root, state, w, session, submission, Some(&claim)) {
-            // A different host can acquire the chat after recovery. Let its
-            // worker pick up the follow-up unless this attempt has a real error.
-            if session_store::lock(root, session)?.is_some() {
-                session_followup::block(&db, session, &id, &error.to_string())?;
+                &queued,
+                snapshot.revision,
+                &next_run,
+                session_followup::Dispatch::Automatic,
+            )
+        };
+        if let Err(error) = result {
+            // A different host may own the chat or have already changed the queue.
+            if let Some(_lock) = session_store::lock(root, session)? {
+                session_followup::block(
+                    &mut db,
+                    session,
+                    &queued,
+                    snapshot.revision,
+                    &error.to_string(),
+                )?;
             }
         }
         Ok(())
@@ -1359,19 +1392,65 @@ fn send_followup(
     state: &Shared,
     w: &mut Workspace,
     session: &str,
-    id: &str,
-    run_id: &str,
+    id: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<Value> {
-    ensure_id(run_id)?;
     let mut db = folders(root)?;
-    let queued = session_followup::queued(&db, session)?.context("There is no queued message.")?;
-    ensure!(
-        queued.submission.run_id == id,
-        "The queued message changed."
-    );
+    crate::session_management::require_open(&db, session)?;
+    let queued =
+        session_followup::queued(&db, session, id)?.context("The queued message changed.")?;
     let snapshot = session_store::recover(&mut db, root, session)?;
+    if let Some(run_id) = run_id {
+        return dispatch_followup(
+            root,
+            state,
+            w,
+            session,
+            &queued,
+            snapshot.revision,
+            run_id,
+            session_followup::Dispatch::Send,
+        );
+    }
+    if snapshot.active() && session_followup::unpause_active(&mut db, session, snapshot.revision)? {
+        return Ok(serde_json::to_value(snapshot)?);
+    }
+    let snapshot = session_store::recover(&mut db, root, session)?;
+    let queued =
+        session_followup::queued(&db, session, None)?.context("The queued message changed.")?;
+    let next_run = queue_run_id(&db)?;
+    dispatch_followup(
+        root,
+        state,
+        w,
+        session,
+        &queued,
+        snapshot.revision,
+        &next_run,
+        session_followup::Dispatch::Resume,
+    )
+}
+
+fn queue_run_id(db: &rusqlite::Connection) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-'||hex(randomblob(2))||'-'||hex(randomblob(2))||'-'||hex(randomblob(6)))",
+        [], |row| row.get(0),
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_followup(
+    root: &Path,
+    state: &Shared,
+    w: &mut Workspace,
+    session: &str,
+    queued: &session_followup::Queued,
+    revision: i64,
+    run_id: &str,
+    mode: session_followup::Dispatch,
+) -> Result<Value> {
     let mut submission = queued.submission.clone();
-    submission.expected_revision = snapshot.revision;
+    submission.expected_revision = revision;
     submission.run_id = run_id.to_owned();
     submission.user_item["id"] = json!(run_id);
     submit(
@@ -1380,7 +1459,7 @@ fn send_followup(
         w,
         session,
         submission,
-        Some(&queued.claim(run_id)),
+        Some(&queued.claim(run_id, mode)),
     )
 }
 
@@ -1437,10 +1516,7 @@ fn control(
 fn turn_state(root: &Path, session: &str, since: Option<i64>) -> Result<Value> {
     let mut db = folders(root)?;
     let mut value = serde_json::to_value(session_store::snapshot(&mut db, root, session, since)?)?;
-    let followup = session_followup::view(&db, session)?;
-    if !followup.is_null() {
-        value["followup"] = followup;
-    }
+    session_followup::add_to_snapshot(&db, session, &mut value)?;
     Ok(value)
 }
 
@@ -1788,11 +1864,26 @@ fn dispatch_workspace(
         Command::QueueFollowup(request) => {
             session_followup::enqueue(&mut folders(root)?, session_id, request)
         }
-        Command::RestoreFollowup { id } => {
-            session_followup::restore_draft(&mut folders(root)?, session_id, &id)
+        Command::RestoreFollowup {
+            id,
+            swap,
+            replacement,
+        } => {
+            session_followup::restore_draft(&mut folders(root)?, session_id, &id, swap, replacement)
         }
+        Command::EditFollowup { id, text } => {
+            session_followup::edit(&mut folders(root)?, session_id, &id, &text)
+        }
+        Command::RemoveFollowup { id } => {
+            session_followup::remove(&mut folders(root)?, session_id, Some(&id))
+        }
+        Command::ReorderFollowup { id, before_id } => {
+            session_followup::reorder(&mut folders(root)?, session_id, &id, before_id.as_deref())
+        }
+        Command::ClearQueue {} => session_followup::remove(&mut folders(root)?, session_id, None),
+        Command::ResumeQueue {} => send_followup(root, state, w, session_id, None, None),
         Command::SendFollowup { id, run_id } => {
-            send_followup(root, state, w, session_id, &id, &run_id)
+            send_followup(root, state, w, session_id, id.as_deref(), Some(&run_id))
         }
         Command::TurnSnapshot { .. }
         | Command::CheckCitations { .. }

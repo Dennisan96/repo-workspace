@@ -158,14 +158,16 @@
               <div id="comment-mention-options" role="listbox" aria-label="Document comments"></div>
               <div class="comment-mention-empty" role="status" hidden></div>
             </div>
-            <section id="queued-followup" class="queued-followup" aria-label="Queued follow-up" hidden>
-              <div class="queued-followup-state" id="queued-followup-state" role="status"></div>
-              <p id="queued-followup-text"></p>
-              <ul id="queued-followup-images" class="chat-images" aria-label="Queued images" hidden></ul>
-              <div class="queued-followup-actions">
-                <button id="restore-followup" type="button" class="quiet">Move to draft</button>
-                <button id="send-followup" type="button" class="quiet" hidden>Send queued message</button>
+            <section id="queued-followup" class="queued-followup" aria-label="Queue tray" hidden>
+              <h2 id="queue-heading" tabindex="-1" aria-live="polite"></h2>
+              <div class="queue-paused" id="queue-paused" hidden>
+                <p id="queue-paused-reason" role="status"></p>
+                <div class="queue-actions">
+                  <button id="resume-queue" class="secondary" type="button">Resume queue</button>
+                  <button id="clear-queue" class="quiet" type="button">Clear</button>
+                </div>
               </div>
+              <ol id="queue-items"></ol>
             </section>
             <ul class="chat-images" id="chat-images" aria-label="Draft images" hidden></ul>
             <ul id="chat-references" aria-label="Document references" hidden></ul>
@@ -209,7 +211,7 @@
               <button id="attach-code" type="button" class="quiet icon-button" aria-label="Attach code evidence" title="Attach code evidence" aria-haspopup="dialog" hidden><span data-icon="code"></span></button>
               <input id="image-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
               <button id="attach-image" type="button" class="quiet icon-button" aria-label="Attach image" title="Attach image"><span data-icon="paperclip"></span></button>
-              <button id="queue-followup" type="submit" class="secondary" hidden>Queue message</button>
+              <button id="queue-followup" type="submit" class="send" hidden>Queue</button>
               <button id="stop" type="button" class="send" aria-label="Stop response" title="Stop response" hidden>■</button>
               <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
             </div>

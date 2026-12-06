@@ -52,7 +52,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   let submission=null
   let stopping,polling,connectionProblem='',operationError=''
   let draft={text:record.draft || '',textId:'initial',references:record.references || [],skills:[],version:''}
-  let images=[], imagePending=false, followup, queueMutation=false
+  let images=[], imagePending=false, queueMutation=false
+  let queue=[], queuePausedReason=null, queueEpoch=0, queueBinding, queueEdit=null
   let saveDraftPromise=Promise.resolve(), savingDraftCount=0, draftSaveError='', preparingSubmit=false
   const dirty=new Set()
   const referenceList=$('chat-references')
@@ -128,46 +129,172 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     event.preventDefault()
     attachImages(pasted)
   })
-  function applyFollowup(next) {
-    if (sameValue(next,followup)) return
-    followup=next
-    const box=$('queued-followup')
-    box.hidden=!next
-    if (next) {
-      $('queued-followup-state').textContent=next.reason || (next.sending?'Sending queued message…':'Queued for after this response')
-      $('queued-followup-text').textContent=next.text || ''
-    }
-    chatImages.render($('queued-followup-images'),next?.images)
+  const queueItems=$('queue-items')
+  const draftHasContent=()=>Boolean(prompt.value.trim() || draftReferences().length || images.length)
+  function queueButton(label,action,handler,symbol=label) {
+    const button=document.createElement('button')
+    button.type='button'
+    button.className=symbol===label ? 'quiet' : 'quiet queue-icon'
+    button.textContent=symbol
+    button.setAttribute('aria-label',label)
+    button.title=label
+    button.dataset.queueAction=action
+    button.onclick=handler
+    return button
+  }
+
+  function applyQueue(next) {
+    if (next && !Array.isArray(next.queue)) return
+    next=next || {queue:[],queuePausedReason:null}
+    if (sameValue(next.queue,queue) && next.queuePausedReason===queuePausedReason) return
+    queue=next.queue
+    queuePausedReason=next.queuePausedReason
+    if (queueEdit && !queue.some(item=>item.id===queueEdit.id && !item.sending)) queueEdit=null
+    renderQueue()
     changed()
   }
-  async function changeFollowup(send) {
-    if (!followup || followup.sending || queueMutation || imagePending) return
+
+  function showQueueEdit(next,id) {
+    queueEdit=next
+    renderQueue()
+    const row=[...queueItems.children].find(row=>row.dataset.id===id)
+    row?.querySelector(next ? 'textarea' : '[data-queue-action="edit"]')?.focus({preventScroll:true})
+    if (next) row?.querySelector('textarea')?.setSelectionRange(next.text.length,next.text.length)
+    changed()
+  }
+
+  function renderQueue() {
+    const focused=document.activeElement
+    const focusId=focused?.closest('.queue-item')?.getAttribute('data-id')
+    const focusAction=focused?.getAttribute('data-queue-action')
+    const scrollTop=queueItems.scrollTop
+    $('queued-followup').hidden=!queue.length
+    $('queue-heading').textContent='Queued ('+queue.length+')'
+    $('queue-paused').hidden=!queuePausedReason
+    if ($('queue-paused-reason').textContent!==(queuePausedReason || '')) {
+      $('queue-paused-reason').textContent=queuePausedReason || ''
+    }
+    queueItems.replaceChildren(...queue.map((item,index)=>{
+      const row=document.createElement('li')
+      row.className='queue-item'
+      row.dataset.id=item.id
+      const body=document.createElement('div')
+      body.className='queue-item-body'
+      const summary=document.createElement('div')
+      summary.className='queue-summary'
+      const marker=document.createElement('span')
+      marker.className='queue-index'
+      marker.textContent=String(index+1)
+      marker.setAttribute('aria-hidden','true')
+      const preview=document.createElement('span')
+      preview.className='queue-preview'
+      preview.textContent=item.displayText || item.text?.trim() || (item.referenceCount ? 'Attached references' : 'Image attachment')
+      preview.title=preview.textContent
+      const badges=document.createElement('span')
+      badges.className='queue-badges'
+      for (const [count,label,detail] of [
+        [item.images.length,'image',item.images.map(image=>image.name).join(', ')],
+        [item.commentCount,'comment',''],[item.referenceCount,'ref',''],[item.skillCount,'skill',''],
+      ]) {
+        if (!count) continue
+        const badge=document.createElement('span')
+        badge.className='queue-badge'
+        badge.textContent=count+' '+label+(count===1 ? '' : 's')
+        badge.title=detail || badge.textContent
+        badges.append(badge)
+      }
+      summary.append(marker,preview,badges)
+      body.append(summary)
+      const actions=document.createElement('div')
+      actions.className='queue-actions'
+      if (item.sending || item.reason) {
+        const status=document.createElement('span')
+        status.className='queue-item-status'
+        status.textContent=item.sending ? 'Sending…' : item.reason
+        if (item.sending || item.reason!==queuePausedReason) row.append(status)
+      }
+      if (queueEdit?.id===item.id) {
+        const editor=document.createElement('div')
+        editor.className='queue-editor'
+        const input=document.createElement('textarea')
+        input.rows=1
+        input.value=queueEdit.text
+        input.setAttribute('aria-label','Edit queued message')
+        input.dataset.queueAction='input'
+        input.oninput=()=>{queueEdit.text=input.value}
+        input.onkeydown=event=>{
+          if (event.isComposing) return
+          if (event.key==='Enter' && !event.shiftKey) {event.preventDefault();save.click()}
+          if (event.key==='Escape') {event.preventDefault();event.stopPropagation();cancel.click()}
+        }
+        const save=queueButton('Save','save',()=>void changeQueue('edit_followup',{id:item.id,text:input.value}))
+        const cancel=queueButton('Cancel','cancel',()=>showQueueEdit(null,item.id))
+        actions.append(save,cancel)
+        editor.append(input,actions)
+        summary.replaceChildren(marker,editor,badges)
+      } else if (!item.sending) {
+        actions.append(queueButton('Edit','edit',()=>showQueueEdit({id:item.id,text:item.text || ''},item.id)))
+        if (index>0 && !queue[index-1].sending) actions.append(queueButton('Move up','up',()=>
+          void changeQueue('reorder_followup',{id:item.id,beforeId:queue[index-1].id}),'↑'))
+        if (index+1<queue.length) actions.append(queueButton('Move down','down',()=>
+          void changeQueue('reorder_followup',{id:item.id,beforeId:queue[index+2]?.id ?? null}),'↓'))
+        actions.append(queueButton('Move to draft','restore',()=>void changeQueue('restore_followup',{id:item.id})))
+        actions.append(queueButton('Remove','remove',()=>void changeQueue('remove_followup',{id:item.id}),'×'))
+        body.append(actions)
+      }
+      row.prepend(body)
+      return row
+    }))
+    queueItems.scrollTop=scrollTop
+    if (focusId) {
+      const row=[...queueItems.children].find(row=>row.dataset.id===focusId)
+      const target=row?.querySelector('[data-queue-action="'+focusAction+'"]') || row?.querySelector('[data-queue-action="edit"]')
+      const nextFocus=target || (queue.length ? $('queue-heading') : prompt)
+      nextFocus.focus({preventScroll:true})
+    }
+  }
+
+  async function changeQueue(command,args={}) {
+    if (queueMutation || imagePending) return
     queueMutation=true
+    queueEpoch++
     operationError=''
     changed()
     try {
       await saveDraftPromise
-      if (send) {
-        applySnapshot(await call('send_followup',{id:followup.id,runId:crypto.randomUUID()}))
-        const latest=await call('turn_snapshot',{})
-        applySnapshot(latest)
-        applyFollowup(latest?.followup || null)
-      } else {
-        const version=draft.version
-        const next=await call('restore_followup',{id:followup.id})
-        await draftUpdate(next,version)
-        applyFollowup(null)
-        prompt.focus()
+      const version=draft.version
+      if (draftSaveError && ['restore_followup','remove_followup','clear_queue'].includes(command)) {
+        throw new Error(draftSaveError)
       }
+      if (command==='restore_followup' && draftHasContent()) {
+        if (!queueBinding) throw new Error('Reconnect the workspace before swapping drafts.')
+        args={...args,swap:true,replacement:{draftVersion:version,submission:composeSubmission(queueBinding,settings)}}
+      }
+      const next=await call(command,args)
+      if (next?.draft) await draftUpdate(next.draft,version)
+      if (command==='edit_followup') showQueueEdit(null,args.id)
+      if (command==='restore_followup') prompt.focus()
+      await refreshQueue()
     } catch (error) {
       operationError=messageFor(error)
     } finally {
       queueMutation=false
+      queueEpoch++
       changed()
     }
   }
-  $('restore-followup').onclick=()=>void changeFollowup(false)
-  $('send-followup').onclick=()=>void changeFollowup(true)
+  async function refreshQueue() {
+    try {
+      const latest=await call('turn_snapshot',{})
+      if (disposed) return
+      applySnapshot(latest)
+      applyQueue(latest)
+    } catch {
+      // The next chat poll refreshes the tray after a connection interruption.
+    }
+  }
+  $('resume-queue').onclick=()=>void changeQueue('resume_queue')
+  $('clear-queue').onclick=()=>void changeQueue('clear_queue')
 
   function saveDraft(selectedSkill=undefined,caret=undefined) {
     const retained=remapDraftSkills(draft.skills,draft.text,record.draft,caret)
@@ -734,12 +861,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     try {
       void syncDraft(false)
       const uncertain=submission?.uncertain ? submission : null
+      const epoch=queueEpoch
       const snapshot=await call('turn_snapshot',force || uncertain || revision===undefined ? {} : {since:revision})
       if (disposed) return
       const recovered=Boolean(connectionProblem)
       connectionProblem=''
       applySnapshot(snapshot)
-      if (!queueMutation) applyFollowup(snapshot?.followup || null)
+      if (!queueMutation && epoch===queueEpoch) applyQueue(snapshot)
       if (uncertain && submission===uncertain) {
         submission=null
         if (snapshot?.turn?.runId!==uncertain.id && !snapshot?.chat?.items?.some(item=>item.id===uncertain.id)) {
@@ -792,9 +920,17 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
 
     $('attach-image').disabled=prompt.readOnly || imagePending || !findHarness(record.harness)
     for (const remove of attachmentList.querySelectorAll('button')) remove.disabled=prompt.readOnly || imagePending
-    $('restore-followup').disabled=queueMutation || imagePending || Boolean(followup?.sending)
-    $('send-followup').hidden=!followup?.reason
-    $('send-followup').disabled=!enabled || nativeHandoff || queueMutation || imagePending || activeTurn(turn) || !followup?.reason || reviewDelivery
+    queueBinding=binding
+    const locked=queueMutation || imagePending || !enabled
+    for (const control of queueItems.querySelectorAll('button,textarea')) control.disabled=locked
+    for (const restore of queueItems.querySelectorAll('[data-queue-action="restore"]')) {
+      const label=draftHasContent() ? 'Swap with draft' : 'Move to draft'
+      if (restore.textContent!==label) restore.textContent=label
+      restore.setAttribute('aria-label',label)
+      restore.title=label
+    }
+    $('resume-queue').disabled=locked || nativeHandoff || reviewDelivery || Boolean(connectionProblem)
+    $('clear-queue').disabled=locked || queue.every(item=>item.sending)
     const effective=(!settings.harness || settings.harness===record.harness) ? settings : {}
     agentSettings.render({effective,binding,canChooseAgent,enabled:enabled && !connectionProblem})
   }
@@ -806,6 +942,40 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     changed()
   }
   prompt.oninput=()=>updatePrompt()
+  const queuedAtCapacity=()=>queue.length>=16
+  function composeSubmission(binding,settings) {
+    const draftText=prompt.value.trim()
+    const references=[...draftReferences()]
+    const id=crypto.randomUUID()
+    const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : images.length ? 'Review the attached image content.' : '')
+    const ids=new Map(references.map(item=>[item.number,item.id]))
+    const contextItems=references.map(item=>({...item,links:Object.fromEntries(
+      referenceNumbers(item.comment || '').filter(number=>ids.has(number)).map(number=>[number,ids.get(number)])
+    )}))
+    const distinctDocs=new Set(contextItems.map(item=>item.docId).filter(Boolean))
+    const includeDoc=distinctDocs.size>1 || contextItems.some(item=>item.docPath)
+    const contextTitle=contextItems.some(item=>item.codeEvidenceId) ? 'Attached context' : 'Document context'
+    const context=contextItems.length ? contextTitle+' (reference numbers apply to this message)\n\n'+
+      contextItems.map(item=>formatReference(item,true,includeDoc)).join('\n\n') : ''
+    const value=[instruction,context].filter(Boolean).join('\n\n')
+    const expectedRevision=revision
+    const title=!record.started && !documentOnly ? draftText || references[0]?.label || images[0]?.name : undefined
+    const userItem={id,kind:'user',text:value,...(title!==undefined ? {title} : {}),
+      ...(contextItems.length ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {}),
+      ...(images.length ? {images:[...images]} : {}),
+      ...(images.length && !draftText && !contextItems.length ? {displayText:''} : {})}
+    const skills=[]
+    if (record.harness==='codex') {
+      for (const {name,path,folder} of [...draft.skills].sort((a,b)=>a.start-b.start)) {
+        if (folder===binding.folder && !skills.some(skill=>skill.name===name && skill.path===path)) skills.push({name,path})
+      }
+    }
+    return {runId:id,harness:record.harness,resume:remote,
+      external:record.external===true,prompt:value,userItem,binding,
+      commands:commandPicker.commands,skills,expectedRevision,
+      ...(Object.keys(settings).length ? {settings} : {})}
+  }
+
   async function submit(binding,queue=false) {
     if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
     if (commandPicker.openSkillShortcut(draft.skills)) return
@@ -814,7 +984,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       changed()
       return
     }
-    if (queue ? (!turn?.accepted || followup) : activeTurn(turn)) return
+    if (queue ? queuedAtCapacity() : activeTurn(turn)) return
     preparingSubmit=true
     try {
       await submitDraft(binding,queue)
@@ -823,6 +993,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       changed()
     } finally {
       preparingSubmit=false
+      changed()
     }
   }
   async function submitDraft(binding,queue) {
@@ -850,43 +1021,21 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     if (error) {agentSettings.open();return}
     agentSettings.close()
     mentions.dismiss()
-    const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : images.length ? 'Review the attached image content.' : '')
-    const ids=new Map(references.map(item=>[item.number,item.id]))
-    const contextItems=references.map(item=>({...item,links:Object.fromEntries(
-      referenceNumbers(item.comment || '').filter(number=>ids.has(number)).map(number=>[number,ids.get(number)])
-    )}))
-    const distinctDocs=new Set(contextItems.map(item=>item.docId).filter(Boolean))
-    const includeDoc=distinctDocs.size>1 || contextItems.some(item=>item.docPath)
-    const contextTitle=contextItems.some(item=>item.codeEvidenceId) ? 'Attached context' : 'Document context'
-    const context=contextItems.length ? contextTitle+' (reference numbers apply to this message)\n\n'+
-      contextItems.map(item=>formatReference(item,true,includeDoc)).join('\n\n') : ''
-    const value=[instruction,context].filter(Boolean).join('\n\n')
-    const id=crypto.randomUUID()
-    const expectedRevision=revision
-    const title=!record.started && !documentOnly ? draftText || references[0]?.label || images[0]?.name : undefined
-    const userItem={id,kind:'user',text:value,...(title!==undefined ? {title} : {}),
-      ...(contextItems.length ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {}),
-      ...(images.length ? {images:[...images]} : {}),
-      ...(images.length && !draftText && !contextItems.length ? {displayText:''} : {})}
-    const skills=[]
-    if (record.harness==='codex') {
-      for (const {name,path,folder} of [...draft.skills].sort((a,b)=>a.start-b.start)) {
-        if (folder===binding.folder && !skills.some(skill=>skill.name===name && skill.path===path)) skills.push({name,path})
-      }
-    }
-    const payload={runId:id,harness:record.harness,resume:remote,
-      external:record.external===true,prompt:value,userItem,binding,
-      commands:commandPicker.commands,skills,expectedRevision,
-      ...(Object.keys(settings).length ? {settings} : {})}
+    const payload=composeSubmission(binding,settings)
+    const id=payload.runId
     if (queue) {
       queueMutation=true
+      queueEpoch++
+      operationError=''
       changed()
       try {
         const next=await call('queue_followup',{afterRun:turn?.runId,draftVersion:version,submission:payload})
         await draftUpdate(next.draft,version)
-        applyFollowup(next.followup)
+        prompt.focus({preventScroll:true})
+        await refreshQueue()
       } finally {
         queueMutation=false
+        queueEpoch++
         changed()
       }
       return
@@ -899,7 +1048,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     commandPicker.submitted()
     operationError=''
     renderReferences()
-    trace('chat.submit',{harness:record.harness,characters:value.length},id)
+    trace('chat.submit',{harness:record.harness,characters:payload.prompt.length},id)
     changed()
     try {
       const snapshot=await call('turn_submit',payload)
@@ -961,7 +1110,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     get nativeHandoff(){return nativeHandoff},
     get canStop(){return activeTurn(turn) && !stopping},
     get composerLocked(){return queueMutation},
-    get canQueue(){return activeTurn(turn) && turn.accepted && !followup && !queueMutation && !imagePending
+    get queueFull(){return queuedAtCapacity()},
+    get canQueue(){return activeTurn(turn) && !queuedAtCapacity() && !queueMutation && !imagePending
       && !preparingSubmit && Boolean(record.draft.trim() || images.length || draftReferences().length)},
     get canSubmit(){return !queueMutation && !imagePending && revision!==undefined && !nativeHandoff && !connectionProblem && !requiresDeliveryReview(turn)},
     get attention(){return requests.size>0 || subagents.attention},
