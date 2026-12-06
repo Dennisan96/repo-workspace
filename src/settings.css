@@ -394,6 +394,54 @@ body.viewing-settings #workspace { display: none }
 .settings-status:empty { display: none }
 .settings-status[data-state="error"] { color: var(--status-err) }
 #settings-agents-list:not(:has(.settings-row)) { padding: var(--space-pad); color: var(--muted) }
+.settings-follow-up {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.settings-follow-up-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-follow-up-options > button {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 3px 8px;
+  align-content: start;
+  padding: 9px 10px;
+  border: 1px solid var(--rim);
+  border-radius: 8px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 570;
+  text-align: start;
+}
+
+.settings-follow-up-options > button::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  box-sizing: border-box;
+  align-self: center;
+  border: 1px solid var(--rim-strong);
+  border-radius: 50%;
+}
+
+.settings-follow-up-options > button:hover { background: var(--fill-subtle) }
+.settings-follow-up-options > button[aria-checked="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.settings-follow-up-options > button[aria-checked="true"]::before {
+  border: 4px solid var(--accent);
+  background: var(--accent-fg);
+}
+.settings-follow-up-options small { grid-column: 2; font-weight: 400 }
+.settings-follow-up :is(small, p) { color: var(--muted); font-size: 12px }
+.settings-follow-up kbd { white-space: nowrap }
+
 .settings-agent-badges { display: flex; flex-wrap: wrap; gap: 4px }
 .settings-agent-badges > span,
 .settings-agent-badge,
@@ -445,6 +493,7 @@ body.viewing-settings #workspace { display: none }
   .settings-nav .settings-nav-item { gap: 4px; padding-inline: 7px; font-size: 11px }
   .settings-nav-item [data-icon] svg { width: 12px; height: 12px }
   .theme-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+  .settings-follow-up-options { grid-template-columns: minmax(0, 1fr) }
 }
 
 @media (max-width: 360px) {

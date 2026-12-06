@@ -63,6 +63,7 @@ pub(super) struct Claude {
 struct ClaudeChild {
     view: Child,
     stream: Option<String>,
+    active_tools: HashSet<String>,
 }
 
 impl Adapter for Claude {
@@ -126,10 +127,28 @@ impl Adapter for Claude {
 
     fn interrupt(&mut self, _: &Context, out: &mut Vec<Action>) {
         out.push(Action::Write(json!({"type":"control_request","request_id":INTERRUPT,"request":{"subtype":"interrupt"}})));
+        self.interrupt_children(out);
     }
 
     fn receive(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
         let message_type = str_or_empty(&m["type"]);
+        if cx.stopping && message_type == "control_request" {
+            let id = &m["request_id"];
+            let request = &m["request"];
+            out.push(
+                if request["subtype"] == "can_use_tool"
+                    && string(&request["tool_name"]).is_some_and(|tool| tool != "AskUserQuestion")
+                {
+                    Action::Write(control_reply(
+                        id,
+                        json!({"behavior":"deny","message":"Turn stopped."}),
+                    ))
+                } else {
+                    control_error(id, "Turn stopped.")
+                },
+            );
+            return;
+        }
         let subtype = str_or_empty(&m["subtype"]);
         let parent = string(&m["parent_tool_use_id"]);
         let init = parent.is_none() && message_type == "system" && subtype == "init";
@@ -143,7 +162,13 @@ impl Adapter for Claude {
         {
             return;
         }
-        if let Some(error) = failure(&m, parent.is_none()) {
+        if let Some(error) =
+            failure(&m, parent.is_none()).filter(|_| !cx.stopping || message_type != "result")
+        {
+            // An aborted API call can report an error before the terminal result.
+            if cx.stopping {
+                return;
+            }
             match error {
                 Failure::SignIn if cx.phase != Phase::Accepted => cx.reject(SIGN_IN.into(), out),
                 Failure::SignIn => cx.finish(Some(SIGN_IN.into()), out),
@@ -242,7 +267,7 @@ impl Claude {
         if let Some(parent) = string(&m["parent_tool_use_id"]) {
             if matches!(kind, Some("assistant" | "stream_event" | "user")) {
                 if let Some(child) = self.children.get_mut(parent) {
-                    child.event(m, out);
+                    child.event(m, cx.stopping, out);
                 } else {
                     self.defer_child(parent, m);
                 }
@@ -304,6 +329,9 @@ impl Claude {
                         }
                     }
                 }
+                if cx.stopping {
+                    self.interrupt_children(out);
+                }
             }
             Some("user") => {
                 for result in
@@ -312,10 +340,10 @@ impl Claude {
                     let Some(id) = string(&result["tool_use_id"]) else {
                         continue;
                     };
-                    if self.resume_tools.remove(id) && result["is_error"] != true {
+                    if self.resume_tools.remove(id) && result["is_error"] != true && !cx.stopping {
                         self.resume_child(&m["tool_use_result"], out);
                     }
-                    if let Some(child) = self.children.get_mut(id) {
+                    if let Some(child) = self.children.get_mut(id).filter(|_| !cx.stopping) {
                         if result["is_error"] == true {
                             child.view.header(None, None, Some("Failed"), out);
                         } else if m["tool_use_result"]["status"] == "completed"
@@ -338,12 +366,19 @@ impl Claude {
                 Some("status") => Self::mode(cx, &m["permissionMode"], out),
                 _ => {}
             },
-            Some("result") if Self::accept(cx, out) => {
-                if let Some(text) = string(&m["result"]).filter(|_| !cx.items.showed_text) {
-                    cx.items.text("result", text, false, true, out);
+            Some("result") => {
+                // A failed interrupt result does not confirm an unaccepted turn.
+                if (!cx.stopping || failure(m, true).is_none()) && Self::accept(cx, out) {
+                    if let Some(text) = string(&m["result"]).filter(|_| !cx.items.showed_text) {
+                        cx.items.text("result", text, false, true, out);
+                    }
                 }
-                let error = cx.stopping.then(|| "Turn stopped.".to_owned());
-                cx.finish(error, out);
+                if cx.stopping {
+                    self.interrupt_children(out);
+                }
+                if cx.phase != Phase::Finished {
+                    cx.finish(cx.stopping.then(|| "Turn stopped.".into()), out);
+                }
             }
             _ => {}
         }
@@ -379,12 +414,19 @@ impl Claude {
             .or_insert_with(|| ClaudeChild {
                 view: Child::new(tool),
                 stream: None,
+                active_tools: HashSet::new(),
             });
         let name = string(&input["name"])
             .or_else(|| string(&input["description"]))
             .or_else(|| string(&input["subagent_type"]));
         let task = string(&input["prompt"]).or_else(|| string(&input["description"]));
         child.view.header(name, task, None, out);
+    }
+
+    fn interrupt_children(&mut self, out: &mut Vec<Action>) {
+        for child in self.children.values_mut() {
+            child.interrupt(out);
+        }
     }
 
     fn resume_child(&mut self, result: &Value, out: &mut Vec<Action>) {
@@ -429,6 +471,7 @@ impl Claude {
             return;
         }
         let child = self.children.get_mut(tool);
+        let stopped_child = cx.stopping && child.is_some();
         let terminal = child.as_ref().is_some_and(|child| child.view.is_terminal());
         let state = match m["patch"]["status"]
             .as_str()
@@ -441,7 +484,8 @@ impl Claude {
             Some("running" | "pending") if !terminal => Some("Running"),
             _ if started && !terminal => Some("Running"),
             _ => None,
-        };
+        }
+        .filter(|_| !stopped_child);
         let detail = string(&m["summary"]).or_else(|| string(&m["patch"]["error"]));
         let label = if let Some(child) = child {
             if state.is_some() {
@@ -472,7 +516,7 @@ impl Claude {
 }
 
 impl ClaudeChild {
-    fn event(&mut self, m: &Value, out: &mut Vec<Action>) {
+    fn event(&mut self, m: &Value, stopping: bool, out: &mut Vec<Action>) {
         let start = out.len();
         match m["type"].as_str() {
             Some("stream_event") => {
@@ -489,9 +533,37 @@ impl ClaudeChild {
             _ => {}
         }
         if out.len() > start {
+            for action in &out[start..] {
+                let Action::Item { item, .. } = action else {
+                    continue;
+                };
+                let Some(id) = string(&item["id"]).filter(|_| item["kind"] == "activity") else {
+                    continue;
+                };
+                if is_terminal(str_or_empty(&item["state"])) {
+                    self.active_tools.remove(id);
+                } else {
+                    self.active_tools.insert(id.into());
+                }
+            }
             self.view.route(&mut out[start..]);
-            self.view.started_by_activity(out);
+            if stopping {
+                self.interrupt(out);
+            } else {
+                self.view.started_by_activity(out);
+            }
         }
+    }
+
+    fn interrupt(&mut self, out: &mut Vec<Action>) {
+        if !self.view.is_terminal() {
+            self.view.header(None, None, Some("Interrupted"), out);
+        }
+        let start = out.len();
+        for id in self.active_tools.drain() {
+            self.view.items.activity(&id, None, "", "Interrupted", out);
+        }
+        self.view.route(&mut out[start..]);
     }
 }
 
@@ -656,11 +728,8 @@ fn request(cx: &mut Context, m: &Value, out: &mut Vec<Action>) {
         return;
     }
     if tool == "AskUserQuestion" {
-        let Some(questions) = questions(&input["questions"]).filter(|_| !cx.stopping) else {
-            out.push(control_error(
-                id,
-                "The user question is invalid or the turn is stopping.",
-            ));
+        let Some(questions) = questions(&input["questions"]) else {
+            out.push(control_error(id, "The user question is invalid."));
             return;
         };
         let input = input.clone();

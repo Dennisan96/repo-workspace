@@ -798,3 +798,169 @@ fn steer_requires_acceptance_and_waits_for_input_and_stops() {
     }}));
     assert!(provider.steer(steer_input("late")).is_err());
 }
+
+// Claude graceful interrupt hardening.
+
+#[test]
+fn claude_interrupt_preserves_streamed_text_and_tool_results_until_terminal_result() {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), Some("plan"));
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    provider.start("Review the design").unwrap();
+    let initialized = provider.receive(replay[1].clone());
+    assert!(initialized.contains(&Action::Identity(CLAUDE_SESSION.into())));
+    assert!(provider
+        .receive(replay[0].clone())
+        .contains(&Action::Accepted));
+    let mut tool = replay[7].clone();
+    tool["message"]["content"] = json!([
+        {"type":"tool_use","id":"tool-edit","name":"Edit","input":{"file_path":"/repo/README.md"}}
+    ]);
+    assert_eq!(
+        item(&provider.receive(tool), "tool-edit").0["state"],
+        "Working"
+    );
+
+    let stopped = provider.interrupt().unwrap();
+    let id = &write(&stopped)["request_id"];
+    assert!(provider
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success","request_id":id}})
+        )
+        .is_empty());
+    let partial = provider.receive(replay[2].clone());
+    let (entry, append) = item(&partial, "msg_01:0");
+    assert_eq!(entry["text"], "Reviewing ");
+    assert!(append);
+
+    let tool = provider.receive(replay[6].clone());
+    assert_eq!(item(&tool, "tool-edit").0["state"], "Failed");
+    assert!(provider
+        .receive(json!({
+            "type":"assistant","is_api_error_message":true,"error":"aborted",
+            "message":{"id":"abort","content":[{"type":"text","text":"Request aborted"}]}
+        }))
+        .is_empty());
+    let result = provider.receive(json!({
+        "type":"result","subtype":"error_during_execution","is_error":true,
+        "session_id":CLAUDE_SESSION,"errors":["Request aborted"]
+    }));
+    assert_eq!(
+        result,
+        vec![Action::Finished {
+            error: Some("Turn stopped.".into())
+        }]
+    );
+    assert_eq!(provider.context.identity.as_deref(), Some(CLAUDE_SESSION));
+}
+
+#[test]
+fn claude_interrupt_immediately_answers_late_controls_without_opening_requests() {
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    for identified in [false, true] {
+        let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+        provider.start("Review the design").unwrap();
+        if identified {
+            provider.receive(replay[1].clone());
+            let opened = provider.receive(replay[5].clone());
+            let id = request(&opened)["id"].as_str().unwrap();
+            let stop = provider.interrupt().unwrap();
+            assert!(stop.contains(&Action::RequestClosed(id.into())));
+            assert!(provider.answer(id, json!({})).is_err());
+        } else {
+            provider.interrupt().unwrap();
+        }
+
+        let approval = provider.receive(replay[3].clone());
+        assert_eq!(
+            approval,
+            vec![Action::Write(json!({
+                "type":"control_response","response":{"subtype":"success","request_id":"request-read",
+                    "response":{"behavior":"deny","message":"Turn stopped."}}
+            }))]
+        );
+        for (control, id) in [
+            (replay[5].clone(), "request-question"),
+            (
+                json!({"type":"control_request","request_id":"other","request":{"subtype":"other"}}),
+                "other",
+            ),
+        ] {
+            assert_eq!(
+                provider.receive(control),
+                vec![Action::Write(json!({
+                    "type":"control_response","response":{"subtype":"error","request_id":id,"error":"Turn stopped."}
+                }))]
+            );
+        }
+        assert!(provider.context.requests.is_empty());
+        assert_eq!(
+            error(&provider.receive(replay[12].clone())),
+            "Turn stopped."
+        );
+    }
+}
+
+#[test]
+fn claude_interrupt_closes_active_and_late_child_subagents_and_their_tools() {
+    let replay = fixture(include_str!("fixtures/claude.ndjson"));
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    provider.start("Delegate a review").unwrap();
+    provider.receive(replay[1].clone());
+    for (id, name) in [("done", "Agent"), ("active", "Task"), ("paused", "Agent")] {
+        provider.receive(json!({
+            "type":"assistant","message":{"id":id,"content":[{"type":"tool_use","id":id,"name":name,"input":{}}]}
+        }));
+        provider.receive(
+            json!({"type":"system","subtype":"task_started","task_id":id,"tool_use_id":id}),
+        );
+    }
+    let status = |id, state| json!({"type":"system","subtype":"task_updated","task_id":id,"patch":{"status":state}});
+    provider.receive(status("done", "completed"));
+    provider.receive(status("paused", "paused"));
+    let child_tool = |tool: &str| {
+        json!({
+            "type":"assistant","parent_tool_use_id":"active",
+            "message":{"id":tool,"content":[{"type":"tool_use","id":tool,"name":"Read","input":{}}]}
+        })
+    };
+    provider.receive(child_tool("read"));
+    provider.receive(child_tool("completed-read"));
+    provider.receive(json!({
+        "type":"user","parent_tool_use_id":"active",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"completed-read","content":"Read complete"}]}
+    }));
+
+    let stopped = provider.interrupt().unwrap();
+    for id in [
+        r#"subagent:"active""#,
+        r#"subagent:"paused""#,
+        r#"subagent:"active":entry:"read""#,
+    ] {
+        assert_eq!(item(&stopped, id).0["state"], "Interrupted");
+    }
+    assert_eq!(stopped.len(), 4); // One interrupt write and three changed items.
+    assert!(provider.receive(status("active", "running")).is_empty());
+    let late_tool = provider.receive(child_tool("late-read"));
+    assert_eq!(
+        late_tool.last(),
+        Some(&Action::Item {
+            item: json!({"id":r#"subagent:"active":entry:"late-read""#,"kind":"activity",
+            "state":"Interrupted","childId":r#"subagent:"active""#}),
+            append: false,
+        })
+    );
+
+    let late_agent = provider.receive(json!({
+        "type":"assistant","message":{"id":"late","content":[{"type":"tool_use","id":"late","name":"Agent","input":{}}]}
+    }));
+    assert!(late_agent
+        .iter()
+        .any(|action| matches!(action, Action::Item {item,..}
+        if item["id"] == r#"subagent:"late""# && item["state"] == "Interrupted")));
+    assert_eq!(
+        provider.receive(replay[12].clone()).last(),
+        Some(&Action::Finished {
+            error: Some("Turn stopped.".into())
+        })
+    );
+}
