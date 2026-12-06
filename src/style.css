@@ -441,6 +441,10 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 .viewing-history #graph .node {cursor:default !important}
 #document-unsent {padding:4px 6px;border-radius:var(--radius-sm);background:var(--ref-bg);color:var(--ref-ink);font-size:11px;white-space:nowrap}
 #document-unsent:hover {background:var(--ref-bg-hover)}
+#agent-suggestion-preview {flex:none;background:var(--ref-bg);color:var(--ref-ink);border-bottom:1px solid var(--line)}
+.agent-suggestion-preview-row {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:2px 8px;padding:3px 16px;font-size:12px}
+.agent-suggestion-preview-row + .agent-suggestion-preview-row {border-top:1px solid var(--line)}
+.agent-suggestion-preview-row button {min-height:30px}
 #diagram-move-preview {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 16px;border-bottom:1px solid var(--line);color:var(--ref-ink);background:var(--ref-bg);font-size:12px}
 #diagram-move-preview p {margin:0}
 #diagram-move-undo {flex:none}

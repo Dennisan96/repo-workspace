@@ -356,6 +356,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       if (state.artifactSnapshot) return state.artifactSnapshot(data)
     }
     if(cmd==='suggest') await state.beforeSuggest?.()
+    if(cmd==='dismiss') await state.beforeDiscard?.(data)
     if(cmd==='resolve_comment') await state.beforeResolve?.()
     return store(cmd,data)
   })
@@ -870,7 +871,7 @@ test('drag a worker and rename an edge, preview both and commit a single version
   assert.equal(result.pending.length,0)
 })
 
-test('a conflicting batch preserves both suggestions and the reviewer can dismiss one and apply the other',async t=>{
+test('a conflicting batch preserves both suggestions and the reviewer can discard one and apply the other',async t=>{
   const {page,store}=await workspace(t)
   for (const label of ['First proposal','Other proposal']) {
     store('suggest',{base:2,op:label,edits:[{target:'email_path',value:label}]})
@@ -882,7 +883,7 @@ test('a conflicting batch preserves both suggestions and the reviewer can dismis
   assert.equal(original.version,2)
   assert.equal(original.pending.length,2)
   const other=queue.locator('.change-group').filter({has:page.getByRole('heading',{name:new RegExp('Suggestion '+original.pending[1].id+'$')})})
-  await other.getByRole('button',{name:'Dismiss suggestion',exact:true}).click()
+  await other.getByRole('button',{name:'Discard suggestion '+original.pending[1].id,exact:true}).click()
   await other.waitFor({state:'detached'})
   await queue.getByRole('button',{name:'Accept',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
@@ -1095,7 +1096,7 @@ test('Claude tool results update the same collapsed activity group',async t=>{
   assert.deepEqual(await group.locator('.tool-history-row-title').allTextContents(),['Read','Read'])
 })
 
-test('empty chats stay chat-only until a proposal exists, and dismissing it restores chat-only mode',async t=>{
+test('empty chats stay chat-only until a proposal exists, and discarding it restores chat-only mode',async t=>{
   const {page,store}=await workspace(t,false)
   const button=page.locator('.document-button'),pane=page.locator('.document')
   assert.equal(store('snapshot'),null)
@@ -1105,15 +1106,73 @@ test('empty chats stay chat-only until a proposal exists, and dismissing it rest
   await page.locator('#start').click()
   await page.locator('.running-dot').waitFor()
   assert.equal(await button.isVisible(),false)
-  store('suggest',{base:0,op:'create',edits:[{target:'body',value:'Draft an event delivery plan.'}]})
+  const proposal=store('suggest',{author:'codex',base:0,op:'create',edits:[{target:'body',value:'Draft an event delivery plan.'}]})
   await button.waitFor()
   await pane.waitFor()
   assert.equal(await page.locator('#body').textContent(),'Draft an event delivery plan.')
-  const queue=await openChanges(page)
-  await queue.getByRole('button',{name:'Dismiss suggestion',exact:true}).click()
+  await page.getByRole('button',{name:'Discard suggestion '+proposal.proposal_id,exact:true}).click()
   await button.waitFor({state:'hidden'})
   assert.equal(await pane.isVisible(),false)
   assert.equal(await page.locator('#messages').isVisible(),true)
+})
+
+test('discard agent suggestions from the preview and Changes, preserving drafts and history across reload',async t=>{
+  const {page,state,store}=await workspace(t,false)
+  const initial=store('create_document',{title:'Routing notes',markdown:'The router dispatches delivery events.',op:'discard-base'})
+  store('apply',{head:1,ids:[initial.proposal_id]})
+  const body=page.locator('#body')
+  await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
+  const storedDraft='My unsaved routing notes.'
+  const editMarkdown=page.getByRole('button',{name:'Edit Markdown',exact:true})
+  const editor=page.getByRole('textbox',{name:'Markdown source',exact:true})
+  await editMarkdown.click()
+  await editor.fill(storedDraft)
+  await editor.press('Escape')
+  await editor.waitFor({state:'hidden'})
+  const stage=(op,value)=>store('suggest',{author:'codex',base:2,op,edits:[{target:'body',value}]}).proposal_id
+  const previewId=stage('discard-preview','Dispatch the urgent delivery events first.')
+  const remainingId=stage('discard-queue','Dispatch delivery events in batches.')
+  const discard=id=>page.getByRole('button',{name:'Discard suggestion '+id,exact:true})
+  const documentBefore=store('read_version',{version:2})
+  await previewSuggestion(page,previewId)
+  await body.getByText('Dispatch the urgent delivery events first.',{exact:true}).waitFor()
+  const docId=store('snapshot').doc_id
+  let failed=0
+  state.beforeDiscard=({docId:requestedDoc,id})=>{
+    assert.equal(requestedDoc,docId)
+    assert.equal(id,failed<2 ? previewId : remainingId)
+    if (failed++ % 2===0) throw new Error('Fixture storage failure')
+  }
+  await discard(previewId).click()
+  await page.getByRole('status').filter({hasText:'Could not finish discarding suggestion '+previewId+'. Fixture storage failure'}).waitFor()
+  assert.equal(await body.getByText('Dispatch the urgent delivery events first.',{exact:true}).isVisible(),true)
+  const queue=await openChanges(page)
+  const preview=id=>queue.getByRole('checkbox',{name:'Preview suggestion '+id,exact:true})
+  await preview(remainingId).check()
+  await preview(previewId).uncheck()
+  await preview(previewId).check()
+  await viewDocument(queue)
+  await discard(remainingId).waitFor()
+  await discard(previewId).click()
+  await body.getByText('Dispatch delivery events in batches.',{exact:true}).waitFor()
+  assert.equal(await discard(previewId).count(),0)
+  await page.reload()
+  await body.getByText('Dispatch delivery events in batches.',{exact:true}).waitFor()
+  await openChanges(page)
+  await discard(remainingId).waitFor()
+  assert.equal(await discard(previewId).count(),0)
+  await discard(remainingId).click()
+  await queue.getByRole('status').filter({hasText:'Could not finish discarding suggestion '+remainingId+'. Fixture storage failure'}).waitFor()
+  await discard(remainingId).click()
+  await queue.waitFor({state:'hidden'})
+  await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
+  await page.reload()
+  await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
+  assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).count(),0)
+  await editMarkdown.click()
+  assert.equal(await editor.inputValue(),storedDraft)
+  assert.deepEqual(store('read_version',{version:2}),documentBefore)
+  assert.deepEqual(store('snapshot').pending,[])
 })
 
 test('the first agent-authored document becomes ready for review after the turn',async t=>{
@@ -3671,9 +3730,8 @@ test('inline prose and diagram edits stay reviewable alongside overlapping agent
   await page.getByText('Version 3 saved.',{exact:true}).waitFor()
   assert.equal(store('snapshot').pending[0].id,competingSentence.proposal_id)
   await changes.click()
-  await alternate.getByRole('button',{name:'Dismiss suggestion',exact:true}).click()
-  await queue.getByText('No incoming changes.').waitFor()
-  await queue.getByRole('button',{name:'View document',exact:true}).click()
+  await alternate.getByRole('button',{name:'Discard suggestion '+competingSentence.proposal_id,exact:true}).click()
+  await queue.waitFor({state:'hidden'})
   const combined=before.replace(first,'Retain evidence for two weeks. Keep the format.')
     .replace('[guide]','[handbook]')
   assert.equal(store('snapshot').fields.body,combined)

@@ -5,6 +5,7 @@ import { diagramEditSummary, diagramElement, documentDiagram, markdown, replaceD
 import { fitDocumentDiagrams, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
 import { openDiagramStructureEditor } from './diagram-editor.js'
 import { graphIcon } from './icons.js'
+import { labelForHarness } from './harness-catalog.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
 import { mountCitationCheck } from './citation-check.js'
@@ -39,8 +40,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   const proseSelection=()=>readProseSelection($('body'),$('artifact-title'))
   const referenceLayer=root.querySelector('.document-reference-layer')
   const changesButton=$('document-changes')
+  const agentPreview=$('agent-suggestion-preview')
   const changeQueue=mountChangeQueue($('change-queue'),{
-    invoke:callDocument,refresh,getDocument:()=>doc,onClose:()=>closeChanges(),onCommit:showCommittedVersion,
+    invoke:callDocument,discardProposal,getDocument:()=>doc,onCommit:showCommittedVersion,
+    onClose:showResult=>closeChanges(showResult && doc ? $('doc-title') : undefined),
     changed:controls,proposalActions,
   })
   let referenceFrame
@@ -171,6 +174,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     previewAction.hidden=!!historical || changeQueue.open || !selected.size
     previewAction.disabled=editingRequests>0 || changeQueue.busy
     previewAction.textContent=move?'Review move':selected.size>1?'Review selected':'Review update'
+    syncAgentPreview()
     const moving=keyboardMove || move
     $('diagram-move-preview').hidden=!moving || !!historical || changeQueue.open || !comments.panel.hidden
     const moveStatus=keyboardMove ? 'Use arrow keys to move '+keyboardMove.label+'. Enter previews the move. Escape cancels.'
@@ -204,6 +208,68 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function hasAgentChanges() {
     return doc?.pending.some(item=>item.id!==doc.initial_proposal_id &&
       (item.author && item.author!=='You')) || false
+  }
+  function syncAgentPreview() {
+    const proposals=doc?.pending.filter(item=>selected.has(item.id) && item.author && item.author!=='You') || []
+    agentPreview.hidden=!!historical || changeQueue.open || !comments.panel.hidden || !proposals.length
+    if (agentPreview.hidden) return
+    const shown=displayedPreviews()
+    const rows=proposals.map(({id,author})=>{
+      const source=author==='citation-upkeep' ? 'Citation upkeep' : labelForHarness(author)
+      const mode=shown.has(id) ? 'Previewing suggestion ' : 'Selected suggestion '
+      return {id,label:source+' · '+mode+id}
+    })
+    const key=JSON.stringify(rows)
+    if (agentPreview.dataset.rows!==key) {
+      agentPreview.dataset.rows=key
+      agentPreview.replaceChildren(...rows.map(({id,label})=>{
+        const row=part('div','agent-suggestion-preview-row','')
+        const discard=part('button','quiet','Discard suggestion '+id)
+        discard.type='button'
+        discard.onclick=()=>discardAgentPreview(id,discard)
+        row.append(part('span','',label),discard)
+        return row
+      }))
+    }
+    for (const button of agentPreview.querySelectorAll('button')) button.disabled=editingRequests>0 || changeQueue.busy
+  }
+  async function discardProposal(id) {
+    const generation=scopeGeneration, docId=doc?.doc_id
+    try {
+      await callDocument('dismiss',{id})
+      await refresh()
+    } catch(error) {
+      throw new Error('Could not finish discarding suggestion '+id+'. '+(error.message || String(error)))
+    }
+    if (generation!==scopeGeneration || (doc && doc.doc_id!==docId)) return
+    const patch={}
+    if (Number(reviewState.previewedProposal)===id) {
+      patch.previewedProposal=doc?.pending.findLast(item=>selected.has(item.id) && item.author && item.author!=='You')?.id ?? null
+    }
+    if (reviewState.feedbackPreviews.includes(id)) {
+      patch.feedbackPreviews=reviewState.feedbackPreviews.filter(item=>item!==id)
+    }
+    if (Object.keys(patch).length) saveReviewState(patch)
+    status.textContent='Suggestion '+id+' discarded.'
+  }
+  async function discardAgentPreview(id,button) {
+    if (editingRequests || changeQueue.busy) return
+    const restoreFocus=document.activeElement===button
+    editingRequests++
+    status.textContent=''
+    controls()
+    try {
+      await discardProposal(id)
+    } catch(error) {
+      report(error.message)
+    } finally {
+      editingRequests--
+      controls()
+      if (restoreFocus && !root.hidden && document.activeElement===document.body) {
+        const focus=button.isConnected && !agentPreview.hidden ? button : $('doc-title')
+        focus.focus({preventScroll:true})
+      }
+    }
   }
   function bodyChange(before,after) {
     const previous=before.split('\n'), next=after.split('\n')

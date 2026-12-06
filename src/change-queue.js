@@ -104,7 +104,7 @@ export function appendDiff(panel,value,kind,label,html) {
   panel.append(row)
 }
 
-export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCommit,changed,proposalActions}) {
+export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClose,onCommit,changed,proposalActions}) {
   const heading=panel.querySelector('h2')
   const list=panel.querySelector('.change-queue-items')
   const observer=new ResizeObserver(()=>fitDocumentDiagrams(list))
@@ -194,14 +194,16 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
         const source=document.createElement('h3')
         const author=item.author==='citation-upkeep' ? 'Citation upkeep' : labelForHarness(item.author)
         source.textContent=author+' · Suggestion '+item.proposal+(item.draft_parent?' · Revised draft':'')
-        const dismiss=action('Dismiss suggestion')
-        dismiss.disabled=busy
-        dismiss.onclick=()=>dismissProposal(item.proposal)
+        const discard=action('Discard suggestion')
+        discard.setAttribute('aria-label','Discard suggestion '+item.proposal)
+        discard.dataset.discardProposal=item.proposal
+        discard.disabled=busy
+        discard.onclick=()=>discardFromQueue(item.proposal)
         const actions=document.createElement('div')
         actions.className='change-group-actions'
         const proposal=proposals.get(item.proposal)
         if (proposal) actions.append(...proposalActions(proposal,busy))
-        actions.append(dismiss)
+        actions.append(discard)
         groupHeader.append(source,actions)
         group.append(groupHeader)
         list.append(group)
@@ -282,24 +284,36 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
     controls()
   }
 
-  async function dismissProposal(id) {
+  async function discardFromQueue(id) {
     if (busy) return
+    const restoreFocus=document.activeElement?.getAttribute('data-discard-proposal')===String(id)
     busy=true
+    feedback.textContent=''
     render()
     changed()
     try {
-      await invoke('dismiss',{id})
+      await discardProposal(id)
+      if (!state) return
       attempt=null
-      feedback.textContent=''
-      await refresh()
+      if (!getDocument()?.pending.length) {
+        if (!panel.hidden) onClose(true)
+        return
+      }
+      state.changes=state.changes.filter(item=>item.proposal!==id)
+      accepted=new Set([...accepted].filter(key=>!key.startsWith(id+':')))
       await load()
       remember()
+      feedback.textContent ||= 'Suggestion '+id+' discarded.'
     } catch(error) {
       feedback.textContent=error.message || String(error)
     } finally {
       busy=false
       render()
       changed()
+      if (restoreFocus && !panel.hidden && document.activeElement===document.body) {
+        const focus=list.querySelector('[data-discard-proposal="'+id+'"]') || heading
+        focus.focus({preventScroll:true})
+      }
     }
   }
 
@@ -422,7 +436,7 @@ export function mountChangeQueue(panel,{invoke,refresh,getDocument,onClose,onCom
       changed()
     }
   }
-  back.onclick=onClose
+  back.onclick=()=>onClose()
   back.prepend(graphIcon('arrow'))
   return {
     dispose:()=>observer.disconnect(),
