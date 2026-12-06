@@ -14,6 +14,13 @@ mod state;
 pub use flow::FlowDiagram;
 pub(crate) use flow::{DiagramOperations, MAX_OPERATIONS};
 
+#[path = "diagram/chart.rs"]
+mod chart;
+#[path = "diagram/gantt.rs"]
+mod gantt;
+pub use chart::ChartDiagram;
+pub use gantt::GanttDiagram;
+
 #[path = "diagram/portable.rs"]
 pub(crate) mod portable;
 
@@ -29,6 +36,8 @@ pub enum Diagram {
     Flow(FlowDiagram),
     Sequence(sequence::SequenceDiagram),
     State(state::StateDiagram),
+    Gantt(GanttDiagram),
+    Chart(ChartDiagram),
 }
 
 impl<'de> Deserialize<'de> for Diagram {
@@ -50,8 +59,20 @@ impl<'de> Deserialize<'de> for Diagram {
             Some("state") => serde_json::from_value(serde_json::Value::Object(object))
                 .map(Self::State)
                 .map_err(serde::de::Error::custom),
+            Some("gantt") => {
+                object.remove("type");
+                serde_json::from_value(serde_json::Value::Object(object))
+                    .map(Self::Gantt)
+                    .map_err(serde::de::Error::custom)
+            }
+            Some("chart") => {
+                object.remove("type");
+                serde_json::from_value(serde_json::Value::Object(object))
+                    .map(Self::Chart)
+                    .map_err(serde::de::Error::custom)
+            }
             _ => Err(serde::de::Error::custom(format!(
-                "Invalid diagram type {kind}. Supported types: flow, sequence, state."
+                "Invalid diagram type {kind}. Supported types: flow, sequence, state, gantt, chart."
             ))),
         }
     }
@@ -66,8 +87,31 @@ impl Serialize for Diagram {
             Self::Flow(flow) => flow.serialize(serializer),
             Self::Sequence(sequence) => sequence.serialize(serializer),
             Self::State(state) => state.serialize(serializer),
+            Self::Gantt(gantt) => tagged("gantt", gantt, serializer),
+            Self::Chart(chart) => tagged("chart", chart, serializer),
         }
     }
+}
+
+fn tagged<T: Serialize, S: serde::Serializer>(
+    kind: &str,
+    diagram: &T,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Tagged<'a, T> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(flatten)]
+        diagram: &'a T,
+    }
+    Tagged { kind, diagram }.serialize(serializer)
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -88,6 +132,8 @@ impl Diagram {
             Self::Flow(flow) => &flow.id,
             Self::Sequence(sequence) => &sequence.id,
             Self::State(state) => &state.id,
+            Self::Gantt(gantt) => &gantt.id,
+            Self::Chart(chart) => &chart.id,
         }
     }
 
@@ -96,6 +142,8 @@ impl Diagram {
             Self::Flow(flow) => flow.title.as_deref(),
             Self::Sequence(sequence) => sequence.title.as_deref(),
             Self::State(state) => state.title.as_deref(),
+            Self::Gantt(gantt) => gantt.title.as_deref(),
+            Self::Chart(chart) => chart.title.as_deref(),
         }
     }
 
@@ -104,6 +152,8 @@ impl Diagram {
             Self::Flow(_) => "flow",
             Self::Sequence(_) => "sequence",
             Self::State(_) => "state",
+            Self::Gantt(_) => "gantt",
+            Self::Chart(_) => "chart",
         }
     }
 
@@ -112,6 +162,8 @@ impl Diagram {
             Self::Flow(flow) => flow.validate(),
             Self::Sequence(sequence) => sequence.validate(),
             Self::State(state) => state.validate(),
+            Self::Gantt(gantt) => gantt.validate(),
+            Self::Chart(chart) => chart.validate(),
         }
     }
 
@@ -600,6 +652,7 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(error.to_string().contains("Invalid diagram type"));
+            assert!(error.to_string().contains("Supported types: flow"));
         }
         graph["type"] = json!("flow");
         for invalid_style in [json!("dotted"), json!(null), json!(true)] {

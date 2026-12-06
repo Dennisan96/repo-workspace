@@ -1,4 +1,5 @@
 import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
+import {ganttFixture,barFixture,lineFixture} from './fixtures/gantt-chart.mjs'
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -4266,4 +4267,73 @@ test('the desktop bridge renames, archives, and restores the selected chat and i
   await prompt.waitFor()
   assert.equal(await prompt.evaluate(element=>element===document.activeElement),true)
   assert.equal(await prompt.inputValue(),'Draft for tomorrow')
+})
+
+test('timeline and chart components stay reviewable through chat, comments and Google Docs export',async t=>{
+  const {page,store,state}=await workspace(t,false,{viewport:{width:1500,height:950}})
+  const markdown=[ganttFixture,barFixture,lineFixture].map(diagramFence).join('\n\n')
+  const creation=store('create_document',{title:'Search rollout review',markdown,op:'timeline-charts'})
+  store('apply',{head:1,ids:[creation.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  const figure=id=>page.locator(`#body [data-diagram-id="${id}"]`)
+  const part=(diagram,kind,id)=>figure(diagram).locator(`[data-diagram-kind="${kind}"][data-diagram-element="${id}"]`)
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  const references=page.getByRole('list',{name:'Document references'})
+  const add=actions.getByRole('button',{name:'Add to chat',exact:true})
+  assert.equal(await page.locator('#body [data-diagram-edit]').count(),0)
+  for (const [diagram,kind,id,label] of [
+    ['rollout','section','prepare','Prepare'],
+    ['rollout','task','instrument','Instrument search p99'],
+    ['rollout','milestone','launch','General availability'],
+    ['latency','series','legacy','Legacy index'],
+    ['latency','point','new.2','New index · Traffic at 25%: 135 ms'],
+    ['latency-trend','point','new.0','New index · Baseline: 116 ms'],
+    ['latency','threshold','sla','Latency SLA'],
+  ]) {
+    const target=part(diagram,kind,id)
+    await target.locator('[data-diagram-anchor]').click()
+    await add.waitFor()
+    assert.equal(await actions.getByRole('button',{name:'Suggest edit'}).isVisible(),false)
+    assert.equal(await actions.getByRole('button',{name:'Move'}).isVisible(),false)
+    await add.click()
+    await references.getByText(label,{exact:true}).waitFor()
+  }
+
+  const anchor=part('rollout','task','instrument').locator('[data-diagram-anchor]')
+  await anchor.dblclick()
+  await part('rollout','task','instrument').press('F2')
+  assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
+  await page.keyboard.press('Escape')
+  await anchor.scrollIntoViewIfNeeded()
+  await figure('rollout').locator('.workspace-diagram-stage').evaluate(stage=>{stage.scrollLeft=0})
+  const box=await anchor.boundingBox()
+  const y=box.y-6
+  await page.mouse.move(box.x-4,y)
+  await page.mouse.down()
+  await page.mouse.move(box.x+box.width-6,y+47,{steps:8})
+  await page.mouse.up()
+  await actions.getByText('2 components selected',{exact:true}).waitFor()
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  const editor=page.locator('#selection-review')
+  const note='How do instrumentation and mirrored traffic validate the canary?'
+  await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(note)
+  await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+  await references.getByText(note,{exact:true}).waitFor()
+  await page.getByRole('button',{name:'Send message',exact:true}).click()
+  const submission=await state.accept(0,{remote:'rollout-review'})
+  const group=submission.userItem.references.find(reference=>reference.anchor.members)
+  assert.deepEqual(group.anchor.members.map(({kind,id})=>[kind,id]),[['task','instrument'],['task','mirror']])
+  assert.ok(submission.prompt.includes('diagram latency, point new.2'))
+  state.complete(0,[{kind:'assistant',id:'reply',text:'I will check the canary criteria.'}])
+
+  let exported
+  state.copyReview=content=>{exported=content}
+  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
+  await copy.getByRole('button',{name:'Copy version',exact:true}).click()
+  await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
+  assert.match(exported.text,/General availability.*milestone/)
+  assert.match(exported.text,/Traffic at 25%: 135 ms/)
+  assert.match(exported.text,/Latency SLA: 180 ms/)
+  assert.equal([...exported.html.matchAll(/data:image\/png;base64,iVBORw0KGgo/g)].length,3)
 })

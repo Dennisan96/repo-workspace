@@ -1,3 +1,5 @@
+import {chartHandler} from './chart.js'
+import {ganttHandler} from './gantt.js'
 import {flowHandler} from './flow.js'
 import {sequenceHandler} from './sequence.js'
 import {stateHandler} from './state.js'
@@ -33,6 +35,8 @@ export function registerDiagramHandler(handler) {
 registerDiagramHandler(flowHandler)
 registerDiagramHandler(sequenceHandler)
 registerDiagramHandler(stateHandler)
+registerDiagramHandler(ganttHandler)
+registerDiagramHandler(chartHandler)
 
 export function getDiagramType(diagram) {
   return diagram?.type || 'flow'

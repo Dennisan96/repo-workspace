@@ -8,18 +8,23 @@ use super::flow::{EdgeStyle, FlowDiagram, Node, NodeKind};
 const MARKER: &str = "<!-- repo-workspace-diagram:v1 ";
 const MARKER_END: &str = " -->";
 
-fn label(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len() + 2);
-    escaped.push('"');
+pub(super) fn label(text: &str) -> String {
+    format!("\"{}\"", escaped_label(text, ""))
+}
+
+pub(super) fn escaped_label(text: &str, extra: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
-        match character {
-            '"' | '#' | '|' | '<' | '>' | '&' | '`' | '%' | '\\' => {
-                escaped.push_str(&format!("#{};", u32::from(character)));
-            }
-            character => escaped.push(character),
+        if matches!(
+            character,
+            '"' | '#' | '|' | '<' | '>' | '&' | '`' | '%' | '\\'
+        ) || extra.contains(character)
+        {
+            escaped.push_str(&format!("#{};", u32::from(character)));
+        } else {
+            escaped.push(character);
         }
     }
-    escaped.push('"');
     escaped
 }
 
@@ -39,7 +44,11 @@ pub(super) fn escape_mermaid_text(text: &str) -> String {
 
 fn mermaid(diagram: &Diagram, ending: &str) -> String {
     let mut lines = vec!["```mermaid".to_owned()];
-    if let Some(title) = diagram.title().filter(|title| !title.trim().is_empty()) {
+    let inline_title = matches!(diagram, Diagram::Gantt(_) | Diagram::Chart(_));
+    if let Some(title) = diagram
+        .title()
+        .filter(|title| !inline_title && !title.trim().is_empty())
+    {
         lines.extend([
             "---".to_owned(),
             format!(
@@ -53,6 +62,8 @@ fn mermaid(diagram: &Diagram, ending: &str) -> String {
         Diagram::Flow(flow) => flow_mermaid(flow, &mut lines),
         Diagram::Sequence(sequence) => sequence.mermaid(&mut lines),
         Diagram::State(state) => state.mermaid(&mut lines),
+        Diagram::Gantt(gantt) => gantt.mermaid(&mut lines),
+        Diagram::Chart(chart) => chart.mermaid(&mut lines),
     }
     lines.push("```".to_owned());
     lines.join(ending)
@@ -196,6 +207,35 @@ pub(crate) fn restore_markdown(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_and_quantitative_charts_round_trip_with_exact_authored_bytes() {
+        let timeline = r#"{"type":"gantt","id":"rollout","title":"Launch","unit":"sprint","start_date":"2024-02-29","sections":[{"id":"ship","label":"Ship"}],"tasks":[{"id":"test","section":"ship","label":"Test: check","start":1,"duration":1,"status":"critical"},{"id":"launch","section":"ship","label":"Launch","start":2,"duration":0,"kind":"milestone","depends_on":["test"]}]}"#;
+        let bars = r#"{"type":"chart","id":"latency","title":"Search","chart_kind":"bar","x_label":"Traffic","y_label":"p99","y_unit":"ms","categories":["Canary","All"],"series":[{"id":"search","label":"Search","values":[120,150]}],"thresholds":[{"id":"sla","label":"SLA","value":200}]}"#;
+        let trend = bars
+            .replace("latency", "trend")
+            .replace("\"bar\"", "\"line\"");
+        let body = format!(
+            "Before.\r\n\r\n```workspace-diagram\r\n{timeline}\r\n```\r\n\r\n```workspace-diagram\n{bars}\n```\n\n```workspace-diagram\n{trend}\n```"
+        );
+        let markdown = portable_markdown(&body);
+        for part in [
+            "gantt\r\n  dateFormat YYYY-MM-DD",
+            "title Launch",
+            "section Ship",
+            "Test#58; check :crit, t0, 2024-03-14, 1209600000ms",
+            "Launch :milestone, t1, 2024-03-28, 0ms",
+            "xychart-beta",
+            r#"title "Search""#,
+            r#"x-axis "Traffic" ["Canary", "All"]"#,
+            r#"y-axis "p99 (ms)" 0 --> 200"#,
+            "bar [120, 150]",
+            "line [120, 150]",
+        ] {
+            assert!(markdown.contains(part), "{part} missing from {markdown}");
+        }
+        assert_eq!(restore_markdown(&markdown), body);
+    }
 
     #[test]
     fn flow_extensions_round_trip_with_labeled_and_unlabeled_arrows() {

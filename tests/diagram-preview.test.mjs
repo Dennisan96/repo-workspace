@@ -1,10 +1,11 @@
-import {test} from 'node:test'
 import {writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
-import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
+import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'vite'
 import {chromium} from 'playwright-core'
+import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
+import {ganttFixture,barFixture,lineFixture} from './fixtures/gantt-chart.mjs'
 
 const stages=['Upload invoice','Decode file','Detect orientation','Run OCR','Normalize text','Extract fields',
   'Validate invoice','Check duplicates','Create ledger entry','Publish status']
@@ -286,5 +287,73 @@ test('sequence and state render legible selectable geometry in the live and pape
       await writeFile(join(destination,'repo-workspace-83-'+diagram.type+'-paper.png'),Buffer.from(result.paper,'base64'))
     }
     await page.locator('#diagram-inspection').evaluate(element=>element.remove())
+  }
+}))
+
+test('Gantt and quantitative charts render full dark and paper images with bounded plot geometry',()=>withDiagramPage(async page=>{
+  const result=await page.evaluate(async ({ganttFixture,barFixture,lineFixture})=>{
+    await import('/src/style.css')
+    const {parseDiagram,renderDiagram,diagramElementInfo}=await import('/src/diagram.js')
+    const {renderDiagramPreview,renderDiagramImage}=await import('/src/diagram-preview.js')
+    const invalid=[
+      {...ganttFixture,start_date:'2026-02-29'},
+      {...ganttFixture,start_date:'2026-1-05'},
+      {...ganttFixture,unit:['week']},
+      {...ganttFixture,tasks:[{...ganttFixture.tasks[0],duration:0}]},
+      {...ganttFixture,tasks:[{...ganttFixture.tasks[0],depends_on:['instrument']}]},
+      {...barFixture,y_min:null},
+      {...barFixture,y_min:100,y_max:100},
+      {...barFixture,y_unit:'a'.repeat(25)},
+      {...barFixture,series:[{...barFixture.series[0],values:[1,2]}]},
+      {...barFixture,thresholds:[{...barFixture.thresholds[0],extra:true}]},
+    ]
+    const acceptsInvalid=invalid.some(value=>parseDiagram(JSON.stringify(value)))
+    const figures=[]
+    for (const raw of [ganttFixture,barFixture,lineFixture]) {
+      const diagram=parseDiagram(JSON.stringify(raw))
+      const figure=renderDiagram(diagram)
+      document.body.append(figure)
+      const svg=figure.querySelector('svg')
+      const view=svg.viewBox.baseVal
+      const parts=[...svg.querySelectorAll('[data-diagram-element]')].map(part=>{
+        const {diagramKind:kind,diagramElement:id,diagramLabel:label}=part.dataset
+        return {kind,id,label,info:diagramElementInfo(diagram,kind,id)?.label,
+          anchor:!!part.querySelector('[data-diagram-anchor]'),editable:part.hasAttribute('aria-keyshortcuts')}
+      })
+      const laidOut=[...svg.querySelectorAll('text')].every(text=>{
+        const box=text.getBBox()
+        return box.x>=0 && box.x+box.width<=view.width && box.y>=0 && box.y+box.height<=view.height
+      })
+      const thresholdBoxes=[...svg.querySelectorAll('.diagram-chart-threshold-badge')].map(badge=>badge.getBBox().y)
+      const dark=await renderDiagramPreview(diagram,{panelWidth:view.width+2})
+      const paper=await renderDiagramImage(svg)
+      figures.push({parts,laidOut,thresholdBoxes,dark,paper,editable:figure.dataset.diagramEditable})
+    }
+    const extreme={...lineFixture,categories:['Negative','Positive'],thresholds:[],
+      series:[{id:'extreme',label:'Extreme values',values:[-Number.MAX_VALUE,Number.MAX_VALUE]}]}
+    const extremeSvg=renderDiagram(parseDiagram(JSON.stringify(extreme))).querySelector('svg')
+    const invalidCoordinates=/NaN|Infinity/.test(extremeSvg.innerHTML)
+    return {acceptsInvalid,figures,invalidCoordinates}
+  },{ganttFixture,barFixture,lineFixture})
+  assert.equal(result.acceptsInvalid,false)
+  assert.equal(result.invalidCoordinates,false)
+  for (const {parts,laidOut,thresholdBoxes,dark,paper,editable} of result.figures) {
+    assert.equal(editable,'false')
+    assert.equal(laidOut,true)
+    assert.ok(parts.every(({label,info,anchor,editable})=>label===info && anchor && !editable))
+    assert.ok(thresholdBoxes.every((y,i)=>i===0 || y-thresholdBoxes[i-1]>=20))
+    assert.equal(dark.report.signals.horizontalOverflow,false)
+    assert.equal(dark.report.signals.offscreenLabelCount,0)
+    assert.match(dark.png,/^iVBORw0KGgo/)
+    assert.match(paper.png,/^iVBORw0KGgo/)
+  }
+  assert.deepEqual(result.figures.map(({parts})=>[...new Set(parts.map(part=>part.kind))]),
+    [['section','task','milestone'],['series','point','threshold'],['series','point','threshold']])
+  if (process.env.REPO_WORKSPACE_85_SCREENSHOTS) {
+    const [gantt,bar,line]=result.figures
+    for (const [name,png] of [['gantt',gantt.dark.png],['gantt-paper',gantt.paper.png],
+      ['bar',bar.dark.png],['line-paper',line.paper.png]]) {
+      await writeFile('/tmp/repo-workspace-85-'+name+'.png',Buffer.from(png,'base64'))
+    }
   }
 }))
