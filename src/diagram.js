@@ -169,7 +169,20 @@ function layout({nodes,edges,groups},mainEdges,returnEdges) {
     const [x,y]=position
     Object.assign(node,{x,y,manual:true})
   }
-  return {positions,width,height:2*GUTTER+NODE_HEIGHT+(rows.length-1)*(NODE_HEIGHT+ROW_GAP)}
+  // Reconnecting an edge can assign a new row to an automatic node. Reserve
+  // manually placed boxes first so an automatic neighbor stays selectable.
+  const placed=[...positions.values()].filter(node=>node.manual)
+  let height=2*GUTTER+NODE_HEIGHT+(rows.length-1)*(NODE_HEIGHT+ROW_GAP)
+  if (placed.length) for (const node of positions.values()) {
+    if (node.manual) continue
+    const lane=placed.filter(other=>Math.abs(other.x-node.x)<NODE_WIDTH+6).sort((a,b)=>a.y-b.y)
+    for (const other of lane) {
+      if (Math.abs(other.y-node.y)<NODE_HEIGHT+6) node.y=other.y+NODE_HEIGHT+6
+    }
+    placed.push(node)
+    height=Math.max(height,node.y+NODE_HEIGHT/2+GUTTER)
+  }
+  return {positions,width,height}
 }
 
 function placeGroups(groups,positions,pitch) {
@@ -458,7 +471,7 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}
   const {positions,width,height}=layout(diagram,mainEdges,returnEdges)
   const markerId='workspace-diagram-arrow-'+(++nextMarker)
   const clipId=markerId+'-badge-cutouts'
-  const clipUrl=`url(#${clipId})`
+  const clipUrl=diagram.edges.some(edge=>edge.label?.trim()) ? `url(#${clipId})` : 'none'
   const cutouts=[]
   const scene=document.createDocumentFragment()
   const defs=svgElement('defs')
@@ -492,25 +505,31 @@ function drawDiagram(svg,diagram,interactive,{keepFrame=false,editable=false}={}
     const lane=mainEdges.has(edge.id) ? 0 : group.indexOf(edge.id)-(group.length-1)/2
     const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,leftNode,rightNode,returnEdges.has(edge.id))
     const label=edge.label || ''
-    const name=label.trim() || from.label+' → '+to.label
-    const element=target('edge',edge.id,label,name,interactive,from.label+' → '+to.label)
+    const endpoints=from.label+' → '+to.label
+    const name=label.trim() || endpoints
+    const element=target('edge',edge.id,label,name,interactive,label.trim() ? endpoints : '')
+    bounds.push(...pathBounds)
+    if (interactive) element.append(svgElement('path',{d:path,class:'workspace-diagram-edge-hit','clip-path':clipUrl}))
+    element.append(svgElement('path',{d:path,class:'workspace-diagram-wire','marker-end':`url(#${markerId})`,'clip-path':clipUrl}))
+    if (!label.trim()) {
+      const anchor=candidates[0]
+      element.append(svgElement('circle',{cx:anchor.x,cy:anchor.y,r:9,fill:'transparent','data-diagram-anchor':''}))
+      scene.append(element)
+      continue
+    }
     const lines=labelLines(name,146)
     const badge=badgePosition(candidates,Math.max(...lines.map(textWidth))+16,lines.length===1?22:36,occupied)
     occupied.push(badge)
     cutouts.push(badgeCutout(badge))
-    bounds.push(...pathBounds,{x:badge.x-badge.width/2-8,y:badge.y-badge.height/2-8},
+    bounds.push({x:badge.x-badge.width/2-8,y:badge.y-badge.height/2-8},
       {x:badge.x+badge.width/2+8,y:badge.y+badge.height/2+8})
-    if (interactive) element.append(svgElement('path',{d:path,class:'workspace-diagram-edge-hit','clip-path':clipUrl}))
     if (Math.abs(badge.x-badge.anchor.x)>badge.width/2 || Math.abs(badge.y-badge.anchor.y)>badge.height/2) {
       element.append(svgElement('path',{
         d:`M ${point(badge.anchor)} L ${point(badge)}`,class:'workspace-diagram-badge-leader','clip-path':clipUrl,
       }))
     }
-    element.append(
-      svgElement('path',{d:path,class:'workspace-diagram-wire','marker-end':`url(#${markerId})`,'clip-path':clipUrl}),
-      svgElement('rect',{x:badge.x-badge.width/2,y:badge.y-badge.height/2,width:badge.width,height:badge.height,rx:BADGE_RADIUS,
-        class:'workspace-diagram-edge-badge','data-diagram-anchor':''}),
-    )
+    element.append(svgElement('rect',{x:badge.x-badge.width/2,y:badge.y-badge.height/2,width:badge.width,height:badge.height,rx:BADGE_RADIUS,
+        class:'workspace-diagram-edge-badge','data-diagram-anchor':''}))
     drawLabel(element,lines,badge.x,badge.y,13,'workspace-diagram-edge-label')
     scene.append(element)
   }

@@ -1115,6 +1115,7 @@ test('canvas diagram edits commit together and survive history, reload, and a po
     const newEdge=canvas.locator('[data-diagram-kind="edge"][aria-pressed="true"]')
     const newEdgeId=await newEdge.getAttribute('data-diagram-element')
     assert.equal(await newEdge.getAttribute('aria-label'),'Jobs queue → Audit #Store')
+    assert.equal(await newEdge.locator('.workspace-diagram-edge-badge').count(),0)
     await rename(newEdgeId,'Audit | Write','pointer')
     await rename('queue','Dispatch queue')
     await select('dispatch')
