@@ -84,8 +84,7 @@ export function matchReviewPassages(index,quote,limit=Infinity) {
   return matches
 }
 
-const beforeMatches=(match,before)=>Boolean(before && match.before.endsWith(before))
-const afterMatches=(match,after)=>Boolean(after && match.after.startsWith(after))
+const matchesContext=(match,before,after)=>match.before.endsWith(before) && match.after.startsWith(after)
 
 export function captureReviewPassage(index,start,text,version,preview) {
   if (!text.trim() || index.searchable.slice(start,start+text.length)!==text) return null
@@ -96,9 +95,7 @@ export function captureReviewPassage(index,start,text,version,preview) {
   const {before,after}=selected
   const others=matches.filter(match=>match!==selected)
   return {version,position:selected.position,before,after,multiple:others.length>0,
-    uniqueBefore:Boolean(before && !others.some(match=>beforeMatches(match,before))),
-    uniqueAfter:Boolean(after && !others.some(match=>afterMatches(match,after))),
-    uniquePair:Boolean(before && after && !others.some(match=>beforeMatches(match,before) && afterMatches(match,after))),
+    uniquePair:Boolean(before && after && !others.some(match=>matchesContext(match,before,after))),
     ...(preview ? {preview} : {}),
   }
 }
@@ -122,17 +119,10 @@ export function resolveReviewPassage(index,anchor,sameVersion) {
   }
   const matches=matchReviewPassages(index,anchor.text)
   if (matches.length===1 && !review.multiple) return matches[0]
-  // Evidence has to distinguish the original occurrence as well as the live one.
-  // A shared neighbor may survive verbatim beside the wrong copy.
-  const before=matches.filter(match=>beforeMatches(match,review.before))
-  const after=matches.filter(match=>afterMatches(match,review.after))
-  if (before.length && after.length) {
-    const both=before.filter(match=>afterMatches(match,review.after))
-    return review.uniquePair && both.length===1 ? both[0] : null
-  }
-  if (review.uniqueBefore && before.length===1) return before[0]
-  if (review.uniqueAfter && after.length===1) return after[0]
-  return null
+  // Deleting an occurrence can leave one of its neighbors next to another copy.
+  if (!review.uniquePair) return null
+  const contextual=matches.filter(match=>matchesContext(match,review.before,review.after))
+  return contextual.length===1 ? contextual[0] : null
 }
 
 export function reviewPassageRange(index,start,end) {

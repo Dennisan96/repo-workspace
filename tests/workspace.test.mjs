@@ -4629,9 +4629,11 @@ test('a shared selection follows its occurrence and detaches when an identical p
   const second='## South\n\n'+quote+ending
   const shiftedIntro='## Delivery notes\n\n'+('This background is outside the selected passage. '.repeat(6)).trim()
   const closing='Confirm the final approval.'
+  const inlineCopies='Echo / Echo after the check.'
+  const survivingInlineCopy='Echo after the check.'
   const layout=diagramFence(invoiceDiagram)
   const combine=(...sections)=>sections.join('\n\n')
-  const created=store('create_document',{title:quote,markdown:combine(layout,first,second,closing),op:'repeated-passage'})
+  const created=store('create_document',{title:quote,markdown:combine(layout,first,second,closing,inlineCopies),op:'repeated-passage'})
   store('apply',{head:1,ids:[created.proposal_id]})
   const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
   const paragraphs=page.locator('#body p').filter({hasText:quote+ending})
@@ -4655,9 +4657,14 @@ test('a shared selection follows its occurrence and detaches when an identical p
   await button(actions,'Comment').click()
   await editor.getByRole('textbox').fill('Does the title need a qualifier?')
   await button(editor,'Save comment').click()
+  await page.locator('#body p').getByText(inlineCopies,{exact:true}).dblclick({position:{x:17,y:10}})
+  assert.equal(await page.evaluate(()=>getSelection().toString()),'Echo')
+  await button(actions,'Comment').click()
+  await editor.getByRole('textbox').fill('Explain the first step.')
+  await button(editor,'Save comment').click()
   await button(page,'Send message').click()
   const {sessionId,runId,userItem}=await state.accept(0)
-  const [reference,titleReference]=userItem.references
+  const [reference,titleReference,inlineReference]=userItem.references
   assert.equal(reference.excerpt,quote)
   assert.equal(reference.anchor.start,originalOffset)
   const {review,...offsetAnchor}=reference.anchor
@@ -4674,7 +4681,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
   state.artifactSnapshot=args=>({...store('snapshot',args),
-    comments:[reference,titleReference,legacyDuplicate,legacyUnique,legacyImport,unknownOrigin]
+    comments:[reference,titleReference,inlineReference,legacyDuplicate,legacyUnique,legacyImport,unknownOrigin]
       .map(reference=>({reference,session_id:sessionId,turn_id:runId}))})
   await page.evaluate(()=>{
     const invoke=window.__TAURI_INTERNALS__.invoke
@@ -4697,7 +4704,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   const jump=button(card,'Show in document')
   const marker=page.locator('.document-comment-marker[data-reference-id="'+reference.id+'"]')
 
-  const preview=store('suggest',{base:2,op:'preview-repeated-passage',edits:[{target:'body',value:combine(layout,second,closing)}]})
+  const preview=store('suggest',{base:2,op:'preview-repeated-passage',edits:[{target:'body',value:combine(layout,second,closing,inlineCopies)}]})
   await previewSuggestion(page,preview.proposal_id)
   await page.locator('#body').getByRole('heading',{name:'North',exact:true}).waitFor({state:'detached'})
   await button(page,'Comments').click()
@@ -4708,9 +4715,9 @@ test('a shared selection follows its occurrence and detaches when an identical p
   store('dismiss',{id:preview.proposal_id})
   await page.locator('#body').getByRole('heading',{name:'North',exact:true}).waitFor()
 
-  await advance(3,combine(shiftedIntro,layout,first,second,closing))
+  await advance(3,combine(shiftedIntro,layout,first,second,closing,inlineCopies))
   await button(page,'Comments').click()
-  for (const ref of [legacyDuplicate,legacyUnique,legacyImport,titleReference]) {
+  for (const ref of [legacyDuplicate,legacyUnique,legacyImport,titleReference,inlineReference]) {
     await button(cardFor(ref),'Show in document').waitFor()
   }
   assert.equal(await button(cardFor(unknownOrigin),'Show in document').count(),0)
@@ -4727,7 +4734,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
     await page.screenshot({path:join(process.env.ANCHOR_REVIEW_SCREENSHOTS,'anchor-desktop-shifted.png')})
   }
 
-  await advance(4,combine(layout,second,closing))
+  await advance(4,combine(layout,second,closing,survivingInlineCopy))
   assert.equal(await paragraphs.first().evaluate(paragraph=>{
     const prefix=document.createRange()
     prefix.selectNodeContents(paragraph.closest('#body'))
@@ -4738,7 +4745,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   await page.setViewportSize({width:420,height:800})
   await button(page,'Comments').click()
   await button(cardFor(legacyUnique),'Show in document').waitFor()
-  for (const ref of [reference,legacyDuplicate,legacyImport]) {
+  for (const ref of [reference,legacyDuplicate,legacyImport,inlineReference]) {
     await cardFor(ref).getByText('Original text changed',{exact:true}).waitFor()
     assert.equal(await button(cardFor(ref),'Show in document').count(),0)
   }
@@ -4758,7 +4765,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   await page.locator('.history-version').filter({hasText:'Version 2'}).click()
   await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   await button(page,'Comments').click()
-  for (const ref of [reference,legacyDuplicate,legacyUnique,legacyImport,titleReference]) {
+  for (const ref of [reference,legacyDuplicate,legacyUnique,legacyImport,titleReference,inlineReference]) {
     await button(cardFor(ref),'Show in document').waitFor()
   }
   assert.equal(await card.getByText('The retry applies to the north delivery.',{exact:true}).count(),0)
