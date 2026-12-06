@@ -7,6 +7,12 @@
   color: var(--diagram-ink,#292929);
 }
 
+.workspace-diagram:not([data-export-surface="paper"]) {
+  border-color: var(--rim, var(--diagram-line));
+  border-radius: var(--radius-md, 12px);
+  box-shadow: var(--shadow-sm);
+}
+
 .workspace-diagram[data-export-surface="paper"] {
   --diagram-bg: #fff;
   --diagram-ink: #1e1b18;
@@ -46,12 +52,23 @@
   font-weight: 600;
 }
 
+.workspace-diagram:not([data-export-surface="paper"]) figcaption {
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
+  box-shadow: var(--specular-top, inset 0 1px 0 rgba(255, 244, 228, 0.07));
+}
+
 .workspace-diagram-stage {
   overflow: auto;
   overscroll-behavior-inline: contain;
   background-image: radial-gradient(var(--diagram-dot,#ebe8e6) 1px, transparent 1px);
   background-size: 16px 16px;
   border-radius: inherit;
+}
+
+.workspace-diagram:not([data-export-surface="paper"]) .workspace-diagram-stage {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 
 .workspace-diagram-svg {
@@ -152,6 +169,19 @@
   stroke-width: 1;
 }
 
+.workspace-diagram:not([data-export-surface="paper"]) .workspace-diagram-stage .workspace-diagram-node[role="button"] .workspace-diagram-node-box {
+  filter: drop-shadow(0 2px 2px rgba(9, 7, 5, 0.2));
+}
+
+.workspace-diagram:not([data-export-surface="paper"]) .workspace-diagram-node-box {
+  stroke-width: 1.35;
+}
+
+.workspace-diagram:not([data-export-surface="paper"]) .workspace-diagram-edge-badge {
+  stroke: var(--diagram-node-stroke, #4b4339);
+  stroke-width: 1.15;
+}
+
 .workspace-diagram-node-label,
 .workspace-diagram-edge-label {
   fill: var(--diagram-ink,#292929);
@@ -218,6 +248,11 @@
   stroke-dasharray: 4 3;
 }
 
+.workspace-diagram:not([data-export-surface="paper"]) .workspace-diagram-group-box {
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+}
+
 .workspace-diagram-group-label {
   fill: var(--diagram-group-label,#62536e);
   font-size: 11px;
@@ -248,18 +283,36 @@
   white-space: nowrap;
 }
 
+.workspace-diagram:not([data-export-surface="paper"]) .workspace-diagram-edit {
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 1px solid var(--rim, var(--border-subtle));
+  border-radius: 999px;
+  background: var(--fill-subtle, var(--surface-subtle));
+  font-weight: 560;
+}
+
+.workspace-diagram:not([data-export-surface="paper"]) .workspace-diagram-edit:hover {
+  border-color: var(--rim-strong, var(--border-strong));
+  background: var(--diagram-wash, rgba(229, 154, 60, 0.16));
+}
+
 .diagram-structure-editor {
   width: min(400px,calc(100vw - 32px));
   max-height: calc(100dvh - 48px);
   background: var(--surface-elevated,#fff);
   color: var(--ink,#292929);
-  border: 1px solid var(--border-subtle,#e8e8e6);
-  border-radius: var(--radius-lg,12px);
-  padding: 16px;
-  box-shadow: var(--shadow-lg,0 8px 32px #25251d30);
+  border: 1px solid var(--rim-strong, var(--border-strong));
+  border-radius: var(--radius-lg, 14px);
+  padding: 18px;
+  box-shadow: var(--shadow-lg), var(--specular-top, inset 0 1px 0 rgba(255, 244, 228, 0.07));
 }
 
-.diagram-structure-editor::backdrop { background: var(--backdrop,#25232950); }
+.diagram-structure-editor::backdrop {
+  background: var(--backdrop, #25232950);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
 .diagram-structure-editor form { display: grid; gap: 12px; }
 .diagram-structure-editor header,
 .diagram-structure-editor footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
