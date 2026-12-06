@@ -69,7 +69,10 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   const connect=action('Connect',()=>toggleMode('connect'))
   const from=action('Change source',()=>toggleMode('from'))
   const to=action('Change target',()=>toggleMode('to'))
-  const move=action('Move',()=>nodeMove.start(selectedPart()))
+  const move=action('Move',()=>{
+    leavePlacementMode()
+    nodeMove.start(selectedPart())
+  })
   const rename=action('Rename',()=>editLabel(selectedPart()))
   const remove=action('Delete',removePart)
   tools.append(draw,connect,from,to,move,rename,remove)
@@ -244,7 +247,8 @@ export function openDiagramCanvasEditor(root,diagram,config) {
   }
 
   function editLabel(part) {
-    if (saving || stale || mode || !part || !finishLabel()) return
+    if (saving || stale || !part || !finishLabel()) return
+    leavePlacementMode()
     nodeMove.cancel()
     selectPart(part)
     focusPart(part)
@@ -396,13 +400,18 @@ export function openDiagramCanvasEditor(root,diagram,config) {
     }
   }
 
+  function leavePlacementMode() {
+    if (!mode) return
+    endDrawing()
+    mode=null
+    sync()
+  }
+
   dialog.addEventListener('cancel',event=>{
     if (saving) event.preventDefault()
     else if (mode) {
       event.preventDefault()
-      endDrawing()
-      mode=null
-      sync()
+      leavePlacementMode()
     }
   })
   dialog.addEventListener('focusin',event=>{
