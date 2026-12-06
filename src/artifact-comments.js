@@ -5,6 +5,18 @@ import { part } from './dom.js'
 import { referenceAnchor } from './references.js'
 import { diagramStage, highlightKey, placeAnchoredCard, targetRect } from './artifact-selection.js'
 
+function reconcileChildren(container,nodes) {
+  const keep=new Set(nodes)
+  for (const child of [...container.childNodes]) {
+    if (!keep.has(child)) child.remove()
+  }
+  let cursor=container.firstChild
+  for (const node of nodes) {
+    if (node===cursor) cursor=cursor.nextSibling
+    else container.insertBefore(node,cursor)
+  }
+}
+
 export function mountArtifactComments(root,{
   getDocument,getHistorical,getChatThreads,isBusy,isEditing,beginEdit,endEdit,controls,
   beforeOpen,showPanel,showPeek,restoreReview,referenceTarget,locateAnchor,showChatTurn,
@@ -15,7 +27,27 @@ export function mountArtifactComments(root,{
   const commentFeedback=$('comment-status')
   const commentPeek=$('comment-peek'), peekThreads=$('comment-peek-threads'), peekStatus=$('comment-peek-status')
   const scroll=root.querySelector('.scroll'), referenceLayer=root.querySelector('.document-reference-layer')
-  let peekAnchor, peekContents
+  const list=$('comment-threads')
+  const openGroup=part('section','comment-group','')
+  const openHeading=part('h3','','Open')
+  const empty=part('p','comment-empty','')
+  const archive=part('details','comment-group','')
+  const summary=part('summary','comment-resolved','Resolved')
+  const resolvedCount=part('span','comment-resolved-count','')
+  summary.append(resolvedCount)
+  const panelCards=new Map(), peekCards=new Map(), drafts=new Map(), receipts=new Map()
+  const encoder=new TextEncoder()
+  let peekAnchor, peekReplyId
+
+  function threadKey(docId,id) {
+    return JSON.stringify([docId,id])
+  }
+
+  function insertReceipt(entries,receipt) {
+    const index=entries.findIndex(entry=>entry.version>receipt.version || (entry.version===receipt.version &&
+      entry.source==='direct' && entry.reply_id>receipt.reply_id))
+    entries.splice(index<0 ? entries.length : index,0,receipt)
+  }
 
   function sync(canImport) {
     commentsButton.hidden=!getDocument() || (!canImport && !commentThreads().length)
@@ -28,7 +60,7 @@ export function mountArtifactComments(root,{
   function mergedCommentThreads(doc) {
     const byId=new Map()
     for (const thread of doc?.comments || []) {
-      if (thread?.reference?.id) byId.set(thread.reference.id,thread)
+      if (thread?.reference?.id) byId.set(thread.reference.id,{...thread,shared:true})
     }
     for (const thread of getChatThreads()) {
       const ref=thread.reference
@@ -42,12 +74,25 @@ export function mountArtifactComments(root,{
   function commentThreads() {
     const doc=getDocument(), historical=getHistorical()
     const version=historical?.version ?? doc?.version
-    const replies=new Map()
+    const replies=new Map(), canonicalAgentReplies=new Set(), transitions=new Map()
     for (const item of doc?.addressed_comments || []) {
+      if (item.reply && item.author_kind!=='human') canonicalAgentReplies.add(item.comment_id)
+      if (item.reply_id!=null && item.source==='direct') receipts.delete(threadKey(doc.doc_id,item.reply_id))
       if (item.version>version) continue
       const entries=replies.get(item.comment_id) || []
       entries.push(item)
       replies.set(item.comment_id,entries)
+    }
+    for (const item of receipts.values()) {
+      if (item.doc_id!==doc?.doc_id || (historical && item.version>version)) continue
+      const entries=replies.get(item.comment_id) || []
+      insertReceipt(entries,item)
+      replies.set(item.comment_id,entries)
+    }
+    if (historical) {
+      for (const item of doc?.comment_state_changes || []) {
+        if (item.version<=version) transitions.set(item.comment_id,item)
+      }
     }
     return mergedCommentThreads(doc).filter(({reference})=>{
       const base=reference.version ?? Number(reference.label.match(/, version (\d+)/)?.[1])
@@ -55,8 +100,13 @@ export function mountArtifactComments(root,{
     }).map(thread=>{
       const addresses=replies.get(thread.reference.id) || []
       const reopenedVersion=doc?.reopened_comments?.[thread.reference.id]
-      return {...thread,addresses,resolution:addresses.find(item=>!item.author),
-        answered:addresses.some(item=>item.reply),reopened:reopenedVersion!=null && reopenedVersion<=version}
+      const transition=transitions.get(thread.reference.id)
+      const resolution=transition ? (transition.state==='resolved' ? transition : null)
+        : addresses.find(item=>!item.author && !item.reply)
+      const fallback=historical || canonicalAgentReplies.has(thread.reference.id) ? null : thread.reply
+      return {...thread,addresses,resolution,fallback,
+        answered:addresses.some(item=>item.reply && item.author_kind!=='human'),
+        reopened:reopenedVersion!=null && reopenedVersion<=version}
     })
   }
   function openComments(id) {
@@ -68,11 +118,11 @@ export function mountArtifactComments(root,{
     commentFeedback.textContent=''
     root.classList.add('reviewing-comments')
     commentPanel.hidden=false
-    renderComments(Boolean(id))
+    renderComments(id ? true : undefined)
     controls()
-    const card=[...commentPanel.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===id)
-    const focus=card || $('comment-heading')
-    focus.focus()
+    const entry=panelCards.get(threadKey(doc.doc_id,id))
+    if (entry?.composer && !entry.composer.form.hidden) focusComposer(entry.composer)
+    else (entry?.card || $('comment-heading')).focus()
     trace('artifact.comments_opened',{version:getHistorical()?.version ?? getDocument().version})
   }
   function closeComments(focus=true) {
@@ -97,10 +147,7 @@ export function mountArtifactComments(root,{
     })
   }
 
-  function commentCard({reference,addresses,resolution,reply},attached) {
-    const card=part('div','comment-card','')
-    card.dataset.commentId=reference.id
-    card.tabIndex=-1
+  function commentContext(reference,attached) {
     const context=part('div','comment-context','')
     if (reference.excerpt) context.append(part('blockquote','',reference.excerpt))
     if (!attached) {
@@ -108,34 +155,52 @@ export function mountArtifactComments(root,{
       context.append(part('span','',anchor?.members?'Diagram group members removed'
         :anchor?.diagramId?'Diagram element removed':anchor?'Original text changed':'Document comment'))
     }
-    card.append(context,part('p','comment-text',reference.comment))
-    const responses=addresses.filter(entry=>entry.reply)
-      .map(entry=>[(labelForHarness(entry.author))+' · Version '+entry.version,entry.reply])
-    if (reply && !responses.length) responses.push(['Agent reply in chat',reply])
-    for (const [label,text] of responses) {
-      const response=part('div','comment-reply','')
+    return context
+  }
+
+  function patchConversation(entry,{addresses,resolution,fallback}) {
+    const signature=JSON.stringify([addresses,resolution,fallback])
+    if (signature===entry.conversationSignature) return
+    entry.conversationSignature=signature
+    const responses=[]
+    if (fallback) responses.push(['Agent reply in chat',fallback,false])
+    for (const {reply,author,author_kind,version,source} of addresses) {
+      if (!reply) continue
+      const human=author_kind==='human'
+      const label=human ? 'You' : source==='chat' ? 'Agent reply in chat' : labelForHarness(author)
+      responses.push([label+' · Version '+version,reply,human])
+    }
+    entry.responses=responses.map(([label,text,human],index)=>{
+      const previous=entry.responses[index]
+      if (previous?.label===label && previous.text===text && previous.human===human) return previous
+      const response=part('div','comment-reply'+(human?' comment-reply-human':''),'')
       const content=part('div','comment-reply-text','')
       content.innerHTML=markdown.render(text)
       response.append(part('strong','',label),content)
-      card.append(response)
-    }
-    if (resolution) card.append(part('p','comment-resolution','Resolved in Version '+resolution.version))
-    return card
+      return {label,text,human,node:response}
+    })
+    reconcileChildren(entry.conversation,entry.responses.map(item=>item.node))
+    entry.resolution.hidden=!resolution
+    const message=resolution ? 'Resolved in Version '+resolution.version : ''
+    if (entry.resolution.textContent!==message) entry.resolution.textContent=message
   }
 
-  function commentStatusButton({reference,resolution}) {
-    const button=part('button','quiet comment-status-action',resolution?'Reopen':'Resolve')
+  function commentStatusButton({reference,resolution},previous) {
+    const label=resolution?'Reopen':'Resolve'
+    const button=previous || part('button','quiet comment-status-action','')
     button.type='button'
     button.disabled=isEditing() || isBusy()
-    const icon=graphIcon(resolution?'reopen':'check')
-    icon.setAttribute('aria-hidden','true')
-    button.prepend(icon)
+    if (button.textContent!==label) {
+      const icon=graphIcon(resolution?'reopen':'check')
+      icon.setAttribute('aria-hidden','true')
+      button.replaceChildren(icon,label)
+    }
     button.onclick=()=>updateCommentStatus(reference.id,button,resolution)
     return button
   }
 
   function inlineCommentThreads() {
-    return commentThreads().filter(thread=>!thread.resolution && (thread.answered || thread.reopened || thread.reply))
+    return commentThreads().filter(thread=>!thread.resolution && (thread.shared || thread.answered || thread.reopened || thread.fallback))
   }
 
   function commentMarker(key) {
@@ -146,7 +211,9 @@ export function mountArtifactComments(root,{
     if (!peekAnchor) return
     const marker=restoreFocus && commentMarker(highlightKey(peekAnchor))
     peekAnchor=null
-    peekContents=null
+    peekReplyId=null
+    peekCards.clear()
+    peekThreads.replaceChildren()
     commentPeek.hidden=true
     restoreReview({peek:true})
     if (marker) marker.focus({preventScroll:true})
@@ -173,77 +240,244 @@ export function mountArtifactComments(root,{
     if (!peekAnchor) return
     const key=highlightKey(peekAnchor)
     const threads=inlineCommentThreads().filter(({reference})=>highlightKey(referenceAnchor(reference))===key)
-    if (!threads.length) {closeCommentPeek();return}
-    const contents=JSON.stringify(threads)
-    if (contents!==peekContents) {
-      const offset=peekThreads.scrollTop
-      peekContents=contents
-      peekThreads.replaceChildren(...threads.map(thread=>{
-        const card=commentCard(thread,true)
-        if (!getHistorical()) {
-          const actions=part('div','comment-actions','')
-          actions.append(commentStatusButton(thread))
-          card.append(actions)
-        }
-        return card
-      }))
-      peekThreads.scrollTop=offset
-      $('peek-all-comments').onclick=()=>openComments(threads.at(-1).reference.id)
+    if (!threads.length) {
+      dismissUnavailablePeek()
+      return
     }
+    const visible=threads.map(thread=>patchCard(peekCards,thread,true,true))
+    reconcileChildren(peekThreads,visible.map(entry=>entry.card))
+    forgetMissing(peekCards,visible)
+    $('peek-all-comments').onclick=()=>openComments(
+      threads.some(thread=>thread.reference.id===peekReplyId) ? peekReplyId : threads.at(-1).reference.id)
     positionCommentPeek()
   }
   $('close-comment-peek').onclick=()=>closeCommentPeek(true)
 
+  function dismissUnavailablePeek() {
+    const hadFocus=commentPeek.contains(document.activeElement)
+    closeCommentPeek()
+    if (hadFocus) commentsButton.focus({preventScroll:true})
+  }
+
+  function forgetMissing(cards,visible) {
+    const keep=new Set(visible.map(entry=>entry.key))
+    for (const key of cards.keys()) if (!keep.has(key)) cards.delete(key)
+  }
+
+  function patchCard(cards,thread,attached,peek=false) {
+    const {reference,turnId}=thread
+    const docId=getDocument().doc_id
+    const key=threadKey(docId,reference.id)
+    let entry=cards.get(key)
+    if (!entry) {
+      const card=part('div','comment-card','')
+      card.dataset.commentId=reference.id
+      card.tabIndex=-1
+      const context=part('div','','')
+      const original=part('p','comment-text','')
+      original.id='comment-text-'+crypto.randomUUID()
+      const conversation=part('div','','')
+      const resolution=part('p','comment-resolution','')
+      const actions=part('div','comment-actions','')
+      card.append(context,original,conversation,resolution,actions)
+      entry={key,docId,card,context,original,conversation,resolution,actions,responses:[]}
+      cards.set(key,entry)
+    }
+    const anchor=referenceAnchor(reference)
+    const contextSignature=JSON.stringify([reference.excerpt,attached,anchor?.diagramId,anchor?.members,Boolean(anchor)])
+    if (entry.contextSignature!==contextSignature) {
+      entry.context.replaceChildren(commentContext(reference,attached))
+      entry.contextSignature=contextSignature
+    }
+    if (entry.original.textContent!==reference.comment) entry.original.textContent=reference.comment
+    entry.thread=thread
+    patchConversation(entry,thread)
+    entry.canReply=Boolean(thread.shared && docId && !thread.resolution && !getHistorical())
+    const actions=[]
+    if (entry.canReply) {
+      if (!entry.replyButton) {
+        entry.replyButton=part('button','quiet','Reply')
+        entry.replyButton.type='button'
+        entry.replyButton.setAttribute('aria-describedby',entry.original.id)
+        entry.replyButton.onclick=()=>toggleReply(entry,peek)
+      }
+      actions.push(entry.replyButton)
+    }
+    if (!peek) {
+      if (attached) {
+        entry.reveal ||= part('button','quiet','Show in document')
+        entry.reveal.onclick=()=>{closeComments(false);locateAnchor(anchor)}
+        actions.push(entry.reveal)
+      }
+      entry.origin ||= part('button','quiet','View in chat')
+      entry.origin.onclick=()=>{closeComments(false);showChatTurn(turnId,thread.sessionId)}
+      actions.push(entry.origin)
+    }
+    if (!getHistorical()) {
+      entry.statusButton=commentStatusButton(thread,entry.statusButton)
+      actions.push(entry.statusButton)
+    }
+    reconcileChildren(entry.actions,actions)
+    if (entry.actions.hidden===Boolean(actions.length)) entry.actions.hidden=!actions.length
+    syncComposer(entry)
+    return entry
+  }
+
   function renderComments(expandResolved=undefined) {
     if (commentPanel.hidden) return
     const threads=commentThreads()
-    const list=$('comment-threads')
-    const previousSummary=list.querySelector('summary')
-    const focused=document.activeElement
-    const focusedCard=list.contains(focused) ? focused.closest('[data-comment-id]') : null
-    const restoreSummaryFocus=previousSummary && focused===previousSummary
-    const focusedAction=focused?.classList.contains('comment-status-action')
-    const resolvedOpen=expandResolved ?? previousSummary?.parentElement.open ?? false
-    list.replaceChildren()
-    for (const resolved of [false,true]) {
-      const group=threads.filter(thread=>Boolean(thread.resolution)===resolved)
-      if (!group.length) {
-        if (!resolved) list.append(part('p','comment-empty',threads.length?'No open comments.':'No comments on this version.'))
-        continue
-      }
-      const section=part(resolved?'details':'section','comment-group','')
-      if (resolved) {
-        section.open=resolvedOpen
-        const summary=part('summary','comment-resolved','Resolved')
-        summary.append(part('span','comment-resolved-count',String(group.length)))
-        section.append(summary)
-      } else section.append(part('h3','','Open'))
-      for (const thread of group.reverse()) {
-        const {reference,turnId}=thread
-        const anchor=referenceAnchor(reference)
-        const attached=Boolean(referenceTarget(anchor))
-        const card=commentCard(thread,attached)
-        const actions=part('div','comment-actions','')
-        if (attached) {
-          const reveal=part('button','quiet','Show in document')
-          reveal.onclick=()=>{closeComments(false);locateAnchor(anchor)}
-          actions.append(reveal)
-        }
-        const origin=part('button','quiet','View in chat')
-        origin.onclick=()=>{closeComments(false);showChatTurn(turnId,thread.sessionId)}
-        actions.append(origin)
-        if (!getHistorical()) actions.append(commentStatusButton(thread))
-        card.append(actions)
-        section.append(card)
-      }
-      list.append(section)
+    const open=[],resolved=[],visible=[]
+    for (const thread of [...threads].reverse()) {
+      const attached=Boolean(referenceTarget(referenceAnchor(thread.reference)))
+      const entry=patchCard(panelCards,thread,attached)
+      visible.push(entry)
+      const group=thread.resolution ? resolved : open
+      group.push(entry.card)
     }
-    if (restoreSummaryFocus) list.querySelector('summary')?.focus({preventScroll:true})
-    if (focusedCard) {
-      const card=[...list.querySelectorAll('[data-comment-id]')].find(item=>item.dataset.commentId===focusedCard.getAttribute('data-comment-id'))
-      const target=card?.closest('details:not([open])')?.querySelector('summary')
-        || (focusedAction ? card?.querySelector('.comment-status-action') : card) || commentsButton
-      target.focus({preventScroll:true})
+    forgetMissing(panelCards,visible)
+    if (expandResolved!=null) archive.open=expandResolved
+    const emptyMessage=threads.length?'No open comments.':'No comments on this version.'
+    if (!open.length && empty.textContent!==emptyMessage) empty.textContent=emptyMessage
+    if (resolvedCount.textContent!==String(resolved.length)) resolvedCount.textContent=String(resolved.length)
+    reconcileChildren(openGroup,[openHeading,...open])
+    reconcileChildren(archive,[summary,...resolved])
+    reconcileChildren(list,[open.length ? openGroup : empty,...(resolved.length ? [archive] : [])])
+  }
+
+  function syncComposer(entry) {
+    const draft=drafts.get(entry.key)
+    const expanded=Boolean(entry.canReply && draft?.expanded)
+    const expandedValue=String(expanded)
+    if (entry.replyButton && entry.replyButton.getAttribute('aria-expanded')!==expandedValue) {
+      entry.replyButton.setAttribute('aria-expanded',expandedValue)
+    }
+    if (!entry.composer && expanded) createComposer(entry)
+    if (!entry.composer) return
+    const {form,input,submit,feedback}=entry.composer
+    if (form.hidden===expanded) form.hidden=!expanded
+    if (!expanded) return
+    if (input.value!==draft.text) {
+      input.value=draft.text
+      input.setSelectionRange(...draft.selection)
+    }
+    if (input.readOnly!==draft.posting) input.readOnly=draft.posting
+    const label=draft.posting ? 'Posting…' : draft.retry?.reply===draft.text.trim() ? 'Retry reply' : 'Post reply'
+    if (submit.textContent!==label) submit.textContent=label
+    const disabled=draft.posting || !draft.text.trim()
+    if (submit.disabled!==disabled) submit.disabled=disabled
+    if (feedback.textContent!==draft.message) feedback.textContent=draft.message
+  }
+
+  function syncDraft(key) {
+    for (const cards of [panelCards,peekCards]) {
+      const entry=cards.get(key)
+      if (entry) syncComposer(entry)
+    }
+  }
+
+  function toggleReply(entry,peek) {
+    let draft=drafts.get(entry.key)
+    if (!draft) {
+      draft={expanded:false,text:'',selection:[0,0,'none'],message:'',posting:false,retry:null}
+      drafts.set(entry.key,draft)
+    }
+    draft.expanded=!draft.expanded
+    if (peek && draft.expanded) peekReplyId=entry.thread.reference.id
+    syncDraft(entry.key)
+    if (draft.expanded) focusComposer(entry.composer)
+  }
+
+  function focusComposer({form,input}) {
+    input.focus({preventScroll:true})
+    form.scrollIntoView({block:'nearest'})
+  }
+
+  function createComposer(entry) {
+    const draft=drafts.get(entry.key)
+    const form=part('form','comment-reply-form','')
+    const id='comment-reply-'+crypto.randomUUID()
+    form.id=id
+    entry.replyButton.setAttribute('aria-controls',id)
+    const label=part('label','','Reply to comment')
+    label.htmlFor=id+'-text'
+    const input=part('textarea','','')
+    input.id=label.htmlFor
+    input.rows=2
+    input.setAttribute('aria-describedby',entry.original.id)
+    const submit=part('button','secondary','Post reply')
+    submit.type='submit'
+    const feedback=part('p','comment-reply-feedback','')
+    feedback.setAttribute('role','status')
+    const footer=part('div','comment-reply-footer','')
+    footer.append(feedback,submit)
+    form.append(label,input,footer)
+    entry.composer={form,input,submit,feedback}
+    entry.card.append(form)
+    const rememberSelection=()=>{
+      if (document.activeElement===input) {
+        draft.selection=[input.selectionStart,input.selectionEnd,input.selectionDirection]
+      }
+    }
+    input.onselect=rememberSelection
+    input.onblur=()=>{draft.selection=[input.selectionStart,input.selectionEnd,input.selectionDirection]}
+    input.onfocus=()=>{
+      if (commentPeek.contains(input)) peekReplyId=entry.thread.reference.id
+      input.setSelectionRange(...draft.selection)
+    }
+    input.oninput=()=>{
+      draft.text=input.value
+      draft.message=''
+      rememberSelection()
+      syncDraft(entry.key)
+    }
+    form.onsubmit=event=>{
+      event.preventDefault()
+      void postReply(entry,draft)
+    }
+  }
+
+  async function postReply(entry,draft) {
+    const {key,docId}=entry
+    const {input,submit}=entry.composer
+    const commentId=entry.thread.reference.id
+    const reply=draft.text.trim()
+    if (!entry.canReply || draft.posting || !reply) return
+    if (encoder.encode(reply).length>4000) {
+      draft.message='Reply is too long. Shorten it and try again.'
+      syncDraft(key)
+      return
+    }
+    if (document.activeElement===submit) input.focus({preventScroll:true})
+    const operationId=draft.retry?.reply===reply ? draft.retry.operationId : crypto.randomUUID()
+    draft.retry={reply,operationId}
+    draft.posting=true
+    draft.message=''
+    syncDraft(key)
+    try {
+      const receipt=await callDocument('post_comment_reply',{docId,commentId,operationId,reply})
+      if (receipt?.status!=='posted') throw new Error('Could not confirm the reply. Try again.')
+      receipts.set(threadKey(docId,receipt.reply_id),receipt)
+      // Show the receipt immediately, keeping the composer and surrounding cards in place.
+      for (const cards of [panelCards,peekCards]) {
+        const current=cards.get(key)
+        if (!current || getHistorical() || getDocument()?.doc_id!==docId) continue
+        const addresses=[...current.thread.addresses]
+        if (!addresses.some(item=>item.source==='direct' && item.reply_id===receipt.reply_id)) {
+          insertReceipt(addresses,receipt)
+          current.thread={...current.thread,addresses}
+          patchConversation(current,current.thread)
+        }
+      }
+      draft.text=''
+      draft.selection=[0,0,'none']
+      draft.retry=null
+      draft.message='Reply posted.'
+      void refresh().catch(()=>{})
+    } catch (error) {
+      draft.message=error.message || String(error)
+    } finally {
+      draft.posting=false
+      syncDraft(key)
     }
   }
   async function updateCommentStatus(id,button,resolution) {
@@ -293,7 +527,7 @@ export function mountArtifactComments(root,{
     const stage=peekAnchor.diagramId && diagramStage(target)?.getBoundingClientRect()
     if (root.hidden || !root.isConnected || !rect?.width || rect.bottom<=panel.top || rect.top>=panel.bottom ||
       (stage && (rect.right<=stage.left || rect.left>=stage.right))) {
-      closeCommentPeek()
+      dismissUnavailablePeek()
       return
     }
     const marker=commentMarker(highlightKey(peekAnchor))?.getBoundingClientRect()
