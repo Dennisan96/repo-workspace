@@ -43,12 +43,21 @@ function updateLayout(diagram,originalLayout) {
   }
 }
 
-/** @param {import('./diagram.js').WorkspaceDiagram} diagram */
-export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
+/**
+ * @typedef {{kind:string,id:string,position?:[number,number],rename?:boolean}} DiagramEditorEntry
+ */
+/**
+ * @param {import('./diagram.js').WorkspaceDiagram} diagram
+ * @param {{save:(draft:import('./diagram.js').WorkspaceDiagram)=>Promise<void>,onClose:()=>void,entry?:DiagramEditorEntry}} config
+ */
+export function openDiagramCanvasEditor(root,diagram,config) {
+  const {save,onClose,entry}=config
   const initial=JSON.stringify(diagram)
   const draft=structuredClone(diagram)
   const listeners=new AbortController()
-  let selected, mode, drawing, labelEdit, saving=false, stale=false
+  let selected=entry && {kind:entry.kind,id:entry.id}
+  let mode, drawing, labelEdit, keyboardMoving=false, saving=false, stale=false
+  if (entry?.position) draft.nodes.find(node=>node.id===entry.id).position=entry.position
 
   const dialog=element('dialog',null,'diagram-canvas-editor')
   const title='Edit diagram'+(diagram.title?.trim() ? ' · '+diagram.title : '')
@@ -115,6 +124,13 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
     part.scrollIntoView({block:'nearest',inline:'nearest'})
   }
 
+  function syncCommit() {
+    const changingLabel=labelEdit && labelEdit.input.value.trim()!==(selection(labelEdit).label ?? '')
+    const changed=changingLabel || JSON.stringify(draft)!==initial
+    commit.disabled=saving || stale || !changed
+    if (!stale) status.textContent=saving ? 'Saving version…' : changed ? 'Unsaved changes' : ''
+  }
+
   function sync() {
     const item=selection()
     const node=selected?.kind==='node' && draft.nodes.find(node=>node.id===selected.id)
@@ -141,18 +157,17 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
       button.setAttribute('aria-pressed',String(mode===name))
     }
     instructions.textContent=({
+      move:'Use arrow keys to move the node. Enter keeps the move. Escape cancels.',
       draw:'Drag across empty canvas to draw a box, or press Enter to add one.',
       connect:'Choose the destination node.',
       from:'Choose a new source node.',
       to:'Choose a new destination node.',
-    })[mode] || (item
+    })[keyboardMoving?'move':mode] || (item
       ? (node ? 'Drag to move this node. Press F2 or double-click its label to rename it.' : 'Press F2 or double-click the edge to rename it.')
       : 'Draw a box or select a node or edge to edit it.')
-    const changed=JSON.stringify(draft)!==initial
-    commit.disabled=saving || stale || !changed
     cancel.disabled=saving
     if (stale) cancel.textContent='Close editor'
-    else status.textContent=saving ? 'Saving version…' : changed ? 'Unsaved changes' : ''
+    syncCommit()
   }
 
   function redraw(focus=false) {
@@ -251,7 +266,10 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
       if (finishLabel(event.key==='Enter')) focusPart(selectedPart())
     }
     input.onblur=()=>finishLabel()
-    input.oninput=()=>input.setCustomValidity('')
+    input.oninput=()=>{
+      input.setCustomValidity('')
+      syncCommit()
+    }
     input.focus({preventScroll:true})
     input.select()
   }
@@ -273,16 +291,23 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
       if (label) item.label=label
       else delete item.label
       redraw()
-    }
+    } else syncCommit()
     return true
   }
 
   const nodeMove=mountDiagramNodeMove(figure,{
     signal:listeners.signal,
     prepare:part=>!saving && !stale && !mode && !labelEdit ? part.dataset.diagramElement : null,
-    started:(id,keyboard,part)=>selectPart(part),
+    started(id,keyboard,part) {
+      keyboardMoving=keyboard
+      selectPart(part)
+    },
     preview:part=>{if (document.activeElement===part) focusPart(part)},
-    ended:()=>{},
+    ended() {
+      if (!keyboardMoving) return
+      keyboardMoving=false
+      sync()
+    },
     commit(id,position) {
       draft.nodes.find(node=>node.id===id).position=position
       redraw(true)
@@ -378,12 +403,15 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
     nodeMove.cancel()
     dialog.remove()
     onClose()
-    if (trigger?.isConnected) trigger.focus({preventScroll:true})
   },{once:true})
   svg.setAttribute('tabindex','-1')
   dialog.showModal()
   observer.observe(figure)
   sync()
-  draw.focus()
+  if (entry) {
+    const part=selectedPart()
+    focusPart(part)
+    if (entry.rename) editLabel(part)
+  } else draw.focus()
   return dialog
 }
