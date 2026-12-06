@@ -55,10 +55,13 @@ export function mountArtifactComments(root,{
 
   function sync(canImport) {
     commentsButton.hidden=!getDocument() || (!canImport && !commentThreads().length)
-    commentsButton.disabled=isEditing() || isBusy()
+    const disabled=isEditing() || isBusy()
+    if (commentsButton.disabled!==disabled) {
+      commentsButton.disabled=disabled
+      for (const button of root.querySelectorAll('.comment-status-action')) button.disabled=disabled
+    }
     commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
-    for (const button of root.querySelectorAll('.comment-status-action')) button.disabled=commentsButton.disabled
-    return commentsButton.disabled
+    return disabled
   }
 
   function mergedCommentThreads(doc) {
@@ -81,7 +84,7 @@ export function mountArtifactComments(root,{
     const replies=new Map(), canonicalAgentReplies=new Set(), transitions=new Map()
     for (const item of doc?.addressed_comments || []) {
       if (item.reply && item.author_kind!=='human') canonicalAgentReplies.add(item.comment_id)
-      if (item.reply_id!=null && item.source==='direct') receipts.delete(threadKey(doc.doc_id,item.reply_id))
+      if (receipts.size && item.reply_id!=null && item.source==='direct') receipts.delete(threadKey(doc.doc_id,item.reply_id))
       if (item.version>version) continue
       const entries=replies.get(item.comment_id) || []
       entries.push(item)
@@ -288,16 +291,17 @@ export function mountArtifactComments(root,{
       entry={key,docId,card,context,original,conversation,resolution,actions,responses:[]}
       cards.set(key,entry)
     }
-    const anchor=referenceAnchor(reference)
-    const contextSignature=JSON.stringify([reference.excerpt,attached,anchor?.diagramId,anchor?.members,Boolean(anchor)])
-    if (entry.contextSignature!==contextSignature) {
-      entry.context.replaceChildren(commentContext(reference,attached))
-      entry.contextSignature=contextSignature
-    }
-    if (entry.original.textContent!==reference.comment) entry.original.textContent=reference.comment
     entry.thread=thread
     patchConversation(entry,thread)
-    entry.canReply=Boolean(thread.shared && docId && !thread.resolution && !getHistorical())
+    const historical=Boolean(getHistorical())
+    const controlsSignature=JSON.stringify([reference,attached,thread.shared,thread.sessionId,turnId,
+      thread.resolution?.version,historical])
+    if (entry.controlsSignature===controlsSignature) return entry
+    entry.controlsSignature=controlsSignature
+    const anchor=referenceAnchor(reference)
+    entry.context.replaceChildren(commentContext(reference,attached))
+    if (entry.original.textContent!==reference.comment) entry.original.textContent=reference.comment
+    entry.canReply=Boolean(thread.shared && docId && !thread.resolution && !historical)
     const actions=[]
     if (entry.canReply) {
       if (!entry.replyButton) {
@@ -318,7 +322,7 @@ export function mountArtifactComments(root,{
       entry.origin.onclick=()=>{closeComments(false);showChatTurn(turnId,thread.sessionId)}
       actions.push(entry.origin)
     }
-    if (!getHistorical()) {
+    if (!historical) {
       entry.statusButton=commentStatusButton(thread,entry.statusButton)
       actions.push(entry.statusButton)
     }
