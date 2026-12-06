@@ -86,7 +86,9 @@ To comment on several components together, start a mouse drag on the diagram bac
 
 Choose **Edit diagram** to add or remove nodes and edges, or reconnect an existing edge. **Review change** opens the diagram in Changes. Removing a node also removes its connected edges. Reconnecting an edge keeps the ID used by existing references.
 
-Authored diagrams can place nodes in labeled `groups`, such as service boundaries or trust zones. A node can have a `kind` of `service`, `database`, `queue`, or `external`. An ungrouped node and an unspecified kind remain valid.
+Authored flow diagrams can place nodes in labeled `groups`, such as service boundaries or trust zones. A node can have a `kind` of `service`, `database`, `queue`, `external`, `decision`, or `terminal`, and an edge can have a `style` of `solid`, `dashed`, or `bidirectional`. An ungrouped node and an unspecified kind or style remain valid.
+
+In addition to editable `flow` diagrams, agents can author six reviewable technical design chart types inside `workspace-diagram` fences: `sequence` (participants, sync/async/reply messages, `alt`/`opt`/`loop`/`par` blocks, notes), `state` (initial/normal/terminal/error states, guarded transitions, composite groups), `er` (entities, PK/FK/UK fields, crow's-foot relations), `class` (stereotypes, fields/methods, UML relations), `gantt` (rollout sections, tasks, milestones, dependencies), and `chart` (bar and line charts with SLA/target thresholds). Reviewers can click any element to add a chat reference, leave single or marquee group comments, preview proposals, export crisp PNGs to Google Docs, and save lossless Mermaid equivalents to Git (`sequenceDiagram`, `stateDiagram-v2`, `erDiagram`, `classDiagram`, `gantt`, and `xychart-beta`). Agents revise these chart types through `preview_diagram` and `suggest_diagram` while preserving stable element IDs.
 
 Embedded PNGs can be referenced as whole images. Ask the agent to regenerate an existing image as an inline diagram to review its boxes and arrows individually.
 
