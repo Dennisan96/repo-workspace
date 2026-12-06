@@ -46,7 +46,7 @@ npm ci
 npm run desktop
 ```
 
-Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After the harness reports its available skills or commands, type `/` in the composer to pick one. The picker lists commands exposed by the structured interface. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements.
+Use **+** in the session sidebar to start a chat. Type your message, choose its folder and coding agent in the composer footer, then press Enter or the send arrow. Shift+Enter adds a line break. Switch between running sessions in the sidebar. After choosing a folder, type `/` or `/skills` to find enabled Codex skills before your first message. Type `$` at the cursor to add a skill within a draft. Type a few letters to filter, then click a skill or use the arrow keys and Enter. You can also type a known `/skill-name` at the beginning of a message. For Claude Code, type `/` to find project commands. The harness must be installed and available on PATH or in a standard installation directory. Each harness uses its own login and account requirements.
 
 Use **Search sessions** and the workspace filter to find chats in the sidebar. Open a chat’s actions to rename, archive, or delete it. **Archived** shows archived chats and lets you restore them. Deleting removes the local chat, drafts, and images. Repository files, shared documents, and the provider’s original conversation remain available.
 

@@ -802,6 +802,8 @@ pub enum Command {
         text_id: String,
         references: Value,
         version: String,
+        #[serde(default)]
+        skills: Vec<Value>,
     },
     AddSessionImage {
         image: crate::session_images::Upload,
@@ -1245,7 +1247,9 @@ fn submit(
         submission.settings.clone(),
     )
     .map_err(|error| anyhow!(error))?;
-    let provider = provider.with_images(images);
+    let provider = provider
+        .with_images(images)
+        .with_skills(submission.skills.clone());
     let snapshot = session_store::claim(
         &mut db,
         session,
@@ -1845,6 +1849,7 @@ fn dispatch_workspace(
             text_id,
             references,
             version,
+            skills,
         } => {
             session_store::save_session_draft(
                 &folders(root)?,
@@ -1853,6 +1858,7 @@ fn dispatch_workspace(
                 &text_id,
                 &references,
                 &version,
+                &skills,
             )?;
             Ok(Value::Null)
         }

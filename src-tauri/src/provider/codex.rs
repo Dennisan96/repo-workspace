@@ -14,7 +14,7 @@ pub(super) static REGISTRATION: Registration = Registration {
     // A shared daemon can retain the thread writer after the TUI exits.
     terminal_resume: Some(&["resume", "--no-daemon", "--"]),
     confirm_resume: Some(crate::codex_sessions::confirm_resume),
-    discover_commands: None,
+    discover_commands: Some(discover_commands),
     discover_settings: Some(discover_settings),
     sessions: Some(SessionDiscovery::Native {
         list: crate::codex_sessions::list,
@@ -62,6 +62,58 @@ fn discover_settings(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
         .map(|options| mode_options(&options));
     let models = list_models(&mut server);
     Ok(json!({"modelOptions":models,"permissionOptions":modes}))
+}
+
+fn discover_commands(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
+    let mut server = crate::codex_sessions::AppServer::launch(exe, folder)?;
+    let result = server.request(
+        2,
+        "skills/list",
+        json!({"cwds":[folder],"forceReload":true}),
+    )?;
+    Ok(json!(skill_catalog(&result, folder)?))
+}
+
+fn skill_catalog(result: &Value, folder: &Path) -> anyhow::Result<Vec<Value>> {
+    let data = result["data"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Codex returned an invalid skill catalog."))?;
+    let entries = || {
+        data.iter().filter(|entry| {
+            entry["cwd"]
+                .as_str()
+                .is_some_and(|cwd| Path::new(cwd) == folder)
+        })
+    };
+    let mut seen = HashSet::new();
+    let skills: Vec<_> = entries()
+        .flat_map(|entry| elements(&entry["skills"]))
+        .filter(|skill| skill["enabled"] == true)
+        .filter_map(|skill| {
+            let name = string(&skill["name"])?;
+            let path = string(&skill["path"])?;
+            if !Path::new(path).is_absolute() || !seen.insert((name, path)) {
+                return None;
+            }
+            let description = string(&skill["interface"]["shortDescription"])
+                .or_else(|| string(&skill["shortDescription"]))
+                .or_else(|| string(&skill["description"]));
+            Some(if let Some(description) = description {
+                json!({"name":name,"path":path,"description":description})
+            } else {
+                json!({"name":name,"path":path})
+            })
+        })
+        .collect();
+    if skills.is_empty() {
+        if let Some(message) = entries()
+            .flat_map(|entry| elements(&entry["errors"]))
+            .find_map(|error| string(&error["message"]))
+        {
+            anyhow::bail!("{message}");
+        }
+    }
+    Ok(skills)
 }
 
 fn list_models(server: &mut crate::codex_sessions::AppServer) -> Option<Vec<Value>> {
@@ -199,17 +251,11 @@ impl Codex {
         let id = m["id"].as_i64();
         match id {
             Some(SKILLS) if self.initialized && self.skills.is_none() => {
-                let skills: Vec<_> = elements(&result["data"])
-                    .flat_map(|entry| elements(&entry["skills"]))
-                    .filter(|skill| skill["enabled"] == true)
-                    .filter_map(|skill| {
-                        Some(json!({"name":string(&skill["name"])?,"path":string(&skill["path"])?}))
-                    })
-                    .collect();
-                if result["data"].is_array() {
+                let catalog = skill_catalog(result, &cx.cwd);
+                if let Ok(skills) = &catalog {
                     out.push(Action::Commands(json!(&skills)));
                 }
-                self.skills = Some(skills);
+                self.skills = Some(catalog.unwrap_or_default());
                 self.deliver(cx, out);
             }
             Some(REQUIREMENTS) if self.initialized => {
@@ -385,16 +431,35 @@ impl Codex {
             return;
         };
         let mut input = vec![json!({"type":"text","text":self.prompt,"text_elements":[]})];
-        if let Some(name) = self
-            .prompt
-            .split_whitespace()
-            .next()
+        let leading = self.prompt.split_whitespace().next();
+        let manual_skill = leading
             .and_then(|word| word.strip_prefix('/'))
-        {
+            .filter(|_| !cx.private);
+        if !cx.skills.is_empty() || manual_skill.is_some() {
             // Discovery can finish after thread/start. Keep the skill association in either ordering.
             let Some(skills) = &self.skills else { return };
-            if let Some(skill) = skills.iter().find(|skill| skill["name"] == name) {
-                input.push(json!({"type":"skill","name":skill["name"],"path":skill["path"]}));
+            for selection in &cx.skills {
+                let available = skills.iter().any(|skill| {
+                    skill["name"] == selection.name && skill["path"] == selection.path
+                });
+                if !available {
+                    cx.finish(
+                        Some(format!(
+                            "Codex skill `{}` is unavailable. Remove it from the draft and open the skill picker to choose again.",
+                            selection.name
+                        )),
+                        out,
+                    );
+                    return;
+                }
+                input.push(json!({"type":"skill","name":selection.name,"path":selection.path}));
+            }
+            if let Some(name) =
+                manual_skill.filter(|name| !cx.skills.iter().any(|skill| skill.name == *name))
+            {
+                if let Some(skill) = skills.iter().find(|skill| skill["name"] == name) {
+                    input.push(json!({"type":"skill","name":skill["name"],"path":skill["path"]}));
+                }
             }
         }
         input.extend(

@@ -111,7 +111,7 @@ pub fn enqueue(db: &mut Connection, session: &str, mut request: Request) -> Resu
     );
     session_images::set_draft(&tx, session, &request.submission.user_item, false)?;
     tx.execute(
-        "UPDATE session_drafts SET text='', text_id='initial', references_json='[]',
+        "UPDATE session_drafts SET text='', text_id='initial', references_json='[]', skills_json='[]',
          version=lower(hex(randomblob(16))) WHERE session_id=?",
         [session],
     )?;
@@ -271,6 +271,7 @@ pub fn restore_draft(db: &mut Connection, session: &str, id: &str) -> Result<Val
         original["textId"].as_str().unwrap_or("initial"),
         &original["references"],
         &version,
+        original["skills"].as_array().map_or(&[], Vec::as_slice),
     )?;
     session_images::set_draft(&tx, session, &queued.submission.user_item, true)?;
     tx.execute(
