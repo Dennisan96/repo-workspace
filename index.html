@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="espresso" data-color-scheme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Workspace</title></head>
+<html lang="en" data-theme="espresso" data-color-scheme="dark" data-doc-font="theme" data-density="comfortable"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Workspace</title></head>
 <body>
   <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
     <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong></div>
@@ -13,18 +13,12 @@
     </div>
     <nav id="sessions" aria-label="Sessions"></nav>
     <div class="sidebar-footer">
-      <button id="theme-settings-trigger" type="button" class="theme-trigger" aria-haspopup="dialog" aria-expanded="false" aria-controls="theme-settings" title="Appearance">
-        <span data-icon="palette"></span>
-        <span class="theme-trigger-label">Theme</span>
-        <span id="theme-settings-current" class="theme-trigger-value">Espresso Desk</span>
+      <button id="settings-trigger" type="button" class="settings-trigger" aria-expanded="false" aria-controls="settings-page" title="Settings (⌘,)">
+        <span data-icon="settings"></span>
+        <span class="settings-trigger-label">Settings</span>
+        <span id="settings-trigger-theme" class="settings-trigger-value">Espresso Desk</span>
+        <kbd class="settings-trigger-kbd" aria-hidden="true">⌘,</kbd>
       </button>
-      <section id="theme-settings" class="theme-settings" role="dialog" aria-labelledby="theme-settings-heading" tabindex="-1" hidden>
-        <div class="theme-settings-header">
-          <h2 id="theme-settings-heading">Appearance</h2>
-          <button id="theme-settings-close" type="button" class="icon-button" aria-label="Close appearance settings"><span data-icon="close"></span></button>
-        </div>
-        <div id="theme-options" class="theme-options" role="radiogroup" aria-label="Workspace theme"></div>
-      </section>
     </div>
   </aside>
   <main class="main">
@@ -35,6 +29,81 @@
         <button id="retry-startup" class="secondary" type="button" hidden>Retry connection</button>
       </section>
     </div>
+    <section id="settings-page" class="settings-page" aria-labelledby="settings-page-heading" tabindex="-1" hidden>
+      <header class="settings-topbar">
+        <button id="settings-back" class="settings-back" type="button"><span data-icon="arrow-left"></span><span>Back to workspace</span></button>
+        <h1 id="settings-page-heading">Settings</h1>
+        <span class="settings-topbar-hint" aria-hidden="true">Esc to close</span>
+      </header>
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="Settings sections">
+          <button type="button" class="settings-nav-item" data-settings-section="appearance" aria-controls="settings-appearance"><span data-icon="palette"></span>Appearance</button>
+          <button type="button" class="settings-nav-item" data-settings-section="workspace" aria-controls="settings-workspace"><span data-icon="folder"></span>Workspace</button>
+          <button type="button" class="settings-nav-item" data-settings-section="agents" aria-controls="settings-agents"><span data-icon="cpu"></span>Agents</button>
+          <button type="button" class="settings-nav-item" data-settings-section="shortcuts" aria-controls="settings-shortcut-panel"><span data-icon="keyboard"></span>Shortcuts</button>
+        </nav>
+        <div class="settings-canvas">
+          <section class="settings-panel" id="settings-appearance" data-settings-panel="appearance" aria-labelledby="settings-appearance-heading">
+            <h2 id="settings-appearance-heading">Appearance</h2>
+            <div id="theme-gallery" class="theme-gallery" role="radiogroup" aria-label="Workspace theme"></div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <h3 id="settings-doc-font-label">Document headings</h3>
+                <div id="settings-doc-font" class="settings-segmented" role="radiogroup" aria-labelledby="settings-doc-font-label">
+                  <button type="button" role="radio" data-doc-font-option="theme">Theme default</button>
+                  <button type="button" role="radio" data-doc-font-option="serif">Serif</button>
+                  <button type="button" role="radio" data-doc-font-option="sans">Sans</button>
+                </div>
+              </div>
+              <div class="settings-row">
+                <h3 id="settings-ui-density-label">Interface density</h3>
+                <div id="settings-ui-density" class="settings-segmented" role="radiogroup" aria-labelledby="settings-ui-density-label">
+                  <button type="button" role="radio" data-density-option="comfortable">Comfortable</button>
+                  <button type="button" role="radio" data-density-option="compact">Compact</button>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="settings-panel" id="settings-workspace" data-settings-panel="workspace" aria-labelledby="settings-workspace-heading" hidden>
+            <h2 id="settings-workspace-heading">Workspace</h2>
+            <p id="settings-workspace-scope" class="settings-scope"></p>
+            <div id="settings-workspace-controls" class="settings-card" hidden>
+              <div class="settings-row">
+                <div class="settings-row-info">
+                  <h3 id="settings-citation-upkeep-label">Citation upkeep</h3>
+                  <p id="settings-citation-upkeep-help">Automatic updates source links and stages wording changes for review. Manual pauses automatic updates.</p>
+                </div>
+                <div id="settings-citation-upkeep" class="settings-segmented" role="radiogroup" aria-labelledby="settings-citation-upkeep-label" aria-describedby="settings-citation-upkeep-help">
+                  <button type="button" role="radio" data-upkeep-option="automatic">Automatic</button>
+                  <button type="button" role="radio" data-upkeep-option="manual">Manual</button>
+                </div>
+              </div>
+              <form id="settings-roots-form" class="settings-roots-form">
+                <label for="settings-preferred-roots">Preferred document folders</label>
+                <p id="settings-roots-help">Enter one workspace-relative folder per line.</p>
+                <textarea id="settings-preferred-roots" rows="4" aria-describedby="settings-roots-help"></textarea>
+                <button id="settings-save-roots" class="secondary" type="submit">Save folders</button>
+              </form>
+            </div>
+            <p id="settings-workspace-status" class="settings-status" role="status"></p>
+            <button id="settings-workspace-retry" class="secondary" type="button" hidden>Retry loading settings</button>
+          </section>
+          <section class="settings-panel" id="settings-agents" data-settings-panel="agents" aria-labelledby="settings-agents-heading" hidden>
+            <h2 id="settings-agents-heading">Agents</h2>
+            <div id="settings-agents-list" class="settings-card"></div>
+          </section>
+          <section class="settings-panel" id="settings-shortcut-panel" data-settings-panel="shortcuts" aria-labelledby="settings-shortcuts-heading" hidden>
+            <h2 id="settings-shortcuts-heading">Shortcuts</h2>
+            <dl class="settings-card settings-shortcuts">
+              <div class="settings-row"><dt>Toggle Settings</dt><dd><kbd class="settings-kbd">⌘</kbd> / <kbd class="settings-kbd">Ctrl</kbd> + <kbd class="settings-kbd">,</kbd></dd></div>
+              <div class="settings-row"><dt>Close Settings</dt><dd><kbd class="settings-kbd">Esc</kbd></dd></div>
+              <div class="settings-row"><dt>Send chat message</dt><dd><kbd class="settings-kbd">Enter</kbd></dd></div>
+              <div class="settings-row"><dt>Insert a line break in chat</dt><dd><kbd class="settings-kbd">Shift</kbd> + <kbd class="settings-kbd">Enter</kbd></dd></div>
+            </dl>
+          </section>
+        </div>
+      </div>
+    </section>
   </main>
   <dialog id="session-actions" aria-labelledby="session-actions-title">
     <form id="session-actions-form">

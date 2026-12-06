@@ -155,6 +155,39 @@ fn workspace_theme_migration_ignores_invalid_values_and_preserves_saved_selectio
 }
 
 #[test]
+fn workspace_typography_and_density_validate_persist_and_migrate() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let read = || fixture.call("list_sessions", json!({}));
+    let set = |key: &str, value: &str| {
+        fixture.call("set_workspace_pref", json!({"key": key, "value": value}))
+    };
+    let migrate =
+        |prefs: Value| fixture.call("migrate_client_state", json!({"payload": {"prefs": prefs}}));
+
+    migrate(json!({"docFont": "invalid", "uiDensity": true}))?;
+    assert_eq!(read()?["docFont"], "theme");
+    assert_eq!(read()?["uiDensity"], "comfortable");
+    migrate(json!({"docFont": "serif", "uiDensity": "compact"}))?;
+    assert_eq!(read()?["docFont"], "serif");
+    assert_eq!(read()?["uiDensity"], "compact");
+
+    set("docFont", "sans")?;
+    set("uiDensity", "comfortable")?;
+    assert_eq!(
+        set("docFont", "monospace").unwrap_err().to_string(),
+        "Unknown document heading font"
+    );
+    assert_eq!(
+        set("uiDensity", "dense").unwrap_err().to_string(),
+        "Unknown interface density"
+    );
+    migrate(json!({"docFont": "theme", "uiDensity": "compact"}))?;
+    assert_eq!(read()?["docFont"], "sans");
+    assert_eq!(read()?["uiDensity"], "comfortable");
+    Ok(())
+}
+
+#[test]
 fn agent_settings_migrate_by_field_and_binding_and_are_removed_on_delete() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
     let binding = fixture.binding();

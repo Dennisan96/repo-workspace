@@ -29,6 +29,37 @@ fn valid_theme(theme: &str) -> bool {
     )
 }
 
+fn valid_doc_font(value: &str) -> bool {
+    matches!(value, "theme" | "serif" | "sans")
+}
+
+fn valid_ui_density(value: &str) -> bool {
+    matches!(value, "comfortable" | "compact")
+}
+
+fn validate_workspace_pref(key: &str, value: &str) -> Result<()> {
+    match key {
+        "activeSession" | "sidebarCollapsed" => {}
+        "theme" => ensure!(valid_theme(value), "Unknown workspace theme"),
+        "docFont" => ensure!(valid_doc_font(value), "Unknown document heading font"),
+        "uiDensity" => ensure!(valid_ui_density(value), "Unknown interface density"),
+        _ => anyhow::bail!("Unsupported workspace preference"),
+    }
+    Ok(())
+}
+
+fn read_appearance_pref(db: &Connection, key: &str, default: &str) -> Result<String> {
+    let value = db
+        .query_row(
+            "SELECT value FROM workspace_prefs WHERE key = ?",
+            [key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|value| validate_workspace_pref(key, value).is_ok());
+    Ok(value.unwrap_or_else(|| default.to_owned()))
+}
+
 pub fn db_path(root: &Path) -> PathBuf {
     root.join(UNIFIED_DB_NAME)
 }
@@ -1454,19 +1485,13 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
         )
         .optional()?
         .is_some_and(|v| v == "true");
-    let theme = db
-        .query_row(
-            "SELECT value FROM workspace_prefs WHERE key = 'theme'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .filter(|value| valid_theme(value));
     Ok(json!({
         "sessions": sessions,
         "activeSession": active_session,
         "sidebarCollapsed": sidebar_collapsed,
-        "theme": theme.as_deref().unwrap_or(DEFAULT_THEME),
+        "theme": read_appearance_pref(db, "theme", DEFAULT_THEME)?,
+        "docFont": read_appearance_pref(db, "docFont", "theme")?,
+        "uiDensity": read_appearance_pref(db, "uiDensity", "comfortable")?,
     }))
 }
 
@@ -1603,14 +1628,7 @@ pub fn upsert_session(db: &Connection, session_id: &str, fields: &Value) -> Resu
 }
 
 pub fn set_workspace_pref(db: &Connection, key: &str, value: &str) -> Result<()> {
-    ensure!(
-        matches!(key, "activeSession" | "sidebarCollapsed" | "theme"),
-        "Unsupported workspace preference"
-    );
-    ensure!(
-        key != "theme" || valid_theme(value),
-        "Unknown workspace theme"
-    );
+    validate_workspace_pref(key, value)?;
     db.execute(
         "INSERT INTO workspace_prefs(key, value) VALUES (?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2125,9 +2143,7 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
             let Some(value) = value.as_str() else {
                 continue;
             };
-            if matches!(key.as_str(), "activeSession" | "sidebarCollapsed")
-                || (key == "theme" && valid_theme(value))
-            {
+            if validate_workspace_pref(key, value).is_ok() {
                 tx.execute(
                     "INSERT OR IGNORE INTO workspace_prefs(key, value) VALUES (?, ?)",
                     params![key, value],
