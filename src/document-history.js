@@ -1,3 +1,4 @@
+import {setPopoverOpen} from './motion.js'
 import {appendDiff} from './change-queue.js'
 import {fitDocumentDiagrams} from './diagram.js'
 import {legacyChangeLabels} from './legacy-artifact.js'
@@ -26,8 +27,8 @@ export function mountDocumentHistory(root,{invoke,getCurrent,getViewed,busy,view
 
   function closeMenu() {
     menuRequest++
-    menu.hidden=true
-    button.setAttribute('aria-expanded','false')
+    list.removeAttribute('aria-busy')
+    setPopoverOpen(menu,button,false)
   }
 
   function latest() {
@@ -61,9 +62,9 @@ export function mountDocumentHistory(root,{invoke,getCurrent,getViewed,busy,view
     if (!getCurrent() || button.disabled) return
     beforeOpen()
     const request=++menuRequest, docId=activeDoc()
-    menu.hidden=false
-    button.setAttribute('aria-expanded','true')
+    setPopoverOpen(menu,button,true)
     list.replaceChildren()
+    list.setAttribute('aria-busy','true')
     compareButton.disabled=true
     menuStatus.textContent='Loading versions…'
     try {
@@ -92,17 +93,23 @@ export function mountDocumentHistory(root,{invoke,getCurrent,getViewed,busy,view
       trace('artifact.history_opened',{versions:versions.length})
     } catch(error) {
       if (request===menuRequest) menuStatus.textContent='Could not load version history. '+errorText(error)
+    } finally {
+      if (request===menuRequest) list.removeAttribute('aria-busy')
     }
   }
 
-  function renderComparison() {
+  function renderComparison(preserveAnchor=false) {
+    const cards=[...comparisonChanges.children]
+    const top=comparisonChanges.getBoundingClientRect().top
+    const first=preserveAnchor ? cards.findIndex(card=>card.getBoundingClientRect().bottom>top) : -1
+    const offset=first>=0 ? cards[first].getBoundingClientRect().top : 0
     comparisonChanges.replaceChildren()
     if (!result) return
     if (!result.changes.length) {
-      compareStatus.textContent='These versions contain the same content.'
+      if (!preserveAnchor) compareStatus.textContent='These versions contain the same content.'
       return
     }
-    compareStatus.textContent=result.changes.length+(result.changes.length===1?' change':' changes')
+    if (!preserveAnchor) compareStatus.textContent=result.changes.length+(result.changes.length===1?' change':' changes')
     for (const change of result.changes) {
       const section=element('section',null,'change-card')
       const title=(fieldNames[change.target] || change.target)+(change.target==='body'?' · Line '+change.line:'')
@@ -115,24 +122,32 @@ export function mountDocumentHistory(root,{invoke,getCurrent,getViewed,busy,view
       comparisonChanges.append(section)
     }
     fitDocumentDiagrams(comparisonChanges)
+    if (first>=0 && comparisonChanges.children[first]) {
+      comparisonChanges.scrollTop+=comparisonChanges.children[first].getBoundingClientRect().top-offset
+    }
   }
 
   async function loadComparison() {
     const request=++compareRequest, docId=activeDoc()
-    result=null
-    comparisonChanges.replaceChildren()
     if (from.value===to.value) {
+      comparisonChanges.removeAttribute('aria-busy')
+      result=null
+      comparisonChanges.replaceChildren()
       compareStatus.textContent='Choose two different versions.'
       return
     }
+    comparisonChanges.setAttribute('aria-busy','true')
     compareStatus.textContent='Comparing versions…'
     try {
       const value=await invoke('compare_versions',{from:Number(from.value),to:Number(to.value)})
       if (request!==compareRequest || docId!==activeDoc() || !comparison.open) return
       result=value
+      comparisonChanges.scrollTop=0
       renderComparison()
     } catch(error) {
       if (request===compareRequest) compareStatus.textContent=errorText(error)
+    } finally {
+      if (request===compareRequest) comparisonChanges.removeAttribute('aria-busy')
     }
   }
 
@@ -174,12 +189,12 @@ export function mountDocumentHistory(root,{invoke,getCurrent,getViewed,busy,view
   compareButton.onclick=compare
   $('history-compare-latest').onclick=compare
   $('version-compare-close').onclick=()=>comparison.close()
-  comparison.addEventListener('close',()=>{compareRequest++})
+  comparison.addEventListener('close',()=>{compareRequest++;comparisonChanges.removeAttribute('aria-busy')})
   from.onchange=to.onchange=loadComparison
   source.onclick=()=>{
     showSource=!showSource
     source.setAttribute('aria-pressed',String(showSource))
-    renderComparison()
+    if (result) renderComparison(true)
   }
   const observer=new ResizeObserver(()=>fitDocumentDiagrams(comparisonChanges))
   observer.observe(comparisonChanges)

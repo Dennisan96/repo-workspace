@@ -74,13 +74,17 @@ export function citationStructure(body) {
   // Compare rendered markup before diagrams hydrate. Only citation destinations
   // and the metadata of generated markers may differ in an in-place update.
   const clone=body.cloneNode(true)
+  for (const element of [clone,...clone.querySelectorAll('[data-source-line],[data-source-end]')]) {
+    element.removeAttribute('data-source-line')
+    element.removeAttribute('data-source-end')
+  }
   for (const link of sourceLinks(clone)) {
     link.setAttribute('href','')
     if (!link.hasAttribute('data-source-number')) continue
     for (const attribute of markerMetadata) link.removeAttribute(attribute)
     link.firstElementChild.textContent=''
   }
-  return clone.innerHTML
+  return clone.outerHTML
 }
 
 export function updateCitationLinks(body,next) {
@@ -96,6 +100,10 @@ export function updateCitationLinks(body,next) {
     for (const attribute of markerMetadata) link.setAttribute(attribute,replacement.getAttribute(attribute))
     const label=link.firstElementChild.firstChild
     const updatedLabel=replacement.textContent
+    if (!label) {
+      link.firstElementChild.append(updatedLabel)
+      continue
+    }
     if (label.textContent===updatedLabel) continue
     if (label===anchorNode || label===focusNode) labelSelected=true
     label.nodeValue=updatedLabel

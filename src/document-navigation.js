@@ -1,5 +1,7 @@
 import './document-tools.css'
 import { citationRangeRects } from './document-citations.js'
+import { diagramStage, targetRect } from './artifact-selection.js'
+import { prefersReducedMotion, smoothScrollTo } from './motion.js'
 
 const headings='h1,h2,h3,h4,h5,h6'
 const blocks=headings+',p,li,th,td,pre,figcaption,blockquote,svg text'
@@ -68,33 +70,118 @@ export function mountDocumentNavigation(root,signal) {
   const find=$('document-find'), panel=$('document-find-panel'), input=$('document-find-query')
   const previous=$('document-find-previous'), next=$('document-find-next')
   const scroll=root.querySelector('.scroll'), highlights=root.querySelector('.document-find-highlights')
-  let results=[],active=0,frame=0
+  let results=[],active=0,frame=0,arrival,cancelMotion
+  const marks=new Map()
   input.maxLength=160
 
-  function drawHighlights() {
-    frame=0
-    highlights.replaceChildren()
-    if (panel.hidden || !results.length) return
+  function drawHighlights(stage=null) {
+    if (!stage) frame=0
+    if (panel.hidden) return
     const bounds=scroll.getBoundingClientRect()
-    const marks=document.createDocumentFragment()
-    for (const [index,range] of results.entries()) {
-      for (const rect of rangeRects(range)) {
-        if (rect.bottom<bounds.top || rect.top>bounds.bottom || !rect.width) continue
-        const mark=document.createElement('span')
-        mark.className=index===active?'document-find-match active':'document-find-match'
-        Object.assign(mark.style,{
-          top:(rect.top-bounds.top+scroll.scrollTop)+'px',
-          left:(rect.left-bounds.left+scroll.scrollLeft)+'px',
-          width:rect.width+'px',height:rect.height+'px',
-        })
-        marks.append(mark)
+    const left=scroll.scrollLeft-bounds.left, top=scroll.scrollTop-bounds.top
+    const limit=stage?.getBoundingClientRect()
+    const geometry=[]
+    for (const [index,entry] of results.entries()) {
+      if (stage && entry.stage!==stage) continue
+      const clip=limit || entry.stage?.getBoundingClientRect()
+      for (const [ordinal,rect] of rangeRects(entry.range).entries()) {
+        const x=Math.max(rect.left,clip?.left ?? -Infinity)
+        const right=Math.min(rect.left+rect.width,clip?.right ?? Infinity)
+        if (right>x) geometry.push({key:index+':'+ordinal,index,stage:entry.stage,x,y:rect.top,width:right-x,height:rect.height})
       }
     }
-    highlights.append(marks)
+    const keep=new Set()
+    for (const box of geometry) {
+      let mark=marks.get(box.key)?.node
+      if (!mark) {
+        mark=document.createElement('span')
+        highlights.append(mark)
+      }
+      keep.add(box.key)
+      marks.set(box.key,{node:mark,stage:box.stage})
+      mark.className=box.index===active?'document-find-match active':'document-find-match'
+      Object.assign(mark.style,{top:box.y+top+'px',left:box.x+left+'px',width:box.width+'px',height:box.height+'px'})
+    }
+    for (const [key,record] of marks) {
+      if ((!stage || record.stage===stage) && !keep.has(key)) {
+        record.node.remove()
+        marks.delete(key)
+      }
+    }
   }
 
   function scheduleHighlights() {
-    if (!frame && !panel.hidden) frame=requestAnimationFrame(drawHighlights)
+    if (!frame && !panel.hidden) frame=requestAnimationFrame(()=>drawHighlights())
+  }
+
+  function cancelReveal() {
+    cancelMotion?.()
+    cancelMotion=null
+    arrival?.remove()
+    arrival=null
+  }
+
+  function revealTarget(target,{align='nearest',immediate=false,horizontalOnly=false}={}) {
+    cancelReveal()
+    const range=target instanceof Range
+    const stage=diagramStage(range ? target.startContainer.parentElement : target)
+    const first=Array.isArray(target) ? target[0] : target
+    const measure=()=>range ? citationRangeRects(target)?.[0] || target.getBoundingClientRect()
+      : targetRect(target) || targetRect(first)
+    const rect=measure()
+    if (!rect) return
+    const moves=[]
+    if (stage) {
+      const viewport=stage.getBoundingClientRect()
+      if (rect.left<viewport.left-1 || rect.right>viewport.left+stage.clientWidth+1) {
+        moves.push([stage,{left:stage.scrollLeft+rect.left-viewport.left-(stage.clientWidth-rect.width)/2}])
+      }
+    }
+    const pane=scroll.getBoundingClientRect()
+    const toolBox=tools.getBoundingClientRect()
+    const expanding=panel.hidden ? 0 : Math.max(0,panel.scrollHeight-panel.clientHeight)
+    const bottom=toolBox.height ? Math.min(pane.bottom,toolBox.top-expanding-6) : pane.bottom
+    if (!horizontalOnly && (align!=='nearest' || rect.top<pane.top || rect.bottom>bottom)) {
+      const offset=align==='start' ? 8 : (bottom-pane.top)/3
+      moves.push([scroll,{top:scroll.scrollTop+rect.top-pane.top-offset}])
+    }
+    const simple=immediate || prefersReducedMotion()
+    const cancels=moves.map(([scroller,options])=>{
+      if (simple) scroller.scrollTo({...options,behavior:'instant'})
+      else return smoothScrollTo(scroller,options)
+    })
+    const controller=new AbortController()
+    const cancelOnInput=()=>cancelReveal()
+    for (const event of ['wheel','touchstart','pointerdown','keydown']) {
+      root.addEventListener(event,cancelOnInput,{passive:true,signal:controller.signal})
+    }
+    let timer
+    cancelMotion=()=>{
+      clearTimeout(timer)
+      controller.abort()
+      cancels.forEach(cancel=>cancel?.())
+    }
+    const land=()=>{
+      if (range ? !target.startContainer.isConnected : !first.isConnected) return
+      const box=measure()
+      if (!box?.width || !box.height) return
+      const panelRect=scroll.getBoundingClientRect()
+      const clip=stage?.getBoundingClientRect()
+      const x=Math.max(box.left,clip?.left ?? box.left)
+      const width=Math.min(box.right,clip?.right ?? box.right)-x
+      if (width<=0) return
+      arrival=document.createElement('span')
+      arrival.className='doc-arrival'
+      arrival.setAttribute('aria-hidden','true')
+      Object.assign(arrival.style,{left:x-panelRect.left+scroll.scrollLeft+'px',
+        top:box.top-panelRect.top+scroll.scrollTop+'px',width:width+'px',height:box.height+'px'})
+      scroll.append(arrival)
+      timer=setTimeout(cancelReveal,650)
+    }
+    if (cancels.some(Boolean)) {
+      const duration=parseFloat(getComputedStyle(scroll).getPropertyValue('--dur-layout'))
+      timer=setTimeout(land,duration+34)
+    } else land()
   }
 
   function updateCount() {
@@ -103,28 +190,15 @@ export function mountDocumentNavigation(root,signal) {
   }
 
   function reveal() {
-    if (results.length) {
-      const range=results[active]
-      const rect=citationRangeRects(range)?.[0] || range.getBoundingClientRect()
-      const visible=scroll.getBoundingClientRect()
-      if (rect.top<visible.top || rect.bottom>visible.bottom) {
-        scroll.scrollTop+=rect.top-visible.top-visible.height/3
-      }
-      const stage=results[active].startContainer.parentElement.closest('.workspace-diagram-stage')
-      if (stage) {
-        const viewport=stage.getBoundingClientRect()
-        if (rect.left<viewport.left || rect.right>viewport.left+stage.clientWidth) {
-          stage.scrollLeft+=rect.left-viewport.left-(stage.clientWidth-rect.width)/2
-        }
-      }
-    }
+    if (results.length) revealTarget(results[active].range)
+    else cancelReveal()
     updateCount()
     scheduleHighlights()
   }
 
   function search(jump) {
     const query=input.value.trim()
-    results=query ? findRanges([title,body],query) : []
+    results=query ? findRanges([title,body],query).map(range=>({range,stage:diagramStage(range.startContainer.parentElement)})) : []
     active=Math.min(active,Math.max(0,results.length-1))
     if (jump) reveal()
     else {
@@ -153,10 +227,10 @@ export function mountDocumentNavigation(root,signal) {
       const jump=document.createElement('button')
       jump.type='button'
       jump.textContent=heading.textContent
-      jump.onclick=()=>{
+      jump.onclick=event=>{
         heading.tabIndex=-1
         heading.focus({preventScroll:true})
-        heading.scrollIntoView({block:'start'})
+        revealTarget(heading,{align:'start',immediate:event.detail===0})
       }
       item.append(jump)
       return item
@@ -178,6 +252,8 @@ export function mountDocumentNavigation(root,signal) {
       if (focus) { input.focus();input.select() }
     } else {
       results=[]
+      cancelReveal()
+      marks.clear()
       highlights.replaceChildren()
       if (focus) find.focus({preventScroll:true})
     }
@@ -220,12 +296,18 @@ export function mountDocumentNavigation(root,signal) {
     event.preventDefault()
     showFind(true)
   },{signal})
-  scroll.addEventListener('scroll',scheduleHighlights,true)
+  scroll.addEventListener('scroll',event=>{
+    if (event.target.matches('.workspace-diagram-stage')) drawHighlights(event.target)
+  },{capture:true,signal})
+  body.addEventListener('load',scheduleHighlights,{capture:true,signal})
+  window.addEventListener('resize',cancelReveal,{signal})
   const observer=new ResizeObserver(scheduleHighlights)
   observer.observe(scroll)
   observer.observe(body)
   return {
+    cancelReveal,revealTarget,
     dispose() {
+      cancelReveal()
       observer.disconnect()
       if (frame) cancelAnimationFrame(frame)
     },
@@ -236,6 +318,7 @@ export function mountDocumentNavigation(root,signal) {
         showOutline(false)
         showFind(false,{focus:false})
       } else if (contentChanged) {
+        cancelReveal()
         if (!outlinePanel.hidden) updateOutline()
         if (!panel.hidden) search(false)
       }
