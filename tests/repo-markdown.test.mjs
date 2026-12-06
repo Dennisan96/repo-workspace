@@ -1212,6 +1212,12 @@ test('canvas diagram edits commit together and survive history, reload, and a po
     assert.deepEqual(reopenedGraph.nodes,firstGraph.nodes)
     assert.deepEqual(reopenedGraph.groups,firstGraph.groups)
     assert.equal(reopenedGraph.edges.find(item=>item.id==='dispatch').to,'queue')
+    canvas=await edit()
+    await part('dispatch').press('F2')
+    const edgeLabel=canvas.getByRole('textbox',{name:'Edge label'})
+    await edgeLabel.fill('Send for delivery')
+    await commit()
+    assert.equal(await edge('dispatch').getAttribute('data-diagram-label'),'Send for delivery')
     assert.equal(execFileSync('git',['status','--porcelain'],{cwd:repo,encoding:'utf8'}).trim(),'?? delivery.md')
   } finally {
     await browser?.close()

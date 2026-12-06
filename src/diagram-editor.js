@@ -148,7 +148,8 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
     })[mode] || (item
       ? (node ? 'Drag to move this node. Press F2 or double-click its label to rename it.' : 'Press F2 or double-click the edge to rename it.')
       : 'Draw a box or select a node or edge to edit it.')
-    const changed=JSON.stringify(draft)!==initial
+    const changed=JSON.stringify(draft)!==initial || Boolean(labelEdit &&
+      labelEdit.input.value.trim()!==(selection(labelEdit)?.label ?? ''))
     commit.disabled=saving || stale || !changed
     cancel.disabled=saving
     if (stale) cancel.textContent='Close editor'
@@ -251,7 +252,10 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
       if (finishLabel(event.key==='Enter')) focusPart(selectedPart())
     }
     input.onblur=()=>finishLabel()
-    input.oninput=()=>input.setCustomValidity('')
+    input.oninput=()=>{
+      input.setCustomValidity('')
+      sync()
+    }
     input.focus({preventScroll:true})
     input.select()
   }
@@ -273,7 +277,7 @@ export function openDiagramCanvasEditor(root,diagram,{save,onClose,trigger}) {
       if (label) item.label=label
       else delete item.label
       redraw()
-    }
+    } else sync()
     return true
   }
 
