@@ -1,5 +1,11 @@
 <!doctype html>
-<html lang="en" data-theme="espresso" data-color-scheme="dark" data-doc-font="theme" data-density="comfortable"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Workspace</title></head>
+<html lang="en" data-theme="manuscript" data-color-scheme="light" data-doc-font="theme" data-density="comfortable">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Repo Workspace</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
 <body>
   <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
     <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong></div>
@@ -16,13 +22,13 @@
       <button id="settings-trigger" type="button" class="settings-trigger" aria-expanded="false" aria-controls="settings-page" title="Settings (⌘,)">
         <span data-icon="settings"></span>
         <span class="settings-trigger-label">Settings</span>
-        <span id="settings-trigger-theme" class="settings-trigger-value">Espresso Desk</span>
+        <span id="settings-trigger-theme" class="settings-trigger-value">Manuscript</span>
         <kbd class="settings-trigger-kbd" aria-hidden="true">⌘,</kbd>
       </button>
     </div>
   </aside>
   <main class="main">
-    <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-title"></span><div id="header-actions"></div></header>
+    <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-workspace"></span><span id="session-title"></span><div id="header-actions"></div></header>
     <div id="workspace">
       <section id="workspace-startup" aria-label="Workspace connection">
         <p id="startup-status" role="status">Connecting to the workspace…</p>
@@ -128,6 +134,7 @@
     <div class="workspace-view">
       <p class="subagent-announcement" role="status"></p>
       <section class="conversation" aria-label="Agent chat">
+        <h2 class="margin-heading">Margin notes</h2>
         <div class="chat-center">
           <div class="greeting"><h1>What are we working on?</h1></div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
@@ -471,6 +478,7 @@
           <div class="doc-view-actions">
             <button id="apply-preview" class="secondary" type="button" hidden>Review update</button>
             <button id="expand-doc" class="quiet" type="button" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button>
+            <button id="document-chat" class="quiet" type="button"><span data-icon="chat"></span>Show chat</button>
             <button type="button" class="quiet" id="save-repository-document" aria-haspopup="dialog" aria-label="Save to repository" title="Save to repository" hidden>Save</button>
             <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button>
             <div class="history-control">

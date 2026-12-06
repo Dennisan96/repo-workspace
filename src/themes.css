@@ -3,7 +3,8 @@
   color-scheme: dark;
 
   --font-ui: Geist, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-doc-heading: 'Iowan Old Style', 'New York', Georgia, serif;
+  --font-serif: 'Iowan Old Style', 'New York', Georgia, serif;
+  --font-doc-heading: var(--font-serif);
   --font-doc-body: var(--font-ui);
   --mono: 'IBM Plex Mono', Menlo, monospace;
 
@@ -123,7 +124,7 @@
 }
 
 /* Light palettes share contrast and elevation defaults. */
-:root:is([data-theme="editorial"], [data-theme="swiss"], [data-theme="nordic"], [data-theme="botanical"]) {
+:root:is([data-theme="manuscript"], [data-theme="editorial"], [data-theme="swiss"], [data-theme="nordic"], [data-theme="botanical"]) {
   color-scheme: light;
   --backdrop: rgba(24, 29, 32, 0.42);
   --border-subtle: color-mix(in srgb, var(--ink) 13%, transparent);
@@ -139,7 +140,7 @@
 }
 
 /* Alternate diagram palettes follow the document and reference roles. */
-:root:is([data-theme="editorial"], [data-theme="obsidian"], [data-theme="swiss"], [data-theme="nordic"], [data-theme="botanical"]) {
+:root:is([data-theme="manuscript"], [data-theme="editorial"], [data-theme="obsidian"], [data-theme="swiss"], [data-theme="nordic"], [data-theme="botanical"]) {
   --diagram-bg: var(--surface-canvas);
   --diagram-caption-bg: var(--surface-elevated);
   --diagram-dot: color-mix(in srgb, var(--muted) 34%, var(--diagram-bg));
@@ -163,6 +164,38 @@
   --accent-border: color-mix(in srgb, var(--accent) 42%, transparent);
 }
 
+:root[data-theme="manuscript"] {
+  --surface-shell: #f1eee4;
+  --surface-sidebar: #f1eee4;
+  --surface-canvas: #f7f4ea;
+  --surface-doc: #fbf8ef;
+  --surface-elevated: #fffdf6;
+  --surface-subtle: #efebe0;
+  --surface-code: #f2eee3;
+  --ink: #342c24;
+  --ink-soft: #51453b;
+  --muted: #716559;
+  --border-subtle: #dbd4c7;
+  --border-strong: #b9ac9b;
+  --font-doc-body: var(--font-serif);
+  --accent: #985336;
+  --accent-hi: #985336;
+  --accent-hover: #81432b;
+  --accent-fg: #fffdf6;
+  --ref-bg: #f3e5cf;
+  --ref-bg-hover: #efdbbc;
+  --ref-ink: #894931;
+  --ref-pin-bg: var(--accent);
+  --ref-pin-fg: var(--accent-fg);
+  --ref-highlight: rgb(231 166 55 / 24%);
+  --cite-ink: #316346;
+  --cite-bg: #eaf0e2;
+  --island-gap: 0px;
+  --island-pad: 0px;
+  --island-radius: 0px;
+  --island-shadow: none;
+}
+
 :root[data-theme="editorial"] {
   --surface-shell: #eee9e0;
   --surface-sidebar: #f2eee6;
@@ -174,7 +207,7 @@
   --ink: #1e1b18;
   --ink-soft: #484038;
   --muted: #6e6256;
-  --font-doc-body: 'Iowan Old Style', 'New York', Georgia, serif;
+  --font-doc-body: var(--font-serif);
   --accent: #b8441f;
   --accent-hi: #bd4b28;
   --accent-hover: #9c3414;
@@ -313,7 +346,7 @@
 }
 
 :root[data-doc-font="serif"] {
-  --font-doc-heading: 'Iowan Old Style', 'New York', Georgia, serif;
+  --font-doc-heading: var(--font-serif);
 }
 
 :root[data-doc-font="sans"] {

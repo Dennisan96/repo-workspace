@@ -20,12 +20,12 @@ pub const CHANGED_FOLDER: &str =
 
 pub const UNIFIED_DB_NAME: &str = "workspace.sqlite";
 
-const DEFAULT_THEME: &str = "espresso";
+const DEFAULT_THEME: &str = "manuscript";
 
 fn valid_theme(theme: &str) -> bool {
     matches!(
         theme,
-        DEFAULT_THEME | "editorial" | "obsidian" | "swiss" | "nordic" | "botanical"
+        DEFAULT_THEME | "espresso" | "editorial" | "obsidian" | "swiss" | "nordic" | "botanical"
     )
 }
 

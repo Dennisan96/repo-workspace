@@ -1796,6 +1796,11 @@ test('Appearance syncs across browser tabs and restores SQLite preferences after
     await server.listen()
     const url='http://127.0.0.1:'+server.httpServer.address().port
     browser=await chromium.launch({channel:'chrome'})
+    const firstPaint=await browser.newPage({javaScriptEnabled:false})
+    await firstPaint.goto(url)
+    await firstPaint.locator('html[data-theme="manuscript"][data-color-scheme="light"]').waitFor()
+    assert.equal(await firstPaint.locator('html').evaluate(node=>getComputedStyle(node).backgroundColor),'rgb(241, 238, 228)')
+    await firstPaint.close()
     const context=await browser.newContext({viewport:{width:1280,height:840}})
     const first=await context.newPage()
     const peer=await context.newPage()
@@ -1803,7 +1808,7 @@ test('Appearance syncs across browser tabs and restores SQLite preferences after
     for (const page of [first,peer]) {
       await page.goto(url)
       await page.locator('#prompt').waitFor()
-      assert.equal(await page.locator('html').getAttribute('data-theme'),'espresso')
+      assert.equal(await page.locator('html').getAttribute('data-theme'),'manuscript')
       await trigger(page).click()
     }
 
@@ -1828,7 +1833,6 @@ test('Appearance syncs across browser tabs and restores SQLite preferences after
     const screenshotDir=process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR
     if (screenshotDir) await first.screenshot({path:join(screenshotDir,'appearance-obsidian.png')})
 
-    await peer.close()
     await first.evaluate(()=>localStorage.clear())
     await first.reload()
     await first.locator('#prompt').waitFor()
@@ -1841,6 +1845,14 @@ test('Appearance syncs across browser tabs and restores SQLite preferences after
     await trigger(first).click()
     assert.equal(await font(first).getByRole('radio',{name:'Serif',exact:true}).getAttribute('aria-checked'),'true')
     assert.equal(await density(first).getByRole('radio',{name:'Compact',exact:true}).getAttribute('aria-checked'),'true')
+    await first.getByRole('radio',{name:/Espresso Desk/}).click()
+    await peer.locator('html[data-theme="espresso"][data-color-scheme="dark"]').waitFor()
+    await peer.close()
+    await first.evaluate(()=>localStorage.clear())
+    await first.reload()
+    await first.locator('#prompt').waitFor()
+    await first.locator('html[data-theme="espresso"][data-color-scheme="dark"]').waitFor()
+    assert.equal(await first.locator('#settings-trigger-theme').innerText(),'Espresso Desk')
   } finally {
     await browser?.close()
     await server?.close()
@@ -1934,7 +1946,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#prompt').fill('Unsent draft stored only in SQLite')
 
     assert.deepEqual(await firstPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-      {'workspace.theme':'espresso','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
     await firstPage.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const {activeSession}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
@@ -1954,7 +1966,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await secondPage.goto(url)
     await secondPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
     assert.deepEqual(await secondPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-      {'workspace.theme':'espresso','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
     await secondPage.waitForFunction(()=>document.querySelector('#prompt')?.value==='Unsent draft stored only in SQLite')
     await secondPage.getByRole('button', {name:'Edit unsent comment: Keep alpha crisp.', exact:true}).waitFor()
     await secondPage.locator('#document-changes').click()

@@ -70,7 +70,9 @@ createInterface({input:process.stdin}).on('line',line=>{
           assert.deepEqual(explicit.source.lines[1],{line:2,text:'The worker retries three times.'})
           assert.ok(explicit.source.outline.some(section=>section.start_line===4 &&
             section.path.join(' > ')==='Operational signals'))
-          reply='Read the imported design at version 1.'
+          reply=request.includes('Why cap retries?') ?
+            'Three attempts give the endpoint time to recover. After that, the worker records the failure for review.' :
+            'Read the imported design at version 1.'
         }
       }
       send({id,result:{turn:{id:'repo-doc-turn'}}})
@@ -101,6 +103,10 @@ test('repository documents preserve Markdown through review, save, conflict reco
     '## Operational signals','','- Export attempt counts','- Record failure reasons','',
     '| Signal | Owner |','| --- | --- |','| Retries | Delivery |','',
     '[Captured source]('+href+')','','```workspace-diagram',JSON.stringify(graph),'```','',
+    '## Response contract','','Return 202 after the queue accepts the job. Completion is reported separately.','',
+    '## Idempotency','','Record the request key alongside the queued job. A duplicate request returns the existing job ID.','',
+    '## Backoff','','Space retries across the existing delivery window. If an endpoint stays unavailable, retain the failure for review.','',
+    '## Rollout','','Start with one delivery route. Compare queue acceptance times and retry counts before enabling the worker for the remaining routes.','',
   ].join('\r\n')
   const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
   const screenshots=process.env.REPO_WORKSPACE_MARKDOWN_SCREENSHOTS
@@ -223,7 +229,57 @@ else {
     assert.equal(await recovered.locator('#open').isEnabled(),false)
     assert.equal(await recovered.getByLabel('Coding agent').isEnabled(),true)
     await recovered.close()
-    await submit(page,'Read the imported design.','Read the imported design at version 1.')
+    await getButton(page,'Hide sessions').click()
+    const paper=page.getByRole('complementary',{name:'Session document'})
+    const margin=page.getByRole('region',{name:'Agent chat'})
+    const actions=page.getByRole('group',{name:'Document review actions'})
+    const prompt=page.getByRole('textbox',{name:'Message'})
+    const scroller=paper.locator('.scroll')
+    const quote='The worker retries three times.'
+    const passage=paper.getByText(quote,{exact:true})
+    await page.getByRole('heading',{name:'Margin notes'}).waitFor()
+    const [readingBounds,marginBounds]=await Promise.all([paper.boundingBox(),margin.boundingBox()])
+    assert.equal(readingBounds.x+readingBounds.width,marginBounds.x)
+    assert.ok(marginBounds.width/(readingBounds.width+marginBounds.width)>=.29)
+    assert.ok(marginBounds.width/(readingBounds.width+marginBounds.width)<=.31)
+    assert.equal(await paper.evaluate(node=>getComputedStyle(node).backgroundColor),'rgb(251, 248, 239)')
+    await passage.scrollIntoViewIfNeeded()
+    await passage.evaluate(node=>{
+      const range=document.createRange()
+      range.selectNodeContents(node)
+      const selection=document.getSelection()
+      selection.removeAllRanges()
+      selection.addRange(range)
+    })
+    await getButton(actions,'Add to chat').click()
+    await submit(page,'Why cap retries?','Three attempts give the endpoint time to recover. After that, the worker records the failure for review.')
+    const locate=margin.getByRole('button',{name:'Find [@1] in document: '+quote,exact:true})
+    await locate.waitFor()
+    await paper.locator('.document-reference-highlight').first().waitFor()
+    await locate.click()
+    if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-desktop.png')})
+
+    await prompt.fill('What should happen after the last retry?')
+    await page.setViewportSize({width:390,height:844})
+    await paper.getByRole('heading',{name:'Rollout',exact:true}).scrollIntoViewIfNeeded()
+    const scrollPosition=await scroller.evaluate(node=>node.scrollTop)
+    assert.ok(scrollPosition>0)
+    await getButton(paper,'Show chat').click()
+    assert.equal(await prompt.inputValue(),'What should happen after the last retry?')
+    await getButton(page,'Document').click()
+    assert.equal(await scroller.evaluate(node=>node.scrollTop),scrollPosition)
+    await getButton(paper,'Show chat').click()
+    await locate.click()
+    assert.ok(await scroller.evaluate(node=>node.scrollTop)<scrollPosition)
+    if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-narrow-paper.png')})
+    await paper.locator('[data-diagram-element="worker"]').press('Enter')
+    await getButton(actions,'Add to chat').click()
+    assert.match(await prompt.inputValue(),/What should happen after the last retry\?/)
+    await page.getByRole('button',{name:'Find [@1] in document',exact:true}).waitFor()
+    if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-narrow-chat.png')})
+    await page.setViewportSize({width:1320,height:860})
+    await getButton(page,'Show sessions').click()
+    await getButton(page,'Document').click()
 
     const second=await browser.newPage({viewport:{width:1080,height:750}})
     second.setDefaultTimeout(30_000)
@@ -375,8 +431,8 @@ else {
     await fresh.getByText('No Markdown files found in this workspace.').waitFor()
     await getButton(fresh,'Close repository documents').click()
     await submit(fresh,'Create a new design.','Proposed the backfill plan.')
-    await fresh.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
     await commit(fresh)
+    await fresh.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
     const appSave=await save(fresh)
     const path=appSave.getByLabel('New Markdown path')
     await path.waitFor()
@@ -702,7 +758,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByRole('heading',{name:'Rollout Plan',exact:true}).waitFor()
     await page.setViewportSize({width:390,height:844})
     await page.reload()
-    await page.getByRole('button',{name:'Find [@1] in document',exact:true}).waitFor()
+    await getButton(page,'Show chat').click()
+    await page.getByRole('button',{name:'Find [@1] in document',exact:true}).click()
     const documentButton=getButton(page,'Document')
     await documentButton.waitFor()
     if (await documentButton.getAttribute('aria-expanded')==='false') await documentButton.click()

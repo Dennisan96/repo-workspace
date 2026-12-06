@@ -1,7 +1,6 @@
 import { invoke, browserMode, subscribeArtifactUpdates } from './transport.js'
 import { chatDraftKey, mountChat } from './chat.js'
 import { findHarness, harnesses, labelForHarness, loadHarnessCatalog } from './harness-catalog.js'
-import './style.css'
 import { paintIcons, graphIcon } from './icons.js'
 import { mountArtifact } from './artifact.js'
 import { mountExistingSessions } from './existing-sessions.js'
@@ -55,11 +54,24 @@ const settingsPage = mountSettingsPage(document, {
 settingsPage.syncAppearance(appearance)
 
 function showAppearance(next) {
-  if (appearance.theme !== next.theme) applyTheme(next.theme)
+  if (appearance.theme !== next.theme) {
+    applyTheme(next.theme)
+    for (const {root} of views.values()) orderWorkspacePanes(root)
+  }
   if (appearance.docFont !== next.docFont) applyDocFont(next.docFont)
   if (appearance.uiDensity !== next.uiDensity) applyUiDensity(next.uiDensity)
   appearance = next
   settingsPage.syncAppearance(appearance)
+}
+
+function orderWorkspacePanes(root) {
+  const conversation=root.querySelector('.conversation')
+  const paper=root.querySelector('.document')
+  if (document.documentElement.dataset.theme==='manuscript') {
+    if (paper.nextElementSibling!==conversation) paper.after(conversation)
+  } else if (!(conversation.compareDocumentPosition(paper) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+    root.insertBefore(conversation,paper)
+  }
 }
 
 function saveAppearance(key, value) {
@@ -366,6 +378,7 @@ function drawSidebar() {
     nav.append(empty)
   }
   archiveFilter.setAttribute('aria-pressed',String(showArchived))
+  $('session-workspace').textContent=workspaceName(current?.folder) || ''
   $('session-title').textContent=current?.title || ''
 }
 searchSessions.oninput=drawSidebar
@@ -598,6 +611,7 @@ collapse(false,false)
 function makeView(record) {
   const template=/** @type {HTMLTemplateElement} */ ($('session-template'))
   const root=/** @type {HTMLElement} */ (template.content.firstElementChild.cloneNode(true))
+  orderWorkspacePanes(root)
   paintIcons(root)
   /**
    * @template {string} Id
@@ -641,7 +655,10 @@ function makeView(record) {
   }
   const docPane=/** @type {HTMLElement} */ (root.querySelector('aside.document'))
   const prompt=el('prompt'), status=el('status')
+  const composer=/** @type {HTMLFormElement} */ (root.querySelector('.composer'))
   const promptPlaceholder=prompt.placeholder
+  const compactDocument=matchMedia('(max-width: 800px)')
+  const manuscript=()=>document.documentElement.dataset.theme==='manuscript'
   const artifactButton=document.createElement('button')
   const artifactUpdates=document.createElement('span')
   artifactUpdates.className='document-updates'
@@ -684,7 +701,7 @@ function makeView(record) {
   let hadAttention=false
   function exposeRequest() {
     root.classList.remove('review-focus')
-    if (!docPane.hidden && matchMedia('(max-width: 800px)').matches) panel(false,'agent_input')
+    if (!docPane.hidden && compactDocument.matches) panel(false,'agent_input')
   }
   async function showReferenceDocument(reference) {
     const {docId}=reference
@@ -763,7 +780,7 @@ function makeView(record) {
     if (initializing) {pendingChatTurn=turnId;return}
     if (!root.isConnected) return
     root.classList.remove('review-focus')
-    if (!docPane.hidden && matchMedia('(max-width: 800px)').matches) panel(false,'comment_chat')
+    if (!docPane.hidden && compactDocument.matches) panel(false,'comment_chat')
     controls()
     if (!chat.locateTurn(turnId)) {
       void chat.poll(true).then(()=>{
@@ -824,7 +841,6 @@ function makeView(record) {
     el('archived-session').hidden=!sessionArchived
     prompt.closest('form').hidden=sessionArchived
     prompt.readOnly=initializing || sessionArchived || chat.composerLocked
-    prompt.placeholder=initializing ? 'Restoring draft…' : promptPlaceholder
     prompt.setAttribute('aria-busy',String(initializing))
     const folderTrigger=el('open')
     const locked=record.started || chat.hasConversationIdentity || chat.busy || choosing || initializing
@@ -880,7 +896,8 @@ function makeView(record) {
     if (!artifact.exists) {
       if(!docPane.hidden)panel(false,'artifact_unavailable')
       if(artifact.loaded && artifact.panelState) artifact.setPanelState(null)
-    } else if(!folderStale && !hadArtifact && artifact.panelState!=='closed') {
+    } else if(!folderStale && !hadArtifact && artifact.panelState!=='closed' &&
+      !(manuscript() && compactDocument.matches && !initializing && (chat.busy || record.started))) {
       panel(true,'artifact_available')
     }
     hadArtifact=artifact.exists
@@ -894,6 +911,7 @@ function makeView(record) {
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
     root.classList.toggle('has-history',record.started || chat.busy)
     root.classList.toggle('has-document',!docPane.hidden)
+    prompt.placeholder=initializing ? 'Restoring draft…' : docPane.hidden ? promptPlaceholder : 'Reply in chat…'
     if (previewWidthDoc!==artifact.docId) {
       previewWidthDoc=artifact.docId
       schedulePreviewWidth()
@@ -975,9 +993,10 @@ function makeView(record) {
   }
   el('expand-doc').onclick=()=>{const expanded=root.classList.toggle('review-focus');trace('ui.artifact_focus',{expanded});controls();artifact.fitGraph()}
   el('close-doc').onclick=()=>{panel(false,'user');controls();artifactButton.focus()}
+  el('document-chat').onclick=()=>{panel(false,'show_chat');controls();prompt.focus()}
   el('document-unsent').onclick=()=>{
     root.classList.remove('review-focus')
-    if (matchMedia('(max-width: 800px)').matches) panel(false,'feedback_ready')
+    if (compactDocument.matches) panel(false,'feedback_ready')
     controls()
     prompt.focus()
   }
@@ -1021,19 +1040,19 @@ function makeView(record) {
   chat.renderHighlights()
   prompt.onkeydown=e=>{
     if(e.key==='Enter' && !e.shiftKey && !e.isComposing && !e.defaultPrevented) {
-      e.preventDefault(); root.querySelector('form').requestSubmit()
+      e.preventDefault(); composer.requestSubmit()
     }
   }
   function attachReference(reference,editor) {
     if (editor) return chat.addReference(reference,editor)
     root.classList.remove('review-focus')
-    if (matchMedia('(max-width: 800px)').matches && !docPane.hidden) panel(false,'chat_reference')
+    if (compactDocument.matches && !docPane.hidden) panel(false,'chat_reference')
     controls()
     return chat.addReference(reference)
   }
   el('stop').onclick=()=>chat.stop()
   el('restore-session').onclick=()=>changeSession(record,{kind:'restore'}).then(()=>prompt.focus()).catch(error=>{status.textContent=String(error)})
-  root.querySelector('form').onsubmit=e=>{
+  composer.onsubmit=e=>{
     e.preventDefault()
     const queue=chat.busy
     if(initializing || record.archivedAt || choosing || archived || folderStale || !findHarness(record.harness) ||

@@ -1,5 +1,6 @@
 @import './themes.css';
 @import './settings.css';
+@import './manuscript.css';
 
 @font-face {
   font-family: Geist;
@@ -162,6 +163,8 @@ h1,h2,h3,p,figure {margin:0}
 .sent-references summary {cursor:pointer}
 .sent-reference {display:flex;align-items:baseline;gap:6px;margin-top:4px}
 .sent-reference > button {padding:2px 4px;background:var(--ref-bg)}
+.sent-reference > .sent-reference-source {min-width:0;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent;color:var(--ref-ink);text-align:left}
+.sent-reference > .sent-reference-source:hover {background:var(--ref-bg-hover)}
 .composer-message {margin-bottom:calc(var(--space-gap) + 4px)}
 .composer-message .reference-backdrop,#prompt {padding:1px 4px;font-size:15px;line-height:1.5}
 #prompt {resize:none;outline:none;border:0;box-shadow:none;background:transparent;width:100%;min-height:49px}
