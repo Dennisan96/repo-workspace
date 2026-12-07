@@ -163,6 +163,7 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
     await group.locator('.tool-history-heading').click()
     const row=group.locator('.tool-history-row').first()
     await row.locator('summary').click()
+    assert.match(await row.innerText(),/Render delivery report/)
     assert.deepEqual((await row.locator('.tool-history-result > *').allTextContents()).map(text=>text.trim()),[
       'Before the first chart.','Tool throughput','Between the two charts.','Tool forecast','After the second chart.',
     ])

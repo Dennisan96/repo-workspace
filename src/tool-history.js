@@ -36,12 +36,13 @@ export function mountToolHistory(list,images) {
     const heading=node('summary','tool-history-row-heading')
     const title=node('span','tool-history-row-title')
     const status=node('span','tool-history-row-status')
+    const detail=node('pre','tool-history-output')
     const output=node('div','tool-history-result')
     heading.append(title,status)
-    heading.onclick=event=>{if (output.hidden) event.preventDefault()}
-    root.append(heading,output)
+    heading.onclick=event=>{if (detail.hidden && output.hidden) event.preventDefault()}
+    root.append(heading,detail,output)
     group.body.append(root)
-    return {group,root,title,status,output}
+    return {group,root,title,status,detail,output}
   }
 
   function update(item) {
@@ -52,18 +53,21 @@ export function mountToolHistory(list,images) {
     }
     row.title.textContent=item.title || 'Tool call'
     row.status.textContent=item.state || 'Done'
-    const parts=item.parts?.length
-    const value=JSON.stringify(parts ? item.parts : item.detail)
+    const detail=item.detail || ''
+    if (row.detail.textContent!==detail) row.detail.textContent=detail
+    row.detail.hidden=!detail
+    const parts=Boolean(item.parts?.length)
+    const value=JSON.stringify(item.parts)
     if (row.value!==value) {
       if (parts) images.renderParts(row.output,item)
       else {
         images.clear(row.output)
-        row.output.replaceChildren(...(item.detail ? [node('pre','tool-history-output',item.detail)] : []))
+        row.output.replaceChildren()
       }
       row.value=value
     }
-    row.output.hidden=!parts && !item.detail
-    row.root.dataset.output=String(!row.output.hidden)
+    row.output.hidden=!parts
+    row.root.dataset.output=String(Boolean(detail) || parts)
     const pictures=(item.parts || []).filter(part=>part.type==='image')
     if (pictures.length) row.group.images.set(item.id,pictures)
     else row.group.images.delete(item.id)
