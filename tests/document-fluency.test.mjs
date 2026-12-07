@@ -149,16 +149,20 @@ for (const compact of [false,true]) {
     const sources=page.locator('#body [data-source-number]')
     const awaitEvidence=index=>request(page,'open_code_evidence',index)
     const sourceText=Array.from({length:9},(_,i)=>'Delivery retry step '+(i+1)).join('\n')
-    await sources.first().evaluate(source=>{
+    const readingPosition=await sources.first().evaluate(source=>{
       const pane=source.closest('.scroll')
       pane.scrollTop+=source.getBoundingClientRect().top-pane.getBoundingClientRect().top-pane.clientHeight*.69
+      return pane.scrollTop
     })
     await sources.first().click()
     const first=await awaitEvidence(0)
     await page.keyboard.press('Escape')
+    assert.ok(await sources.first().evaluate(link=>link===document.activeElement &&
+      !link.closest('.citation-cluster').classList.contains('is-expanded')))
     await sources.nth(1).click()
     await preview.getByText('Opening source…',{exact:true}).waitFor()
     const second=await awaitEvidence(1)
+    assert.equal(await sources.nth(1).evaluate(link=>link.closest('.scroll').scrollTop),readingPosition)
     const previewFrame=await frame(preview)
     const triggerFrame=await frame(sources.nth(1))
     assert.ok(previewFrame.y+previewFrame.height<=triggerFrame.y,'Use the reserved height to choose the side')

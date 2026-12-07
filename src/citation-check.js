@@ -105,7 +105,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   const sourceActivity=mountCitationSourceActivity($('citation-source-activity'),invoke)
   const checkSlot=reserveContent(checkPanel,5,checkStatus)
   const previewSlot=reserveContent(preview,4,previewStatus)
-  let target, active
+  let target, active, restoringFocus=false
   let expandedCluster=null, pinnedCluster=false, expandTimer=0, collapseTimer=0
 
   function clearClusterTimers() {
@@ -193,8 +193,8 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   }
 
   function collapseCluster(immediate=false) {
-    if (!expandedCluster) return
     clearClusterTimers()
+    if (!expandedCluster) return
     const cluster=expandedCluster
     expandedCluster=null
     pinnedCluster=false
@@ -286,7 +286,10 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
       !trigger.isConnected || !trigger.getClientRects().length) return
     const cluster=trigger.closest('.citation-cluster')
     if (cluster && !cluster.classList.contains('citation-single')) expandCluster(cluster)
+    // Closing a single source should focus its inline marker without reopening the tray.
+    restoringFocus=true
     trigger.focus({preventScroll:true})
+    restoringFocus=false
     if (passage && root.contains(passage.commonAncestorContainer)) {
       const selection=document.getSelection()
       selection.removeAllRanges()
@@ -521,6 +524,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   },{signal})
 
   root.addEventListener('focusin',event=>{
+    if (restoringFocus) return
     const trigger=sourceTrigger(event)
     const cluster=trigger?.closest('.citation-cluster')
     if (cluster) expandCluster(cluster)
