@@ -32,7 +32,24 @@
   </div>
   <div id="sidebar-scrim" aria-hidden="true" hidden></div>
   <main class="main">
-    <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-workspace"></span><span id="session-title"></span><div id="header-actions"></div></header>
+    <header class="topbar">
+      <button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button>
+      <button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button>
+      <span id="session-workspace"></span>
+      <div class="session-heading">
+        <span id="session-title"></span>
+        <button id="session-info" type="button" class="icon-button" aria-label="Copy session locator" title="Copy session locator" hidden><span data-icon="info"></span></button>
+        <p id="session-locator-status" role="status"></p>
+      </div>
+      <div id="header-actions"></div>
+      <div id="session-locator-fallback" hidden>
+        <div class="session-locator-toolbar">
+          <label for="session-locator-text">Select and copy the session locator</label>
+          <button id="session-locator-close" type="button" class="icon-button" aria-label="Close session locator" title="Close session locator"><span data-icon="close"></span></button>
+        </div>
+        <textarea id="session-locator-text" readonly rows="6"></textarea>
+      </div>
+    </header>
     <div id="workspace">
       <section id="workspace-startup" aria-label="Workspace connection">
         <p id="startup-status" role="status">Connecting to the workspace…</p>

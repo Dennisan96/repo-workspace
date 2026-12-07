@@ -10,6 +10,7 @@ import { mountCodeEvidence } from './code-evidence.js'
 import { mountRepoMarkdown } from './repo-markdown.js'
 import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
 import { mountSettingsPage } from './settings.js'
+import { mountSessionLocator } from './session-locator.js'
 import {
   applyDocFont, applyTheme, applyUiDensity, readCachedDocFont, readCachedTheme, readCachedUiDensity,
   resolveDocFont, resolveTheme, resolveUiDensity,
@@ -48,8 +49,9 @@ const views = new Map()
 const saveChains = new Map()
 const serverRecords = new Set()
 let catalogRequest=0
-let current
+let current, dataDirectory
 paintIcons(document)
+const showSessionLocator = mountSessionLocator(document.querySelector('.topbar'))
 
 let appearanceWrites = Promise.resolve()
 let pendingAppearanceWrites = 0
@@ -456,6 +458,7 @@ function drawSidebar() {
   archiveFilter.setAttribute('aria-pressed',String(showArchived))
   $('session-workspace').textContent=workspaceName(current?.folder) || ''
   $('session-title').textContent=current?.title || ''
+  showSessionLocator(current?.id, dataDirectory)
 }
 searchSessions.oninput=drawSidebar
 repositoryFilter.onchange=drawSidebar
@@ -595,6 +598,7 @@ async function refreshCatalog() {
     const requestedSidebarRevision=pendingSidebarWrites ? -1 : sidebarRevision
     const data=await invoke('list_sessions',{sessionId:current?.id || startupId})
     if (request!==catalogRequest) return
+    dataDirectory=data?.dataDirectory
     readSavedAppearance(data, requestedAppearanceRevision)
     restoreSidebar(data, requestedSidebarRevision)
     const remoteRecords=data?.sessions || []
@@ -1487,6 +1491,7 @@ async function openWorkspace() {
     const requestedAppearanceRevision = appearanceRevision
     const requestedSidebarRevision=pendingSidebarWrites ? -1 : sidebarRevision
     const stored=await invoke('list_sessions',{sessionId:startupId})
+    dataDirectory=stored?.dataDirectory
     readSavedAppearance(stored, requestedAppearanceRevision)
     records.length=0
     serverRecords.clear()
