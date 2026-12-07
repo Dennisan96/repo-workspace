@@ -352,6 +352,7 @@ h1,h2,h3,p,figure {margin:0}
 .tool-history-row[data-output=true] .tool-history-row-title::before {content:'›';display:inline-block;margin-right:5px;color:var(--muted)}
 .tool-history-row[open] .tool-history-row-title::before {transform:rotate(90deg)}
 .tool-history-row-status {flex:none;font:11px/1.4 var(--mono)}
+.tool-history :is(.tool-history-status,.tool-history-row-status) svg {width:14px;height:14px;vertical-align:-.2em}
 .tool-history-output {max-height:180px;overflow:auto;margin:2px 0 5px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-subtle);font:11px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 .approval pre {white-space:pre-wrap}
 #turn-state,#turn-message,#requests {width:min(100%,730px);flex:none}

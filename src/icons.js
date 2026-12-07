@@ -20,6 +20,7 @@ import cursor from 'lucide-static/icons/mouse-pointer-2.svg?raw'
 import squarePlus from 'lucide-static/icons/square-plus.svg?raw'
 import at from 'lucide-static/icons/at-sign.svg?raw'
 import check from 'lucide-static/icons/check.svg?raw'
+import loader from 'lucide-static/icons/loader-circle.svg?raw'
 import reopen from 'lucide-static/icons/rotate-ccw.svg?raw'
 import terminal from 'lucide-static/icons/square-terminal.svg?raw'
 import down from 'lucide-static/icons/chevron-down.svg?raw'
@@ -38,7 +39,7 @@ import expand from 'lucide-static/icons/maximize-2.svg?raw'
 import palette from 'lucide-static/icons/palette.svg?raw'
 
 const icons = {plus, sidebar, close, send, chat, folder, 'folder-open':folderOpen, home, file, book, panel, switch:toggle, layers, drive, history, workflow,
-  move, cursor, 'square-plus':squarePlus, at, check, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette, settings, 'arrow-left':arrowLeft, cpu, keyboard, expand}
+  move, cursor, 'square-plus':squarePlus, at, check, loader, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette, settings, 'arrow-left':arrowLeft, cpu, keyboard, expand}
 export function paintIcons(root) {
  for (const slot of root.querySelectorAll('[data-icon]')) {
   slot.innerHTML = icons[slot.dataset.icon]

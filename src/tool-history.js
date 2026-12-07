@@ -2,13 +2,29 @@ import { graphIcon } from './icons.js'
 import { prefersReducedMotion } from './motion.js'
 import { reconcileChildren } from './chat-dom.js'
 
-const runningStates=new Set(['working','running','in_progress','pending','started','queued'])
+const workingStates=new Set(['working','running','in_progress','started'])
+const runningStates=new Set([...workingStates,'pending','queued'])
+const completedStates=new Set(['done','completed',''])
 const terminalOutcomes=new Set(['failed','declined','interrupted','stopped','cancelled','unsupported','error'])
 const statusKey=item=>String(item.state || '').toLowerCase()
 export const toolIsRunning=item=>item.kind==='activity' && runningStates.has(statusKey(item))
 
 function node(tag,className,text='') {
   return Object.assign(document.createElement(tag),{className,textContent:text})
+}
+
+function showStatus(slot,label,icon,detail='') {
+  if (slot.title===label) return
+  slot.title=label
+  if (!icon) {
+    slot.textContent=label
+    return
+  }
+  const mark=graphIcon(icon)
+  mark.setAttribute('role','img')
+  mark.setAttribute('aria-label',label)
+  slot.replaceChildren(mark)
+  if (detail) slot.append(' '+detail)
 }
 
 function makeGroup() {
@@ -153,7 +169,9 @@ export function mountToolHistory(list,output) {
         }
         if (row.item!==item) {
           if (row.item?.title!==item.title || !row.item) row.title.textContent=item.title || 'Tool call'
-          if (row.item?.state!==item.state || !row.item) row.status.textContent=item.state || 'Done'
+          const label=item.state || 'Done'
+          const icon=workingStates.has(state) ? 'loader' : completedStates.has(state) ? 'check' : null
+          showStatus(row.status,label,icon)
           updateOutput(row.output,item,row.root.open)
           output.renderParts(row.result,item.id,item.parts || [])
           row.item=item
@@ -172,7 +190,10 @@ export function mountToolHistory(list,output) {
       }
       const summaries=running ? [running+'\u00a0running',...outcomes] : outcomes
       const status=summaries.join('\u00a0· ') || 'Done'
-      if (group.status.textContent!==status) group.status.textContent=status
+      if (running) {
+        const detail=running>1 || outcomes.length ? [running,...outcomes].join('\u00a0· ') : ''
+        showStatus(group.status,status,'loader',detail)
+      } else showStatus(group.status,status,outcomes.length ? null : 'check')
       group.heading.setAttribute('aria-label',run.length+(run.length===1 ? ' tool call, ' : ' tool calls, ')+status)
       group.root.dataset.state=outcomes.length ? 'attention' : running ? 'running' : 'done'
       children.push(group.root)

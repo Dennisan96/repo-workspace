@@ -1255,7 +1255,7 @@ test('tool history reports a failed source search among 36 calls and follows tra
 
   const groups=page.locator('#messages > .tool-history')
   const first=groups.first()
-  await first.getByText('2 running',{exact:true}).waitFor()
+  await first.getByRole('img',{name:'2 running',exact:true}).waitFor()
   assert.equal(await groups.count(),1)
   assert.equal(await first.locator('.tool-history-row').first().isVisible(),false)
   await first.locator('.tool-history-heading').press('Enter')
@@ -1265,7 +1265,7 @@ test('tool history reports a failed source search among 36 calls and follows tra
 
   const failed=activity('b','Run command','rg -n obsoleteTheme src\nProcess exited with code 1','Failed')
   state.update(0,{items:[failed]})
-  await first.getByText('1 running · 1 failed',{exact:true}).waitFor()
+  await first.locator('.tool-history-heading').getByRole('img',{name:'1 running · 1 failed',exact:true}).waitFor()
 
   state.complete(0,[
     activity('a','Run command','git status --short\n M src/theme.js','Done'),
@@ -1280,7 +1280,7 @@ test('tool history reports a failed source search among 36 calls and follows tra
   assert.equal(await first.locator('.tool-history-row').count(),36)
   assert.equal(await page.locator('.approval').count(),0)
   assert.equal(await groups.count(),2)
-  assert.equal(await groups.last().locator('.tool-history-status').textContent(),'Done')
+  await groups.last().locator('.tool-history-heading').getByRole('img',{name:'Done',exact:true}).waitFor()
   assert.equal(await groups.last().locator('.tool-history-row').first().isVisible(),false)
   const order=await page.locator('#messages > *').evaluateAll(elements=>elements.map(el=>
     el.querySelector('.message-body, .tool-history-count').textContent.trim()))
@@ -1309,8 +1309,8 @@ test('tool history keeps mixed terminal outcomes readable while calls are runnin
   const states=['Working','Queued','Failed','Declined','Interrupted','Stopped','Cancelled','Canceled','Unsupported','Error','ERROR','Done']
   await state.accept(0,{items:states.map((state,i)=>({id:'tool-'+i,kind:'activity',title:'Tool '+(i+1),state}))})
   const group=page.locator('#messages > .tool-history')
-  const status=group.getByText('2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',{exact:true})
-  await status.waitFor()
+  const status=group.locator('.tool-history-status')
+  await status.getByRole('img',{name:'2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',exact:true}).waitFor()
   for (const width of [1280,900,390,320]) {
     await page.setViewportSize({width,height:740})
     const heading=await group.locator('.tool-history-heading').boundingBox()
@@ -1336,7 +1336,14 @@ test('tool history keeps mixed terminal outcomes readable while calls are runnin
   await page.reload()
   await status.waitFor()
   await group.locator('.tool-history-heading').press('Enter')
-  assert.deepEqual(await group.locator('.tool-history-row-status').allTextContents(),states)
+  const statuses=group.locator('.tool-history-row-status')
+  assert.deepEqual(await statuses.evaluateAll(nodes=>nodes.map(el=>el.title)),states)
+  assert.deepEqual((await statuses.allTextContents()).map(text=>text.trim()),
+    states.map(state=>['Working','Done'].includes(state) ? '' : state))
+  const spinner=statuses.first().getByRole('img',{name:'Working',exact:true})
+  await spinner.waitFor()
+  await page.emulateMedia({reducedMotion:'reduce'})
+  assert.equal(await spinner.evaluate(el=>getComputedStyle(el).animationName),'none')
 })
 
 test('Claude tool results update the same collapsed activity group',async t=>{
@@ -1351,7 +1358,7 @@ test('Claude tool results update the same collapsed activity group',async t=>{
   ]})
   const group=page.locator('.tool-history')
   await group.getByText('2 tool calls',{exact:true}).waitFor()
-  assert.equal(await group.locator('.tool-history-status').textContent(),'Done')
+  await group.locator('.tool-history-heading').getByRole('img',{name:'Done',exact:true}).waitFor()
   assert.equal(await group.locator('.tool-history-row').first().isVisible(),false)
   await group.locator('.tool-history-heading').click()
   assert.deepEqual(await group.locator('.tool-history-row-title').allTextContents(),['Read','Read'])
