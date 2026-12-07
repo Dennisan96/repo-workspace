@@ -1,4 +1,3 @@
-import { markdown } from './markdown.js'
 import { prefersReducedMotion } from './motion.js'
 
 const graphemes=new Intl.Segmenter(undefined,{granularity:'grapheme'})
@@ -20,8 +19,8 @@ function extendsText(before,after) {
   return before instanceof Element && after instanceof Element &&
     before.attributes.length===after.attributes.length &&
     [...before.attributes].every(({name,value})=>after.getAttribute(name)===value) &&
-    before.childNodes.length===after.childNodes.length &&
-    [...before.childNodes].every((child,index)=>extendsText(child,after.childNodes[index]))
+    (after.hasAttribute('data-chat-image') || (before.childNodes.length===after.childNodes.length &&
+      [...before.childNodes].every((child,index)=>extendsText(child,after.childNodes[index]))))
 }
 
 function patch(before,after) {
@@ -38,6 +37,8 @@ function patch(before,after) {
   for (const {name,value} of after.attributes) {
     if (before.getAttribute(name)!==value) before.setAttribute(name,value)
   }
+  // The output renderer owns thumbnail nodes inside Markdown image slots.
+  if (after.hasAttribute('data-chat-image')) return
   const next=[...after.childNodes]
   for (const [index,child] of next.entries()) {
     const current=before.childNodes[index]
@@ -50,7 +51,7 @@ function patch(before,after) {
 
 // Markdown-it resolves references against the whole message. Compare each
 // top-level token group so that only changed blocks move or mutate in the DOM.
-function renderedBlocks(source) {
+function renderedBlocks(markdown,source) {
   /** @type {Record<string,unknown>} */
   const env={}
   const tokens=markdown.parse(source,env)
@@ -65,7 +66,7 @@ function renderedBlocks(source) {
   return blocks
 }
 
-export function mountChatMarkdown(body,changed) {
+export function mountChatMarkdown(body,markdown,changed) {
   const template=document.createElement('template')
   const blocks=[]
   let target='', visible='', frame=0, deadline=0, live=false, deferred=false
@@ -74,7 +75,7 @@ export function mountChatMarkdown(body,changed) {
   function paint(text) {
     visible=text
     deferred=false
-    const next=renderedBlocks(text)
+    const next=renderedBlocks(markdown,text)
     for (let i=0;i<Math.max(blocks.length,next.length);i++) {
       const old=blocks[i], html=next[i]
       if (old?.html===html) continue

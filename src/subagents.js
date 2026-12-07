@@ -1,5 +1,4 @@
 import { graphIcon } from './icons.js'
-import { mountChatMarkdown } from './chat-markdown.js'
 import { mountChatScroll } from './chat-scroll.js'
 import { mountToolHistory } from './tool-history.js'
 
@@ -13,7 +12,7 @@ function displayStatus(node,state) {
   node.dataset.state=statusStyle(state)
 }
 
-export function mountSubagents(root,openLink,images) {
+export function mountSubagents(root,openLink,output) {
   const button=element('button','subagent-trigger')
   const summary=element('span','subagent-count')
   button.type='button'
@@ -30,18 +29,18 @@ export function mountSubagents(root,openLink,images) {
   const scroll=$('subagent-transcript-content'), history=$('subagent-entries'), empty=$('subagent-empty')
   const approvals=$('subagent-requests'), error=$('subagent-error')
   const rows=new Map(), children=new Map(), messages=new Map(), pending=new Map(), errors=new Map()
-  const follow=mountChatScroll(scroll,$('subagent-jump'),history)
+  const follow=mountChatScroll(scroll,$('subagent-jump'),history,()=>!output.open)
   const anchors=new Map()
-  let tools=mountToolHistory(history,images), selected, needsInput=0
+  let tools=mountToolHistory(history,output), selected, needsInput=0
 
   function select(id) {
     if (selected && dialog.open && scroll.clientHeight) anchors.set(selected,follow.capture())
     selected=id
     for (const view of messages.values()) view.renderer?.dispose()
     messages.clear()
-    images.clear(history)
+    output.clear(history)
     history.replaceChildren()
-    tools=mountToolHistory(history,images)
+    tools=mountToolHistory(history,output)
     follow.pause()
     list.hidden=Boolean(id)
     transcript.hidden=!id
@@ -65,7 +64,7 @@ export function mountSubagents(root,openLink,images) {
     const ids=new Set(entries.map(entry=>entry.id))
     for (const [id,view] of messages) {
       if (!ids.has(id)) {
-        images.clear(view.card)
+        output.clear(view.card)
         view.renderer?.dispose()
         messages.delete(id)
       }
@@ -78,15 +77,12 @@ export function mountSubagents(root,openLink,images) {
         const speaker=entry.kind==='user' ? 'Assigned task' : entry.kind==='notice' ? 'Task summary' : child.name
         const body=element('div','message-body')
         card.append(element('span','byline',speaker),body)
-        const renderer=entry.kind==='assistant' ? mountChatMarkdown(body,follow.changed) : null
+        const renderer=entry.kind==='assistant' ? output.mountAssistant(body,follow.changed) : null
         view={card,body,renderer,text:undefined}
         messages.set(entry.id,view)
       }
       const text=entry.text || ''
-      if (view.renderer) {
-        view.renderer.render(text,entry.id===live)
-        images.renderOutput(view.card,entry.parts)
-      }
+      if (view.renderer) view.renderer.render(entry,entry.id===live)
       else if (view.text!==text) view.body.textContent=text
       view.text=text
       return view.card

@@ -1,5 +1,5 @@
 import './chat-fluency.css'
-import { mountChatMarkdown } from './chat-markdown.js'
+import { mountChatOutput } from './chat-output.js'
 import { mountChatScroll } from './chat-scroll.js'
 import { mountChatStream } from './chat-stream.js'
 import { mountChatComposer } from './chat-composer.js'
@@ -9,7 +9,7 @@ import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { mountCommandPicker, remapDraftSkills } from './command-picker.js'
 import { graphIcon } from './icons.js'
-import { readImageFile, mountChatImages } from './chat-images.js'
+import { readImageFile, renderDraftImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
 import { mountToolHistory, toolIsRunning } from './tool-history.js'
 import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
@@ -41,9 +41,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
   const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed)
-  const chatImages=mountChatImages(id=>call('read_session_image',{id}))
-  const toolHistory=mountToolHistory(list,chatImages)
-  const scroll=mountChatScroll(list,$('jump-to-latest'))
+  const readImage=id=>call('read_session_image',{id})
+  const output=mountChatOutput(root,readImage)
+  const toolHistory=mountToolHistory(list,output)
+  const scroll=mountChatScroll(list,$('jump-to-latest'),list,()=>!output.open)
   const layout=mountChatComposer(root,prompt,scroll.changed)
   const markdown=new Map(), referenceChips=new Map(), userContent=new WeakMap()
   const entries=new Map(), cards=new Map(), requests=new Map()
@@ -54,7 +55,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (/^https?:\/\//i.test(link.href)) call('open_link',{url:link.href}).catch(error=>{status.textContent=String(error)})
     }
   }
-  const subagents=mountSubagents(root,openLink,chatImages)
+  const subagents=mountSubagents(root,openLink,output)
   const localSubmissions=new Map()
   let turn=null,remote=null,remoteHarness,settings={},revision,nativeHandoff=false
   /** @type {{id:string,references:{id:string}[],uncertain?:boolean} | null} */
@@ -82,7 +83,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   function setImages(next) {
     if (sameValue(images,next)) return
     images=next
-    chatImages.render(attachmentList,images,id=>void changeImages(async update=>{
+    renderDraftImages(attachmentList,images,readImage,id=>void changeImages(async update=>{
       await update(()=>call('remove_session_image',{id}))
       requestAnimationFrame(()=>$('attach-image').focus())
     }))
@@ -616,7 +617,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     latestAssistant=nextAssistant
     for (const [id,card] of cards) {
       if (keep.has(id)) continue
-      chatImages.clear(card)
+      output.clear(card)
       markdown.get(id)?.dispose()
       markdown.delete(id)
       cards.delete(id)
@@ -642,8 +643,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         if (delivery.textContent!==item.pending) delivery.textContent=item.pending
       } else delivery?.remove()
       if (item.kind==='assistant') {
-        if (!markdown.has(id)) markdown.set(id,mountChatMarkdown(body,scroll.changed))
-        chatImages.renderOutput(card,item.parts)
+        if (!markdown.has(id)) markdown.set(id,output.mountAssistant(body,scroll.changed))
         return card
       }
       if (item.kind==='user') {
@@ -651,7 +651,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         if (userContent.get(card)===content) return card
         userContent.set(card,content)
       }
-      const existingImages=body.querySelector('.sent-images')
+      const existingImages=card.querySelector('.sent-images')
       if(item.kind==='user' && !item.pending && item.references?.length && item.displayText!==undefined) {
         const body=node('div','sent-draft')
         body.append(...referenceFragments(item.displayText,item.references))
@@ -691,14 +691,17 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (item.kind==='user' && item.images?.length) {
         const attachments=existingImages || node('ul','chat-images sent-images')
         attachments.setAttribute('aria-label','Sent images')
-        chatImages.render(attachments,item.images)
-        body.append(attachments)
+        output.renderSent(attachments,item)
+        if (!existingImages) body.after(attachments)
+      } else if (existingImages) {
+        output.clear(existingImages)
+        existingImages.remove()
       }
       return card
     })
     for (const id of dirty) {
       const item=entries.get(id)
-      if (item?.kind==='assistant') markdown.get(id)?.render(item.text || '',id===latestAssistant,frameTime!==undefined)
+      if (item?.kind==='assistant') markdown.get(id)?.render(item,id===latestAssistant,frameTime!==undefined)
     }
     dirty.clear()
     scroll.changed()
@@ -1333,7 +1336,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       agentSettings.dispose()
       commandPicker.dispose()
       disposeHighlights()
-      chatImages.dispose()
+      output.dispose()
       syncChannel?.removeEventListener('message',draftChangedElsewhere)
       document.removeEventListener('visibilitychange',visibilityChanged)
     },

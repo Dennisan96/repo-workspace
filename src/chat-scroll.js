@@ -2,7 +2,7 @@ import { prefersReducedMotion, scrollIntoViewSmooth } from './motion.js'
 
 const scrollKeys=new Set(['ArrowDown','ArrowUp','PageDown','PageUp','Home','End',' '])
 
-export function mountChatScroll(scroller,jump,content=scroller) {
+export function mountChatScroll(scroller,jump,content=scroller,canFollow=()=>true) {
   let pinned=true, frame=0, expected, paused=false, restoreFrame=0
   const listeners=new AbortController()
   const options={signal:listeners.signal,passive:true}
@@ -22,7 +22,7 @@ export function mountChatScroll(scroller,jump,content=scroller) {
   function available() {return !paused && scroller.isConnected && scroller.clientHeight>0}
   function follow() {
     frame=0
-    if (!available() || !pinned || selected()) return
+    if (!available() || !pinned || !canFollow() || selected()) return
     const top=scroller.scrollTop, destination=bottom(), distance=destination-top
     scroller.scrollTop=distance<=2 || prefersReducedMotion() ? destination : top+Math.max(2,distance*.32)
     expected=scroller.scrollTop

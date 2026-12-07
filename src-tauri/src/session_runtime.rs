@@ -713,7 +713,13 @@ impl Worker {
         }
         self.seq += 1;
         self.snapshot.stream_cursor = Some(self.updates.cursor(&self.run_id, self.seq));
-        let result = if outputs.is_empty() {
+        let completed = self.saved.active()
+            && self
+                .snapshot
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.state == Status::Completed);
+        let result = if outputs.is_empty() && !completed {
             self.disk.write(&self.saved, &self.snapshot, false)?;
             self.disk.results.recv()??
         } else {

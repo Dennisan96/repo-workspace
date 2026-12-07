@@ -2512,3 +2512,88 @@ fn preview_receipts_isolate_claims_and_discard_abandoned_results_on_recovery() -
     assert!(preview_receipts::stage(&mut db, CHAT, RUN, None, &mut preview).is_err());
     Ok(())
 }
+
+#[test]
+fn completed_markdown_images_reuse_only_authorized_native_images() -> Result<()> {
+    use crate::output_images::{Content, Output, Part, Source};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{codecs::png::PngEncoder, ImageEncoder};
+
+    let fixture = WorkspaceFixture::new()?;
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(
+        &[32, 96, 128, 255],
+        1,
+        1,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    fs::write(fixture.repo.join("local (x).png"), &png)?;
+    fs::write(fixture.home.join("provider.png"), &png)?;
+    let outside = fixture.home.join("provider.png");
+    let alias = fixture.home.join("outside-alias.png");
+    fs::write(&alias, &png)?;
+    std::os::unix::fs::symlink(&alias, fixture.repo.join("escape.png"))?;
+    let text = format!(
+        "Before ![inline](local%20\\(x\\).png) between ![repeat](local%20\\(x\\).png).\n\n\
+         ![authorized](<{}>) ![outside](<{}>) ![symlink](escape.png)\n\n\
+         `![inline code](ignored.png)`\n\n```md\n![code block](ignored.png)\n```",
+        outside.display(),
+        alias.display()
+    );
+    let (mut db, _lock, original) = fixture.claim(&submission(&fixture, RUN, 0))?;
+    let identity = folder_identity(&fixture.repo)?;
+    let folder = (fixture.repo.as_path(), identity.as_str());
+    let answer = format!("{RUN}:answer");
+    let mut active = original.clone();
+    active.accept("codex", false);
+    active.publish(json!({"id":answer,"kind":"assistant","text":text}), false);
+    session_store::update_with_output(
+        &mut db,
+        CHAT,
+        &original,
+        &mut active,
+        folder,
+        &[(
+            answer,
+            Output::Parts(vec![Part {
+                slot: 0,
+                content: Content::Image {
+                    source: Source::Inline {
+                        mime: "image/png".into(),
+                        base64: STANDARD.encode(&png),
+                    },
+                    caption: Some("Native chart".into()),
+                },
+            }]),
+        )],
+    )?;
+    let native_id = active.chat["items"][1]["parts"][0]["imageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(active.chat["items"][1]["markdownImages"].is_null());
+    let mut complete = active.clone();
+    complete.chat["items"][1]["parts"][0]["sourcePath"] = json!(outside);
+    fs::write(&outside, "The provider replaced the file after saving its output.")?;
+    complete.finish(session_store::Status::Completed, None);
+    session_store::update_with_output(&mut db, CHAT, &active, &mut complete, folder, &[])?;
+    let item = &complete.chat["items"][1];
+    assert_eq!(item["text"], text);
+    assert_eq!(item["parts"][0]["caption"], "Native chart");
+    assert_eq!(item["parts"][0]["slot"], 0);
+    let bindings = item["markdownImages"].as_array().unwrap();
+    assert_eq!(bindings.len(), 5);
+    for (slot, binding) in bindings.iter().take(3).enumerate() {
+        assert_eq!(binding["imageId"], native_id);
+        assert_eq!(binding["slot"], slot);
+    }
+    assert_ne!(bindings[0]["destination"], bindings[2]["destination"]);
+    for binding in &bindings[3..] {
+        assert!(binding["reason"].is_string());
+        assert!(binding["imageId"].is_null());
+    }
+    fs::remove_file(fixture.repo.join("local (x).png"))?;
+    let stored = session_store::read(&db, CHAT)?;
+    assert_eq!(stored.chat["items"][1], *item);
+    Ok(())
+}

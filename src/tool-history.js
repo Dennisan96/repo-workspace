@@ -73,10 +73,12 @@ function makeRow() {
   const title=node('span','tool-history-row-title')
   const status=node('span','tool-history-row-status')
   const output=node('pre','tool-history-output')
+  const result=node('div','tool-history-result chat-output-parts')
+  result.hidden=true
   heading.append(title,status)
   heading.onclick=event=>{if (root.dataset.output!=='true') event.preventDefault()}
-  root.append(heading,output)
-  return {root,title,status,output,group:null,item:null}
+  root.append(heading,output,result)
+  return {root,title,status,output,result,group:null,item:null}
 }
 
 function updateOutput(output,item,open) {
@@ -95,7 +97,7 @@ function updateOutput(output,item,open) {
   output.scrollTop=following ? output.scrollHeight : top
 }
 
-export function mountToolHistory(list,images) {
+export function mountToolHistory(list,output) {
   const rows=new Map(), progress=new Map()
   function reconcile(items,card) {
     const children=[], used=new Set(), groups=new Set()
@@ -131,7 +133,7 @@ export function mountToolHistory(list,images) {
       const group=run.map(item=>rows.get(item.id)?.group).find(group=>group && !groups.has(group)) || makeGroup()
       groups.add(group)
       group.root.dataset.chatItem=run[0].id
-      const counts=new Map()
+      const counts=new Map(), pictures=[]
       const members=run.map(item=>{
         used.add(item.id)
         let row=rows.get(item.id)
@@ -146,11 +148,14 @@ export function mountToolHistory(list,images) {
         const live=toolIsRunning(item), terminal=terminalOutcomes.has(outcome)
         const bucket=live ? 'running' : terminal ? outcome : 'done'
         counts.set(bucket,(counts.get(bucket) || 0)+1)
+        for (const part of item.parts || []) {
+          if (part.type==='image') pictures.push({id:item.id,part})
+        }
         if (row.item!==item) {
           if (row.item?.title!==item.title || !row.item) row.title.textContent=item.title || 'Tool call'
           if (row.item?.state!==item.state || !row.item) row.status.textContent=item.state || 'Done'
           updateOutput(row.output,item,row.root.open)
-          images.renderOutput(row.root,item.parts)
+          output.renderParts(row.result,item.id,item.parts || [])
           row.item=item
           row.root.dataset.output=String(!row.output.hidden || Boolean(item.parts?.length))
           row.root.dataset.state=live ? 'running' : terminal ? 'attention' : 'done'
@@ -171,9 +176,21 @@ export function mountToolHistory(list,images) {
       group.heading.setAttribute('aria-label',run.length+(run.length===1 ? ' tool call, ' : ' tool calls, ')+status)
       group.root.dataset.state=outcomes.length ? 'attention' : running ? 'running' : 'done'
       children.push(group.root)
+      const picture=pictures.find(({part})=>part.imageId) || pictures[0]
+      const key=picture ? JSON.stringify(picture) : null
+      if (group.shortcutKey!==key) {
+        group.shortcut=null
+        if (picture) {
+          const {id,part}=picture
+          group.shortcut=node('div','tool-image-shortcut')
+          group.shortcut.append(output.toolShortcut(part,id+':shortcut:'+part.slot))
+        }
+        group.shortcutKey=key
+      }
+      if (group.shortcut) children.push(group.shortcut)
     }
     for (const [id,row] of rows) if (!used.has(id)) {
-      images.clear(row.root)
+      output.clear(row.root)
       rows.delete(id)
     }
     for (const id of progress.keys()) if (!used.has(id)) progress.delete(id)
