@@ -23,12 +23,13 @@ const messageFor=error=>String(error?.message || error)
 
 export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
 
-function formatReference({id,number,label,excerpt,comment,suggestion,anchor,baseProposalId,codeEvidenceId,docPath,docTitle}, includeId=false, includeDoc=false) {
+function formatReference({id,number,label,excerpt,comment,suggestion,anchor,baseProposalId,codeEvidenceId,docPath,docTitle,replyToCommentId}, includeId=false, includeDoc=false) {
   const quote=excerpt ? '\n'+excerpt.split('\n').map(line=>'> '+line).join('\n') : ''
-  const kind=codeEvidenceId ? 'Code evidence for ' : comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
+  const kind=codeEvidenceId ? 'Code evidence for ' : replyToCommentId ? 'Follow-up on ' :
+    comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
   const docContext=includeId && includeDoc && !codeEvidenceId ? (docPath ? ' · Document: '+docPath : docTitle ? ' · Document: '+docTitle : '') : ''
-  const ids=includeId?(comment?' · Comment ID: '+id:'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
+  const ids=includeId?(comment?' · Comment ID: '+(replyToCommentId || id):'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
     (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:'')+docContext:''
   const group=includeId && anchor?.members ? '\n\nSelected diagram group members:\n'+anchor.members.map(member=>
     '- '+member.kind+' '+member.id+' '+JSON.stringify(member.label)+
@@ -441,6 +442,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
         ? assistantReplies.get(item.id)
         : null
       for (const reference of references) {
+        if (reference.replyToCommentId) continue
         if (!comments.has(reference.id)) comments.set(reference.id,{reference,reply,turnId:item.id,sessionId:record.id})
       }
     }
@@ -498,14 +500,15 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       insert.type='button'
       const draft=pending.includes(reference)
       const canEdit=draft && (reference.comment || reference.suggestion?.editable)
+      const kind=reference.replyToCommentId ? 'reply' : reference.comment ? 'comment' : 'suggestion'
       insert.setAttribute('aria-label',canEdit
-        ? 'Edit unsent '+(reference.comment?'comment':'suggestion')+': '+label
+        ? 'Edit unsent '+kind+': '+label
         : 'Insert '+tokenFor(reference.number)+' for '+label+' at the cursor')
       const icon=reference.codeEvidenceId ? 'code' : reference.comment ? 'chat' : reference.suggestion ? 'cursor' : 'file'
       const badge=node('button','reference-token reference-locate',tokenFor(reference.number))
       badge.type='button'
       badge.setAttribute('aria-label',reference.codeEvidenceId ? 'Open code for '+tokenFor(reference.number) : 'Find '+tokenFor(reference.number)+' in document')
-      badge.disabled=!(reference.codeEvidenceId || referenceAnchor(reference))
+      badge.disabled=!(reference.codeEvidenceId || reference.replyToCommentId || referenceAnchor(reference))
       badge.onclick=()=>locateReference(reference)
       insert.append(graphIcon(icon),node('span','reference-label',label))
       insert.disabled=Boolean(canEdit && sending(reference.id))
@@ -686,10 +689,11 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
             source.setAttribute('aria-label','Open code evidence '+referenceLabel(reference))
             source.onclick=()=>locateReference(reference)
             row.append(source)
-          } else if (referenceAnchor(reference)) {
-            const source=node('button','sent-reference-source',reference.excerpt || referenceLabel(reference))
+          } else if (reference.replyToCommentId || referenceAnchor(reference)) {
+            const label=reference.replyToCommentId ? referenceLabel(reference) : reference.excerpt || referenceLabel(reference)
+            const source=node('button','sent-reference-source',label)
             source.type='button'
-            source.title=reference.excerpt || referenceLabel(reference)
+            source.title=label
             source.setAttribute('aria-label','Find '+tokenFor(reference.number)+' in document: '+source.title)
             source.onclick=()=>locateReference(reference)
             row.append(source)
@@ -1352,6 +1356,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     get runId(){return activeTurn(turn) ? turn.runId : undefined},
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
     pendingFeedback,saveFeedback,addFeedbackBatch,reconcileSuggestions,commentReferences,
+    revealFeedback(id){referenceChips.get(id)?.item.scrollIntoView({block:'nearest',inline:'nearest'})},
     canEditFeedback(id){return !sending(id) && pendingFeedback().some(item=>item.id===id)},
     renderHighlights,
     addReference(reference,editor=prompt) {

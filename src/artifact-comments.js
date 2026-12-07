@@ -14,7 +14,7 @@ export function isAddressedCommentReply({reply,author_kind,source}) {
 export function mountArtifactComments(root,{
   getDocument,getHistorical,getChatThreads,isBusy,isEditing,beginEdit,endEdit,controls,
   beforeOpen,showPanel,showPeek,restoreReview,referenceTarget,locateAnchor,showChatTurn,
-  openLink,callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,
+  openLink,callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,saveReply,revealDraft,
 }) {
   const $=id=>root.querySelector('#'+id)
   const commentsButton=$('document-comments'), commentPanel=$('comment-panel')
@@ -30,18 +30,11 @@ export function mountArtifactComments(root,{
   const resolvedCount=part('span','comment-resolved-count','')
   summary.append(resolvedCount)
   archive.append(summary)
-  const panelCards=new Map(), peekCards=new Map(), drafts=new Map(), receipts=new Map()
-  const encoder=new TextEncoder()
+  const panelCards=new Map(), peekCards=new Map(), drafts=new Map()
   let peekAnchor, peekReplyId, peekTarget, peekPlacement, peekExit
 
   function threadKey(docId,id) {
     return JSON.stringify([docId,id])
-  }
-
-  function insertReceipt(entries,receipt) {
-    const index=entries.findIndex(entry=>entry.version>receipt.version || (entry.version===receipt.version &&
-      entry.source==='direct' && entry.reply_id>receipt.reply_id))
-    entries.splice(index<0 ? entries.length : index,0,receipt)
   }
 
   function sync(canImport) {
@@ -75,16 +68,9 @@ export function mountArtifactComments(root,{
     const replies=new Map(), canonicalAgentReplies=new Set(), transitions=new Map()
     for (const item of doc?.addressed_comments || []) {
       if (item.reply && item.author_kind!=='human') canonicalAgentReplies.add(item.comment_id)
-      if (receipts.size && item.reply_id!=null && item.source==='direct') receipts.delete(threadKey(doc.doc_id,item.reply_id))
       if (item.version>version) continue
       const entries=replies.get(item.comment_id) || []
       entries.push(item)
-      replies.set(item.comment_id,entries)
-    }
-    for (const item of receipts.values()) {
-      if (item.doc_id!==doc?.doc_id || (historical && item.version>version)) continue
-      const entries=replies.get(item.comment_id) || []
-      insertReceipt(entries,item)
       replies.set(item.comment_id,entries)
     }
     if (historical) {
@@ -124,6 +110,7 @@ export function mountArtifactComments(root,{
     if (entry?.composer && !entry.composer.form.hidden) focusComposer(entry.composer)
     else (entry?.card || $('comment-heading')).focus()
     trace('artifact.comments_opened',{version:getHistorical()?.version ?? getDocument().version})
+    return Boolean(entry)
   }
   function closeComments(focus=true) {
     if (commentPanel.hidden) return
@@ -389,10 +376,7 @@ export function mountArtifactComments(root,{
       input.value=draft.text
       input.setSelectionRange(...draft.selection)
     }
-    if (input.readOnly!==draft.posting) input.readOnly=draft.posting
-    const label=draft.posting ? 'Posting…' : draft.retry?.reply===draft.text.trim() ? 'Retry reply' : 'Post reply'
-    if (submit.textContent!==label) submit.textContent=label
-    const disabled=draft.posting || !draft.text.trim()
+    const disabled=!draft.text.trim()
     if (submit.disabled!==disabled) submit.disabled=disabled
     if (feedback.textContent!==draft.message) feedback.textContent=draft.message
   }
@@ -407,7 +391,7 @@ export function mountArtifactComments(root,{
   function toggleReply(entry,peek) {
     let draft=drafts.get(entry.key)
     if (!draft) {
-      draft={expanded:false,text:'',selection:[0,0,'none'],message:'',posting:false,retry:null}
+      draft={expanded:false,text:'',selection:[0,0,'none'],message:''}
       drafts.set(entry.key,draft)
     }
     draft.expanded=!draft.expanded
@@ -433,7 +417,7 @@ export function mountArtifactComments(root,{
     input.id=label.htmlFor
     input.rows=2
     input.setAttribute('aria-describedby',entry.original.id)
-    const submit=part('button','secondary','Post reply')
+    const submit=part('button','secondary','Save reply')
     submit.type='submit'
     const feedback=part('p','comment-reply-feedback','')
     feedback.setAttribute('role','status')
@@ -461,53 +445,30 @@ export function mountArtifactComments(root,{
     }
     form.onsubmit=event=>{
       event.preventDefault()
-      void postReply(entry,draft)
+      queueReply(entry,draft)
     }
   }
 
-  async function postReply(entry,draft) {
+  function queueReply(entry,draft) {
     const {key,docId}=entry
-    const {input,submit}=entry.composer
-    const commentId=entry.thread.reference.id
     const reply=draft.text.trim()
-    if (!entry.canReply || draft.posting || !reply) return
-    if (encoder.encode(reply).length>4000) {
-      draft.message='Reply is too long. Shorten it and try again.'
-      syncDraft(key)
-      return
-    }
-    if (document.activeElement===submit) input.focus({preventScroll:true})
-    const operationId=draft.retry?.reply===reply ? draft.retry.operationId : crypto.randomUUID()
-    draft.retry={reply,operationId}
-    draft.posting=true
-    draft.message=''
-    syncDraft(key)
+    if (!entry.canReply || !draft.expanded || !reply) return
+    const {id,label,excerpt,anchor,version,docPath,docTitle}=entry.thread.reference
+    let saved
     try {
-      const receipt=await callDocument('post_comment_reply',{docId,commentId,operationId,reply})
-      if (receipt?.status!=='posted') throw new Error('Could not confirm the reply. Try again.')
-      receipts.set(threadKey(docId,receipt.reply_id),receipt)
-      // Show the receipt immediately, keeping the composer and surrounding cards in place.
-      for (const cards of [panelCards,peekCards]) {
-        const current=cards.get(key)
-        if (!current || getHistorical() || getDocument()?.doc_id!==docId) continue
-        const addresses=[...current.thread.addresses]
-        if (!addresses.some(item=>item.source==='direct' && item.reply_id===receipt.reply_id)) {
-          insertReceipt(addresses,receipt)
-          current.thread={...current.thread,addresses}
-          patchConversation(current,current.thread)
-        }
-      }
-      draft.text=''
-      draft.selection=[0,0,'none']
-      draft.retry=null
-      draft.message='Reply posted.'
-      void refresh().catch(()=>{})
+      saved=saveReply({label,excerpt,anchor,version,docId,docPath,docTitle,replyToCommentId:id},reply)
     } catch (error) {
       draft.message=error.message || String(error)
-    } finally {
-      draft.posting=false
       syncDraft(key)
+      entry.composer.input.focus({preventScroll:true})
+      return
     }
+    draft.expanded=false
+    draft.text=''
+    draft.selection=[0,0,'none']
+    draft.message=''
+    syncDraft(key)
+    revealDraft(saved.id)
   }
   async function updateCommentStatus(id,button,resolution) {
     if (isEditing() || getHistorical() || isBusy()) return
@@ -582,7 +543,7 @@ export function mountArtifactComments(root,{
   }
 
   return {
-    sync,close:closeComments,render:renderComments,threads:inlineCommentThreads,
+    sync,open:openComments,close:closeComments,render:renderComments,threads:inlineCommentThreads,
     openThreads:()=>commentThreads().filter(thread=>!thread.resolution),
     openPeek:openCommentPeek,closePeek:closeCommentPeek,renderPeek:renderCommentPeek,positionPeek:positionCommentPeek,
     get anchor() { return peekAnchor },

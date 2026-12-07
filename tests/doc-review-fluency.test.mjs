@@ -246,8 +246,11 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   await first.waitFor({state:'detached'})
   assert.equal(await reply.evaluate(node=>node===window.replyDraftNode),true)
   assert.equal(await reply.inputValue(),followUp)
-  await button(second,'Post reply').click()
-  await second.locator('.comment-reply-human').getByText(followUp,{exact:true}).waitFor()
+  await button(second,'Save reply').click()
+  await reply.waitFor({state:'hidden'})
+  await button(page,'Edit unsent reply: '+followUp).waitFor()
+  assert.equal(await second.locator('.comment-reply-human').count(),0)
+  assert.equal(await second.getByText('Reply posted.',{exact:true}).count(),0)
   await capture('desktop-group-peek')
   await button(peek,'Close comment preview').click()
 
