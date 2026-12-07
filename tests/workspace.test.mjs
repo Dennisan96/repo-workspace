@@ -56,7 +56,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
   ], folder:dir, bindings:new Map(), screens:new Map(), nativeSelections:0,
     chats:new Map(), submissions:[], answers:[], events:[],
-    sessions:[], prefs:{}, agentSettings:new Map(), snapshotCounts:new Map(), drafts:new Map(), pendingSubmissions:new Map(), docReviews:new Map()}
+    sessions:[], prefs:{}, agentSettings:new Map(), drafts:new Map(), pendingSubmissions:new Map(), docReviews:new Map()}
   const binding=folder=>({folder,identity:'fixture:'+folder})
   const snapshot=sessionId=>state.chats.get(sessionId) || {revision:0,chat:{remote:null,commands:[],items:[]},turn:null}
   const storeSnapshot=(sessionId,chat,turn)=> {
@@ -170,8 +170,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return {hostEpoch:'fixture',frames:[]}
     }
     if(cmd==='turn_snapshot') {
-      state.snapshotCounts.set(sessionId,(state.snapshotCounts.get(sessionId) || 0)+1)
-      await state.beforeSnapshot?.(data)
+      await state.beforeSnapshot?.(args)
       const current=snapshot(sessionId)
       return current.revision===data.since ? null : current
     }
@@ -1924,7 +1923,7 @@ test('old screen snapshots reopen as archived text with a native composer',async
   assert.equal(await page.locator('#prompt').isVisible(),true)
 })
 
-test('reload restores background activity and idle background chats stop polling',async t=>{
+test('reload restores background activity and idle background chats stop polling',{timeout:30_000},async t=>{
   const {page,state}=await workspace(t,false)
   await page.locator('#prompt').fill('Awaiting a decision')
   await page.locator('#start').click()
@@ -1940,13 +1939,18 @@ test('reload restores background activity and idle background chats stop polling
   await page.getByText('Decision received.',{exact:true}).waitFor()
   await row(sessionId).locator('.running-dot').waitFor({state:'detached'})
   await page.locator('#new-session').click()
-  const id=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
-  const idleReads=state.snapshotCounts.get(sessionId)
-  const foregroundReads=state.snapshotCounts.get(id) || 0
-  await page.waitForFunction(()=>document.querySelector('#prompt').readOnly===false)
-  await new Promise(resolve=>setTimeout(resolve,1500))
-  assert.equal(state.snapshotCounts.get(sessionId),idleReads)
-  assert.ok(state.snapshotCounts.get(id)>foregroundReads)
+  const foregroundId=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+  assert.notEqual(foregroundId,sessionId)
+  const observed=Promise.withResolvers()
+  let foregroundPolls=0
+  state.beforeSnapshot=({sessionId:requestedId,since})=>{
+    if (requestedId===sessionId) observed.reject(new Error('The idle background chat requested a snapshot'))
+    // Ignore the initial full snapshot and wait for two periodic reads.
+    if (requestedId!==foregroundId || since===undefined) return
+    foregroundPolls++
+    if (foregroundPolls===2) observed.resolve()
+  }
+  await observed.promise
 })
 
 test('Find follows focus and deleting a view releases its global listeners and observers',async t=>{
