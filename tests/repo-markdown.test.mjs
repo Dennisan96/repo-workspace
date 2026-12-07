@@ -1544,3 +1544,236 @@ test('document history compares, stages restore and source changes, and navigate
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('comment follow-ups wait for a combined Send from inline and compact detached threads', {timeout:120_000}, async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-follow-up-send-'))
+  const repo=join(dir,'repo')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const screenshots=process.env.COMMENT_FOLLOW_UP_SCREENSHOT_DIR
+  const root='Who owns the retry budget?'
+  const originalAnswer='The delivery team owns the budget.'
+  const attachedBeforeEdit='Is the retry budget shared?'
+  const attached='Do all delivery routes share the retry budget?'
+  const detached='Does the pilot use the same budget?'
+  const removed='Please remove this duplicate question.'
+  const sibling='How long are delivery records retained?'
+  const message='Review these questions together before rollout.'
+  const finalAnswer='The pilot and all delivery routes share one retry budget.'
+  const initialMessage='Review the retry budget.'
+  const passage='## Retry policy\n\nRetry three times before dead-lettering.'
+  const source=['# Delivery guide',passage,'## Retention\n\nKeep delivery outcomes for review.',
+    ...Array.from({length:12},(_,index)=>'## Rollout gate '+(index+1)+'\n\nRecord the outcome before continuing.')].join('\n\n')
+  let browser,server
+  t.after(async()=>{
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  })
+  await mkdir(repo)
+  execFileSync('git',['init','--quiet',repo])
+  await writeFile(join(repo,'delivery.md'),source+'\n')
+  if (screenshots) await mkdir(screenshots,{recursive:true})
+  const auditPath=join(dir,'provider-prompts')
+  await writeFile(auditPath,'')
+  const fixture={auditPath,root,originalAnswer,attachedBeforeEdit,attached,detached,removed,sibling,message,finalAnswer,initialMessage}
+  await writeFile(join(dir,'codex'),String.raw`#!/usr/bin/env node
+const assert=require('node:assert/strict')
+const {appendFileSync}=require('node:fs')
+const {createInterface}=require('node:readline')
+const {spawnSync}=require('node:child_process')
+const data=${JSON.stringify(fixture)}
+const threadId='23a43727-a4a6-42a8-bc5d-d6ad462cc519'
+const send=value=>console.log(JSON.stringify(value))
+const config=key=>{
+  const prefix='mcp_servers.workspace_artifacts.'+key+'='
+  return JSON.parse(process.argv.find(arg=>arg.startsWith(prefix)).slice(prefix.length))
+}
+function tool(name,args={}) {
+  const request={jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}}
+  const child=spawnSync(config('command'),config('args'),{input:JSON.stringify(request)+'\n',encoding:'utf8'})
+  assert.equal(child.status,0,child.stderr)
+  const {result}=JSON.parse(child.stdout)
+  assert.ok(!result.isError,result.content[0].text)
+  return JSON.parse(result.content[0].text)
+}
+createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method,params}=JSON.parse(line)
+  if (method==='initialize') send({id,result:{}})
+  if (method==='skills/list') send({id,result:{data:[]}})
+  if (method==='thread/start' || method==='thread/resume') send({id,result:{thread:{id:threadId}}})
+  if (method!=='turn/start') return
+  try {
+    const prompt=params.input[0].text
+    appendFileSync(data.auditPath,JSON.stringify(prompt)+'\n')
+    const {comments}=tool('list_comments')
+    const root=comments.find(item=>item.reference.comment===data.root)
+    assert.ok(root,'MCP can read the original comment')
+    const blocks=prompt.split(/(?:^|\n)\[@\d+\] /)
+    const originalTurn=prompt.startsWith(data.initialMessage)
+    if (originalTurn) {
+      assert.ok(blocks.some(block=>block.includes(data.root) && block.includes(root.comment_id)))
+    } else {
+      assert.ok(prompt.startsWith(data.message))
+      assert.ok(prompt.includes(data.sibling))
+      assert.ok(!prompt.includes(data.attachedBeforeEdit))
+      assert.ok(!prompt.includes(data.removed))
+      for (const followUp of [data.attached,data.detached]) {
+        const block=blocks.find(block=>block.includes(followUp))
+        assert.ok(block,'The provider prompt contains '+followUp)
+        const ids=block.match(/[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/gi)
+        assert.ok(ids?.includes(root.comment_id),'The follow-up supplies the exact original thread ID')
+        assert.ok(!comments.some(item=>item.reference.comment===followUp),'No follow-up becomes a separate thread')
+      }
+      assert.ok(root.replies.some(entry=>entry.reply===data.originalAnswer))
+      assert.deepEqual(root.replies.filter(entry=>entry.author_kind==='human').map(entry=>entry.reply),
+        [data.attached,data.detached])
+    }
+    const answer=originalTurn ? data.originalAnswer : data.finalAnswer
+    const args={comment_id:root.comment_id,operation_id:originalTurn?'answer-root':'answer-follow-ups',reply:answer}
+    const receipt=tool('reply_to_comment',args)
+    assert.deepEqual(tool('reply_to_comment',args),receipt,'The agent can safely retry the reply')
+    const latest=tool('list_comments').comments.find(item=>item.comment_id===root.comment_id)
+    assert.equal(latest.replies.filter(item=>item.reply===answer).length,1)
+    const turnId=originalTurn ? 'original' : 'combined'
+    send({id,result:{turn:{id:turnId}}})
+    send({method:'item/agentMessage/delta',params:{threadId,turnId,itemId:'answer',delta:answer}})
+    send({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed'}}})
+  } catch (error) {
+    console.error(error.stack)
+    send({id,error:{code:-32603,message:error.message}})
+  }
+})
+`,{mode:0o700})
+  process.env.PATH=dir+':'+oldPath
+  process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+  server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+  await server.listen()
+  browser=await chromium.launch({channel:'chrome'})
+  const page=await browser.newPage({viewport:{width:1280,height:840},reducedMotion:'reduce'})
+  page.setDefaultTimeout(10_000)
+  const capture=name=>screenshots && page.screenshot({path:join(screenshots,name+'.png')})
+  const button=(name,scope=page)=>getButton(scope,name)
+  const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
+  const card=scope=>scope.locator('.comment-card').filter({hasText:root})
+  const peek=page.getByRole('dialog',{name:'Comment thread'})
+  const sidebar=page.getByRole('region',{name:'Comments'})
+  const thread=card(sidebar)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const references=page.getByRole('list',{name:'Document references'})
+  const chip=text=>button('Edit unsent comment: '+text,references)
+  const followUpInput=scope=>scope.getByRole('textbox',{name:'Reply to comment',exact:true})
+  const saveReply=scope=>scope.getByRole('button',{name:/^(?:Save reply|Post reply)$/})
+  const submittedPrompts=async()=> (await readFile(auditPath,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse)
+  const addComment=async (heading,text)=>{
+    await page.getByRole('heading',{name:heading,exact:true}).click()
+    await button('Comment',page.getByRole('group',{name:'Document review actions'})).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill(text)
+    await button('Save comment').click()
+    await chip(text).waitFor()
+  }
+  const saveFollowUp=async (scope,text,shot,retry=false)=>{
+    await button('Reply',scope).click()
+    if (retry) {
+      const tooLong='a'.repeat(4001)
+      await followUpInput(scope).fill(tooLong)
+      await saveReply(scope).click()
+      await scope.getByText('Reply is too long. Shorten it and try again.',{exact:true}).waitFor()
+      assert.equal(await followUpInput(scope).inputValue(),tooLong)
+    }
+    await followUpInput(scope).fill(text)
+    // Include the previous action label so a baseline run observes the premature post.
+    await saveReply(scope).click()
+    await chip(text).or(page.getByText('Reply posted.',{exact:true})).first().waitFor()
+    if (shot) await capture(shot)
+    assert.equal(await followUpInput(scope).isVisible(),false,'Saving closes the reply editor')
+    assert.equal(await page.getByText('Reply posted.',{exact:true}).count(),0)
+    assert.equal(await scope.getByText(text,{exact:true}).count(),0,'Saving leaves the shared thread unchanged')
+  }
+  const showChat=async()=>{
+    if (!await prompt.isVisible()) await button('Show chat').click()
+    await prompt.waitFor()
+  }
+  const showDocument=async()=>{
+    if (!await page.locator('#body').isVisible() && !await sidebar.isVisible()) {
+      await page.locator('.document-button').click()
+    }
+  }
+
+  await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+  await chooseWorkspacePath(page,repo)
+  await button('Repository documents').click()
+  await page.getByRole('button',{name:/Delivery guide.*delivery\.md/}).click()
+  await version(1)
+  await addComment('Retry policy',root)
+  await prompt.fill(initialMessage)
+  await button('Send message').click()
+  await page.getByText(originalAnswer,{exact:true}).waitFor()
+  await page.locator('#stop').waitFor({state:'hidden'})
+
+  await addComment('Retention',sibling)
+  await prompt.fill(message)
+  await page.getByRole('button',{name:/^Read addressed comment on Retry policy$/}).click()
+  await card(peek).getByText(originalAnswer,{exact:true}).waitFor()
+  await saveFollowUp(card(peek),attachedBeforeEdit,'01-inline-desktop',true)
+  await chip(sibling).waitFor()
+  assert.equal(await prompt.inputValue(),message)
+  assert.equal((await submittedPrompts()).length,1)
+
+  await chip(attachedBeforeEdit).click()
+  const edit=page.getByRole('textbox',{name:'Edit unsent comment',exact:true})
+  assert.equal(await edit.inputValue(),attachedBeforeEdit)
+  await edit.fill(attached)
+  await button('Save changes').click()
+  await chip(attached).waitFor()
+  assert.equal(await chip(attachedBeforeEdit).count(),0)
+
+  await button('Edit Markdown').click()
+  const editor=page.getByRole('dialog',{name:'Edit Markdown',exact:true})
+  const markdown=editor.getByLabel('Markdown source')
+  await markdown.fill((await markdown.inputValue()).replace(passage+'\n\n',''))
+  await button('Review changes',editor).click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  await button('Accept all',queue).click()
+  await button('Commit version',queue).click()
+  await version(2)
+  await page.setViewportSize({width:390,height:844})
+  await showDocument()
+  await button('Comments').click()
+  await thread.getByText('Original text changed',{exact:true}).waitFor()
+  await thread.getByText(originalAnswer,{exact:true}).waitFor()
+  assert.equal(await thread.getByText(attached,{exact:true}).count(),0)
+  await capture('02-detached-compact')
+  await saveFollowUp(thread,detached)
+  await showChat()
+  await chip(detached).waitFor()
+  await showDocument()
+  if (!await thread.isVisible()) await button('Comments').click()
+  await saveFollowUp(thread,removed)
+  await showChat()
+  await button('Remove reference to '+removed,references).click()
+  assert.equal(await chip(removed).count(),0)
+  assert.equal((await submittedPrompts()).length,1)
+
+  await page.reload()
+  await showChat()
+  assert.equal(await prompt.inputValue(),message)
+  for (const text of [sibling,attached,detached]) await chip(text).waitFor()
+  assert.equal(await chip(removed).count(),0)
+  await capture('03-combined-compact-draft')
+  await button('Send message').click()
+  await page.getByText(finalAnswer,{exact:true}).waitFor()
+  await page.locator('#stop').waitFor({state:'hidden'})
+  assert.equal((await submittedPrompts()).length,2)
+
+  await page.reload()
+  await showDocument()
+  await version(2)
+  await button('Comments').click()
+  await thread.getByText(finalAnswer,{exact:true}).waitFor()
+  assert.deepEqual(await thread.locator('.comment-reply-text').allTextContents().then(values=>values.map(value=>value.trim())),
+    [originalAnswer,attached,detached,finalAnswer])
+  await capture('04-reloaded-compact-thread')
+})
