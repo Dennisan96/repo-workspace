@@ -882,6 +882,19 @@ pub enum Command {
         cursor: Option<String>,
         binding: FolderBinding,
     },
+    ReadExternalSessionImage {
+        harness: String,
+        upstream_id: String,
+        cursor: Option<String>,
+        image_id: String,
+        binding: FolderBinding,
+    },
+    AttachExternalSession {
+        harness: String,
+        upstream_id: String,
+        pages: Vec<crate::native_history::PageRef>,
+        binding: FolderBinding,
+    },
     NativeHandoff {
         action: crate::native_handoff::Action,
         handoff_id: Option<String>,
@@ -1066,8 +1079,9 @@ pub fn repository_request(
 }
 
 pub struct ProviderRequest {
-    folder: PathBuf,
-    identity: String,
+    root: PathBuf,
+    session: String,
+    binding: FolderBinding,
     kind: ProviderQuery,
 }
 
@@ -1078,11 +1092,14 @@ enum ProviderQuery {
         harness: String,
         upstream_id: Option<String>,
         cursor: Option<String>,
+        image_id: Option<String>,
+    },
+    AttachExternalSession {
+        harness: String,
+        upstream_id: String,
+        pages: Vec<crate::native_history::PageRef>,
     },
     NativeHandoff {
-        root: PathBuf,
-        session: String,
-        binding: FolderBinding,
         action: crate::native_handoff::Action,
         handoff_id: Option<String>,
     },
@@ -1090,8 +1107,9 @@ enum ProviderQuery {
 
 impl ProviderRequest {
     pub fn run(self) -> Result<Value, String> {
-        let folder = &self.folder;
-        require_folder(folder, &self.identity).map_err(|err| err.to_string())?;
+        let folder = Path::new(&self.binding.folder);
+        let identity = &self.binding.identity;
+        require_folder(folder, identity).map_err(|err| err.to_string())?;
         let result = (|| match self.kind {
             ProviderQuery::Commands(harness) => {
                 let kind =
@@ -1107,21 +1125,45 @@ impl ProviderRequest {
                 harness,
                 upstream_id,
                 cursor,
+                image_id,
             } => {
                 let kind =
                     ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
-                kind.discover_sessions(folder, upstream_id.as_deref(), cursor.as_deref(), binary)
+                let Some(upstream) = upstream_id else {
+                    return kind.list_sessions(folder, cursor.as_deref(), binary);
+                };
+                let page = kind.read_session(folder, &upstream, cursor.as_deref(), binary)?;
+                let result = match image_id {
+                    Some(id) => page.image(&id, (folder, identity))?,
+                    None => page.preview(),
+                };
+                require_folder(folder, identity)?;
+                session_store::require_binding(
+                    &folders(&self.root)?,
+                    &self.session,
+                    &self.binding,
+                )?;
+                Ok(result)
             }
-            ProviderQuery::NativeHandoff {
-                root,
-                session,
-                binding,
-                action,
-                handoff_id,
-            } => crate::native_handoff::request(
-                &root,
-                &session,
-                &binding,
+            ProviderQuery::AttachExternalSession {
+                harness,
+                upstream_id,
+                pages,
+            } => {
+                let kind = ProviderKind::try_from(harness.as_str()).map_err(anyhow::Error::msg)?;
+                crate::native_history::attach(
+                    &self.root,
+                    &self.session,
+                    &self.binding,
+                    kind,
+                    &upstream_id,
+                    pages,
+                )
+            }
+            ProviderQuery::NativeHandoff { action, handoff_id } => crate::native_handoff::request(
+                &self.root,
+                &self.session,
+                &self.binding,
                 action,
                 handoff_id.as_deref(),
             ),
@@ -1152,6 +1194,7 @@ pub fn bound_provider_request(
                 harness: harness.clone(),
                 upstream_id: None,
                 cursor: cursor.clone(),
+                image_id: None,
             },
             binding,
         ),
@@ -1165,6 +1208,35 @@ pub fn bound_provider_request(
                 harness: harness.clone(),
                 upstream_id: Some(upstream_id.clone()),
                 cursor: cursor.clone(),
+                image_id: None,
+            },
+            binding,
+        ),
+        Command::ReadExternalSessionImage {
+            harness,
+            upstream_id,
+            cursor,
+            image_id,
+            binding,
+        } => (
+            ProviderQuery::ExternalSessions {
+                harness: harness.clone(),
+                upstream_id: Some(upstream_id.clone()),
+                cursor: cursor.clone(),
+                image_id: Some(image_id.clone()),
+            },
+            binding,
+        ),
+        Command::AttachExternalSession {
+            harness,
+            upstream_id,
+            pages,
+            binding,
+        } => (
+            ProviderQuery::AttachExternalSession {
+                harness: harness.clone(),
+                upstream_id: upstream_id.clone(),
+                pages: pages.clone(),
             },
             binding,
         ),
@@ -1174,9 +1246,6 @@ pub fn bound_provider_request(
             binding,
         } if !matches!(action, crate::native_handoff::Action::Inspect) => (
             ProviderQuery::NativeHandoff {
-                root: root.to_path_buf(),
-                session: session_id.to_owned(),
-                binding: binding.clone(),
                 action: *action,
                 handoff_id: handoff_id.clone(),
             },
@@ -1186,11 +1255,11 @@ pub fn bound_provider_request(
     };
     Some(with(state, session_id, |w| {
         w.refresh_binding(root, session_id)?;
-        let folder = w.visible_folder(binding)?.to_owned();
-        let identity = w.folder_identity.clone().unwrap();
+        w.visible_folder(binding)?;
         Ok(ProviderRequest {
-            folder,
-            identity,
+            root: root.to_path_buf(),
+            session: session_id.to_owned(),
+            binding: binding.clone(),
             kind,
         })
     }))
@@ -1716,6 +1785,8 @@ fn dispatch_workspace(
         }
         Command::ListExternalSessions { .. }
         | Command::ReadExternalSession { .. }
+        | Command::ReadExternalSessionImage { .. }
+        | Command::AttachExternalSession { .. }
         | Command::NativeHandoff { .. }
         | Command::ListHarnessSettings { .. }
         | Command::ListHarnessCommands { .. } => {

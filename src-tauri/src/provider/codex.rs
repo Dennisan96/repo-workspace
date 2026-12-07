@@ -961,7 +961,43 @@ impl Codex {
     }
 }
 
-fn child_parent(thread: &Value) -> Option<&str> {
+pub(crate) fn history_parts(
+    thread: &str,
+    turn: &str,
+    folder: &Path,
+    item: &Value,
+) -> Vec<crate::output_images::Part> {
+    let mut transcript = Transcript::default();
+    let mut actions = Vec::new();
+    transcript.item(
+        Scope {
+            thread,
+            turn: Some(turn),
+            parent: false,
+        },
+        folder,
+        item,
+        true,
+        &mut actions,
+    );
+    transcript.publish(true, &mut actions);
+    actions
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Output {
+                output: crate::output_images::Output::Parts(parts),
+                ..
+            } => Some(parts),
+            Action::Output {
+                output: crate::output_images::Output::Preview(_),
+                ..
+            } => Some(media::preview_parts(&item["result"]["content"])),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn child_parent(thread: &Value) -> Option<&str> {
     string(&thread["parentThreadId"])
         .or_else(|| string(&thread["source"]["subagent"]["thread_spawn"]["parent_thread_id"]))
 }

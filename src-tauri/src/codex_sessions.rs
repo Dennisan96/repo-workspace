@@ -1,6 +1,12 @@
+use crate::{
+    native_history::{Entry, Page},
+    output_images::{Source, Unavailable},
+    provider::{codex_child_parent, codex_history_parts, media, ProviderKind},
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
@@ -134,6 +140,7 @@ fn session(thread: &Value, folder: &Path) -> Option<Value> {
         .unwrap_or("Untitled Codex session");
     let mut info = json!({
         "id":id,
+        "harness":"codex",
         "title":title.chars().take(160).collect::<String>(),
         "preview":preview.chars().take(400).collect::<String>(),
         "folder":folder,
@@ -197,33 +204,190 @@ pub fn confirm_resume(exe: &Path, folder: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn message(turn: &str, item: &Value) -> Option<Value> {
+fn message(thread: &str, folder: &Path, turn: &str, item: &Value) -> Option<Entry> {
     let id = item["id"].as_str().filter(|id| !id.is_empty())?;
-    let (kind, text) = match item["type"].as_str()? {
+    let kind = item["type"].as_str()?;
+    let id = format!("{turn}:{id}");
+    match kind {
         "userMessage" => {
-            let content = item["content"].as_array()?;
-            let text = content
+            let mut text = Vec::new();
+            let mut parts = Vec::new();
+            for (slot, part) in item["content"]
+                .as_array()?
                 .iter()
-                .filter_map(|fragment| match fragment["type"].as_str()? {
-                    "text" => fragment["text"].as_str(),
-                    "image" | "localImage" => Some("[Image]"),
-                    "audio" | "localAudio" => Some("[Audio]"),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            ("user", text)
+                .enumerate()
+                .take(crate::output_images::MAX_PARTS_PER_ITEM)
+            {
+                match part["type"].as_str() {
+                    Some("text") => text.extend(part["text"].as_str()),
+                    Some("audio" | "localAudio") => text.push("[Audio]"),
+                    Some("localImage" | "image") => {
+                        let source = if part["type"] == "localImage" {
+                            part["path"].as_str().map_or(
+                                Source::Unavailable(Unavailable::ProviderReference),
+                                |path| Source::Workspace {
+                                    path: path.into(),
+                                    sha256: None,
+                                },
+                            )
+                        } else {
+                            media::data_url(&part["url"])
+                        };
+                        parts.push(media::part(
+                            slot,
+                            media::image(source, Some("Attached image")),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let text = text.join("\n");
+            (!text.trim().is_empty() || !parts.is_empty())
+                .then(|| Entry::new(json!({"id":id,"kind":"user","text":text}), turn, parts))
         }
-        "agentMessage" | "plan" => ("assistant", item["text"].as_str()?.to_owned()),
-        _ => return None,
-    };
-    if text.trim().is_empty() {
-        return None;
+        "agentMessage" | "plan" => {
+            let text = item["text"].as_str().unwrap_or_default();
+            (!text.trim().is_empty()).then(|| {
+                Entry::new(
+                    json!({"id":id,"kind":"assistant","text":text}),
+                    turn,
+                    Vec::new(),
+                )
+            })
+        }
+        _ => {
+            let parts = codex_history_parts(thread, turn, folder, item);
+            if parts.is_empty() {
+                return None;
+            }
+            let entry = if kind == "imageGeneration" {
+                json!({"id":id,"kind":"assistant"})
+            } else {
+                let title = item["tool"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .unwrap_or(if kind == "imageView" {
+                        "View image"
+                    } else {
+                        "Tool result"
+                    });
+                json!({"id":id,"kind":"activity","title":title,"state":if item["status"] == "failed" || !item["error"].is_null() { "Failed" } else { "Done" }})
+            };
+            Some(Entry::new(entry, turn, parts))
+        }
     }
-    Some(json!({"id":format!("{turn}:{id}"),"kind":kind,"text":text}))
 }
 
-pub fn read(exe: &Path, folder: &Path, id: &str, cursor: Option<&str>) -> Result<Value> {
+fn spawned(item: &Value) -> Vec<&str> {
+    if item["type"] == "collabAgentToolCall"
+        && item["tool"] == "spawnAgent"
+        && item["status"] != "failed"
+    {
+        return item["receiverThreadIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+    }
+    if item["type"] == "subAgentActivity" && item["kind"] == "started" {
+        return item["agentThreadId"].as_str().into_iter().collect();
+    }
+    Vec::new()
+}
+
+fn child_history(
+    server: &mut AppServer,
+    folder: &Path,
+    parent: &str,
+    parent_turn: &Value,
+    child: &str,
+    task: &Value,
+) -> Result<Vec<Entry>> {
+    let metadata = server.request(
+        4,
+        "thread/read",
+        json!({"threadId":child,"includeTurns":false}),
+    )?;
+    let thread = &metadata["thread"];
+    if session(thread, folder).is_none()
+        || thread["id"] != child
+        || codex_child_parent(thread) != Some(parent)
+    {
+        return Ok(Vec::new());
+    }
+    let owner = format!("child:{child}");
+    let turn = parent_turn["id"]
+        .as_str()
+        .context("Missing parent turn ID")?;
+    let mut entries = vec![Entry::new(
+        json!({
+            "id":owner,"kind":"subagent","task":task["prompt"].as_str(),"name":thread["agentNickname"].as_str(),
+            "state":if thread["status"]["type"] == "active" { "Running" } else { "Done" }
+        }),
+        turn,
+        Vec::new(),
+    )];
+    // Forks can carry inherited turns. Require a timestamp after the parent turn began.
+    let forked = thread["forkedFromId"].is_string();
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    let mut pages = Vec::new();
+    for _ in 0..3 {
+        let history = turns_page(server, child, cursor.as_deref())?;
+        pages.push(
+            history["data"]
+                .as_array()
+                .context("Invalid Codex child history")?
+                .clone(),
+        );
+        cursor = history["nextCursor"].as_str().map(str::to_owned);
+        if !cursor
+            .as_ref()
+            .is_some_and(|cursor| seen.insert(cursor.clone()))
+        {
+            break;
+        }
+    }
+    for child_turn in pages.iter().rev().flat_map(|page| page.iter().rev()) {
+        let Some(child_turn_id) = child_turn["id"].as_str().filter(|id| *id != turn) else {
+            continue;
+        };
+        let started = |turn: &Value| {
+            turn["startedAtMs"]
+                .as_i64()
+                .or_else(|| turn["startedAt"].as_i64()?.checked_mul(1000))
+        };
+        if forked
+            && !started(child_turn)
+                .zip(started(parent_turn))
+                .is_some_and(|(child, parent)| child > parent)
+        {
+            continue;
+        }
+        for item in child_turn["items"].as_array().into_iter().flatten() {
+            if let Some(mut entry) = message(child, folder, child_turn_id, item) {
+                entry.item["id"] = json!(format!("{owner}:{}", entry.id()));
+                entry.item["childId"] = json!(owner);
+                entry.turn = format!("{child}:{child_turn_id}");
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn turns_page(server: &mut AppServer, id: &str, cursor: Option<&str>) -> Result<Value> {
+    server.request(
+        3,
+        "thread/turns/list",
+        json!({
+            "threadId":id,"limit":20,"cursor":cursor,"sortDirection":"desc","itemsView":"full"
+        }),
+    )
+}
+
+pub fn read(exe: &Path, folder: &Path, id: &str, cursor: Option<&str>) -> Result<Page> {
     ensure!(
         !id.is_empty() && id.len() <= 256,
         "Choose a saved Codex session"
@@ -242,27 +406,37 @@ pub fn read(exe: &Path, folder: &Path, id: &str, cursor: Option<&str>) -> Result
     let info = session(&metadata["thread"], &folder)
         .filter(|session| session["id"] == id)
         .context("That Codex session is unavailable in the selected project folder")?;
-    let history = server.request(
-        3,
-        "thread/turns/list",
-        json!({
-            "threadId":id,
-            "limit":20,
-            "cursor":cursor,
-            "sortDirection":"desc",
-            "itemsView":"full"
-        }),
-    )?;
+    let history = turns_page(&mut server, id, cursor)?;
     let turns = history["data"]
         .as_array()
         .context("Codex returned an invalid session history")?;
-    let messages = turns
-        .iter()
-        .rev()
-        .filter_map(|turn| Some((turn["id"].as_str()?, turn["items"].as_array()?)))
-        .flat_map(|(turn, items)| items.iter().filter_map(move |item| message(turn, item)))
-        .collect::<Vec<_>>();
-    Ok(json!({"session":info,"messages":messages,"nextCursor":history["nextCursor"].as_str()}))
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for turn in turns.iter().rev() {
+        let Some(turn_id) = turn["id"].as_str() else {
+            continue;
+        };
+        for item in turn["items"].as_array().into_iter().flatten() {
+            entries.extend(message(id, &folder, turn_id, item));
+            for child in spawned(item) {
+                if child != id
+                    && seen.len() < 16
+                    && ProviderKind::Codex.valid_resume_id(child)
+                    && seen.insert(child)
+                {
+                    // An expired/deleted child should not hide its parent's transcript.
+                    if let Ok(child) = child_history(&mut server, &folder, id, turn, child, item) {
+                        entries.extend(child);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Page {
+        session: info,
+        entries,
+        next: history["nextCursor"].as_str().map(str::to_owned),
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -383,12 +557,12 @@ done
                 {"type":"agentMessage","id":"response","text":"First answer"}
             ]}
         ],"nextCursor":"older-page"}}))?;
-        let result = read(&fixture.exe, &fixture.folder, "saved", Some("page-two"))?;
+        let result = read(&fixture.exe, &fixture.folder, "saved", Some("page-two"))?.preview();
         assert_eq!(result["session"]["active"], false);
         assert_eq!(
             result["messages"],
             json!([
-                {"id":"older:item","kind":"user","text":"Initial question\n[Image]"},
+                {"id":"older:item","kind":"user","text":"Initial question","parts":result["messages"][0]["parts"]},
                 {"id":"older:response","kind":"assistant","text":"First answer"},
                 {"id":"recent:item","kind":"assistant","text":"Recent answer"}
             ])
@@ -400,7 +574,9 @@ done
             "thread.json",
             json!({"id":2,"result":{"thread":{"id":"saved","cwd":fixture.root}}}),
         )?;
-        let error = read(&fixture.exe, &fixture.folder, "saved", None).unwrap_err();
+        let error = read(&fixture.exe, &fixture.folder, "saved", None)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("selected project folder"));
         assert_eq!(fixture.requests()?.len(), 7);
         Ok(())
@@ -413,7 +589,9 @@ done
             "thread.json",
             json!({"id":2,"error":{"code":-32602,"message":"Unknown thread"}}),
         )?;
-        let error = read(&fixture.exe, &fixture.folder, "missing", None).unwrap_err();
+        let error = read(&fixture.exe, &fixture.folder, "missing", None)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("Unknown thread"));
         let requests = fixture.requests()?;
         assert_eq!(requests.len(), 3);

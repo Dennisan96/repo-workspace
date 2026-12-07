@@ -17,19 +17,24 @@ const readLines=path=>existsSync(path) ? readFileSync(path,'utf8').trim().split(
 const transcript=provider==='codex' ? marker('transcript') :
   join(process.env.CLAUDE_CONFIG_DIR,'projects',cwd.replace(/[^A-Za-z0-9]/g,'-'),thread+'.jsonl')
 
-function persist(question,reply) {
+const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQdSgAAAEzAMbZkzyyAAAAAElFTkSuQmCC'
+const childThread='335dfbf9-46c7-4ec1-840e-b9dc5f87a30d'
+function persist(question,reply,picture=false) {
   const previous=readLines(transcript)
   if(provider==='codex') {
     appendFileSync(transcript,JSON.stringify({id:randomUUID(),items:[
       {type:'userMessage',id:randomUUID(),content:[{type:'text',text:question}]},
       {type:'agentMessage',id:randomUUID(),text:reply},
+      ...(picture ? [{type:'imageGeneration',id:randomUUID(),status:'completed',result:image}] : []),
     ]})+'\n')
   } else {
     mkdirSync(join(transcript,'..'),{recursive:true})
     const user={uuid:randomUUID(),parentUuid:previous.at(-1)?.uuid || null,type:'user',
       sessionId:thread,cwd,message:{content:question}}
     const assistant={uuid:randomUUID(),parentUuid:user.uuid,type:'assistant',
-      sessionId:thread,cwd,message:{content:[{type:'text',text:reply}]}}
+      sessionId:thread,cwd,message:{content:[{type:'text',text:reply},...(picture ? [
+        {type:'image',source:{type:'base64',media_type:'image/png',data:image},annotations:{title:'Terminal picture'}},
+      ] : [])]}}
     appendFileSync(transcript,[user,assistant].map(JSON.stringify).join('\n')+'\n')
   }
 }
@@ -40,7 +45,7 @@ if(terminal) {
   const doc=readFileSync(join(cwd,"docs/Owner's "+provider+".md"),'utf8')
   assert.match(doc,/\\?Retry from the delivery queue/)
   audit({mode:'terminal',args,cwd})
-  persist('Read the committed design from its repository path.','Read the repository design in '+provider+' terminal.')
+  persist('Read the committed design from its repository path.','Read the repository design in '+provider+' terminal.',true)
   writeFileSync(marker('terminal'),'ready')
   const interval=setInterval(()=>{
     if(existsSync(marker('exit'))) clearInterval(interval)
@@ -70,6 +75,13 @@ if(terminal) {
   function codex({id,method,params,result}) {
     if(method==='initialize') send({id,result:{}})
     if(method==='skills/list') send({id,result:{data:[]}})
+    if(method==='thread/list') {
+      send({id,result:{data:existsSync(transcript) ? [{id:thread,cwd,name:'Native Codex history',status:{type:'idle'},source:'cli'}] : []}})
+    }
+    if(method==='thread/read' && params.threadId===childThread) {
+      send({id,result:{thread:{id:childThread,cwd,parentThreadId:thread,agentNickname:'Delivery child',status:{type:'idle'}}}})
+      return
+    }
     if(method==='thread/read') {
       assert.equal(params.threadId,thread)
       if(!existsSync(transcript) || existsSync(marker('missing'))) {
@@ -77,7 +89,11 @@ if(terminal) {
         return
       }
       const status={type:existsSync(marker('provider-active')) ? 'active' : 'idle'}
-      send({id,result:{thread:{id:thread,cwd:existsSync(marker('wrong-folder')) ? __dirname : cwd,status}}})
+      send({id,result:{thread:{id:thread,name:'Native Codex history',cwd:existsSync(marker('wrong-folder')) ? __dirname : cwd,status}}})
+    }
+    if(method==='thread/turns/list' && params.threadId===childThread) {
+      send({id,result:{data:readLines(marker('child-transcript')).reverse(),nextCursor:null}})
+      return
     }
     if(method==='thread/turns/list') {
       assert.equal(params.threadId,thread)

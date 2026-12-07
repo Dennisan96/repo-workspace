@@ -11,6 +11,7 @@ mod document_patch;
 mod harness;
 mod mcp;
 mod native_handoff;
+mod native_history;
 mod output_images;
 mod preview_receipts;
 mod provider;

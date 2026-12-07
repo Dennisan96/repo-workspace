@@ -1,9 +1,10 @@
-import { markdown } from './markdown.js'
+import { mountChatOutput } from './chat-output.js'
 
 function element(tag,cls,text='') {
   return Object.assign(document.createElement(tag),{className:cls,textContent:text})
 }
 
+const MAX_HISTORY_PAGES=10
 const sessionDate=new Intl.DateTimeFormat(undefined,{dateStyle:'medium'})
 const sources={cli:'CLI',vscode:'VS Code',appServer:'Local'}
 
@@ -25,14 +26,17 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
   const continueSession=el('continue-external-session')
   const close=el('close-existing-session')
   const back=el('back-external-sessions')
-  let scopeAtOpen,selection,listCursor,olderCursor,session,history=[]
+  let scopeAtOpen,selection,listCursor,olderCursor,session,output,pages=[]
+  const history=new Set(), imagePages=new Map(), childNames=new Map()
   let opener,review
   let sequence=0,busy=false,attaching=false,retryAction=null
   const seen=new Set()
 
   function controls() {
+    listView.setAttribute('aria-busy',String(busy && !listView.hidden))
+    preview.setAttribute('aria-busy',String(busy && !preview.hidden))
     more.hidden=!listCursor
-    older.hidden=!olderCursor
+    older.hidden=!olderCursor || pages.length>=MAX_HISTORY_PAGES
     more.disabled=older.disabled=busy
     retry.hidden=!retryAction
     continueSession.hidden=preview.hidden || !(review || session)
@@ -89,13 +93,27 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     },cursor?'Loading more sessions…':'Finding saved sessions…',()=>listSessions(cursor))
   }
 
+  function clearPreview() {
+    output?.dispose()
+    output=null
+    history.clear()
+    imagePages.clear()
+    childNames.clear()
+    pages=[]
+    messages.replaceChildren()
+  }
+
   function openPreview(item,button,{read=true}={}) {
     selection={id:item.id,button}
     session=null
-    history=[]
+    clearPreview()
     olderCursor=null
     title.textContent=item.title || 'Untitled session'
-    messages.replaceChildren()
+    const {harness,binding}=scopeAtOpen
+    output=mountChatOutput(dialog,imageId=>{
+      if (!imagePages.has(imageId)) throw new Error('This image is unavailable.')
+      return call('read_external_session_image',{harness,binding,upstreamId:item.id,cursor:imagePages.get(imageId),imageId})
+    },{autoLoad:false})
     listView.hidden=true
     preview.hidden=false
     preview.scrollTop=0
@@ -106,11 +124,11 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
 
   function readHistory(cursor) {
     const id=selection.id
-    const {harness,folder,agent}=scopeAtOpen
+    const {harness,folder,agent,binding}=scopeAtOpen
     const readOnlyReview=Boolean(review)
     void load(async()=>{
       try {
-        const result=await call('read_external_session',{harness,upstreamId:id,cursor})
+        const result=await call('read_external_session',{harness,upstreamId:id,cursor,binding})
         if (readOnlyReview && (result.session?.id!==id || result.session?.folder!==folder)) {
           throw new Error('The provider did not return the original conversation in this folder.')
         }
@@ -123,33 +141,48 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
       session=result.session
       olderCursor=result.nextCursor
       title.textContent=session.title || 'Untitled session'
-      const known=new Set(history.map(item=>item.id))
+      pages.push({cursor,pageId:result.pageId})
       const incoming=document.createDocumentFragment()
-      const page=[]
+      for (const item of result.messages) {
+        if (item.kind==='subagent') childNames.set(item.id,item.name || 'Subagent')
+      }
       for(const item of result.messages) {
-        if (known.has(item.id)) continue
-        known.add(item.id)
-        page.push(item)
+        if (history.has(item.id)) continue
+        history.add(item.id)
+        for (const part of [...(item.parts || []),...(item.markdownImages || [])]) {
+          if (part.imageId) imagePages.set(part.imageId,cursor)
+        }
         const row=element('div','existing-session-message '+item.kind)
         const body=element('div','message-body')
-        if (item.kind==='assistant') body.innerHTML=markdown.render(item.text)
-        else body.textContent=item.text
-        row.append(element('strong','',item.kind==='user'?'You':agent),body)
+        if (item.childId) row.classList.add('child')
+        const speaker=childNames.get(item.childId) || (item.childId ? 'Subagent' : agent)
+        if (item.kind==='assistant') output.renderAssistant(body,item)
+        else if (item.kind==='activity') output.renderParts(body,item)
+        else if (item.kind==='user' && item.parts?.length) output.renderUser(body,item)
+        else body.textContent=item.kind==='subagent' ? item.task || '' : item.text
+        const label=item.kind==='subagent' ? childNames.get(item.id) :
+          item.kind==='activity' ? (item.childId ? speaker+' · ' : '')+item.title :
+          item.kind==='user' ? (item.childId ? speaker+' · Assigned task' : 'You') : speaker
+        row.append(element('strong','',label),body)
         incoming.append(row)
       }
-      history=[...page,...history]
-      const before=preview.scrollHeight
+      const anchor=messages.firstElementChild
+      const before=anchor?.getBoundingClientRect().top
       messages.prepend(incoming)
-      if(cursor) preview.scrollTop+=preview.scrollHeight-before
+      older.hidden=!olderCursor || pages.length>=MAX_HISTORY_PAGES
+      if (cursor && anchor) preview.scrollTop+=anchor.getBoundingClientRect().top-before
       else preview.scrollTop=preview.scrollHeight
       if (session.active) status.textContent=readOnlyReview ? 'This conversation is currently in use in '+agent+'.' :
         'This session is in use. Close it in '+agent+' before continuing here.'
-      else if (!history.length && !olderCursor) status.textContent='This session has no messages to preview.'
+      else if (!history.size && !olderCursor) status.textContent='This session has no messages to preview.'
+      else if (olderCursor && pages.length>=MAX_HISTORY_PAGES) status.textContent='The latest '+MAX_HISTORY_PAGES+' pages are ready to attach.'
     },cursor?'Loading earlier messages…':'Loading transcript…',()=>readHistory(cursor))
   }
 
   function openDialog(next,control) {
     if (!next || dialog.open) return false
+    sequence++
+    busy=attaching=false
     scopeAtOpen=next
     opener=control
     review=next.acknowledge
@@ -164,7 +197,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     listCursor=olderCursor=null
     session=selection=null
     retryAction=null
-    history=[]
+    clearPreview()
     seen.clear()
     list.replaceChildren()
     messages.replaceChildren()
@@ -172,6 +205,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     listView.hidden=false
     status.textContent=''
     listView.scrollTop=0
+    controls()
     dialog.showModal()
     heading.focus({preventScroll:true})
     return true
@@ -190,13 +224,13 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
   close.onclick=()=>dialog.close()
   dialog.addEventListener('cancel',event=>{if(attaching)event.preventDefault()})
   dialog.addEventListener('close',()=>{
+    if (dialog.open) return
     sequence++
     busy=attaching=false
     session=selection=null
     review=null
-    history=[]
+    clearPreview()
     list.replaceChildren()
-    messages.replaceChildren()
     if (opener?.isConnected) {
       const focus=opener.closest('[hidden]') ? el('prompt') : opener
       focus.focus({preventScroll:true})
@@ -209,7 +243,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     status.textContent=''
     preview.hidden=true
     listView.hidden=false
-    selection?.button.focus()
+    clearPreview()
+    selection?.button.focus({preventScroll:true})
     controls()
   }
   messages.addEventListener('click',event=>{
@@ -220,23 +255,28 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
   retry.onclick=()=>retryAction?.()
   continueSession.onclick=async()=>{
     if (busy || (!review && (!session || session.active))) return
+    const request=++sequence
     busy=attaching=true
     controls()
     status.textContent=review ? 'Saving acknowledgement…' : 'Opening session…'
     try {
       if (review) {
         await review()
-        dialog.close()
+        if (request===sequence && dialog.open) dialog.close()
       } else {
-        const open=await attach(scopeAtOpen,session,history)
+        const open=await attach(scopeAtOpen,session,pages)
+        if (request!==sequence || !dialog.open) return
         dialog.close()
         open()
       }
     } catch(error) {
-      status.textContent=error.message || String(error)
+      if (request===sequence && dialog.open) status.textContent=error.message || String(error)
     } finally {
-      busy=attaching=false
-      controls()
+      if (request===sequence) {
+        busy=attaching=false
+        controls()
+      }
     }
   }
+  return {close:()=>{if (dialog.open) dialog.close()}}
 }

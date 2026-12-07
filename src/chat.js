@@ -629,6 +629,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         }
         card.lastChild.replaceChildren(body,details)
       }
+      else if (item.kind==='user' && item.parts?.length) output.renderUser(card.lastChild,item)
       else card.lastChild.textContent=item.displayText ?? item.text
       if (item.kind==='user' && item.images?.length) {
         const attachments=node('ul','chat-images sent-images')
