@@ -24,7 +24,7 @@ let reconnectTimer, heartbeatTimer
 /** @typedef {{hostEpoch: string, runId: string, throughSeq: number}} ChatCursor */
 /** @typedef {{type:'upsertItem',item:Record<string,unknown>,beforeId?:string}|{type:'appendText',itemId:string,text:string}} ChatOp */
 /** @typedef {{v:1,sessionId:string,runId:string|null,hostEpoch:string,seq:number,durableRevision:number}} ChatEnvelope */
-/** @typedef {ChatEnvelope & ({kind:'delta',ops:ChatOp[]}|{kind:'checkpoint',baseRevision:number,throughSeq:number,ops:ChatOp[],turn?:object|null,chat?:Record<string,unknown>}|{kind:'invalidate',scope:'snapshot'|'catalog'}|{kind:'invalidate',scope:'draft',draftVersion:string}|{kind:'invalidate',scope:'followup',followup:object|null,queue:object[],queuePausedReason:string|null})} ChatFrame */
+/** @typedef {ChatEnvelope & ({kind:'delta',ops:ChatOp[]}|{kind:'checkpoint',baseRevision:number,throughSeq:number,ops:ChatOp[],turn?:object|null,unreadCompletion?:{id:number,runId:string},chat?:Record<string,unknown>}|{kind:'invalidate',scope:'snapshot'|'catalog'}|{kind:'invalidate',scope:'draft',draftVersion:string}|{kind:'invalidate',scope:'followup',followup:object|null,queue:object[],queuePausedReason:string|null})} ChatFrame */
 
 function notifyArtifacts(revision) {
   for (const listener of artifactListeners) listener(revision)

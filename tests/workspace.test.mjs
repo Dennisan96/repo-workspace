@@ -220,7 +220,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       await state.beforeCatalogRead?.()
       return {
         sessions:state.sessions.map(s=>({...s,draft:state.drafts.get(s.id)?.text ?? s.draft ?? '',
-          turnState:snapshot(s.id).turn?.state})),
+          turnState:snapshot(s.id).turn?.state,turnRevision:snapshot(s.id).revision})),
         activeSession:state.prefs.activeSession || null,
         sidebarCollapsed:state.prefs.sidebarCollapsed==='true',
         theme:resolveTheme(state.prefs.theme).id,
@@ -904,7 +904,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await openDrawer()
   const sessions=sidebar.getByRole('navigation',{name:'Sessions'})
   for (const title of [originalTitle,otherTitle]) {
-    const label=sessions.getByRole('button',{name:title,exact:true}).locator('span')
+    const label=sessions.getByRole('button',{name:title,exact:true}).getByText(title,{exact:true})
     assert.ok(await label.evaluate(label=>label.clientHeight>=30 && label.scrollHeight===label.clientHeight
       && label.scrollWidth===label.clientWidth))
   }

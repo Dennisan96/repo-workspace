@@ -312,6 +312,7 @@ function sessionLabel(record) {
 
 const sidebarHeadings=new Map()
 const sidebarLines=new Map()
+const unreadGroup=Symbol('Unread replies')
 const sidebarEmpty=document.createElement('p')
 sidebarEmpty.className='session-group'
 
@@ -322,10 +323,15 @@ function makeSessionLine(id) {
   row.className='session-row'
   row.dataset.session=id
   const label=document.createElement('span')
+  const copy=document.createElement('span')
+  copy.className='session-row-copy'
+  const workspace=document.createElement('small')
+  workspace.setAttribute('aria-hidden','true')
+  copy.append(label,workspace)
   const dot=document.createElement('i')
   dot.className='running-dot'
   dot.setAttribute('aria-hidden','true')
-  row.append(graphIcon('chat'),label)
+  row.append(graphIcon('chat'),copy)
   const actions=document.createElement('button')
   actions.className='icon-button session-actions-trigger'
   actions.dataset.actions=id
@@ -341,7 +347,7 @@ function makeSessionLine(id) {
     if (record) openSessionActions(record,actions)
   }
   line.append(row,actions)
-  return {line,row,label,dot,actions}
+  return {line,row,label,workspace,dot,actions}
 }
 
 function drawSidebar() {
@@ -364,22 +370,28 @@ function drawSidebar() {
   }
   const search=searchSessions.value.trim().toLocaleLowerCase()
   const groups=new Map()
+  const unread=[]
+  groups.set(unreadGroup,unread)
   for (const record of available) {
     if (repositoryFilter.value && record.folder!==repositoryFilter.value) continue
     if (search && ![sessionLabel(record),record.folder].some(value=>value?.toLocaleLowerCase().includes(search))) continue
+    if (record.unreadCompletion) {unread.push(record);continue}
     const folder=record.folder || ''
     if (!groups.has(folder)) groups.set(folder,[])
     groups.get(folder).push(record)
   }
+  if (unread.length) unread.sort((a,b)=>b.unreadCompletion-a.unreadCompletion)
+  else groups.delete(unreadGroup)
   const desired=[]
   const sessionIds=new Set()
   for (const [folder,sessions] of groups) {
+    const promoted=folder===unreadGroup
     let heading=sidebarHeadings.get(folder)
     if (!heading) {
       heading=document.createElement('h3')
       heading.className='session-group'
-      heading.textContent=workspaceName(folder) || 'No workspace'
-      heading.title=folder
+      heading.textContent=promoted ? 'Unread replies' : workspaceName(folder) || 'No workspace'
+      if (!promoted) heading.title=folder
       sidebarHeadings.set(folder,heading)
     }
     desired.push(heading)
@@ -390,20 +402,31 @@ function drawSidebar() {
         item=makeSessionLine(record.id)
         sidebarLines.set(record.id,item)
       }
-      const {line,row,label,dot,actions}=item
+      const {line,row,label,workspace,dot,actions}=item
+      line.classList.toggle('session-unread',promoted)
+      workspace.hidden=!promoted
+      const descriptions=[]
+      if (promoted) {
+        const name=workspaceName(record.folder) || 'No workspace'
+        const text=folders.some(other=>other!==record.folder && workspaceName(other)===name) ? record.folder : name
+        if (workspace.textContent!==text) workspace.textContent=text
+        descriptions.push('Unread reply',text)
+      }
       const name=sessionLabel(record)
       if (label.textContent!==name) label.textContent=name
       row.title=[name,record.folder].filter(Boolean).join(' · ')
       row.setAttribute('aria-current',String(record===current))
       actions.setAttribute('aria-label','Actions for '+name)
       const view=views.get(record.id)
-      const working=view?.running || liveTurn(record.turnState)
-      const attention=view?.attention || record.turnState==='awaiting_input'
+      const state=view ? view.sidebarState : record.turnState
+      const working=liveTurn(state)
+      const attention=state==='awaiting_input'
       if (working && !dot.parentElement) row.append(dot)
       else if (!working) dot.remove()
       dot.classList.toggle('needs-input',attention)
       dot.title=attention?'Needs your input':'Working'
-      if (working) row.setAttribute('aria-description',dot.title)
+      if (working) descriptions.push(dot.title)
+      if (descriptions.length) row.setAttribute('aria-description',descriptions.join('. '))
       else row.removeAttribute('aria-description')
       desired.push(line)
     }
@@ -589,7 +612,8 @@ async function refreshCatalog() {
         const wasArchived=Boolean(existing.archivedAt)
         Object.assign(existing,{
           title:remote.title,customTitle:remote.customTitle,archivedAt:remote.archivedAt,
-          activeDocId:remote.activeDocId,turnState:remote.turnState,
+          activeDocId:remote.activeDocId,turnState:remote.turnState,turnRevision:remote.turnRevision,
+          unreadCompletion:remote.unreadCompletion,
         })
         views.get(existing.id).updateControls()
         if (existing===current && !wasArchived && remote.archivedAt) activateAvailable()
@@ -872,6 +896,10 @@ function makeView(record) {
   }
   let artifact
   const chat=mountChat({record,root,call,trace,syncChannel,saveRecord:fields=>{void save(record,fields)},
+    completionUpdated(){
+      void refreshCatalog()
+      syncChannel?.postMessage({type:'sessions'})
+    },
     getDocumentComments:()=>artifact?.documentComments || [],
     changed(){
       if (disposed) return
@@ -1413,11 +1441,10 @@ function makeView(record) {
     },
     locateTurn:locateChatTurn,
     pollChat() {
-      if (!initializing && !disposed) void chat.poll().catch(()=>{})
+      if (!initializing && !disposed) void chat.poll().then(()=>chat.acknowledgeVisibleCompletion()).catch(()=>{})
     },
-    get running() {return chat.busy},
-    get needsPoll() {return chat.busy || liveTurn(record.turnState)},
-    get attention() {return chat.attention},
+    get sidebarState() {return chat.sidebarState},
+    get needsPoll() {return chat.busy || liveTurn(chat.sidebarState)},
     pollGit() {
       if (initializing || folderStale) return
       repository.pollGit()
@@ -1426,7 +1453,7 @@ function makeView(record) {
       if (!initializing && bound && !folderStale) artifact.invalidate()
     },
     show() {
-      if (!initializing) {chat.show();void chat.poll().catch(()=>{})}
+      if (!initializing) {chat.show();this.pollChat()}
       trace('ui.session_selected')
       if (chat.parentAttention) exposeRequest()
       folderPicker.close()
@@ -1483,6 +1510,9 @@ window.addEventListener('focus',()=>{
   artifactUpdated()
   views.get(current?.id)?.pollChat()
   if (current) void refreshCatalog()
+})
+document.addEventListener('visibilitychange',()=>{
+  if (document.visibilityState==='visible') views.get(current?.id)?.pollChat()
 })
 let catalogPush
 void subscribeChatUpdates(frame=>{

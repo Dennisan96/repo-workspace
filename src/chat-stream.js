@@ -75,6 +75,7 @@ export function mountChatStream(sessionId,{read,publish,invalidate,advance}) {
     cursor={hostEpoch:epoch,runId:frame.runId,throughSeq:frame.seq}
     baseline={...baseline,revision:frame.durableRevision,streamCursor:cursor,
       ...(frame.kind==='checkpoint' && 'turn' in frame ? {turn:frame.turn} : {}),
+      ...(frame.unreadCompletion ? {unreadCompletion:frame.unreadCompletion} : {}),
       chat:{...baseline.chat,...(frame.kind==='checkpoint' ? frame.chat : {}),items}}
     if (notify) {
       advance(baseline.revision)

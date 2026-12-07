@@ -807,6 +807,10 @@ impl Worker {
                 through_seq,
                 ops,
                 turn,
+                unread_completion: snapshot
+                    .unread_completion
+                    .clone()
+                    .filter(|completion| Some(completion) != self.saved.unread_completion.as_ref()),
                 chat,
             },
         );
@@ -830,6 +834,9 @@ impl Worker {
             }
         }
         self.snapshot.revision = snapshot.revision;
+        self.snapshot
+            .unread_completion
+            .clone_from(&snapshot.unread_completion);
         self.snapshot
             .stream_cursor
             .clone_from(&snapshot.stream_cursor);

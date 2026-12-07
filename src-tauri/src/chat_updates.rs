@@ -99,6 +99,8 @@ pub enum Body {
         // Omitted fields keep their old values. Null represents a cleared value.
         #[serde(skip_serializing_if = "Option::is_none")]
         turn: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unread_completion: Option<crate::session_store::Completion>,
         #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
         chat: serde_json::Map<String, Value>,
     },

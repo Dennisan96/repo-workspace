@@ -36,7 +36,7 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
   return tokenFor(number)+' '+kind+label+ids+quote+group+(detail ? '\n\n'+detail : '')
 }
 
-export function mountChat({record,root,call,changed,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,syncChannel}) {
+export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,syncChannel}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
@@ -58,6 +58,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const subagents=mountSubagents(root,openLink,output)
   const localSubmissions=new Map()
   let turn=null,remote=null,remoteHarness,settings={},revision,nativeHandoff=false
+  let unreadCompletion, acknowledgedCompletion=0, acknowledgingCompletion=false
   /** @type {{id:string,references:{id:string}[],uncertain?:boolean} | null} */
   let submission=null
   let stopping,polling,forcePolling,connectionProblem='',operationError='',optimistic,scrollAnchor
@@ -901,9 +902,10 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     revision=snapshot.revision
     nativeHandoff=snapshot.nativeHandoff===true
     const previous=turn
+    const previousCompletion=unreadCompletion
+    unreadCompletion=snapshot.unreadCompletion
     turn=nextTurn
     documentOnly=chat.documentOnly===true && !chat.remote && !turn?.accepted
-    record.turnState=turn?.state
     if (previous?.state!==turn?.state) syncChannel?.postMessage({type:'sessions'})
     if (stopping && (stopping!==turn?.runId || !activeTurn(turn))) stopping=null
     remote=chat.remote
@@ -967,6 +969,42 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     }
     if (firstSnapshot || turnChanged || userChanged || beforeHandoff!==nativeHandoff || beforeDocument!==documentOnly ||
       beforeRemote!==remote || Object.keys(metadata).length) changed()
+    if (unreadCompletion && unreadCompletion.id!==previousCompletion?.id) {
+      void acknowledgeVisibleCompletion().then(seen=>{if (!seen) completionUpdated()})
+    }
+  }
+
+  async function acknowledgeVisibleCompletion() {
+    const completion=unreadCompletion
+    if (!completion || completion.id<=acknowledgedCompletion || acknowledgingCompletion ||
+        !root.isConnected || root.closest('[inert]') || document.visibilityState!=='visible' || !document.hasFocus() ||
+        document.querySelector('dialog[open]') || !list.getClientRects().length) return false
+    const {runId}=completion
+    let reply
+    for (const [id,item] of entries) {
+      if (item.kind==='assistant' && id.startsWith(runId+':')) reply=cards.get(id)?.querySelector('.message-body')
+    }
+    const completedStatus=turn?.runId===runId && turnStatus.dataset.state==='completed'
+    const target=reply || (completedStatus ? turnStatus : cards.get(runId))
+    if (!target?.getClientRects().length) return false
+    const rect=target.getBoundingClientRect()
+    const clip=(target===turnStatus ? list.closest('.conversation') : list).getBoundingClientRect()
+    const top=Math.max(rect.top,clip.top,0), bottom=Math.min(rect.bottom,clip.bottom,window.innerHeight)
+    const left=Math.max(rect.left,clip.left,0), right=Math.min(rect.right,clip.right,window.innerWidth)
+    // At narrow widths the document pane can cover a chat that still has layout bounds.
+    if (bottom<=top || right<=left ||
+        !target.contains(document.elementFromPoint((left+right)/2,(top+bottom)/2))) return false
+    acknowledgingCompletion=true
+    try {
+      await call('acknowledge_completion',{id:completion.id})
+      acknowledgedCompletion=completion.id
+      completionUpdated()
+      return true
+    } catch {
+      return false
+    } finally {
+      acknowledgingCompletion=false
+    }
   }
 
   function readSnapshot(force=false) {
@@ -1292,7 +1330,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     get steerBlock(){return composerSteerBlock()},
     promoteOldest,
     get canSubmit(){return !queueMutation && !imagePending && revision!==undefined && !nativeHandoff && !connectionProblem && !requiresDeliveryReview(turn)},
-    get attention(){return requests.size>0 || subagents.attention},
+    get sidebarState(){
+      // The catalog and chat arrive independently, including for background threads.
+      if (revision===undefined || revision<(record.turnRevision ?? 0)) return record.turnState
+      if (activeTurn(turn) && (requests.size || subagents.attention)) return 'awaiting_input'
+      if (submission && !activeTurn(turn)) return 'starting'
+      return turn?.state
+    },
     get parentAttention(){return [...requests.values()].some(view=>!view.request.childId)},
     subagentButton:subagents.button,
     get runId(){return activeTurn(turn) ? turn.runId : undefined},
@@ -1326,6 +1370,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     hide(){scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
     show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
+    acknowledgeVisibleCompletion,
     dispose() {
       disposed=true
       cancelAnimationFrame(paintFrame)
