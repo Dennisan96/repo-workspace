@@ -453,10 +453,10 @@ export function mountArtifactComments(root,{
     const {key,docId}=entry
     const reply=draft.text.trim()
     if (!entry.canReply || !draft.expanded || !reply) return
-    const {id,label,excerpt,anchor,version,docPath,docTitle}=entry.thread.reference
+    const {id,label,comment,excerpt,anchor,version,docPath,docTitle}=entry.thread.reference
     let saved
     try {
-      saved=saveReply({label,excerpt,anchor,version,docId,docPath,docTitle,replyToCommentId:id},reply)
+      saved=saveReply({label:label || comment,excerpt,anchor,version,docId,docPath,docTitle,replyToCommentId:id},reply)
     } catch (error) {
       draft.message=error.message || String(error)
       syncDraft(key)

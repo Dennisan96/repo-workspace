@@ -2631,7 +2631,10 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
 
-  for (const reference of userItem.references) store('record_comment',{sessionId,turnId:userItem.id,reference})
+  const recordAccepted=item=>{
+    for (const reference of item.references) store('record_comment',{sessionId,turnId:item.id,reference})
+  }
+  recordAccepted(userItem)
   const id=userItem.references.find(reference=>reference.comment===rootComment).id
   const docId=store('snapshot').doc_id
   const oldReply='Use the Retry-Key header.'
@@ -2782,12 +2785,7 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await capture('03-detached-saved-narrow')
   await button('Send message').click()
   const sent=await state.accept(1)
-  for (const reference of sent.userItem.references) {
-    // Simulate publication at acceptance in the harness transport.
-    if (reference.replyToCommentId) store('post_comment_reply',{docId:reference.docId,
-      commentId:reference.replyToCommentId,operationId:reference.id,reply:reference.comment})
-    else store('record_comment',{sessionId,turnId:sent.userItem.id,reference})
-  }
+  recordAccepted(sent.userItem)
   await state.emitArtifact()
   state.complete(1,[{id:'response',kind:'assistant',text:'I reviewed the additional feedback.'}])
   await page.getByText('I reviewed the additional feedback.',{exact:true}).waitFor()
@@ -2808,6 +2806,7 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await button('Send message').click()
   const reused=await state.accept(2)
   assert.deepEqual(reused.userItem.references.map(item=>[item.id,item.replyToCommentId,item.reused]),[[firstId,id,true]])
+  recordAccepted(reused.userItem)
   assert.match(reused.prompt,new RegExp('Comment ID: '+id))
   state.complete(2)
   await page.locator('#stop').waitFor({state:'hidden'})
