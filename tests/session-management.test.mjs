@@ -237,6 +237,190 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
   }
 })
 
+test('unread replies rank across workspaces until their completed chat is visible and focused', {timeout:120_000}, async ()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-unread-replies-'))
+  const ops=join(dir,'relay-ops'), studio=join(dir,'planning-studio')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser, server
+  const start=async (port=0)=>{
+    server=await createServer({configFile:'vite.web.config.js',server:{port,strictPort:Boolean(port),hmr:false},logLevel:'error'})
+    await server.listen()
+    return server.httpServer.address().port
+  }
+  try {
+    for (const repo of [ops,studio]) {
+      await mkdir(repo)
+      execFileSync('git',['init','--quiet',repo])
+    }
+    const fixture=await readFile(new URL('./fixtures/session-management.cjs',import.meta.url))
+    for (const provider of ['codex','claude']) await writeFile(join(dir,provider),fixture,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    const port=await start()
+    const url='http://127.0.0.1:'+port
+    browser=await chromium.launch({channel:'chrome'})
+    const context=await browser.newContext({viewport:{width:1280,height:820}})
+    const page=await context.newPage()
+    page.setDefaultTimeout(12000)
+    let polls=0, acknowledgements=0
+    page.on('websocket',socket=>{
+      if (!socket.url().endsWith('/api/workspace')) return
+      socket.on('framesent',({payload})=>{
+        const {request}=JSON.parse(payload)
+        if (request.command==='turn_snapshot') polls++
+        if (request.command==='acknowledge_completion') acknowledgements++
+      })
+    })
+    const foreground=async tab=>{
+      const cdp=await context.newCDPSession(tab)
+      await cdp.send('Emulation.setFocusEmulationEnabled',{enabled:false})
+      await tab.bringToFront()
+    }
+    await page.goto(url)
+    await foreground(page)
+    const sidebar=page.getByRole('navigation',{name:'Sessions'})
+    const button=(name,where=page)=>where.getByRole('button',{name,exact:true})
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+    const search=page.getByRole('searchbox',{name:'Search sessions'})
+    const filter=page.getByRole('combobox',{name:'Filter sessions by repository'})
+    const unread=sidebar.locator('.session-unread')
+    const codex='Hold the dispatch review', claude='Hold the planning review'
+    const order=async (...titles)=>{
+      await page.waitForFunction(titles=>JSON.stringify(
+        [...document.querySelectorAll('#sessions .session-unread .session-row-copy > span')].map(item=>item.textContent)
+      )===JSON.stringify(titles),titles)
+    }
+    const send=async value=>{await prompt.fill(value);await prompt.press('Enter')}
+    const release=provider=>writeFile(join(dir,'release-'+provider),'')
+    const screenshot=async name=>{
+      const directory=process.env.SESSION_MANAGEMENT_SCREENSHOT_DIR
+      if (directory) {
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+        await page.screenshot({path:join(directory,name+'.png'),animations:'disabled'})
+      }
+    }
+
+    await chooseWorkspacePath(page,ops)
+    await send(codex)
+    await page.getByText('Codex accepted the message.',{exact:true}).waitFor()
+    await button('New agent session').click()
+    await chooseWorkspacePath(page,studio)
+    await setHarness(page,'claude')
+    await send(claude)
+    await page.getByText('Claude accepted the message.',{exact:true}).waitFor()
+    await button('New agent session').click()
+    await prompt.fill('Keep this draft while replies come in')
+    await release('codex')
+    await order(codex)
+    await button(codex,sidebar).focus()
+    await release('claude')
+    await order(claude,codex)
+    assert.equal(await button(codex,sidebar).evaluate(row=>row===document.activeElement),true)
+    assert.equal(await sidebar.locator('.session-row').first().getAttribute('aria-description'),'Unread reply. planning-studio')
+    assert.equal(await prompt.inputValue(),'Keep this draft while replies come in')
+    assert.equal(await button(codex,sidebar).count(),1)
+    assert.equal(await button(claude,sidebar).count(),1)
+    await screenshot('unread-replies-desktop')
+    await page.setViewportSize({width:390,height:844})
+    await screenshot('unread-replies-narrow')
+    const bounds=await unread.first().boundingBox()
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390,JSON.stringify(bounds))
+    await page.setViewportSize({width:1280,height:820})
+
+    await filter.selectOption(await realpath(ops))
+    await order(codex)
+    await filter.selectOption('')
+    await search.fill('planning')
+    await order(claude)
+    await search.fill('')
+    const dialog=page.locator('#session-actions')
+    await button('Actions for '+claude,sidebar).press('Enter')
+    await button('Archive…',dialog).press('Enter')
+    await button('Archive session',dialog).press('Enter')
+    await dialog.waitFor({state:'hidden'})
+    await order(codex)
+    await button('Archived').press('Enter')
+    await order(claude)
+    await button('Actions for '+claude,sidebar).press('Enter')
+    await button('Restore',dialog).press('Enter')
+    await dialog.waitFor({state:'hidden'})
+    await button('Archived').press('Enter')
+    await order(claude,codex)
+
+    await page.goto('about:blank')
+    await server.close()
+    await start(port)
+    await page.goto(url)
+    await order(claude,codex)
+    await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Keep this draft while replies come in')
+    await page.setViewportSize({width:390,height:844})
+    await button(claude,sidebar).press('Enter')
+    await page.getByText('Claude accepted the message.',{exact:true}).waitFor()
+    await order(codex)
+    assert.equal(await button(claude,sidebar).getAttribute('aria-current'),'true')
+    await screenshot('unread-replies-opened-narrow')
+    await page.setViewportSize({width:1280,height:820})
+
+    // A new completion in the selected chat can remain unread while another tab has focus.
+    await rm(join(dir,'release-claude'))
+    await send('Hold the follow-up planning review\n'+
+      Array.from({length:70},(_,index)=>`Planning item ${index+1}`).join('\n'))
+    await page.locator('#turn-state[data-state="running"]').waitFor()
+    const messages=page.getByRole('region',{name:'Agent chat'}).locator('#messages')
+    const reply=messages.locator('.chat-item.assistant:last-child')
+    await reply.waitFor()
+    await reply.scrollIntoViewIfNeeded()
+    const peer=await context.newPage()
+    await foreground(peer)
+    await page.waitForFunction(()=>!document.hasFocus())
+    await release('claude')
+    await page.locator('#turn-state[data-state="completed"]').waitFor()
+    await order(claude,codex)
+    await messages.evaluate(list=>{list.scrollTop=0})
+    await page.waitForFunction(()=>{
+      const list=document.querySelector('#messages')
+      return list.querySelector('.chat-item.assistant:last-child').getBoundingClientRect().top>
+        list.getBoundingClientRect().bottom
+    })
+    const beforeFocus={polls,acknowledgements}
+    await foreground(page)
+    await page.waitForFunction(()=>document.hasFocus())
+    for (let attempt=0; polls<beforeFocus.polls+2; attempt++) {
+      assert.ok(attempt<120,'The focused chat did not poll again.')
+      await pause(40)
+    }
+    assert.equal(acknowledgements,beforeFocus.acknowledgements)
+    assert.equal(await messages.evaluate(list=>list.scrollTop),0)
+    await order(claude,codex)
+    await messages.evaluate(list=>{list.scrollTop=list.scrollHeight})
+    await order(codex)
+    await peer.close()
+
+    // A completion in the focused chat is acknowledged while the other reply stays unread.
+    await rm(join(dir,'release-claude'))
+    await send('Hold the foreground planning summary')
+    await page.locator('#turn-state[data-state="running"]').waitFor()
+    await release('claude')
+    await page.locator('#turn-state[data-state="completed"]').waitFor()
+    await page.waitForFunction(async ()=>{
+      const {invoke}=await import('/src/transport.js')
+      const catalog=await invoke('list_sessions',{sessionId:sessionStorage.getItem('workspace.activeSession')})
+      return catalog.sessions.filter(row=>row.unreadCompletion).map(row=>row.title).join() === 'Hold the dispatch review'
+    })
+    await order(codex)
+    await button(codex,sidebar).press('Enter')
+    await page.getByText('Codex accepted the message.',{exact:true}).waitFor()
+    await order()
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('busy composer shortcuts, queue steering, and Claude resume work through the WebSocket host', {timeout:120_000}, async ()=>{
   const dir=await mkdtemp(join(tmpdir(),'workspace-steering-'))
   const repo=join(dir,'release-notes'), data=join(dir,'data')

@@ -309,6 +309,7 @@ function sessionLabel(record) {
 
 function drawSidebar() {
   const nav=$('sessions')
+  const scrollTop=nav.scrollTop
   const active=document.activeElement
   const focused=active instanceof HTMLElement && nav.contains(active) ? active.dataset : null
   const previousFolder=repositoryFilter.value
@@ -326,23 +327,26 @@ function drawSidebar() {
   }
   const search=searchSessions.value.trim().toLocaleLowerCase()
   const groups=new Map()
+  const unread=[]
   for (const record of available) {
     if (repositoryFilter.value && record.folder!==repositoryFilter.value) continue
     if (search && ![sessionLabel(record),record.folder].some(value=>value?.toLocaleLowerCase().includes(search))) continue
+    if (record.unreadCompletion) {unread.push(record);continue}
     const folder=record.folder || ''
     if (!groups.has(folder)) groups.set(folder,[])
     groups.get(folder).push(record)
   }
   nav.replaceChildren()
-  for (const [folder,sessions] of groups) {
+  function appendGroup(title,folder,sessions,promoted=false) {
     const heading=document.createElement('h3')
     heading.className='session-group'
-    heading.textContent=workspaceName(folder) || 'No workspace'
+    heading.textContent=title
     heading.title=folder
     nav.append(heading)
     for (const record of sessions) {
       const line=document.createElement('div')
       line.className='session-line'
+      line.classList.toggle('session-unread',promoted)
       const row=document.createElement('button')
       row.className='session-row'
       row.dataset.session=record.id
@@ -350,8 +354,19 @@ function drawSidebar() {
       row.append(graphIcon('chat'))
       const label=document.createElement('span')
       label.textContent=sessionLabel(record)
-      row.append(label)
       row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
+      const descriptions=[]
+      if (promoted) {
+        const copy=document.createElement('span')
+        copy.className='session-row-copy'
+        const workspace=document.createElement('small')
+        const name=workspaceName(record.folder) || 'No workspace'
+        workspace.textContent=folders.some(other=>other!==record.folder && workspaceName(other)===name) ? record.folder : name
+        workspace.setAttribute('aria-hidden','true')
+        copy.append(label,workspace)
+        row.append(copy)
+        descriptions.push('Unread reply',workspace.textContent)
+      } else row.append(label)
       const view=views.get(record.id)
       if (view?.running || liveTurn(record.turnState)) {
         const dot=document.createElement('i')
@@ -359,9 +374,10 @@ function drawSidebar() {
         dot.className=attention?'running-dot needs-input':'running-dot'
         dot.title=attention?'Needs your input':'Working'
         dot.setAttribute('aria-hidden','true')
-        row.setAttribute('aria-description',dot.title)
+        descriptions.push(dot.title)
         row.append(dot)
       }
+      if (descriptions.length) row.setAttribute('aria-description',descriptions.join('. '))
       row.onclick=()=>activate(record)
       const actions=document.createElement('button')
       actions.className='icon-button session-actions-trigger'
@@ -376,12 +392,18 @@ function drawSidebar() {
       if (focused?.actions===record.id) actions.focus({preventScroll:true})
     }
   }
-  if (!groups.size && current) {
+  if (unread.length) {
+    unread.sort((a,b)=>b.unreadCompletion-a.unreadCompletion)
+    appendGroup('Unread replies','',unread,true)
+  }
+  for (const [folder,sessions] of groups) appendGroup(workspaceName(folder) || 'No workspace',folder,sessions)
+  if (!unread.length && !groups.size && current) {
     const empty=document.createElement('p')
     empty.className='session-group'
     empty.textContent=search || repositoryFilter.value ? 'No matching sessions' : 'No archived sessions'
     nav.append(empty)
   }
+  nav.scrollTop=scrollTop
   archiveFilter.setAttribute('aria-pressed',String(showArchived))
   $('session-workspace').textContent=workspaceName(current?.folder) || ''
   $('session-title').textContent=current?.title || ''
@@ -537,7 +559,7 @@ async function refreshCatalog() {
         const wasArchived=Boolean(existing.archivedAt)
         Object.assign(existing,{
           title:remote.title,customTitle:remote.customTitle,archivedAt:remote.archivedAt,
-          activeDocId:remote.activeDocId,turnState:remote.turnState,
+          activeDocId:remote.activeDocId,turnState:remote.turnState,unreadCompletion:remote.unreadCompletion,
         })
         views.get(existing.id).updateControls()
         if (existing===current && !wasArchived && remote.archivedAt) activateAvailable()
@@ -733,6 +755,10 @@ function makeView(record) {
   }
   let artifact
   const chat=mountChat({record,root,call,trace,syncChannel,saveRecord:fields=>{void save(record,fields)},
+    completionUpdated(){
+      void refreshCatalog()
+      syncChannel?.postMessage({type:'sessions'})
+    },
     getDocumentComments:()=>artifact?.documentComments || [],
     changed(){
       if (disposed) return
@@ -1148,7 +1174,7 @@ function makeView(record) {
     },
     locateTurn:locateChatTurn,
     pollChat() {
-      if (!initializing && !disposed) void chat.poll()
+      if (!initializing && !disposed) void chat.poll().then(()=>chat.acknowledgeVisibleCompletion())
     },
     get running() {return chat.busy},
     get needsPoll() {return chat.busy || liveTurn(record.turnState)},
@@ -1161,7 +1187,8 @@ function makeView(record) {
       if (!initializing && bound && !folderStale) artifact.invalidate()
     },
     show() {
-      if (!initializing) void chat.poll()
+      chat.restoreFollowPosition()
+      if (!initializing) this.pollChat()
       trace('ui.session_selected')
       if (chat.parentAttention) exposeRequest()
       folderPicker.close()
@@ -1217,6 +1244,9 @@ window.addEventListener('focus',()=>{
   artifactUpdated()
   views.get(current?.id)?.pollChat()
   if (current) void refreshCatalog()
+})
+document.addEventListener('visibilitychange',()=>{
+  if (document.visibilityState==='visible') views.get(current?.id)?.pollChat()
 })
 void openWorkspace()
 setInterval(()=>views.get(current?.id)?.pollGit(),900)

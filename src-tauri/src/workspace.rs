@@ -796,6 +796,9 @@ pub enum Command {
     TurnAcknowledgeUncertain {
         run_id: String,
     },
+    AcknowledgeCompletion {
+        id: i64,
+    },
     ListSavedChats {},
     ListSessions {},
     ManageSession {
@@ -1630,6 +1633,17 @@ pub fn dispatch(
             };
             return acknowledge().map_err(|error| error.to_string());
         }
+        Command::AcknowledgeCompletion { id } => {
+            let acknowledge = || -> Result<Value> {
+                ensure_id(session_id)?;
+                Ok(json!(session_store::acknowledge_completion(
+                    &folders(root)?,
+                    session_id,
+                    id,
+                )?))
+            };
+            return acknowledge().map_err(|error| error.to_string());
+        }
         request => request,
     };
     with(state, session_id, |w| {
@@ -1947,7 +1961,8 @@ fn dispatch_workspace(
         | Command::TurnSteer { .. }
         | Command::PromoteFollowupToSteer { .. }
         | Command::TurnStop { .. }
-        | Command::TurnAcknowledgeUncertain { .. } => {
+        | Command::TurnAcknowledgeUncertain { .. }
+        | Command::AcknowledgeCompletion { .. } => {
             unreachable!()
         }
         Command::ListSavedChats {} => saved_chats(root),

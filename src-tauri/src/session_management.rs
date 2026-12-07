@@ -99,6 +99,7 @@ pub fn manage(root: &Path, session: &str, operation: Operation) -> Result<Value>
             for (table, column) in [
                 ("chat_heads", "session"),
                 ("turn_runs", "session"),
+                ("unread_completions", "session"),
                 ("chats", "session"),
                 ("transcripts", "session"),
                 ("bindings", "session"),

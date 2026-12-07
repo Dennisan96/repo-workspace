@@ -48,6 +48,9 @@ h1,h2,h3,p,figure {margin:0}
 .session-row {min-width:0;width:100%;gap:var(--space-gap);padding:var(--space-row) 9px;border:1px solid transparent;border-radius:9px;text-align:left;justify-content:flex-start;color:var(--side-ink-soft);font-size:13px}
 .session-row > svg {width:14px;height:14px;flex:none}
 .session-row span {text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.session-row-copy {min-width:0;display:grid}
+.session-unread .session-row-copy > span {font-weight:600}
+.session-row-copy small {color:var(--side-muted);font-size:11px;overflow:hidden;text-overflow:ellipsis}
 .session-row[aria-current="true"] {background:var(--side-active-bg);color:var(--side-active-ink);border-color:var(--side-active-rim,var(--side-border));box-shadow:var(--side-specular-top,var(--specular-top));font-weight:540}
 .session-row:hover:not([aria-current="true"]) {background:var(--side-hover)}
 .session-filters {display:grid;gap:4px;margin:0 2px var(--space-gap)}
