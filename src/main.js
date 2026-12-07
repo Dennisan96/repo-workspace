@@ -566,32 +566,20 @@ syncChannel?.addEventListener('message',event=>{
   }
 })
 
-async function attachExistingSession(scope,session,messages) {
+async function attachExistingSession(scope,session,pages) {
   if (session.folder!==scope.folder) throw new Error('The session belongs to a different folder. Select its original folder to continue.')
-  const candidates=records.filter(record=>record.started && record.harness===scope.harness && record.folder===scope.folder)
-  let known=candidates.find(record=>record.upstreamId===session.id)
-  // Older app chats kept the provider ID only in their saved transcript.
-  if (!known) {
-    const unindexed=candidates.filter(record=>!record.upstreamId)
-    await Promise.all(unindexed.map(async record=>{
-      const snapshot=await invoke('turn_snapshot',{sessionId:record.id})
-      record.upstreamId=snapshot.chat.remote || undefined
-    }))
-    known=candidates.find(record=>record.upstreamId===session.id)
+  const saved=await invoke('attach_external_session',{sessionId:scope.sessionId,binding:scope.binding,
+    harness:scope.harness,upstreamId:session.id,pages})
+  return ()=>{
+    let record=records.find(record=>record.id===saved.id)
+    if (!record) {
+      record=saved
+      records.unshift(record)
+      serverRecords.add(record.id)
+      syncChannel?.postMessage({type:'sessions'})
+    }
+    activate(record)
   }
-  if (known) return ()=>{ known.external=true;void save(known,{external:true});activate(known) }
-  const id=crypto.randomUUID()
-  const {folder,identity}=await invoke('use_folder',{sessionId:id,sourceId:scope.sessionId,expectedFolder:scope.folder})
-  if (folder!==session.folder || identity!==scope.binding.identity) {
-    throw new Error('The selected folder changed. Reopen the session picker to continue.')
-  }
-  const items=messages.map(({id,kind,text})=>({id:'external:'+id,kind,text}))
-  const record={id,title:session.title || 'Untitled session',folder,harness:scope.harness,draft:'',
-    started:true,nativeChat:true,external:true,upstreamId:session.id}
-  await invoke('save_chat',{sessionId:id,expectedRevision:0,data:JSON.stringify({remote:session.id,commands:[],items,
-    title:record.title,harness:record.harness,external:true})})
-  await save(record)
-  return ()=>{ records.unshift(record);activate(record) }
 }
 function collapse(value, persist=true) {
   if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
@@ -626,7 +614,7 @@ function makeView(record) {
   const el=id=>/** @type {Id extends keyof SessionControls ? SessionControls[Id] : HTMLElement} */ (root.querySelector('#'+id))
   let binding, settingsScope, folderStale=false
   const scopedCommands=new Set([
-    'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','open_repo_document',
+    'list_harness_commands','list_harness_settings','list_external_sessions','read_external_session','read_external_session_image','open_repo_document',
     'list_repo_documents','repo_git_status','compare_repo_document','set_repo_document_roots',
     'repo_document_status','save_repo_document','reconcile_repo_document',
     'record_diagram_preview_width','native_handoff','read_citation_upkeep','set_citation_upkeep',
@@ -1049,8 +1037,11 @@ function makeView(record) {
     chat.commandScopeChanged()
     controls()
   }
-  mountExistingSessions(root,{
-    call,attach:attachExistingSession,deliveryReview:chat.deliveryReview,
+  const existingSessions=mountExistingSessions(root,{
+    call,attach:attachExistingSession,deliveryReview:()=>{
+      const review=chat.deliveryReview()
+      return review && {...review,binding}
+    },
     scope:()=>bound && !archived && !folderStale && !initializing && !choosing && !chat.busy && findHarness(record.harness)?.canListSessions ? {
       sessionId:record.id,folder:record.folder,binding,harness:record.harness,agent:labelForHarness(record.harness),
     } : null,
@@ -1134,11 +1125,13 @@ function makeView(record) {
     updateControls:controls,
     get settingsScope() {return folderStale ? null : settingsScope},
     hide() {
+      existingSessions.close()
       folderPicker.close()
       chat.closeAgentSettings()
       artifact.closeCitationCheck()
     },
     dispose() {
+      existingSessions.close()
       disposed=true
       previewObserver.disconnect()
       if (previewWidthFrame) cancelAnimationFrame(previewWidthFrame)

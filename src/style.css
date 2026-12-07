@@ -233,10 +233,13 @@ h1,h2,h3,p,figure {margin:0}
 .existing-session-row-content strong {font-weight:560;overflow-wrap:anywhere}
 .existing-session-row-content small,.existing-session-message > strong {font-size:11px;color:var(--muted)}
 .existing-session-snippet {color:var(--ink-soft);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.existing-session-preview-header {display:grid;gap:4px;align-items:start;justify-items:start;padding:0 4px 9px}
+#external-session-preview {overflow-anchor:none}
+.existing-session-preview-header {position:sticky;top:-10px;z-index:1;display:flex;gap:4px 8px;flex-wrap:wrap;align-items:center;padding:6px 4px 9px;background:var(--surface-elevated)}
+.existing-session-preview-header h3 {flex-basis:100%}
 .existing-session-preview-header button svg {transform:rotate(180deg)}
 .existing-session-preview-header h3 {font-size:15px;font-weight:580;overflow-wrap:anywhere}
 .existing-session-message {padding:10px;border-radius:var(--radius-md);margin:4px 0 8px;overflow-wrap:anywhere}
+.existing-session-message.child {margin-inline-start:12px;border-inline-start:1px solid var(--line)}
 .existing-session-message.user {background:var(--surface-subtle);white-space:pre-wrap}
 .existing-session-message .message-body {margin-top:4px}
 .existing-session-message .message-body a {color:inherit;text-decoration:none;pointer-events:none}
@@ -773,6 +776,7 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 .chat-image-thumb {padding:0;border:1px solid var(--rim);border-radius:var(--radius-md);background:var(--surface-subtle);overflow:hidden}
 .chat-image-thumb:hover,.chat-image-thumb:focus-visible {border-color:var(--ref-border);background:var(--ref-bg)}
 .chat-image-thumb-frame {position:relative;display:grid;place-items:center;height:109px;background:var(--wash)}
+.chat-image-thumb-frame:not(:has(img)) svg {position:static}
 .chat-image-thumb-frame img {display:block;width:100%;height:109px;object-fit:contain}
 .chat-image-thumb-frame svg {position:absolute;bottom:5px;right:5px;width:23px;height:23px;padding:5px;border-radius:var(--radius-sm);background:var(--surface-elevated);color:var(--ink-soft)}
 .chat-image-caption,.chat-image-thumb-error {padding:4px 7px;font-size:11px;line-height:1.4;color:var(--ink-soft)}

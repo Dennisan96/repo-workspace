@@ -144,3 +144,53 @@ fn is_local_path(path: &str) -> bool {
         && !path.starts_with("//")
         && !path.split('/').next().unwrap_or_default().contains(':')
 }
+
+pub fn native_sources(text: &str) -> Vec<(String, super::Part)> {
+    destinations(text)
+        .take(MAX_PARTS_PER_ITEM)
+        .enumerate()
+        .filter_map(|(slot, destination)| {
+            if destination.len() > 4096 || is_inline(&destination) {
+                return None;
+            }
+            let path = percent_decode_str(&destination).decode_utf8().ok();
+            let source = match path.as_deref().filter(|path| is_local_path(path)) {
+                Some(path) => Source::Workspace {
+                    path: path.trim_start_matches("./").into(),
+                    sha256: None,
+                },
+                None => Source::Unavailable(Unavailable::ProviderReference),
+            };
+            Some((
+                destination,
+                super::Part {
+                    slot: slot as u32,
+                    content: super::Content::Image {
+                        source,
+                        caption: None,
+                    },
+                },
+            ))
+        })
+        .collect()
+}
+
+fn is_inline(destination: &str) -> bool {
+    destination
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+pub fn redact_inline(text: &str) -> Option<String> {
+    let inline = destinations(text)
+        .filter(|destination| is_inline(destination))
+        .collect::<Vec<_>>();
+    if inline.is_empty() {
+        return None;
+    }
+    let mut clean = text.to_owned();
+    for destination in inline {
+        clean = clean.replace(&destination, "image-unavailable:");
+    }
+    Some(clean)
+}

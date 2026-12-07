@@ -71,6 +71,7 @@ export function mountSubagents(root,openLink,output) {
           history.append(card)
         }
         if (entry.kind==='assistant') output.renderAssistant(card.lastChild,entry)
+        else if (entry.kind==='user' && entry.parts?.length) output.renderUser(card.lastChild,entry)
         else card.lastChild.textContent=entry.text || ''
       }
       messages.set(entry.id,{value,card})

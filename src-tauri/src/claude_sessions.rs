@@ -1,13 +1,19 @@
 //! Read-only compatibility with Claude Code's local CLI transcripts.
 //! https://code.claude.com/docs/en/sessions#where-transcripts-are-stored
 
+use crate::{
+    native_history::{Entry, Page},
+    output_images::Content,
+    provider::media,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     env,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -30,19 +36,12 @@ struct Transcript {
     updated: u64,
 }
 
-struct Message {
-    id: String,
-    parent: Option<String>,
-    kind: String,
-    text: Option<String>,
-}
-
 pub fn list(folder: &Path, cursor: Option<&str>) -> Result<Value> {
     let project = Project::local(folder)?;
     project.list(cursor)
 }
 
-pub fn read(folder: &Path, id: &str, cursor: Option<&str>) -> Result<Value> {
+pub fn read(folder: &Path, id: &str, cursor: Option<&str>) -> Result<Page> {
     ensure!(valid_id(id), "Invalid Claude Code session ID.");
     let project = Project::local(folder)?;
     project.read(id, cursor)
@@ -173,7 +172,7 @@ impl Project {
         Ok(json!({"sessions": sessions, "nextCursor": next}))
     }
 
-    fn read(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
+    fn read(&self, id: &str, cursor: Option<&str>) -> Result<Page> {
         let mut found = None;
         for directory in &self.directories {
             let path = directory.join(format!("{id}.jsonl"));
@@ -189,21 +188,22 @@ impl Project {
         }
         let (file, summary) =
             found.context("Claude Code session is unavailable in the selected folder.")?;
-        let messages = file.messages(&self.folder)?;
+        let mut messages = file.messages(&self.folder)?;
         let end = match cursor {
             None => messages.len(),
             Some(id) => messages
                 .iter()
-                .position(|message| message.id == id)
+                .position(|message| message.id() == id)
                 .context("Claude Code session history changed. Reopen the session to reload it.")?,
         };
         let start = end.saturating_sub(MESSAGE_PAGE);
-        let next = (start != 0).then(|| &messages[start].id);
-        let page = messages[start..end]
-            .iter()
-            .map(|message| json!({"id": message.id, "kind": message.kind, "text": message.text}))
-            .collect::<Vec<_>>();
-        Ok(json!({"session": summary, "messages": page, "nextCursor": next}))
+        let next = (start != 0).then(|| messages[start].id().to_owned());
+        messages.truncate(end);
+        Ok(Page {
+            session: summary,
+            entries: messages.split_off(start),
+            next,
+        })
     }
 }
 
@@ -245,7 +245,7 @@ impl Transcript {
     }
 
     fn summary(&self, folder: &Path) -> Result<Option<Value>> {
-        let mut file = match File::open(&self.path) {
+        let mut file = match open_transcript(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -259,9 +259,17 @@ impl Transcript {
             .read_to_end(&mut prefix)?;
         // Folder names can collide after punctuation is normalized. Only
         // expose metadata after checking the actual session ID and cwd.
-        let scoped = entries(&prefix).find(|entry| {
+        let scoped_record = |entry: &Value| {
             is_conversation(entry) && entry["isSidechain"] != true && entry["cwd"].is_string()
-        });
+        };
+        let mut scoped = entries(&prefix).find(scoped_record);
+        if scoped.is_none() && bytes > SUMMARY_BYTES {
+            // A first prompt can itself contain a multi-megabyte inline image.
+            Read::by_ref(&mut file)
+                .take(crate::output_images::MAX_ENCODED as u64 + SUMMARY_BYTES)
+                .read_to_end(&mut prefix)?;
+            scoped = entries(&prefix).find(scoped_record);
+        }
         if !scoped.as_ref().is_some_and(|entry| {
             matches_session(entry, &self.id)
                 && entry["cwd"]
@@ -296,6 +304,7 @@ impl Transcript {
             .unwrap_or_else(|| "Claude Code session".to_owned());
         Ok(Some(json!({
             "id": self.id,
+            "harness": "claude",
             "title": title,
             "preview": first_prompt.unwrap_or_default(),
             "folder": folder,
@@ -304,71 +313,241 @@ impl Transcript {
         })))
     }
 
-    fn messages(&self, folder: &Path) -> Result<Vec<Message>> {
-        let mut file =
-            File::open(&self.path).context("Could not read the Claude Code transcript.")?;
-        let bytes = file.metadata()?.len();
-        let transcript = read_tail(&mut file, bytes, MAX_TRANSCRIPT_BYTES)?;
-        let mut nodes = Vec::new();
-        for entry in entries(&transcript).filter(|entry| in_scope(entry, &self.id, folder)) {
-            let Some(kind) = entry["type"].as_str() else {
-                continue;
-            };
-            if !matches!(
-                kind,
-                "user" | "assistant" | "progress" | "system" | "attachment"
-            ) {
+    fn messages(&self, folder: &Path) -> Result<Vec<Entry>> {
+        let transcript = transcript_bytes(&self.path)?;
+        let chain = conversation_chain(
+            entries(&transcript).filter(|entry| in_scope(entry, &self.id, folder)),
+        );
+        let mut history = self.normalize(folder, chain, None)?;
+        // Keep parent links on the visible chain across pagination. Tool
+        // results and child entries can sit between two conversation messages.
+        let mut parent = None;
+        for entry in &mut history {
+            if entry.item["childId"].is_string() {
                 continue;
             }
-            let Some(id) = entry["uuid"].as_str().filter(|value| valid_id(value)) else {
+            if let Some(parent) = parent {
+                entry.item["parentId"] = Value::String(parent);
+            }
+            parent = Some(entry.id().to_owned());
+        }
+        Ok(history)
+    }
+
+    fn normalize(
+        &self,
+        folder: &Path,
+        chain: Vec<Value>,
+        owner: Option<&str>,
+    ) -> Result<Vec<Entry>> {
+        let mut items = Vec::new();
+        let mut tools = HashMap::<String, String>::new();
+        let mut children = HashSet::new();
+        let mut turn = String::new();
+        for entry in chain {
+            let Some(id) = entry["uuid"].as_str() else {
                 continue;
             };
-            nodes.push(Message {
-                id: id.to_owned(),
-                parent: entry["parentUuid"]
-                    .as_str()
-                    .filter(|value| valid_id(value))
-                    .map(str::to_owned),
-                kind: kind.to_owned(),
-                text: is_conversation(&entry)
-                    .then(|| text_content(&entry, 12_000))
-                    .flatten(),
-            });
-        }
-        // A rewind can leave abandoned messages beside the current chain.
-        // Walk parent UUIDs back from the most recent main conversation entry.
-        if nodes.iter().any(|node| node.parent.is_some()) {
-            let by_id = nodes
+            if !is_conversation(&entry)
+                || entry["isMeta"] == true
+                || entry["isCompactSummary"] == true
+            {
+                continue;
+            }
+            let kind = entry["type"].as_str().unwrap_or_default();
+            let content = &entry["message"]["content"];
+            let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
+            let parts = media::blocks(content)
+                .into_iter()
+                .filter(|part| matches!(part.content, Content::Image { .. }))
+                .collect::<Vec<_>>();
+            let text = text_content(&entry, 12_000);
+            if kind == "user" && (text.is_some() || !parts.is_empty()) || turn.is_empty() {
+                turn = id.into();
+            }
+            if text.is_some() || !parts.is_empty() {
+                items.push(Entry::new(
+                    json!({"id":id,"kind":kind,"text":text}),
+                    &turn,
+                    parts,
+                ));
+            }
+            let result_count = blocks
+                .iter()
+                .filter(|block| block["type"] == "tool_result")
+                .count();
+            for (slot, block) in blocks
                 .iter()
                 .enumerate()
-                .map(|(index, node)| (node.id.as_str(), index))
-                .collect::<HashMap<_, _>>();
-            let mut seen = HashSet::new();
-            let mut chain = Vec::new();
-            let mut index = nodes
-                .iter()
-                .rposition(|node| matches!(node.kind.as_str(), "user" | "assistant"));
-            while let Some(current) = index.filter(|value| seen.insert(*value)) {
-                chain.push(current);
-                index = nodes[current]
-                    .parent
-                    .as_deref()
-                    .and_then(|parent| by_id.get(parent).copied());
+                .take(crate::output_images::MAX_PARTS_PER_ITEM)
+            {
+                if block["type"] == "tool_use" {
+                    if let (Some(tool), Some(name)) = (block["id"].as_str(), block["name"].as_str())
+                    {
+                        tools.insert(tool.into(), name.into());
+                    }
+                }
+                if block["type"] != "tool_result" {
+                    continue;
+                }
+                let Some(tool_id) = block["tool_use_id"].as_str() else {
+                    continue;
+                };
+                let tool = tools
+                    .get(tool_id)
+                    .map(String::as_str)
+                    .unwrap_or("Tool result");
+                let preview = matches!(
+                    tool,
+                    "mcp__workspace_artifacts__preview_diagram"
+                        | "mcp__workspace_artifacts__preview_diagram_png"
+                );
+                let content = &block["content"];
+                let parts = if preview && block["is_error"] != true {
+                    media::preview_parts(content)
+                } else {
+                    media::blocks(content)
+                };
+                if !parts.is_empty() {
+                    items.push(Entry::new(
+                        json!({
+                            "id":format!("{id}:tool:{slot}"),"kind":"activity","title":tool,
+                            "state":if block["is_error"] == true { "Failed" } else { "Done" },
+                        }),
+                        &turn,
+                        parts,
+                    ));
+                }
+                if owner.is_none() && result_count == 1 && matches!(tool, "Agent" | "Task") {
+                    let agent = entry["toolUseResult"]["agentId"]
+                        .as_str()
+                        .or_else(|| entry["tool_use_result"]["agentId"].as_str());
+                    if let Some(agent) = agent.filter(|id| {
+                        valid_agent_id(id) && children.len() < 16 && children.insert(id.to_string())
+                    }) {
+                        if let Some(child) = self.child(folder, agent)? {
+                            items.push(Entry::new(json!({"id":format!("child:{agent}"),"kind":"subagent","name":agent,
+                                "state":if block["is_error"] == true { "Failed" } else { "Done" },
+                            }), &turn, Vec::new()));
+                            items.extend(child);
+                        }
+                    }
+                }
             }
-            drop(by_id);
-            let mut nodes = nodes.into_iter().map(Some).collect::<Vec<_>>();
-            return Ok(chain
-                .into_iter()
-                .rev()
-                .filter_map(|index| nodes[index].take())
-                .filter(|node| node.text.is_some())
-                .collect());
         }
-        Ok(nodes
-            .into_iter()
-            .filter(|node| node.text.is_some())
-            .collect())
+        if let Some(owner) = owner {
+            let mut parent = None;
+            for item in &mut items {
+                item.item["id"] = json!(format!("{owner}:{}", item.id()));
+                item.item["childId"] = json!(owner);
+                if let Some(parent) = parent {
+                    item.item["parentId"] = Value::String(parent);
+                }
+                parent = Some(item.id().to_owned());
+                item.turn = format!("{owner}:{}", item.turn);
+            }
+        }
+        Ok(items)
     }
+
+    fn child(&self, folder: &Path, agent: &str) -> Result<Option<Vec<Entry>>> {
+        let directory = self.path.with_extension("").join("subagents");
+        let Some(parent) = directory.parent() else {
+            return Ok(None);
+        };
+        if ![parent, directory.as_path()].iter().all(|path| {
+            path.symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+        }) {
+            return Ok(None);
+        }
+        let path = directory.join(format!("agent-{agent}.jsonl"));
+        let Ok(bytes) = transcript_bytes(&path) else {
+            return Ok(None);
+        };
+        let scoped = |entry: &Value| {
+            entry["isSidechain"] == true
+                && entry["sessionId"] == self.id
+                && entry["agentId"] == agent
+                && entry["cwd"]
+                    .as_str()
+                    .is_none_or(|cwd| same_folder(cwd, folder))
+        };
+        let chain = conversation_chain(entries(&bytes).filter(scoped));
+        if chain.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.normalize(
+            folder,
+            chain,
+            Some(&format!("child:{agent}")),
+        )?))
+    }
+}
+
+fn valid_agent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn open_transcript(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected a regular transcript file.",
+        ));
+    }
+    Ok(file)
+}
+
+fn transcript_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut file = open_transcript(path).context("Could not read the Claude Code transcript.")?;
+    let bytes = file.metadata()?.len();
+    read_tail(&mut file, bytes, MAX_TRANSCRIPT_BYTES)
+}
+
+fn conversation_chain(entries: impl Iterator<Item = Value>) -> Vec<Value> {
+    let nodes = entries
+        .filter(|entry| {
+            matches!(
+                entry["type"].as_str(),
+                Some("user" | "assistant" | "progress" | "system" | "attachment")
+            ) && entry["uuid"].as_str().is_some_and(valid_id)
+        })
+        .collect::<Vec<_>>();
+    if !nodes.iter().any(|entry| entry["parentUuid"].is_string()) {
+        return nodes;
+    }
+    // A rewind can leave abandoned branches beside the current one.
+    let by_id = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry["uuid"].as_str().unwrap(), index))
+        .collect::<HashMap<_, _>>();
+    let mut seen = HashSet::new();
+    let mut indices = Vec::new();
+    let mut index = nodes.iter().rposition(is_conversation);
+    while let Some(current) = index.filter(|value| seen.insert(*value)) {
+        indices.push(current);
+        let parent = nodes[current]["parentUuid"]
+            .as_str()
+            .or_else(|| nodes[current]["logicalParentUuid"].as_str());
+        index = parent.and_then(|parent| by_id.get(parent).copied());
+    }
+    drop(by_id);
+    let mut nodes = nodes.into_iter().map(Some).collect::<Vec<_>>();
+    indices
+        .into_iter()
+        .rev()
+        .filter_map(|index| nodes[index].take())
+        .collect()
 }
 
 fn select_directory(path: PathBuf, result: &mut Vec<PathBuf>) -> Result<()> {
@@ -722,13 +901,13 @@ mod tests {
         writeln!(file, "malformed record").unwrap();
 
         let project = fixture.project();
-        let latest = project.read(&session, None).unwrap();
+        let latest = project.read(&session, None).unwrap().preview();
         let rows = latest["messages"].as_array().unwrap();
         assert_eq!(rows.len(), MESSAGE_PAGE);
         assert_eq!(rows[0]["text"], "Message 11");
         assert_eq!(rows[MESSAGE_PAGE - 1]["text"], "Message 34");
         let cursor = latest["nextCursor"].as_str().unwrap();
-        let older = project.read(&session, Some(cursor)).unwrap();
+        let older = project.read(&session, Some(cursor)).unwrap().preview();
         let rows = older["messages"].as_array().unwrap();
         assert_eq!(rows.len(), 10);
         assert_eq!(rows[0]["text"], "First prompt");

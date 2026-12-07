@@ -23,7 +23,7 @@ const labelFor=part=>part.caption || 'Image'
 
 // Each mount owns its session's reads and one viewer. Native history can use the
 // same renderer by supplying a reader scoped to its transcript.
-export function mountChatOutput(root,read) {
+export function mountChatOutput(root,read,{autoLoad=true}={}) {
   const dialog=el('dialog','chat-image-viewer')
   const heading=el('h2')
   heading.id='chat-image-'+crypto.randomUUID()
@@ -58,7 +58,8 @@ export function mountChatOutput(root,read) {
       return Promise.resolve(url)
     }
     if (pending.has(id)) return pending.get(id)
-    const result=Promise.resolve().then(()=>read(id)).then(({url})=>{
+    const result=Promise.resolve().then(()=>read(id)).then(({url,reason})=>{
+      if (reason) throw Object.assign(new Error(reason),{imageReason:reason})
       if (!/^data:image\/(?:png|jpeg|webp);base64,/.test(url)) throw new Error('Image data unavailable.')
       if (!disposed) {
         cache.set(id,url)
@@ -96,9 +97,9 @@ export function mountChatOutput(root,read) {
         }
         throw error
       })
-    }).catch(()=>{
+    }).catch(error=>{
       if (active!==view || !dialog.open) return
-      const message=el('p','','The image could not be loaded.')
+      const message=el('p','',error.imageReason || 'The image could not be loaded.')
       const retry=el('button','chat-image-retry','Retry')
       retry.type='button'
       retry.onclick=()=>{
@@ -176,7 +177,7 @@ export function mountChatOutput(root,read) {
         if (button.isConnected) frame.append(el('span','chat-image-thumb-error','Load image'))
       })
     })
-    observer.observe(button)
+    if (autoLoad) observer.observe(button)
     return button
   }
 
@@ -244,6 +245,12 @@ export function mountChatOutput(root,read) {
       appendParts(content,item.parts,item,thumb)
       return content
     }),
+    renderUser:(scope,item)=>render(scope,thumb=>{
+      const content=document.createDocumentFragment()
+      content.append(item.text || '')
+      appendParts(content,item.parts,item,thumb)
+      return content
+    }),
     renderSent:(scope,item)=>render(scope,thumb=>{
       const content=document.createDocumentFragment()
       for (const image of item.images) {
@@ -268,6 +275,8 @@ export function mountChatOutput(root,read) {
     get open(){return dialog.open},
     dispose(){
       disposed=true
+      active=null
+      if (dialog.open) dialog.close()
       observer.disconnect()
       cache.clear()
       dialog.remove()
