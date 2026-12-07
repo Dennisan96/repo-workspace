@@ -23,7 +23,7 @@ const labelFor=part=>part.caption || 'Image'
 
 // Each mount owns its session's reads and one viewer. Native history can use the
 // same renderer by supplying a reader scoped to its transcript.
-export function mountChatOutput(root,read) {
+export function mountChatOutput(root,read,{autoLoad=true}={}) {
   const dialog=el('dialog','chat-image-viewer')
   const heading=el('h2')
   heading.id='chat-image-'+crypto.randomUUID()
@@ -58,7 +58,8 @@ export function mountChatOutput(root,read) {
       return Promise.resolve(url)
     }
     if (pending.has(id)) return pending.get(id)
-    const result=Promise.resolve().then(()=>read(id)).then(({url})=>{
+    const result=Promise.resolve().then(()=>read(id)).then(({url,reason})=>{
+      if (reason) throw Object.assign(new Error(reason),{imageReason:reason})
       if (!/^data:image\/(?:png|jpeg|webp);base64,/.test(url)) throw new Error('Image data unavailable.')
       if (!disposed) {
         cache.set(id,url)
@@ -96,9 +97,9 @@ export function mountChatOutput(root,read) {
         }
         throw error
       })
-    }).catch(()=>{
+    }).catch(error=>{
       if (active!==view || !dialog.open) return
-      const message=el('p','','The image could not be loaded.')
+      const message=el('p','',error.imageReason || 'The image could not be loaded.')
       const retry=el('button','chat-image-retry','Retry')
       retry.type='button'
       retry.onclick=()=>{
@@ -176,7 +177,7 @@ export function mountChatOutput(root,read) {
         if (button.isConnected) frame.append(el('span','chat-image-thumb-error','Load image'))
       })
     })
-    observer.observe(button)
+    if (autoLoad) observer.observe(button)
     return button
   }
 
@@ -225,14 +226,22 @@ export function mountChatOutput(root,read) {
         const index=images.push({...part,caption})-1
         return '<span data-chat-image="'+index+'"></span>'
       }}
-      const template=el('template')
-      template.innerHTML=assistantMarkdown.render(item.text || '',env)
-      for (const placeholder of template.content.querySelectorAll('[data-chat-image]')) {
-        const index=Number(placeholder.dataset.chatImage)
-        placeholder.replaceWith(thumb(images[index],item.id+':markdown:'+index))
+      const markdownFragment=text=>{
+        const template=el('template')
+        template.innerHTML=assistantMarkdown.render(text,env)
+        for (const placeholder of template.content.querySelectorAll('[data-chat-image]')) {
+          const index=Number(placeholder.dataset.chatImage)
+          placeholder.replaceWith(thumb(images[index],item.id+':markdown:'+index))
+        }
+        return template.content
       }
-      content.append(template.content)
-      appendParts(content,(item.parts || []).filter(part=>!part.imageId || !shown.has(part.imageId)),item,thumb)
+      const parts=item.parts || []
+      if (!parts.some(part=>part.type==='text')) content.append(markdownFragment(item.text || ''))
+      const fragments=parts.map(part=>part.type==='text' ? markdownFragment(part.text) : null)
+      parts.forEach((part,index)=>{
+        if (fragments[index]) content.append(fragments[index])
+        else if (part.type==='image' && !shown.has(part.imageId)) content.append(thumb(part,item.id+':part:'+part.slot))
+      })
       return content
     })
   }
@@ -242,6 +251,15 @@ export function mountChatOutput(root,read) {
     renderParts:(scope,item)=>render(scope,thumb=>{
       const content=document.createDocumentFragment()
       appendParts(content,item.parts,item,thumb)
+      return content
+    }),
+    renderUser:(scope,item)=>render(scope,thumb=>{
+      const content=document.createDocumentFragment()
+      if (!item.parts.some(part=>part.type==='text')) content.append(item.text || '')
+      for (const part of item.parts) {
+        if (part.type==='text') content.append(el('div','',part.text))
+        else if (part.type==='image') content.append(thumb(part,item.id+':part:'+part.slot))
+      }
       return content
     }),
     renderSent:(scope,item)=>render(scope,thumb=>{
@@ -268,6 +286,8 @@ export function mountChatOutput(root,read) {
     get open(){return dialog.open},
     dispose(){
       disposed=true
+      active=null
+      if (dialog.open) dialog.close()
       observer.disconnect()
       cache.clear()
       dialog.remove()

@@ -1,4 +1,5 @@
 use super::{claude, codex, Adapter};
+use crate::native_history::Page;
 use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -18,9 +19,9 @@ pub enum SteerMode {
 
 type Discover = fn(&Path, &Path) -> Result<Value>;
 type NativeList = fn(&Path, &Path, Option<&str>) -> Result<Value>;
-type NativeRead = fn(&Path, &Path, &str, Option<&str>) -> Result<Value>;
+type NativeRead = fn(&Path, &Path, &str, Option<&str>) -> Result<Page>;
 type LocalList = fn(&Path, Option<&str>) -> Result<Value>;
-type LocalRead = fn(&Path, &str, Option<&str>) -> Result<Value>;
+type LocalRead = fn(&Path, &str, Option<&str>) -> Result<Page>;
 type ConfirmResume = fn(&Path, &Path, &str) -> Result<()>;
 
 pub(super) enum SessionDiscovery {
@@ -154,19 +155,6 @@ impl ProviderKind {
         discover(&binary(self)?, folder)
     }
 
-    pub fn discover_sessions(
-        self,
-        folder: &Path,
-        upstream_id: Option<&str>,
-        cursor: Option<&str>,
-        binary: impl FnOnce(Self) -> Result<PathBuf>,
-    ) -> Result<Value> {
-        match upstream_id {
-            Some(id) => self.read_session(folder, id, cursor, binary),
-            None => self.list_sessions(folder, cursor, binary),
-        }
-    }
-
     pub fn list_sessions(
         self,
         folder: &Path,
@@ -189,7 +177,7 @@ impl ProviderKind {
         id: &str,
         cursor: Option<&str>,
         binary: impl FnOnce(Self) -> Result<PathBuf>,
-    ) -> Result<Value> {
+    ) -> Result<Page> {
         self.validate_resume(id).map_err(anyhow::Error::msg)?;
         match &self.registration().sessions {
             Some(SessionDiscovery::Native { read, .. }) => read(&binary(self)?, folder, id, cursor),

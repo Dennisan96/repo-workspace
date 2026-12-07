@@ -4,7 +4,11 @@ mod investigation;
 pub(crate) use investigation::investigate;
 #[cfg(test)]
 mod fixture_adapter;
-mod media;
+pub(crate) mod media;
+pub(crate) use codex::{
+    child_parent as codex_child_parent, history_generation as codex_history_generation,
+    history_parts as codex_history_parts,
+};
 mod registry;
 mod subagent;
 

@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, realpath, rename, watch, writeFile, rm } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -497,6 +498,7 @@ test('Codex skills are discovered before the first turn and submitted by exact p
     await prompt.fill('Use $release-no')
     await menu.getByRole('button',{name:/tools\/skills\/release-notes/}).click()
     await prompt.fill('Budget $20 for ordinary text.')
+    await send.waitFor()
     await prompt.press('Enter')
     await page.getByText('Received an ordinary message.',{exact:true}).waitFor()
     const entries=await audit()
@@ -1979,7 +1981,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#repo').getByText('repo', {exact:true}).waitFor()
 
     await firstPage.locator('#prompt').fill('Draft the doc.')
-    await firstPage.locator('#start').click()
+    await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
     await firstPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
     await firstPage.locator('#document-changes').click()
     await firstPage.getByRole('button', {name:'Accept all', exact:true}).click()
@@ -1987,7 +1989,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#version').getByText('Version 2', {exact:true}).waitFor()
 
     await firstPage.locator('#prompt').fill('Stage two hunks.')
-    await firstPage.locator('#start').click()
+    await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
     await firstPage.locator('#stop').waitFor({state:'hidden'})
     await firstPage.locator('#document-changes').waitFor()
 
@@ -2038,6 +2040,252 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (oldData === undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
     else process.env.REPO_WORKSPACE_WEB_DATA = oldData
     await rm(dir, {recursive:true,force:true})
+  }
+})
+
+test('native history previews scoped pictures and atomically attaches paged Codex and Claude transcripts', {timeout:120_000}, async () => {
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'workspace-native-history-')))
+  const repo=join(dir,'sample'), data=join(dir,'data'), config=join(dir,'claude-data')
+  const env={PATH:process.env.PATH,REPO_WORKSPACE_WEB_DATA:process.env.REPO_WORKSPACE_WEB_DATA,CLAUDE_CONFIG_DIR:process.env.CLAUDE_CONFIG_DIR}
+  const shots=process.env.NATIVE_HISTORY_SCREENSHOTS
+  const exact=(scope,name)=>scope.getByRole('button',{name,exact:true})
+  const ids={
+    codex:'286e118b-09f5-4f43-8a42-9b414068a690',
+    claude:'74582da0-09a4-4dd9-9bcb-a388c6d4db04',
+    child:'335dfbf9-46c7-4ec1-840e-b9dc5f87a30d',
+  }
+  let server,browser,page
+  const start=async(port=0)=>{
+    server=await createServer({configFile:'vite.web.config.js',server:{port,strictPort:Boolean(port),hmr:false},logLevel:'error'})
+    await server.listen()
+    return server.httpServer.address().port
+  }
+  const db=(query)=>execFileSync('sqlite3',[join(data,'workspace.sqlite'),query],{encoding:'utf8'}).trim()
+  const writeLines=(file,entries)=>writeFile(file,entries.map(value=>JSON.stringify(value)).join('\n')+'\n')
+  try {
+    await mkdir(repo)
+    for (const provider of ['codex','claude']) {
+      await writeFile(join(dir,provider),await readFile(new URL('./fixtures/native-handoff.cjs',import.meta.url)),{mode:0o700})
+    }
+    process.env.PATH=dir+':'+env.PATH
+    process.env.REPO_WORKSPACE_WEB_DATA=data
+    process.env.CLAUDE_CONFIG_DIR=config
+    const port=await start()
+    const url='http://127.0.0.1:'+port
+    browser=await chromium.launch({channel:'chrome'})
+    page=await browser.newPage({viewport:{width:1320,height:850}})
+    await page.goto(url)
+    const png=async(width,label)=>page.evaluate(({width,label})=>{
+      const canvas=document.createElement('canvas')
+      canvas.width=width
+      canvas.height=180
+      const context=canvas.getContext('2d')
+      context.fillStyle='#f7f9ff'
+      context.fillRect(0,0,width,180)
+      context.fillStyle='#1b365d'
+      context.font='bold 24px sans-serif'
+      context.fillText(label,24,48)
+      context.font='16px sans-serif'
+      context.fillText('Delivery stages by weekday',24,78)
+      for (const [i,h] of [22,38,28,50,44,60].entries()) context.fillRect(24+i*42,154-h,27,h)
+      return canvas.toDataURL('image/png').split(',')[1]
+    },{width,label})
+    const mainPicture=await png(420,'Delivery overview')
+    const childPicture=await png(320,'Child analysis')
+    const source=join(repo,'delivery-overview.png')
+    await writeFile(source,Buffer.from(mainPicture,'base64'))
+    const savedDir=join(repo,'generated_images',ids.codex)
+    const savedCover=join(savedDir,'cover.png')
+    await mkdir(savedDir,{recursive:true})
+    await writeFile(savedCover,Buffer.from(mainPicture,'base64'))
+    const codex=join(dir,'codex-transcript')
+    const codexTurns=[
+      {id:'older',items:[{type:'userMessage',id:'start',content:[
+        {type:'text',text:'Original Codex question'},
+        {type:'image',url:'data:image/png;base64,'+mainPicture},
+        {type:'text',text:'End of original question'},
+      ]}]},
+      {id:'recent',items:[
+        {type:'userMessage',id:'user',content:[{type:'text',text:'Recover the delivery overview'}]},
+        {type:'agentMessage',id:'answer',phase:'final_answer',text:'The **delivery overview** is ready.\n\n![Workspace overview](delivery-overview.png)\n\n![Deleted chart](not-there.png)\n\n![Cover chart]('+savedCover+')'},
+        {type:'mcpToolCall',id:'mixed',server:'example',tool:'inspect_batch',status:'completed',result:{content:[
+          {type:'text',text:'Report before image'},
+          {type:'image',mimeType:'image/png',data:childPicture,annotations:{title:'Batch image'}},
+          {type:'text',text:'Report after image'},
+        ]}},
+        {type:'mcpToolCall',id:'compact',server:'workspace_artifacts',tool:'preview_diagram',status:'completed',result:{content:[
+          {type:'text',text:'{"content":[{"type":"image","data":"[30 chars truncated…]'},
+        ]}},
+        {type:'imageGeneration',id:'unavailable',status:'completed',fileId:'provider-reference-only'},
+        {type:'imageGeneration',id:'cover',status:'completed',savedPath:savedCover},
+        {type:'collabAgentToolCall',id:'spawn',tool:'spawnAgent',status:'completed',senderThreadId:ids.codex,receiverThreadIds:[ids.child]},
+      ]},
+    ]
+    await writeLines(codex,codexTurns)
+    await writeLines(join(dir,'codex-child-transcript'),[{id:'child-turn',items:[
+      {type:'agentMessage',id:'answer',text:'The child checked the delivery stages.'},
+      {type:'imageGeneration',id:'child-picture',status:'completed',result:childPicture},
+    ]}])
+
+    const bucket=join(config,'projects',repo.replace(/[^A-Za-z0-9]/g,'-'))
+    const subagents=join(bucket,ids.claude,'subagents')
+    await mkdir(subagents,{recursive:true})
+    const claude=join(bucket,ids.claude+'.jsonl')
+    const cl=[]
+    const add=(kind,content,extra={})=>{
+      cl.push({uuid:randomUUID(),parentUuid:cl.at(-1)?.uuid || null,type:kind,sessionId:ids.claude,cwd:repo,message:{content},...extra})
+    }
+    add('user','Original Claude question')
+    for (let i=1;i<=240;i++) add(i%2 ? 'assistant' : 'user','History entry '+i)
+    const inlineExample='Embedded chart ![inline chart](data:image/png;base64,'+'A'.repeat(75*1024)+') end.'
+    add('assistant',inlineExample)
+    add('assistant',[{type:'text',text:'The **delivery overview** is ready.\n\n![Workspace overview](delivery-overview.png)'},
+      {type:'tool_use',id:'agent-call',name:'Agent',input:{prompt:'Check child details'}}])
+    add('user',[{type:'tool_result',tool_use_id:'agent-call',content:'Child result ready'}],{toolUseResult:{agentId:'native-child'}})
+    add('assistant',[{type:'image',annotations:{title:'Claude image-only reply'},source:{type:'base64',media_type:'image/png',data:mainPicture}}])
+    await writeLines(claude,cl)
+    await writeLines(join(subagents,'agent-native-child.jsonl'),[{
+      uuid:randomUUID(),parentUuid:null,type:'assistant',agentId:'native-child',isSidechain:true,sessionId:ids.claude,cwd:repo,
+      message:{content:[
+        {type:'text',text:'The child checked the delivery stages.'},
+        {type:'image',annotations:{title:'Claude child picture'},source:{type:'base64',media_type:'image/png',data:childPicture}},
+        {type:'text',text:'After the **child chart**.'},
+        {type:'text',text:inlineExample},
+      ]},
+    }])
+    await chooseWorkspacePath(page,repo)
+    const picker=page.getByRole('dialog',{name:'Open existing session',exact:true})
+    const open=exact(page,'Open existing session')
+    const view=async(scope,name,width)=>{
+      const trigger=exact(scope,'View '+name)
+      await trigger.click()
+      const imageDialog=page.getByRole('dialog',{name,exact:true})
+      const image=imageDialog.locator('img')
+      await image.waitFor()
+      assert.equal(await image.evaluate(async img=>{await img.decode();return img.naturalWidth}),width)
+      return {trigger,imageDialog}
+    }
+    for (const provider of ['codex','claude']) {
+      await setHarness(page,provider)
+      const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+      await prompt.fill('Keep this '+provider+' draft')
+      const label=provider==='codex' ? 'Native Codex history' : 'Original Claude question'
+      if(provider==='claude') await page.setViewportSize({width:390,height:844})
+      const before=db('SELECT count(*) FROM session_images')
+      await open.click()
+      await picker.getByRole('button',{name:new RegExp(label)}).click()
+      const picture=provider==='codex' ? 'Generated image' : 'Claude child picture'
+      const child=picker.locator('.existing-session-message.child').filter({hasText:'The child checked the delivery stages.'})
+      await child.waitFor()
+      if (provider==='claude') {
+        const ordered=(await child.locator('.message-body > *').allTextContents()).map(text=>text.trim())
+        assert.deepEqual(ordered.slice(0,3),['The child checked the delivery stages.','Claude child picture','After the child chart.'])
+        assert.match(ordered[3],/^Embedded chart .* end\.$/)
+        assert.ok(!ordered[3].includes('data:image'))
+        assert.equal(await child.locator('strong').getByText('child chart',{exact:true}).count(),1)
+      } else {
+        assert.equal(await child.getByRole('button',{name:'View Generated image',exact:true}).count(),1)
+        const answer=picker.locator('.existing-session-message.assistant:not(.child)').filter({hasText:'The delivery overview is ready.'})
+        assert.equal(await answer.getByRole('button',{name:'View Cover chart',exact:true}).count(),1)
+        assert.equal(await picker.locator('.existing-session-message.assistant:not(.child)').getByRole('button',{name:'View Generated image',exact:true}).count(),0)
+      }
+      const {trigger,imageDialog}=await view(picker.locator('.existing-session-message.child'),picture,320)
+      const bounds=await imageDialog.boundingBox()
+      assert.ok(bounds.x>=0 && bounds.x+bounds.width<=page.viewportSize().width+1)
+      if (shots) await page.screenshot({path:join(shots,provider+'-preview.png')})
+      await page.keyboard.press('Escape')
+      await imageDialog.waitFor({state:'hidden'})
+      await page.waitForFunction(el=>el===document.activeElement,await trigger.elementHandle())
+      if (provider==='codex') {
+        const mixed=picker.locator('.existing-session-message.activity').filter({hasText:'inspect_batch'})
+        assert.deepEqual((await mixed.locator('.message-body > *').allTextContents()).map(text=>text.trim()),['Report before image','Batch image','Report after image'])
+        await picker.getByText('The provider truncated this image result.',{exact:true}).waitFor()
+        await picker.getByText('The provider did not supply bytes for this image reference.',{exact:true}).waitFor()
+        await exact(picker,'View Deleted chart').click()
+        const missing=page.getByRole('dialog',{name:'Deleted chart',exact:true})
+        await missing.getByText('Image content is unavailable.',{exact:true}).waitFor()
+        await page.keyboard.press('Escape')
+        await missing.waitFor({state:'hidden'})
+      }
+      await exact(picker,'Saved sessions').click()
+      assert.equal(await picker.locator('.chat-image-viewer').count(),0)
+      await page.keyboard.press('Escape')
+      await picker.waitFor({state:'hidden'})
+      assert.equal(await prompt.inputValue(),'Keep this '+provider+' draft')
+      assert.equal(db('SELECT count(*) FROM session_images'),before)
+      assert.equal(db("SELECT count(*) FROM chats WHERE json_extract(data,'$.external')"),provider==='codex' ? '0' : '1')
+
+      await open.click()
+      await picker.getByRole('button',{name:new RegExp(label)}).click()
+      const first=picker.locator('.existing-session-message').first()
+      const anchor=await first.elementHandle()
+      const older=exact(picker,'Load earlier messages')
+      await older.waitFor()
+      await first.scrollIntoViewIfNeeded()
+      const viewBefore=await anchor.evaluate(el=>el.getBoundingClientRect().top)
+      assert.ok(viewBefore>=0 && viewBefore<page.viewportSize().height)
+      await older.click()
+      const oldest=picker.locator('#external-session-messages .message-body').getByText(provider==='codex' ? 'Original Codex question' : 'Original Claude question',{exact:true})
+      if (provider==='claude') {
+        for (let i=0;i<9;i++) {
+          await page.waitForFunction(()=>!document.getElementById('older-external-messages').disabled)
+          await older.click()
+        }
+      }
+      await oldest.waitFor()
+      const viewAfter=await anchor.evaluate(el=>el.getBoundingClientRect().top)
+      assert.ok(Math.abs(viewAfter-viewBefore)<4,provider+' reading position moved from '+viewBefore+' to '+viewAfter)
+      if (provider==='codex') {
+        const original=picker.locator('.existing-session-message.user').filter({hasText:'Original Codex question'})
+        assert.deepEqual((await original.locator('.message-body > *').allTextContents()).map(text=>text.trim()),
+          ['Original Codex question','Attached image','End of original question'])
+        const changed=structuredClone(codexTurns)
+        changed[1].items[2].result.content[1].data=mainPicture
+        await writeLines(codex,changed)
+        await exact(picker,'Continue session').click()
+        await picker.getByRole('status').getByText(/session history changed/i).waitFor()
+        assert.equal(db('SELECT count(*) FROM session_images'),before)
+        assert.equal(db("SELECT count(*) FROM chats WHERE json_extract(data,'$.external')"),'0')
+        await writeLines(codex,codexTurns)
+      }
+      await exact(picker,'Continue session').click()
+      await picker.waitFor({state:'hidden'})
+      await page.locator('#messages').getByText(provider==='codex' ? 'Original Codex question' : 'Original Claude question',{exact:true}).waitFor()
+      assert.ok(Number(db('SELECT count(*) FROM session_images'))>Number(before))
+      assert.equal(db("SELECT count(*) FROM chats WHERE instr(data,'data:image')>0"),'0')
+      const workspaceImage=await view(page.locator('#messages'),'Workspace overview',420)
+      await page.keyboard.press('Escape')
+      await workspaceImage.imageDialog.waitFor({state:'hidden'})
+      if (provider==='codex') {
+        assert.equal(await page.locator('#messages').getByRole('button',{name:'View Generated image',exact:true}).count(),0)
+        const original=page.locator('#messages .message-body').filter({hasText:'Original Codex question'})
+        assert.deepEqual((await original.locator(':scope > *').allTextContents()).map(text=>text.trim()),
+          ['Original Codex question','Attached image','End of original question'])
+        await page.getByRole('button',{name:'New agent session',exact:true}).click()
+        await chooseWorkspacePath(page,repo)
+      }
+    }
+    await rename(source,source+'.moved')
+    await rename(claude,claude+'.moved')
+    await rename(codex,codex+'.moved')
+    await server.close()
+    await start(port)
+    await page.reload()
+    const saved=await view(page.locator('#messages'),'Workspace overview',420)
+    await page.keyboard.press('Escape')
+    await saved.imageDialog.waitFor({state:'hidden'})
+    await view(page.locator('#messages'),'Claude image-only reply',420)
+  } catch(error) {
+    if (shots && page) await page.screenshot({path:join(shots,'native-history-failure.png')})
+    throw error
+  } finally {
+    await browser?.close()
+    await server?.close()
+    for (const [key,value] of Object.entries(env)) {
+      if(value===undefined) delete process.env[key]
+      else process.env[key]=value
+    }
+    await rm(dir,{recursive:true,force:true})
   }
 })
 
@@ -2101,6 +2349,15 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       await button(queue,'Commit version').click()
       await queue.waitFor({state:'hidden'})
       await page.getByText('Response complete',{exact:true}).waitFor()
+      if (provider==='codex') {
+        const existing=page.getByRole('dialog',{name:'Open existing session',exact:true})
+        await button(page,'Open existing session').click()
+        await existing.getByRole('button',{name:/Native Codex history/}).click()
+        await existing.getByText('Proposed the delivery design.',{exact:true}).waitFor()
+        await button(existing,'Continue session').click()
+        await existing.waitFor({state:'hidden'})
+        assert.equal(await page.locator('#messages').getByText('Proposed the delivery design.',{exact:true}).count(),1)
+      }
 
       await prompt.fill('Draft for '+provider+' with evidence')
       await button(page,'Attach code evidence').click()
@@ -2202,7 +2459,14 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       await page.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
       await second.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
       await second.close()
-      assert.equal(await page.getByText('Proposed the delivery design.',{exact:true}).count(),1)
+      const caption=provider==='codex' ? 'Generated image' : 'Terminal picture'
+      const returned=page.locator('#messages').getByRole('button',{name:'View '+caption,exact:true})
+      await returned.click()
+      const viewer=page.getByRole('dialog',{name:caption,exact:true})
+      assert.equal(await viewer.locator('img').evaluate(async image=>{await image.decode();return image.naturalWidth}),1)
+      await page.keyboard.press('Escape')
+      await viewer.waitFor({state:'hidden'})
+      assert.equal(await page.locator('#messages').getByText('Proposed the delivery design.',{exact:true}).count(),1)
       assert.equal(await prompt.inputValue(),draft)
       assert.match(await page.locator('#chat-references').innerText(),/delivery\.js/)
       const stale=await launch(command)
@@ -2218,6 +2482,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       await button(dialog,'Return to chat').click()
       await dialog.waitFor({state:'hidden'})
       assert.equal(await prompt.inputValue(),draft)
+      assert.equal(await returned.count(),1)
       await prompt.press('Enter')
       await page.getByText('Resumed the workspace conversation.',{exact:true}).waitFor()
       const audit=(await readFile(mark(provider,'audit'),'utf8')).trim().split('\n').map(JSON.parse)

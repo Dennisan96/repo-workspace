@@ -10,7 +10,11 @@ use std::{
 };
 
 mod markdown;
-pub use markdown::capture as capture_markdown;
+pub(crate) use markdown::capture_item as capture_item_markdown;
+pub use markdown::{
+    capture as capture_markdown, native_sources as native_markdown,
+    redact_inline as redact_inline_markdown,
+};
 
 pub const MAX_ENCODED: usize = 6 * 1024 * 1024;
 pub const MAX_BYTES: usize = MAX_ENCODED / 4 * 3;
@@ -63,7 +67,7 @@ pub enum Unavailable {
 }
 
 impl Unavailable {
-    fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> &'static str {
         match self {
             Self::Unsupported => "Unsupported image source or format.",
             Self::Invalid => "Invalid or corrupt image.",
@@ -251,7 +255,10 @@ fn validate(bytes: Vec<u8>, declared_mime: Option<&str>) -> Result<Validated, Un
     })
 }
 
-fn load(source: &Source, folder: Option<(&Path, &str)>) -> Result<Validated, Unavailable> {
+pub(crate) fn load(
+    source: &Source,
+    folder: Option<(&Path, &str)>,
+) -> Result<Validated, Unavailable> {
     match source {
         Source::Inline { mime, base64 } => inline(mime, base64),
         Source::Unavailable(reason) => Err(*reason),
@@ -328,20 +335,30 @@ fn read_path(root: &Path, identity: &str, path: &Path) -> Result<Vec<u8>, Unavai
     Ok(bytes)
 }
 
-struct Budget {
-    count: usize,
+pub(crate) struct Budget {
+    pub(crate) count: usize,
     bytes: usize,
 }
 
 impl Budget {
     fn from_snapshot(snapshot: &Snapshot, run: &str) -> Self {
+        Self::for_items(
+            snapshot.chat["items"].as_array().expect("chat items"),
+            run,
+            &["parts"],
+        )
+    }
+
+    pub(crate) fn for_items(items: &[Value], run: &str, fields: &[&str]) -> Self {
         let mut budget = Self { count: 0, bytes: 0 };
-        for item in snapshot.chat["items"].as_array().into_iter().flatten() {
+        for item in items {
             if item["outputRunId"] == run {
-                for part in item["parts"].as_array().into_iter().flatten() {
-                    if let Some(bytes) = part["byteLength"].as_u64() {
-                        budget.count += 1;
-                        budget.bytes = budget.bytes.saturating_add(bytes as usize);
+                for key in fields {
+                    for part in item[*key].as_array().into_iter().flatten() {
+                        if let Some(bytes) = part["byteLength"].as_u64() {
+                            budget.count += 1;
+                            budget.bytes = budget.bytes.saturating_add(bytes as usize);
+                        }
                     }
                 }
             }
@@ -349,7 +366,7 @@ impl Budget {
         budget
     }
 
-    fn save_parts(
+    pub(crate) fn save_parts(
         &mut self,
         db: &Connection,
         session: &str,
@@ -418,7 +435,7 @@ impl Budget {
         Ok(())
     }
 
-    fn image_part(
+    pub(crate) fn image_part(
         &mut self,
         db: &Connection,
         session: &str,
