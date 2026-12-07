@@ -2731,7 +2731,12 @@ pub fn update_with_output(
     folder: (&Path, &str),
     outputs: &[(String, crate::output_images::Output)],
 ) -> Result<()> {
-    if outputs.is_empty() {
+    let completed = snapshot
+        .turn
+        .as_ref()
+        .is_some_and(|turn| turn.state == Status::Completed)
+        && previous.active();
+    if outputs.is_empty() && !completed {
         return update(db, session, previous, snapshot);
     }
     let mut next = snapshot.clone();
@@ -2758,9 +2763,13 @@ fn update_turn(
         )? == 1,
         "The agent turn no longer owns this chat."
     );
-    if !outputs.is_empty() {
+    let completed = turn.state == Status::Completed && previous.active();
+    if !outputs.is_empty() || (folder.is_some() && completed) {
         let run = turn.run_id.clone();
         crate::output_images::persist(tx, session, &run, folder, snapshot, outputs)?;
+        if let Some(folder) = folder.filter(|_| completed) {
+            crate::output_images::capture_markdown(tx, session, &run, folder, snapshot)?;
+        }
     }
     let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
     if !turn.state.active() {

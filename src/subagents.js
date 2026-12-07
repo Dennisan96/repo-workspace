@@ -1,5 +1,4 @@
 import { graphIcon } from './icons.js'
-import { markdown } from './markdown.js'
 import { mountToolHistory } from './tool-history.js'
 
 const element=(tag,className,text='')=>Object.assign(document.createElement(tag),{className,textContent:text})
@@ -12,7 +11,7 @@ function displayStatus(node,state) {
   node.dataset.state=statusStyle(state)
 }
 
-export function mountSubagents(root,openLink) {
+export function mountSubagents(root,openLink,output) {
   const button=element('button','subagent-trigger')
   const summary=element('span','subagent-count')
   button.type='button'
@@ -29,13 +28,14 @@ export function mountSubagents(root,openLink) {
   const scroll=$('subagent-transcript-content'), history=$('subagent-entries'), empty=$('subagent-empty')
   const approvals=$('subagent-requests'), error=$('subagent-error')
   const rows=new Map(), children=new Map(), messages=new Map(), pending=new Map(), errors=new Map()
-  let tools=mountToolHistory(history), selected, needsInput=0
+  let tools=mountToolHistory(history,output), selected, needsInput=0
 
   function select(id) {
     selected=id
     messages.clear()
+    output.clear(history)
     history.replaceChildren()
-    tools=mountToolHistory(history)
+    tools=mountToolHistory(history,output)
     scroll.scrollTop=0
     list.hidden=Boolean(id)
     transcript.hidden=!id
@@ -70,13 +70,13 @@ export function mountSubagents(root,openLink) {
           card.append(element('span','byline',speaker),element('div','message-body'))
           history.append(card)
         }
-        if (entry.kind==='assistant') card.lastChild.innerHTML=markdown.render(entry.text || '')
+        if (entry.kind==='assistant') output.renderAssistant(card.lastChild,entry)
         else card.lastChild.textContent=entry.text || ''
       }
       messages.set(entry.id,{value,card})
     }
     tools.refresh()
-    if (follow && messages.size) scroll.scrollTop=scroll.scrollHeight
+    if (follow && messages.size && !output.open) scroll.scrollTop=scroll.scrollHeight
     const cards=(pending.get(selected) || []).map(view=>view.card)
     if (cards.length!==approvals.children.length || cards.some((card,index)=>card!==approvals.children[index])) {
       approvals.replaceChildren(...cards)

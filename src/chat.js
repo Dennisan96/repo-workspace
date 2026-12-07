@@ -1,10 +1,10 @@
-import { markdown } from './markdown.js'
+import { mountChatOutput } from './chat-output.js'
 import { mountAgentSettings } from './agent-settings.js'
 import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
 import { mountCommandPicker, remapDraftSkills } from './command-picker.js'
 import { graphIcon } from './icons.js'
-import { readImageFile, mountChatImages } from './chat-images.js'
+import { readImageFile, renderDraftImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
 import { mountToolHistory, toolIsRunning } from './tool-history.js'
 import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
@@ -36,7 +36,9 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
   const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed)
-  let toolHistory=mountToolHistory(list)
+  const readImage=id=>call('read_session_image',{id})
+  const output=mountChatOutput(root,readImage)
+  let toolHistory=mountToolHistory(list,output)
   const entries=new Map(), cards=new Map(), requests=new Map()
   const openLink=event=>{
     const link=event.target.closest('a')
@@ -45,7 +47,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (/^https?:\/\//i.test(link.href)) call('open_link',{url:link.href}).catch(error=>{status.textContent=String(error)})
     }
   }
-  const subagents=mountSubagents(root,openLink)
+  const subagents=mountSubagents(root,openLink,output)
   const localSubmissions=new Map()
   let turn=null,remote=null,remoteHarness,settings={},revision,follow=true,nativeHandoff=false
   /** @type {{id:string,references:{id:string}[],uncertain?:boolean} | null} */
@@ -68,12 +70,11 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     submission.references.some(reference=>reference.id===id) ||
     activeTurn(turn) && !turn.accepted && turn.userItem?.references?.some(reference=>reference.id===id)
 
-  const chatImages=mountChatImages(id=>call('read_session_image',{id}))
   const attachmentList=$('chat-images'), imageFile=$('image-file')
   function setImages(next) {
     if (sameValue(images,next)) return
     images=next
-    chatImages.render(attachmentList,images,id=>void changeImages(async update=>{
+    renderDraftImages(attachmentList,images,readImage,id=>void changeImages(async update=>{
       await update(()=>call('remove_session_image',{id}))
       requestAnimationFrame(()=>$('attach-image').focus())
     }))
@@ -591,8 +592,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?labelForHarness(record.harness):item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
         list.append(card);cards.set(id,card)
       }
-      if (item.kind==='user') chatImages.clear(card.lastChild)
-      if(item.kind==='assistant')card.lastChild.innerHTML=markdown.render(item.text || '')
+      if (item.kind==='user') output.clear(card.lastChild)
+      if(item.kind==='assistant')output.renderAssistant(card.lastChild,item)
       else if(item.kind==='user' && item.references?.length && item.displayText!==undefined) {
         const body=node('div','sent-draft')
         body.append(...referenceFragments(item.displayText,item.references))
@@ -632,13 +633,13 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (item.kind==='user' && item.images?.length) {
         const attachments=node('ul','chat-images sent-images')
         attachments.setAttribute('aria-label','Sent images')
-        chatImages.render(attachments,item.images)
+        output.renderSent(attachments,item)
         card.lastChild.append(attachments)
       }
     }
     toolHistory.refresh()
     dirty.clear()
-    if(follow)list.scrollTop=list.scrollHeight
+    if(follow && !output.open)list.scrollTop=list.scrollHeight
   }
   // Let a reader scroll back while the answer is streaming.
   list.onscroll=()=>{follow=list.scrollHeight-list.scrollTop-list.clientHeight<48}
@@ -851,10 +852,12 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     commandPicker.setCommands(chat.commands || [])
 
     const receivedIds=parentItems.map(item=>item.id)
-    if ([...entries.keys()].some((id,index)=>id!==receivedIds[index])) {
-      chatImages.clear(list)
+    const rebuilt=[...entries.keys()].some((id,index)=>id!==receivedIds[index])
+    const scrollBeforeRebuild=rebuilt && (!follow || output.open) ? list.scrollTop : undefined
+    if (rebuilt) {
+      output.clear(list)
       list.replaceChildren()
-      toolHistory=mountToolHistory(list)
+      toolHistory=mountToolHistory(list,output)
       cards.clear()
       entries.clear()
     }
@@ -877,6 +880,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     subagents.render(chat.items,requests)
     if (transcriptChanged) {
       paint()
+      if (scrollBeforeRebuild!==undefined) list.scrollTop=scrollBeforeRebuild
       renderHighlights()
       mentions.refresh()
       referencesChanged()
@@ -1211,7 +1215,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       agentSettings.dispose()
       commandPicker.dispose()
       disposeHighlights()
-      chatImages.dispose()
+      output.dispose()
       syncChannel?.removeEventListener('message',draftChangedElsewhere)
     },
     async setDocumentHarness(harness,binding) {
