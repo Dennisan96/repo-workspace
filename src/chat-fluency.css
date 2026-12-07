@@ -47,17 +47,6 @@
 [data-chat-hidden] #turn-state[data-chat-live]::before {animation-play-state:paused}
 [data-chat-hidden] .tool-history .lucide-loader-circle {animation-play-state:paused}
 @keyframes chat-breathe {from {opacity:.4} to {opacity:1}}
-.tool-count-slot {
-  position:relative;
-  display:inline-grid;
-  vertical-align:bottom;
-  min-width:var(--tool-count-width,1ch);
-  overflow:hidden;
-  text-align:right;
-  font-variant-numeric:tabular-nums;
-}
-.tool-count-slot[data-previous]::before {content:attr(data-previous);position:absolute;inset:0}
-.tool-count-number {display:block}
 .tool-history-row-title::before,#agent-settings-trigger [data-icon="down"] svg {
   transition:transform var(--dur-fast) var(--ease-standard);
 }

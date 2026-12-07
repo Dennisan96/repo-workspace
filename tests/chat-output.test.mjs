@@ -133,8 +133,9 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
     await messages.getByText('View the delivery chart ![Delivery chart](chart',{exact:true}).waitFor()
     const group=messages.locator('.tool-history').first()
     assert.equal(await group.getAttribute('open'),null)
-    assert.equal(await group.locator('.tool-history-count').getAttribute('aria-label'),'3 tool calls')
-    assert.match(await group.locator('.tool-history-status').innerText(),/1\sfailed/)
+    const heading=group.locator('.tool-history-heading')
+    assert.match(await heading.getAttribute('aria-label'),/^3 tool calls, .*1 failed/)
+    assert.equal(await heading.innerText(),'')
     assert.ok(!reads.includes(images.first.imageId))
     assert.ok(!reads.includes(images.second.imageId))
 

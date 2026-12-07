@@ -1255,7 +1255,10 @@ test('tool history reports a failed source search among 36 calls and follows tra
 
   const groups=page.locator('#messages > .tool-history')
   const first=groups.first()
-  await first.getByRole('img',{name:'2 running',exact:true}).waitFor()
+  const heading=first.locator('.tool-history-heading')
+  await first.getByLabel('2 tool calls, 2 running',{exact:true}).waitFor()
+  await heading.locator('.lucide-loader-circle').waitFor()
+  assert.equal(await heading.innerText(),'')
   assert.equal(await groups.count(),1)
   assert.equal(await first.locator('.tool-history-row').first().isVisible(),false)
   await first.locator('.tool-history-heading').press('Enter')
@@ -1265,7 +1268,8 @@ test('tool history reports a failed source search among 36 calls and follows tra
 
   const failed=activity('b','Run command','rg -n obsoleteTheme src\nProcess exited with code 1','Failed')
   state.update(0,{items:[failed]})
-  await first.locator('.tool-history-heading').getByRole('img',{name:'1 running · 1 failed',exact:true}).waitFor()
+  await first.getByLabel('2 tool calls, 1 running · 1 failed',{exact:true}).waitFor()
+  await heading.locator('.lucide-circle-alert').waitFor()
 
   state.complete(0,[
     activity('a','Run command','git status --short\n M src/theme.js','Done'),
@@ -1275,21 +1279,21 @@ test('tool history reports a failed source search among 36 calls and follows tra
     reply('end','One file changed.'),
   ])
 
-  await first.getByText('1 failed',{exact:true}).waitFor()
+  await first.getByLabel('36 tool calls, 1 failed',{exact:true}).waitFor()
   await command.getByText('M src/theme.js',{exact:false}).waitFor()
   assert.equal(await first.locator('.tool-history-row').count(),36)
   assert.equal(await page.locator('.approval').count(),0)
   assert.equal(await groups.count(),2)
-  await groups.last().locator('.tool-history-heading').getByRole('img',{name:'Done',exact:true}).waitFor()
+  await groups.last().getByLabel('1 tool call, Done',{exact:true}).locator('.lucide-check').waitFor()
   assert.equal(await groups.last().locator('.tool-history-row').first().isVisible(),false)
   const order=await page.locator('#messages > *').evaluateAll(elements=>elements.map(el=>
-    el.querySelector('.message-body, .tool-history-count').textContent.trim()))
-  assert.deepEqual(order,['Check what changed','I’ll check the repository.','36 tool calls',
-    'The theme changed. I’ll check the diff.','1 tool call','One file changed.'])
+    el.querySelector('.tool-history-heading')?.getAttribute('aria-label') || el.querySelector('.message-body').textContent.trim()))
+  assert.deepEqual(order,['Check what changed','I’ll check the repository.','36 tool calls, 1 failed',
+    'The theme changed. I’ll check the diff.','1 tool call, Done','One file changed.'])
 
   await page.locator('#stop').waitFor({state:'hidden'})
   await page.reload()
-  await first.getByText('1 failed',{exact:true}).waitFor()
+  await first.getByLabel('36 tool calls, 1 failed',{exact:true}).waitFor()
   assert.equal(await groups.count(),2)
   const failure=first.locator('.tool-history-row').nth(1)
   assert.equal(await failure.isVisible(),false)
@@ -1309,33 +1313,20 @@ test('tool history keeps mixed terminal outcomes readable while calls are runnin
   const states=['Working','Queued','Failed','Declined','Interrupted','Stopped','Cancelled','Canceled','Unsupported','Error','ERROR','Done']
   await state.accept(0,{items:states.map((state,i)=>({id:'tool-'+i,kind:'activity',title:'Tool '+(i+1),state}))})
   const group=page.locator('#messages > .tool-history')
-  const status=group.locator('.tool-history-status')
-  await status.getByRole('img',{name:'2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',exact:true}).waitFor()
+  const heading=group.getByLabel('12 tool calls, 2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',{exact:true})
+  await heading.locator('.lucide-circle-alert').waitFor()
   for (const width of [1280,900,390,320]) {
     await page.setViewportSize({width,height:740})
-    const heading=await group.locator('.tool-history-heading').boundingBox()
-    const counts=await status.boundingBox()
-    assert.ok(heading.x>=0 && heading.x+heading.width<=width)
-    assert.ok(counts.x>=heading.x && counts.x+counts.width<=heading.x+heading.width)
-    const countLines=await group.locator('.tool-history-count').evaluate(el=>{
-      const range=document.createRange()
-      range.selectNodeContents(el)
-      const tops=[]
-      for (const rect of range.getClientRects()) {
-        if (!rect.width && !rect.height) continue
-        if (!tops.some(top=>Math.abs(top-rect.top)<4)) tops.push(rect.top)
-      }
-      return tops.length
-    })
-    assert.equal(countLines,1)
-    assert.equal(await status.evaluate(el=>el.scrollWidth<=el.clientWidth),true)
+    const bounds=await heading.boundingBox()
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=width)
+    assert.equal(await heading.locator('svg').count(),1)
+    assert.equal(await heading.innerText(),'')
   }
   if (process.env.HARNESS_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'tool-history-mixed-320.png')})
   }
   await page.reload()
-  await status.waitFor()
-  await group.locator('.tool-history-heading').press('Enter')
+  await heading.press('Enter')
   const statuses=group.locator('.tool-history-row-status')
   assert.deepEqual(await statuses.evaluateAll(nodes=>nodes.map(el=>el.title)),states)
   assert.deepEqual((await statuses.allTextContents()).map(text=>text.trim()),
@@ -1357,8 +1348,7 @@ test('Claude tool results update the same collapsed activity group',async t=>{
     {id:'c2',kind:'activity',title:'Read',detail:'package.json',state:'Done'},
   ]})
   const group=page.locator('.tool-history')
-  await group.getByText('2 tool calls',{exact:true}).waitFor()
-  await group.locator('.tool-history-heading').getByRole('img',{name:'Done',exact:true}).waitFor()
+  await group.getByLabel('2 tool calls, Done',{exact:true}).locator('.lucide-check').waitFor()
   assert.equal(await group.locator('.tool-history-row').first().isVisible(),false)
   await group.locator('.tool-history-heading').click()
   assert.deepEqual(await group.locator('.tool-history-row-title').allTextContents(),['Read','Read'])
@@ -5106,6 +5096,8 @@ test('chat push promotes the pending card and preserves selected Markdown and op
   const tool=page.locator('#messages > .tool-history')
   await tool.locator('summary').first().click()
   await tool.locator('.tool-history-row summary').click()
+  const heading=tool.locator('.tool-history-heading')
+  await heading.locator('svg').evaluate(mark=>{window.originalToolIcon=mark})
   await tool.evaluate(node=>{window.originalTool=node})
   const reply={id:runId+':reply',kind:'assistant',text:'Select these words.\n\n```text\n'+ 'long-column '.repeat(120)}
   await checkpoint(3,2,3,{...turn,state:'running',accepted:true},[
@@ -5140,10 +5132,9 @@ test('chat push promotes the pending card and preserves selected Markdown and op
   assert.equal(await message.getByText('A later block.',{exact:true}).count(),1)
   assert.ok(await page.locator('#messages .user').evaluate(card=>card===window.originalPending))
   assert.ok(await tool.evaluate(node=>node===window.originalTool && node.open && node.querySelector('details').open))
-  const count=tool.locator('.tool-history-count')
-  assert.equal(await count.getAttribute('aria-label'),'5 tool calls')
-  await page.waitForFunction(()=>!document.querySelector('.tool-count-slot').hasAttribute('data-previous'))
-  assert.equal(await count.textContent(),'5 tool calls')
+  assert.equal(await heading.getAttribute('aria-label'),'5 tool calls, 5 running')
+  assert.equal(await heading.innerText(),'')
+  assert.ok(await heading.locator('svg').evaluate(mark=>mark===window.originalToolIcon))
   await checkpoint(5,3,4,{...turn,state:'completed',accepted:true})
   await page.getByText('Response complete',{exact:true}).waitFor()
   assert.equal(await message.getAttribute('data-chat-streaming'),null)

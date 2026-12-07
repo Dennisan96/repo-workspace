@@ -2687,7 +2687,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     await message.fill('Build the workspace')
     await message.press('Enter')
     const group=page.locator('#messages > .tool-history')
-    await group.getByText('1 tool call',{exact:true}).click()
+    await group.getByLabel('1 tool call, 1 running',{exact:true}).click()
     const row=group.locator('.tool-history-row')
     await row.getByText('Run command',{exact:true}).click()
     const output=row.locator('pre')
@@ -2711,7 +2711,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     await progress.getByText('Progress summary',{exact:true}).click()
     await progress.getByText('Checking the generated assets.',{exact:true}).waitFor()
     assert.equal(await group.locator('.tool-history-row').count(),1)
-    assert.equal(await group.getByText('1 tool call',{exact:true}).isVisible(),true)
+    assert.equal(await group.getByLabel('1 tool call, 1 running',{exact:true}).isVisible(),true)
     assert.doesNotMatch(await page.locator('#messages').innerText(),/PRIVATE THINKING/)
 
     const live=frames.filter(frame=>frame.kind==='delta').flatMap(frame=>frame.ops)
@@ -2727,7 +2727,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     assert.equal(await row.evaluate(details=>details.open),true)
     assert.equal(await group.evaluate(details=>details.open),true)
     await page.reload()
-    await group.getByText('1 tool call',{exact:true}).click()
+    await group.getByLabel('1 tool call, Done',{exact:true}).click()
     await row.getByText('Run command',{exact:true}).click()
     assert.equal(await output.textContent(),'npm run build\nBuild complete.\n')
   } finally {

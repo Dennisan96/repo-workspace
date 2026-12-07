@@ -1,11 +1,15 @@
 import { graphIcon } from './icons.js'
-import { prefersReducedMotion } from './motion.js'
 import { reconcileChildren } from './chat-dom.js'
 
 const workingStates=new Set(['working','running','in_progress','started'])
 const runningStates=new Set([...workingStates,'pending','queued'])
 const completedStates=new Set(['done','completed',''])
 const terminalOutcomes=new Set(['failed','declined','interrupted','stopped','cancelled','unsupported','error'])
+const groupIndicators={
+  running:{icon:'loader',label:'Working'},
+  attention:{icon:'alert',label:'Needs attention'},
+  done:{icon:'check',label:'Done'},
+}
 const statusKey=item=>String(item.state || '').toLowerCase()
 export const toolIsRunning=item=>item.kind==='activity' && runningStates.has(statusKey(item))
 
@@ -13,7 +17,7 @@ function node(tag,className,text='') {
   return Object.assign(document.createElement(tag),{className,textContent:text})
 }
 
-function showStatus(slot,label,icon,detail='') {
+function showRowStatus(slot,label,icon) {
   if (slot.title===label) return
   slot.title=label
   if (!icon) {
@@ -24,63 +28,14 @@ function showStatus(slot,label,icon,detail='') {
   mark.setAttribute('role','img')
   mark.setAttribute('aria-label',label)
   slot.replaceChildren(mark)
-  if (detail) slot.append(' '+detail)
 }
 
 function makeGroup() {
   const root=node('details','tool-history')
   const heading=node('summary','tool-history-heading')
-  const count=node('span','tool-history-count')
-  const slot=node('span','tool-count-slot')
-  const number=node('span','tool-count-number')
-  const unit=document.createTextNode('')
-  slot.setAttribute('aria-hidden','true')
-  slot.append(number)
-  count.append(slot,unit)
-  const status=node('span','tool-history-status')
-  const icon=graphIcon('layers')
-  const chevron=graphIcon('down')
-  icon.setAttribute('aria-hidden','true')
-  chevron.setAttribute('aria-hidden','true')
-  heading.append(icon,count,status,chevron)
   const body=node('div','tool-history-items')
   root.append(heading,body)
-  let total=0, settled=0, scheduled=0, animation
-
-  function updateCount(next) {
-    if (total===next) return
-    const label=next===1 ? ' tool call' : ' tool calls'
-    total=next
-    count.setAttribute('aria-label',next+label)
-    unit.data=label
-    number.textContent=String(next)
-    slot.style.setProperty('--tool-count-width',Math.max(1,String(next).length)+'ch')
-    if (!settled || prefersReducedMotion() || !root.isConnected || !root.getClientRects().length) {
-      settled=next
-      return
-    }
-    cancelAnimationFrame(scheduled)
-    if (animation?.playState==='running') return
-    scheduled=requestAnimationFrame(()=>{
-      if (prefersReducedMotion() || !root.isConnected) {settled=total;return}
-      const easing=getComputedStyle(slot).getPropertyValue('--ease-enter').trim()
-      slot.dataset.previous=String(settled)
-      const outgoing=slot.animate([{translate:'0 0'},{translate:'0 -100%'}],{
-        duration:150,easing,pseudoElement:'::before',
-      })
-      animation=number.animate([{translate:'0 100%',color:'var(--accent)'},{translate:'0 0'}],{
-        duration:150,easing,
-      })
-      const finish=()=>{
-        outgoing.cancel()
-        animation=null
-        settled=total
-        delete slot.dataset.previous
-      }
-      void animation.finished.then(finish,finish)
-    })
-  }
-  return {root,body,status,heading,updateCount}
+  return {root,body,heading}
 }
 
 function makeRow() {
@@ -171,7 +126,7 @@ export function mountToolHistory(list,output) {
           if (row.item?.title!==item.title || !row.item) row.title.textContent=item.title || 'Tool call'
           const label=item.state || 'Done'
           const icon=workingStates.has(state) ? 'loader' : completedStates.has(state) ? 'check' : null
-          showStatus(row.status,label,icon)
+          showRowStatus(row.status,label,icon)
           updateOutput(row.output,item,row.root.open)
           output.renderParts(row.result,item.id,item.parts || [])
           row.item=item
@@ -181,21 +136,24 @@ export function mountToolHistory(list,output) {
         return row.root
       })
       reconcileChildren(group.body,members)
-      group.updateCount(run.length)
       const running=counts.get('running')
       const outcomes=[]
       for (const outcome of terminalOutcomes) {
         const count=counts.get(outcome)
-        if (count) outcomes.push(count+'\u00a0'+(outcome==='error' && count>1 ? 'errors' : outcome))
+        if (count) outcomes.push(count+' '+(outcome==='error' && count>1 ? 'errors' : outcome))
       }
-      const summaries=running ? [running+'\u00a0running',...outcomes] : outcomes
-      const status=summaries.join('\u00a0· ') || 'Done'
-      if (running) {
-        const detail=running>1 || outcomes.length ? [running,...outcomes].join('\u00a0· ') : ''
-        showStatus(group.status,status,'loader',detail)
-      } else showStatus(group.status,status,outcomes.length ? null : 'check')
-      group.heading.setAttribute('aria-label',run.length+(run.length===1 ? ' tool call, ' : ' tool calls, ')+status)
-      group.root.dataset.state=outcomes.length ? 'attention' : running ? 'running' : 'done'
+      const state=outcomes.length ? 'attention' : running ? 'running' : 'done'
+      if (running) outcomes.unshift(running+' running')
+      const summary=outcomes.join(' · ') || 'Done'
+      group.heading.setAttribute('aria-label',run.length+(run.length===1 ? ' tool call, ' : ' tool calls, ')+summary)
+      if (group.root.dataset.state!==state) {
+        group.root.dataset.state=state
+        const {icon,label}=groupIndicators[state]
+        const mark=graphIcon(icon)
+        mark.setAttribute('aria-hidden','true')
+        group.heading.replaceChildren(mark)
+        group.heading.title='Tool history · '+label
+      }
       children.push(group.root)
       const picture=pictures.find(({part})=>part.imageId) || pictures[0]
       const key=picture ? JSON.stringify(picture) : null
