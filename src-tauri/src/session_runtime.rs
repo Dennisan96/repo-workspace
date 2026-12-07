@@ -317,6 +317,12 @@ impl Worker {
                 .filter(|_| !self.writing)
                 .map(|deadline| deadline.max(self.delta_flush.unwrap_or(deadline)));
             if checkpoint_deadline.is_some_and(|deadline| now >= deadline) {
+                self.pending.extend(crate::chat_visuals::attach(
+                    &self.db,
+                    &self.session,
+                    &mut self.snapshot,
+                )?);
+                self.flush_delta();
                 self.snapshot.stream_cursor = Some(self.updates.cursor(&self.run_id, self.seq));
                 self.disk.write(&self.saved, &self.snapshot, true)?;
                 self.writing = true;
@@ -718,6 +724,11 @@ impl Worker {
                 );
             }
         }
+        self.pending.extend(crate::chat_visuals::attach(
+            &self.db,
+            &self.session,
+            &mut self.snapshot,
+        )?);
         if outputs.is_empty() && self.saved.as_ref() == &self.snapshot {
             self.pending.clear();
             return Ok(());
@@ -743,20 +754,24 @@ impl Worker {
                 (&self.folder, &self.identity),
                 outputs,
             )?;
-            // Image IDs only become readable after commit. Publish the finalized
-            // items after any pending text or activity operations in this frame.
-            let items = self.snapshot.chat["items"]
-                .as_array_mut()
-                .expect("chat items");
-            let stored = result.chat["items"].as_array().expect("chat items");
-            for (item, stored) in items.iter_mut().zip(stored) {
-                if item != stored {
-                    item.clone_from(stored);
-                    self.pending.push(Op::upsert(stored.clone()));
-                }
-            }
             result
         };
+        // Publish finalized attachment references after pending text and
+        // activity operations. Ending a turn can also add a late visual.
+        let items = self.snapshot.chat["items"]
+            .as_array_mut()
+            .expect("chat items");
+        let stored = result.chat["items"].as_array().expect("chat items");
+        for (item, stored) in items.iter_mut().zip(stored) {
+            if item != stored {
+                item.clone_from(stored);
+                self.pending.push(Op::upsert(stored.clone()));
+            }
+        }
+        for item in stored.iter().skip(items.len()) {
+            items.push(item.clone());
+            self.pending.push(Op::upsert(item.clone()));
+        }
         let ops = std::mem::take(&mut self.pending);
         self.publish_checkpoint(result, true, ops)
     }

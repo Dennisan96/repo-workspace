@@ -112,6 +112,7 @@ pub fn manage(root: &Path, session: &str, operation: Operation) -> Result<Value>
                 ("doc_review_state", "session_id"),
                 ("legacy_session_artifacts", "session_id"),
                 ("session_images", "session"),
+                ("session_visuals", "session"),
                 ("session_agent_settings", "session"),
                 ("session_followups", "session"),
                 ("diagram_preview_widths", "session"),

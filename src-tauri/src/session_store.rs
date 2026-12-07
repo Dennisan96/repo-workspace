@@ -65,6 +65,13 @@ fn read_appearance_pref(db: &Connection, key: &str, default: &str) -> Result<Str
     Ok(value.unwrap_or_else(|| default.to_owned()))
 }
 
+pub fn workspace_uses_dark_theme(db: &Connection) -> Result<bool> {
+    Ok(matches!(
+        read_appearance_pref(db, "theme", DEFAULT_THEME)?.as_str(),
+        "espresso" | "obsidian"
+    ))
+}
+
 pub fn db_path(root: &Path) -> PathBuf {
     root.join(UNIFIED_DB_NAME)
 }
@@ -546,6 +553,7 @@ const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
     store::ensure_schema(db)?;
+    crate::chat_visuals::ensure_schema(db)?;
     if store::schema_version(db)? >= SCHEMA_VERSION {
         return Ok(());
     }
@@ -2915,6 +2923,11 @@ fn update_turn(
         if let Some(folder) = folder.filter(|_| completed) {
             crate::output_images::capture_markdown(tx, session, &run, folder, snapshot)?;
         }
+    }
+    // Reconcile publications in the same transaction that ends a turn. This
+    // also covers a host closing between the MCP write and provider delivery.
+    if !snapshot.active() {
+        crate::chat_visuals::attach(tx, session, snapshot)?;
     }
     let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
     if !turn.state.active() {

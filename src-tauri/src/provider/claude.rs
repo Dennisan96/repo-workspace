@@ -783,6 +783,16 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
                             ),
                             str_or_empty(&input["prompt"]).to_owned(),
                         )
+                    } else if name == "mcp__workspace_artifacts__preview_chat_visual"
+                        || name == "mcp__workspace_artifacts__publish_chat_visual"
+                    {
+                        (
+                            name.to_owned(),
+                            str_or_empty(&input["visual"]["title"])
+                                .chars()
+                                .take(120)
+                                .collect(),
+                        )
                     } else {
                         (name.to_owned(), pretty(input))
                     };

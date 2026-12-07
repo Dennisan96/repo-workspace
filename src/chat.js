@@ -1,5 +1,6 @@
 import './chat-fluency.css'
 import { mountChatOutput } from './chat-output.js'
+import { mountChatVisuals } from './chat-visuals.js'
 import { mountChatScroll } from './chat-scroll.js'
 import { mountChatStream } from './chat-stream.js'
 import { mountChatComposer } from './chat-composer.js'
@@ -45,6 +46,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   const output=mountChatOutput(root,readImage)
   const toolHistory=mountToolHistory(list,output)
   const scroll=mountChatScroll(list,$('jump-to-latest'),list,()=>!output.open)
+  const visuals=mountChatVisuals(root,id=>call('read_session_visual',{id}),scroll)
   const layout=mountChatComposer(root,prompt,scroll.changed)
   const markdown=new Map(), referenceChips=new Map(), userContent=new WeakMap()
   const entries=new Map(), cards=new Map(), requests=new Map()
@@ -619,6 +621,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     for (const [id,card] of cards) {
       if (keep.has(id)) continue
       output.clear(card)
+      visuals.remove(id)
       markdown.get(id)?.dispose()
       markdown.delete(id)
       cards.delete(id)
@@ -626,6 +629,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     toolHistory.reconcile(visible,item=>{
       const {id}=item
       let card=cards.get(id)
+      if (item.kind==='visual') {
+        if (!card) {
+          card=visuals.create(item)
+          cards.set(id,card)
+        }
+        return card
+      }
       if (!card) {
         card=node('div','chat-item '+item.kind)
         card.dataset.chatItem=id
@@ -1367,7 +1377,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       return reference
     },
     setLayout:layout.setLayout,
-    hide(){scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
+    hide(){visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
     show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
     acknowledgeVisibleCompletion,
@@ -1383,6 +1393,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       commandPicker.dispose()
       disposeHighlights()
       output.dispose()
+      visuals.dispose()
       syncChannel?.removeEventListener('message',draftChangedElsewhere)
       document.removeEventListener('visibilitychange',visibilityChanged)
     },

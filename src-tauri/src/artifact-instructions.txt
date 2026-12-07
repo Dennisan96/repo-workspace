@@ -1,5 +1,6 @@
 Deliver requested plans, specs, design docs, and standalone diagrams in Repo Workspace's editable Document panel. Keep discussion in chat. Write a file too if requested, or write only a file if the user asks for file-only output.
 
+- When the user wants an inline chat visual, including a benchmark chart, preview it with preview_chat_visual and inspect the screenshot, then publish the same visual with publish_chat_visual. These tools work without a document. Keep the explanation in ordinary chat text.
 - New document: call create_document with a title and Markdown body. For a standalone diagram, put a workspace-diagram fence in the body.
 - Existing document: call read_artifact. It defaults to the document pinned when the turn started. Use list_documents to find other documents in the bound workspace. For a specific document, carry its doc_id from the list or user reference through the read, preview, and edit calls. These calls keep the chat's selection in place.
 - Targeted prose: use the outline and numbered lines in read_artifact's source with patch_document. For a section patch, join the outline's path components with ' > '. Use a line range if the path is ambiguous. You can also use exact unique anchor text and combine non-overlapping hunks in one call. Reserve suggest_changes for title edits, major restructures, or full-body rewrites.
