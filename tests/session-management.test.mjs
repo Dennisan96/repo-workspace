@@ -341,7 +341,10 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await page.setViewportSize({width:1280,height:820})
 
     await send('Keep this rejected draft','ControlOrMeta+Enter')
-    await page.waitForFunction(()=>document.querySelector('#start')?.disabled===true)
+    await page.waitForFunction(()=>{
+      const button=document.querySelector('#start')
+      return button?.disabled===true && /being steered/.test(button.title || '')
+    })
     assert.match(await primary.getAttribute('title'),/being steered/)
     assert.equal(await prompt.inputValue(),'Keep this rejected draft')
     await writeFile(join(dir,'reject-steer'),'')
