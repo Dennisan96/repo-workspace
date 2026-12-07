@@ -165,6 +165,8 @@ Run `npm run check:types` and `npm run check:format` to check the frontend sourc
 
 ## Session diagnostics
 
+Click the info icon next to the active chat title to copy the local session UUID and the host's data directory. If clipboard access fails, select and copy the locator shown below the header. To read that session's timeline, run `python3 scripts/session-log.py --data-dir '/path/from/locator' --session UUID` with the copied values. Use the reported directory for a web session, including when `REPO_WORKSPACE_WEB_DATA` overrides the default.
+
 Run `python3 scripts/session-log.py` to list local session IDs and folders. Use `python3 scripts/session-log.py --session UUID` for the timestamped timeline. Add `--chat` to include saved message and activity text. The desktop app writes JSON Lines files under `~/Library/Application Support/org.repo-workspace.desktop/session-events/`. Entries include UI panel transitions and their cause, turn IDs, harness message types, tool calls, artifact mutations, and document snapshots. Streaming events record byte counts. Typed drafts, secret answers, and raw protocol payloads are excluded. Events start with this build. Earlier sessions can have saved chat and document data without an event trace.
 
 Product follow-ups are tracked in [BACKLOG.md](BACKLOG.md).
