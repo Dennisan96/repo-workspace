@@ -87,6 +87,12 @@ export function mountChatComposer(root,prompt,changed) {
     backdrop.scrollLeft=prompt.scrollLeft
   }
 
+  function onViewportResize() {
+    // The first-message animation uses positions measured in the previous viewport.
+    cancelGlide()
+    size()
+  }
+
   const observer=new ResizeObserver(()=>{
     syncBackdrop()
     if (width!==prompt.clientWidth) {
@@ -95,13 +101,13 @@ export function mountChatComposer(root,prompt,changed) {
     }
   })
   observer.observe(prompt)
-  window.addEventListener('resize',size)
+  window.addEventListener('resize',onViewportResize)
   motion.addEventListener('change',cancelGlide)
   return {prepare,setLayout,size,cancelGlide,dispose(){
     cancelGlide()
     cancelAnimationFrame(resize)
     observer.disconnect()
-    window.removeEventListener('resize',size)
+    window.removeEventListener('resize',onViewportResize)
     motion.removeEventListener('change',cancelGlide)
   }}
 }

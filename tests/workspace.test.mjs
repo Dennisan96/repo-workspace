@@ -5222,6 +5222,27 @@ test('timeline and chart components stay reviewable through chat, comments and G
   assert.equal([...exported.html.matchAll(/data:image\/png;base64,iVBORw0KGgo/g)].length,3)
 })
 
+test('resizing during the first message keeps the composer controls on screen',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:1280,height:820},reducedMotion:'no-preference'})
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Check the release notes')
+  // Hold the desktop animation in progress until the compact viewport is applied.
+  const animations=await page.context().newCDPSession(page)
+  await animations.send('Animation.setPlaybackRate',{playbackRate:0})
+  await prompt.press('Enter')
+  await state.accept(0)
+  const stop=page.getByRole('button',{name:'Stop response'})
+  await stop.waitFor()
+  await page.setViewportSize({width:390,height:820})
+  await page.evaluate(()=>new Promise(requestAnimationFrame))
+  for (const button of [page.locator('#start'),stop]) {
+    await button.waitFor()
+    const bounds=await button.boundingBox()
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390 && bounds.y>=0 && bounds.y+bounds.height<=820,
+      'Compact composer control is outside the viewport: '+JSON.stringify(bounds))
+  }
+})
+
 test('chat push promotes the pending card and preserves selected Markdown and open tools during deltas',async t=>{
   const {page,state}=await workspace(t,false,{viewport:{width:1080,height:740}})
   state.pushEnabled=true
