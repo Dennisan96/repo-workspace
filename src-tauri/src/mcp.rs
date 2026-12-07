@@ -930,9 +930,22 @@ fn tool_result(
         let call_id = (author == "codex")
             .then(|| params["_meta"]["callId"].as_str())
             .flatten();
+        let metadata = &params["_meta"]["x-codex-turn-metadata"];
+        let scoped_call = call_id.and_then(|call| {
+            crate::preview_receipts::scoped_call(
+                metadata["thread_id"].as_str()?,
+                metadata["turn_id"].as_str()?,
+                call,
+            )
+        });
         // A full image remains usable in the MCP result even if receipt storage fails.
-        if let Err(error) = crate::preview_receipts::stage(db, session, run, call_id, &mut preview)
-        {
+        if let Err(error) = crate::preview_receipts::stage(
+            db,
+            session,
+            run,
+            scoped_call.as_deref().or(call_id),
+            &mut preview,
+        ) {
             eprintln!("Could not save diagram preview receipt: {error}");
         }
         return Ok(json!({"content":[

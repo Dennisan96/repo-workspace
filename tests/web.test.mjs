@@ -2738,7 +2738,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
   }
 })
 
-test('preview receipts retain large PNGs and correlate reversed completions across the browser bridge', {timeout:120_000}, async()=>{
+test('preview receipts retain large PNGs and provider image output survives the browser bridge', {timeout:120_000}, async()=>{
   const {createHash}=await import('node:crypto')
   const dir=await mkdtemp(join(tmpdir(),'workspace-output-images-'))
   const data=join(dir,'data')
@@ -2794,9 +2794,9 @@ test('preview receipts retain large PNGs and correlate reversed completions acro
     assert.match(await large.locator('.chat-output-parts pre').textContent(),/"diagramId":"large-preview"/)
     const screenshotDir=process.env.OUTPUT_IMAGE_SCREENSHOT_DIR
     if (screenshotDir) await page.screenshot({path:join(screenshotDir,'output-image-session.png')})
-    const missing=await openPreview('missing-preview')
-    await missing.getByText('Image content is unavailable.',{exact:true}).waitFor()
-    assert.equal(await missing.locator('img').count(),0)
+    const missingPreview=await openPreview('missing-preview')
+    await missingPreview.getByText('Image content is unavailable.',{exact:true}).waitFor()
+    assert.equal(await missingPreview.locator('img').count(),0)
     await writeFile(join(data,'finish-preview-turn'),'go')
     await page.locator('#stop').waitFor({state:'hidden'})
     await page.getByText('Preview checks finished.',{exact:true}).waitFor()
@@ -2811,8 +2811,9 @@ test('preview receipts retain large PNGs and correlate reversed completions acro
     assert.ok(fixture.serializedSize>6*1024*1024)
     assert.ok(!JSON.stringify(items).includes('base64'))
     assert.ok(!JSON.stringify(items).includes('...'))
-    const previews=['large-preview','small-preview','receipt-only','missing-preview'].map(id=>
-      items.find(item=>item.id.endsWith(':call-'+id))?.parts)
+    const previewItems=['large-preview','small-preview','receipt-only','missing-preview'].map(id=>
+      items.find(item=>item.id.endsWith(':call-'+id)))
+    const previews=previewItems.map(item=>item.parts)
     for (const [index,id] of ['large-preview','small-preview','receipt-only'].entries()) {
       assert.equal(JSON.parse(previews[index][0].text).diagramId,id)
       assert.equal(previews[index][1].type,'image')
@@ -2825,12 +2826,44 @@ test('preview receipts retain large PNGs and correlate reversed completions acro
     assert.equal(new Set(ids).size,3)
     const checkpoints=frames.filter(frame=>frame.sessionId===sessionId && frame.kind==='checkpoint')
     const pushedPreviews=checkpoints.flatMap(frame=>frame.ops).filter(op=>
-      op.type==='upsertItem' && op.item.parts?.some(part=>part.imageId))
+      op.type==='upsertItem' && previewItems.some(item=>item.id===op.item.id) && op.item.parts?.[1]?.imageId)
     assert.deepEqual([...new Set(pushedPreviews.map(op=>op.item.parts[1].imageId))],[ids[1],ids[0],ids[2]])
     assert.doesNotMatch(JSON.stringify(checkpoints),/base64|iVBORw0KGgo|_workspacePreviewReceipt/)
     assert.equal(createHash('sha256').update(Buffer.from((await image.getAttribute('src')).split(',')[1],'base64')).digest('hex'),fixture.hashes[0])
     const titles=['Large diagram','Second diagram','Opaque receipt diagram']
     assert.deepEqual(previews.slice(0,3).map(parts=>parts[1].caption),titles)
+    const providerItem=id=>items.find(item=>item.id.endsWith(':'+id))
+    const answer=providerItem('answer')
+    assert.match(answer.text,/Preview checks finished/)
+    assert.equal(answer.parts[0].reason,'Unsupported image source or format.')
+    assert.equal(answer.parts[1].sourcePath,fixture.savedPath)
+    assert.equal(answer.parts[1].imageId,ids[1])
+    assert.equal(answer.markdownImages[0].imageId,ids[1])
+    assert.equal(answer.parts.length,2)
+    assert.equal(items.filter(item=>item.kind==='assistant'&&!item.childId).length,1)
+    const childPreview=items.find(item=>item.childId && item.id.endsWith(':entry:"call-small-preview"'))
+    const childAnswer=items.find(item=>item.childId && item.kind==='assistant')
+    assert.ok(childPreview?.parts?.[1].imageId)
+    assert.notEqual(childPreview.parts[1].imageId,ids[1])
+    assert.equal(childAnswer.parts[0].imageId,childPreview.parts[1].imageId)
+    assert.equal(providerItem('viewed-image').parts[0].imageId,ids[1])
+    assert.equal(providerItem('unbound-view').parts[0].reason,'Unsupported image source or format.')
+    assert.equal(providerItem('dynamic-image').state,'Failed')
+    for (const [item,labels] of [
+      [providerItem('dynamic-image'),['Before dynamic','After dynamic']],
+      [providerItem('function-image'),['Before function','After function']],
+    ]) {
+      assert.deepEqual(item.parts.map(part=>part.type),['text','image','text'])
+      assert.deepEqual([item.parts[0].text,item.parts[2].text],labels)
+      assert.equal(item.parts[1].imageId,ids[1])
+    }
+    assert.equal(providerItem('withheld-image').parts[0].text,'Hydrated result')
+    assert.equal(providerItem('withheld-image').parts[1].imageId,ids[1])
+    const external=providerItem('external-image').parts
+    assert.equal(external[0].text,'Before external image')
+    assert.equal(external[1].reason,'The provider truncated this image result.')
+    assert.equal(external[2].text,'After external image')
+    ids.push(childPreview.parts[1].imageId)
     const transcriptPath=join(data,'session-events',sessionId+'.jsonl')
     const trace=await readFile(transcriptPath,'utf8')
     assert.ok(trace.includes('call-large-preview'))
@@ -2871,19 +2904,57 @@ test('preview receipts retain large PNGs and correlate reversed completions acro
     for(const [index,{url,width,height}] of restored.results.entries()) {
       const png=Buffer.from(url.split(',')[1],'base64')
       assert.equal(createHash('sha256').update(png).digest('hex'),fixture.hashes[index])
-      assert.deepEqual([width,height],[previews[index][1].width,previews[index][1].height])
+      const part=index===3 ? childPreview.parts[1] : previews[index][1]
+      assert.deepEqual([width,height],[part.width,part.height])
     }
-    if (screenshotDir) {
-      await page.evaluate(url=>{
-        const img=document.createElement('img')
-        img.src=url
-        img.style='position:fixed;z-index:9999;top:20px;right:20px;max-width:60vw;max-height:70vh;background:white'
-        document.body.append(img)
-      },restored.results[0].url)
-      await page.screenshot({path:join(screenshotDir,'output-image-lazy-read.png')})
+    const group=page.locator('#messages > .tool-history').first()
+    const generated=page.locator('#messages').getByRole('button',{name:'View Generated preview',exact:true})
+    await generated.press('Enter')
+    const generatedImage=page.getByRole('dialog',{name:'Generated preview',exact:true}).getByRole('img')
+    await generatedImage.waitFor()
+    assert.ok(await generatedImage.getAttribute('src')===restored.results[1].url)
+    await page.keyboard.press('Escape')
+    assert.equal(await page.locator('#messages').getByRole('button',{name:'View Generated image',exact:true}).count(),0)
+    await group.locator('.tool-history-heading').click()
+    for (const [index,title] of titles.entries()) {
+      const action={name:'View '+title,exact:true}
+      const row=group.locator('.tool-history-row').filter({has:page.getByRole('button',{...action,includeHidden:true})})
+      await row.locator('summary').click()
+      const report=row.locator('.tool-history-result pre')
+      await report.waitFor({state:'visible'})
+      assert.equal(JSON.parse(await report.textContent()).title,title)
+      const thumbnail=row.getByRole('button',action)
+      await thumbnail.press('Enter')
+      const viewer=page.getByRole('dialog',{name:title,exact:true})
+      const image=viewer.getByRole('img',{name:title,exact:true})
+      await image.waitFor()
+      assert.ok(await image.getAttribute('src')===restored.results[index].url,'The viewer shows the saved bytes for '+title)
+      if (screenshotDir && index===0) await page.screenshot({path:join(screenshotDir,'output-image-lazy-read.png')})
+      await page.keyboard.press('Escape')
+      assert.ok(await thumbnail.evaluate(button=>document.activeElement===button))
     }
     const receipts=execFileSync('sqlite3',[join(data,'workspace.sqlite'),'SELECT count(*) FROM preview_receipts'],{encoding:'utf8'})
     assert.equal(receipts.trim(),'0')
+
+    // Restore the selected folder binding before sending through the composer.
+    await rename(repo+'-moved',repo)
+    await page.reload()
+    const sendTurn=async text=>{
+      await page.getByRole('textbox',{name:'Message',exact:true}).fill(text)
+      await page.getByRole('button',{name:'Send message'}).click()
+      await page.locator('#stop').waitFor({state:'visible'})
+      await page.locator('#stop').waitFor({state:'hidden',timeout:5000})
+    }
+    await sendTurn('Unresolvable reference')
+    const missing=await page.evaluate(async sessionId=>{
+      const {invoke}=await import('/src/transport.js')
+      const {chat}=await invoke('turn_snapshot',{sessionId})
+      return chat.items.find(item=>item.id.endsWith(':generated-answer:absent-image'))
+    },sessionId)
+    assert.equal(missing.kind,'assistant')
+    assert.equal(missing.parts[0].reason,'The provider did not supply bytes for this image reference.')
+    await sendTurn('Continue after image')
+    await page.getByText('Next turn completed.',{exact:true}).waitFor()
   } finally {
     await browser?.close()
     await server?.close()

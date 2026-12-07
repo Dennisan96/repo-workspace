@@ -71,6 +71,18 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       await metrics.click()
       await dialog.getByText('Queue age is sampled once per minute.',{exact:true}).waitFor()
       assert.equal(await dialog.getByText('Retry coverage matches the policy.').count(),0)
+      const checkChildImage=async (scope,label)=>{
+        const picture=exact(scope,'View '+label)
+        await picture.press('Enter')
+        const img=page.getByRole('dialog',{name:label,exact:true}).getByRole('img')
+        await img.waitFor()
+        assert.deepEqual(await img.evaluate(node=>[node.naturalWidth,node.naturalHeight]),[16,16])
+        if (shots) await page.screenshot({path:join(shots,provider+'-child-image.png')})
+        await page.keyboard.press('Escape')
+        assert.ok(await picture.evaluate(button=>button===document.activeElement))
+        assert.equal(await page.locator('#messages .chat-image-thumb').count(),0)
+      }
+      if (provider==='codex') await checkChildImage(dialog,'Generated image')
       await exact(dialog,'Subagents').click()
       assert.equal(await metrics.evaluate(node=>node===document.activeElement),true)
       await reviewer.click()
@@ -79,6 +91,13 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       assert.equal(await dialog.getByText('Unrelated child transcript.').count(),0)
       await dialog.locator('.tool-history-heading').click()
       await dialog.locator('.tool-history-row-title').getByText(provider==='codex'?'Run command':'Read',{exact:true}).waitFor()
+      if (provider==='claude') {
+        const row=dialog.locator('.tool-history-row').filter({hasText:'Retry section found'})
+        await row.locator('summary').click()
+        assert.deepEqual((await row.locator('.tool-history-result > *').allTextContents()).map(text=>text.trim()),
+          ['Retry section found','Image','End of retry excerpt'])
+        await checkChildImage(row,'Image')
+      }
       await dialog.getByText('Approve the retry profile?',{exact:true}).waitFor()
       const childReply=dialog.locator('.assistant p').getByText('Retry coverage matches the policy.',{exact:true})
       await childReply.evaluate(block=>{

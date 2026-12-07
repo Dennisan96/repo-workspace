@@ -285,11 +285,20 @@ impl Claude {
                 if Self::accept(cx, out) {
                     let start = out.len();
                     request(cx, m, out);
-                    if let Some(child) = string(&m["request"]["agent_id"])
+                    let native = &m["request"];
+                    let tool_id = string(&native["tool_use_id"]);
+                    if let Some(child) = string(&native["agent_id"])
                         .and_then(|agent| self.task_tools.get(agent))
-                        .and_then(|tool| self.children.get(tool))
+                        .and_then(|tool| self.children.get_mut(tool))
                     {
+                        child
+                            .view
+                            .items
+                            .claude_tools
+                            .extend(tool_id.map(str::to_owned));
                         child.view.route(&mut out[start..]);
+                    } else if native["agent_id"].is_null() {
+                        cx.items.claude_tools.extend(tool_id.map(str::to_owned));
                     }
                 }
             }
@@ -362,6 +371,8 @@ impl Claude {
                         || !self.task_tools.values().any(|tool| tool == id)
                     {
                         tool_result(&mut cx.items, result, out);
+                    } else {
+                        media::emit(id, media::blocks(&result["content"]), out);
                     }
                 }
             }
@@ -591,6 +602,7 @@ fn stream(items: &mut Items, current: &mut MessageStream, event: &Value, out: &m
             if !delta && block["type"] == "tool_use" {
                 if let (Some(id), Some(name)) = (string(&block["id"]), string(&block["name"])) {
                     if !items.ended_activities.contains_key(id) {
+                        items.claude_tools.insert(id.into());
                         current.tool_blocks.insert(index, id.into());
                         items.activity(id, Some(name), "", "Working", out);
                     }
@@ -628,7 +640,7 @@ fn stream(items: &mut Items, current: &mut MessageStream, event: &Value, out: &m
 }
 
 fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
-    if let Some(id) = string(&result["tool_use_id"]) {
+    if let Some(id) = string(&result["tool_use_id"]).filter(|id| items.claude_tools.contains(*id)) {
         let state = if result["is_error"] == true {
             "Failed"
         } else {
@@ -643,19 +655,25 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
                 ),
             });
         } else {
-            let content = &result["content"];
-            let parts;
-            let output = if let Some(text) = content.as_str() {
-                text
+            let parts = media::blocks(&result["content"]);
+            // A short text result can replace streamed input in place. Keep larger
+            // results and mixed media as ordered parts so all content stays visible.
+            let text = parts
+                .iter()
+                .map(|part| match &part.content {
+                    crate::output_images::Content::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|lines| lines.join("\n"));
+            if let Some(text) =
+                text.filter(|text| text.encode_utf16().count() <= crate::chat_updates::OUTPUT_LIMIT)
+            {
+                items.activity_with_output(id, None, "", state, Some(&text), out);
             } else {
-                parts = join_details(elements(content).filter_map(|part| {
-                    (part["type"] == "text")
-                        .then_some(part["text"].as_str())
-                        .flatten()
-                }));
-                &parts
-            };
-            items.activity_with_output(id, None, "", state, Some(output), out);
+                items.activity_with_output(id, None, "", state, Some(""), out);
+                media::emit(id, parts, out);
+            }
         }
     }
 }
@@ -752,6 +770,7 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
             }
             Some("tool_use") => {
                 if let (Some(id), Some(name)) = (string(&part["id"]), string(&part["name"])) {
+                    items.claude_tools.insert(id.into());
                     if name == "mcp__workspace_artifacts__preview_diagram" {
                         items.preview_tools.insert(id.into());
                     }

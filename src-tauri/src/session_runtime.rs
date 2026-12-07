@@ -322,11 +322,18 @@ impl Worker {
                 self.writing = true;
                 self.text_flush = None;
             }
+            let settle = self.provider.settle_deadline();
+            if settle.is_some_and(|deadline| now >= deadline) {
+                let actions = self.provider.settle();
+                self.apply(actions)?;
+                continue;
+            }
             let deadline = self
                 .stopping
                 .into_iter()
                 .chain(self.delta_flush)
                 .chain(checkpoint_deadline.filter(|_| !self.writing))
+                .chain(settle)
                 .min();
             let event = match deadline {
                 Some(deadline) => {
@@ -350,6 +357,10 @@ impl Worker {
                     self.apply(actions)?;
                 }
                 Event::Exited(error) => {
+                    if self.provider.settle_deadline().is_some() {
+                        let actions = self.provider.settle();
+                        return self.apply(actions);
+                    }
                     let error = match (self.stopping.is_some(), error.is_empty()) {
                         (true, _) => "Turn stopped.".into(),
                         (false, true) => "The agent disconnected before finishing.".into(),
@@ -646,9 +657,9 @@ impl Worker {
     }
 
     fn lost(&mut self, error: String) -> Result<()> {
-        self.flush_delta();
-        self.pending.extend(self.snapshot.lost(error));
-        self.commit()
+        let mut actions = self.provider.flush_output();
+        actions.push(Action::Interrupted(error));
+        self.apply(actions)
     }
 
     fn flush_delta(&mut self) {

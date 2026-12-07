@@ -4,6 +4,7 @@ mod investigation;
 pub(crate) use investigation::investigate;
 #[cfg(test)]
 mod fixture_adapter;
+mod media;
 mod registry;
 mod subagent;
 
@@ -20,6 +21,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 use subagent::Child;
 
@@ -66,6 +68,12 @@ trait Adapter: Send {
     fn start(&mut self, context: &mut Context, prompt: &str, out: &mut Vec<Action>);
     fn receive(&mut self, context: &mut Context, message: Value, out: &mut Vec<Action>);
     fn interrupt(&mut self, context: &Context, out: &mut Vec<Action>);
+    fn settle_deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn settle(&mut self, _context: &mut Context, _out: &mut Vec<Action>) {}
+    fn flush_output(&mut self, _out: &mut Vec<Action>) {}
+
     fn steer(
         &mut self,
         _cx: &mut Context,
@@ -202,6 +210,22 @@ impl Provider {
         out
     }
 
+    pub fn settle_deadline(&self) -> Option<Instant> {
+        self.adapter.settle_deadline()
+    }
+
+    pub fn settle(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.adapter.settle(&mut self.context, &mut out);
+        out
+    }
+
+    pub fn flush_output(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.adapter.flush_output(&mut out);
+        out
+    }
+
     pub fn answer(&mut self, request_id: &str, answer: Value) -> Result<Vec<Action>, String> {
         let pending = self
             .context
@@ -227,6 +251,8 @@ impl Provider {
         context.close_requests(&mut out);
         if context.phase == Phase::Starting {
             context.finish(Some("Turn stopped.".into()), &mut out);
+        } else if self.adapter.settle_deadline().is_some() {
+            self.adapter.settle(context, &mut out);
         } else {
             self.adapter.interrupt(context, &mut out);
         }
@@ -541,6 +567,7 @@ struct Items {
     streaming_activity: HashSet<String>,
     completed_summaries: HashSet<String>,
     preview_tools: HashSet<String>,
+    claude_tools: HashSet<String>,
 }
 
 impl Items {
