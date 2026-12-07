@@ -1661,6 +1661,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   const peek=page.getByRole('dialog',{name:'Comment thread'})
   const sidebar=page.getByRole('region',{name:'Comments'})
   const thread=card(sidebar)
+  const chat=page.getByRole('region',{name:'Agent chat'})
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   const references=page.getByRole('list',{name:'Document references'})
   const chip=(text,kind='reply')=>button('Edit unsent '+kind+': '+text,references)
@@ -1717,7 +1718,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await addComment('Retry policy',root)
   await prompt.fill(initialMessage)
   await button('Send message').click()
-  await page.getByText(originalAnswer,{exact:true}).waitFor()
+  await chat.getByText(originalAnswer,{exact:true}).waitFor()
   await page.locator('#stop').waitFor({state:'hidden'})
 
   await addComment('Retention',sibling)
@@ -1772,7 +1773,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   assert.equal(await chip(removed).count(),0)
   await capture('03-combined-compact-draft')
   await button('Send message').click()
-  await page.getByText(finalAnswer,{exact:true}).waitFor()
+  await chat.getByText(finalAnswer,{exact:true}).waitFor()
   await page.locator('#stop').waitFor({state:'hidden'})
   assert.equal((await submittedPrompts()).length,2)
 
