@@ -2609,7 +2609,7 @@ test('reviewing stale edits distinguishes existing text from an explicit replace
   await queue.getByRole('article').filter({hasText:'New footer'}).getByRole('button',{name:'Accept',exact:true}).waitFor()
 })
 
-test('shared comment follow-ups survive retry, view refresh and reload',{timeout:30000},async t=>{
+test('shared comment follow-ups queue in chat, survive reload and publish on Send',{timeout:60000},async t=>{
   const {page,state,store}=await workspace(t,false,{viewport:{width:1440,height:900}})
   const docSection='## Delivery contract\n\nSend a retry key with each request.'
   const filler=Array.from({length:18},(_,index)=>
@@ -2618,163 +2618,233 @@ test('shared comment follow-ups survive retry, view refresh and reload',{timeout
   const proposal=store('create_document',{title:'Delivery guide',markdown:body,op:'follow-up-document'})
   store('apply',{head:1,ids:[proposal.proposal_id]})
   const rootComment='Which header carries the retry key?', siblingComment='How long are delivery outcomes kept?'
-  for (const [heading,comment] of [['Delivery contract',rootComment],['Retention',siblingComment]]) {
+  const button=name=>page.getByRole('button',{name,exact:true})
+  const addComment=async(heading,comment)=>{
     await page.getByRole('heading',{name:heading,exact:true}).click()
     await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
     await page.locator('#selection-review textarea').fill(comment)
-    await page.getByRole('button',{name:'Save comment',exact:true}).click()
+    await button('Save comment').click()
   }
-  await page.getByRole('button',{name:'Send message'}).click()
+  await addComment('Delivery contract',rootComment)
+  await addComment('Retention',siblingComment)
+  await button('Send message').click()
   const {sessionId,userItem}=await state.accept(0)
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
 
-  for (const reference of userItem.references) store('record_comment',{sessionId,turnId:userItem.id,reference})
-  const unplaced='Confirm the next review date.'
-  store('record_comment',{sessionId,turnId:userItem.id,reference:{id:'old-review-note',comment:unplaced}})
+  const recordAccepted=item=>{
+    for (const reference of item.references) store('record_comment',{sessionId,turnId:item.id,reference})
+  }
+  recordAccepted(userItem)
   const id=userItem.references.find(reference=>reference.comment===rootComment).id
   const docId=store('snapshot').doc_id
-  const attempts=[]
+  const oldReply='Use the Retry-Key header.'
+  store('post_comment_reply',{docId,commentId:id,operationId:'legacy-reply',reply:oldReply})
   const humanReplies=()=>store('snapshot').addressed_comments.filter(entry=>entry.author_kind==='human')
-  state.postCommentReply=data=>{
-    assert.equal(data.docId,docId)
-    attempts.push(data)
-    const receipt=store('post_comment_reply',data)
-    if (attempts.length===1) throw new Error('The reply receipt was lost. Try again.')
-    return receipt
-  }
+  state.postCommentReply=()=>{assert.fail('Save reply must only update the chat draft')}
   await state.emitArtifact()
 
-  const button=name=>page.getByRole('button',{name,exact:true})
   const card=(surface,comment)=>surface.locator('.comment-card').filter({hasText:comment})
   const input=thread=>thread.getByRole('textbox',{name:'Reply to comment',exact:true})
-  const reply=(thread,name='Reply')=>thread.getByRole('button',{name,exact:true})
+  const action=(thread,name)=>thread.getByRole('button',{name,exact:true})
   const peek=page.getByRole('dialog',{name:'Comment thread'})
   const sidebar=page.getByRole('region',{name:'Comments'})
-  const inline=card(peek,rootComment)
+  const inline=card(peek,rootComment), root=card(sidebar,rootComment), sibling=card(sidebar,siblingComment)
+  const editReply=text=>button('Edit unsent reply: '+text)
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const marker=()=>button('Read comment on Delivery contract')
   const screenshots=process.env.COMMENT_FOLLOW_UP_SCREENSHOT_DIR
   if (screenshots) await mkdir(screenshots,{recursive:true})
-  const capture=async name=>{if (screenshots) await page.screenshot({path:join(screenshots,name+'.png')})}
+  const capture=async name=>{if (screenshots) await page.screenshot({path:join(screenshots,name+'.png'),animations:'disabled'})}
 
-  const documentHeading=page.getByRole('heading',{name:'Delivery contract',exact:true})
-  await documentHeading.scrollIntoViewIfNeeded()
-  await button('Read comment on Delivery contract').click()
-  await reply(inline).press('Enter')
+  const instruction='Fold this feedback into the guide.'
+  const note='Clarify when to purge the stored result.'
+  await prompt.fill(instruction)
+  await addComment('Retention',note)
+  await page.getByRole('heading',{name:'Delivery contract',exact:true}).scrollIntoViewIfNeeded()
+  await marker().click()
+  await action(inline,'Reply').press('Enter')
   assert.equal(await input(inline).evaluate(el=>el===document.activeElement),true)
-  assert.equal(await reply(inline,'Post reply').isDisabled(),true)
+  assert.equal(await action(inline,'Save reply').isDisabled(),true)
   await input(inline).fill('    ')
-  assert.equal(await reply(inline,'Post reply').isDisabled(),true)
-  const first='Does the key need to be unique for a whole day?'
+  assert.equal(await action(inline,'Save reply').isDisabled(),true)
+  const tooLong='é'.repeat(2001)
+  await input(inline).fill(tooLong)
+  await action(inline,'Save reply').click()
+  await inline.getByRole('status').getByText(/Shorten it and try again/).waitFor()
+  assert.equal(await input(inline).inputValue(),tooLong)
+  assert.equal(state.submissions.length,1)
+  assert.equal(humanReplies().length,1)
+
+  const first='Does the key need to be unique for a day?'
   await input(inline).fill(first)
-  await reply(inline,'Post reply').click()
-  await inline.getByRole('status').getByText(/reply receipt was lost/).waitFor()
-  assert.equal(await input(inline).inputValue(),first)
   await input(inline).evaluate(el=>el.setSelectionRange(9,16))
   const scroll=page.locator('.document .scroll')
   const before=await scroll.evaluate(el=>el.scrollTop)
-  await capture('01-inline-retry-desktop')
   await button('All comments').click()
-  const oldNote=card(sidebar,unplaced)
-  await oldNote.getByRole('button',{name:'Reply',exact:true}).waitFor()
-  assert.equal(await oldNote.getByRole('button',{name:'Show in document',exact:true}).count(),0)
-  const root=card(sidebar,rootComment), sibling=card(sidebar,siblingComment)
   const caret=thread=>input(thread).evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd])
   assert.deepEqual(await caret(root),[true,9,16])
-
-  // Gate the refresh to check that the narrow write receipt displays immediately.
-  const delayed=Promise.withResolvers()
-  state.beforeArtifactSnapshot=()=>delayed.promise
-  try {
-    await reply(root,'Retry reply').click()
-    await root.locator('.comment-reply').getByText(first,{exact:true}).waitFor()
-    assert.deepEqual(attempts[0],attempts[1])
-    assert.equal(humanReplies().length,1)
-  } finally {
-    state.beforeArtifactSnapshot=null
-    delayed.resolve()
-  }
-  assert.equal(store('snapshot').version,2)
+  // Return to the same visible passage and save through the inline form.
   await button('View document').click()
   assert.equal(await scroll.evaluate(el=>el.scrollTop),before)
-  await button('Read comment on Delivery contract').waitFor()
+  await marker().click()
+  assert.equal(await input(inline).inputValue(),first)
+  await action(inline,'Save reply').press('Enter')
+  await input(inline).waitFor({state:'hidden'})
+  await editReply(first).waitFor()
+  assert.equal(await prompt.evaluate(el=>el===document.activeElement),true)
+  assert.equal(await prompt.inputValue(),instruction)
+  assert.equal(await marker().count(),1)
+  assert.equal(await page.locator('.document-feedback-badge').count(),1)
+  assert.equal(await inline.locator('.comment-reply').count(),1)
+  assert.equal(await page.getByText('Reply posted.',{exact:true}).count(),0)
+  await capture('01-inline-saved-desktop')
+
+  // Preserve the current caret and reply editor when an agent reply arrives on another thread.
   await button('Comments').click()
-  await reply(sibling).click()
+  await action(sibling,'Reply').click()
   await input(sibling).fill('Can the retention policy be made explicit?')
   await input(sibling).evaluate(el=>el.setSelectionRange(4,11))
-  const siblingNode=await sibling.elementHandle()
   const inputNode=await input(sibling).elementHandle()
   const revision=store('suggest',{base:2,op:'follow-up-proposal',author:'codex',
     edits:[{target:'body',value:body+'\n\nKeep the key for at least 24 hours.'}],
     comment_replies:[{comment_id:id,reply:'The uniqueness window is 24 hours.'}]})
   store('apply',{head:2,ids:[revision.proposal_id]})
   await root.getByText('The uniqueness window is 24 hours.',{exact:true}).waitFor()
-  assert.equal(await sibling.evaluate((el,previous)=>el===previous,siblingNode),true)
   assert.equal(await input(sibling).evaluate((el,previous)=>el===previous,inputNode),true)
   assert.deepEqual(await caret(sibling),[true,4,11])
 
   const second='What happens after the uniqueness window expires?'
-  await input(root).fill(second)
-  await reply(root,'Post reply').click()
-  await root.getByText(second,{exact:true}).waitFor()
-  assert.equal(attempts.length,3)
-  assert.notEqual(attempts[2].operationId,attempts[0].operationId)
-  assert.equal(store('snapshot').version,3)
-  assert.deepEqual(await root.locator('.comment-reply strong').allTextContents(),
-    ['You · Version 2','Codex · Version 3','You · Version 3'])
+  const discard='Remove this draft.'
+  for (const text of [second,discard]) {
+    await action(root,'Reply').click()
+    await input(root).fill(text)
+    await action(root,'Save reply').click()
+    await editReply(text).waitFor()
+  }
+  const edited='Does the key need to be unique for 24 hours?'
+  const firstId=state.drafts.get(sessionId).references.find(item=>item.comment===first).id
+  await editReply(first).click()
+  const editor=page.getByRole('textbox',{name:'Edit unsent reply',exact:true})
+  await editor.fill(edited)
+  await button('Save changes').click()
+  await editReply(edited).waitFor()
+  await button('Remove reference to '+discard).click()
+  await editReply(discard).waitFor({state:'hidden'})
+  assert.equal(state.drafts.get(sessionId).references.find(item=>item.comment===edited).id,firstId)
   assert.equal(state.submissions.length,1)
-  await button('View document').click()
+  assert.equal(humanReplies().length,1)
+
   await button('Version history').click()
   await page.locator('#history-versions').getByRole('button',{name:/Version 2/}).click()
   await button('Comments').click()
-  await root.getByText(first,{exact:true}).waitFor()
+  await root.getByText(oldReply,{exact:true}).waitFor()
   assert.equal(await root.locator('.comment-reply').count(),1)
-  assert.equal(await reply(root).count(),0)
+  assert.equal(await action(root,'Reply').count(),0)
   await page.locator('#history-banner').getByRole('button',{name:'Back to latest',exact:true}).click()
 
   const removed=store('suggest',{base:3,op:'follow-up-removed',author:'codex',
     edits:[{target:'body',value:body.replace(docSection+'\n\n','')}]})
   store('apply',{head:3,ids:[removed.proposal_id]})
   await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
-  await button('Read addressed comment on Delivery contract').waitFor({state:'hidden'})
   await page.setViewportSize({width:390,height:844})
   await page.reload()
   await page.locator('.document-button').waitFor()
-  if (!await page.locator('.document').isVisible()) await page.locator('.document-button').click()
-  await button('Comments').click()
+  if (await page.locator('.document').isVisible()) await page.locator('#document-chat').click()
+  await editReply(edited).waitFor()
+  await editReply(second).waitFor()
+  await button('Edit unsent comment: '+note).waitFor()
+  assert.equal(await prompt.inputValue(),instruction)
+  await editReply(edited).locator('..').getByRole('button',{name:/Find .* in document/}).click()
   await root.getByText('Original text changed',{exact:true}).waitFor()
-  assert.equal(await reply(root,'Show in document').count(),0)
-  await root.getByText(first,{exact:true}).waitFor()
-  await root.getByText(second,{exact:true}).waitFor()
-  await reply(root).click()
-  await input(root).fill('Please keep this discussion attached to the delivery guide.')
-  await capture('02-detached-narrow')
-  await reply(root,'Post reply').click()
-  await root.getByText('Please keep this discussion attached to the delivery guide.',{exact:true}).waitFor()
-  await reply(root,'Resolve').click()
+  assert.equal(await action(root,'Show in document').count(),0)
+  assert.equal(await root.locator('.comment-reply').count(),2)
+  const detached='Please keep this discussion attached to the delivery guide.'
+  await action(root,'Reply').click()
+  await input(root).fill(detached)
+  await capture('02-detached-editor-narrow')
+
+  state.failWrite='save_session_draft'
+  await action(root,'Save reply').click()
+  await input(root).waitFor({state:'hidden'})
+  await editReply(detached).waitFor()
+  assert.equal(await editReply(detached).evaluate(chip=>{
+    const list=chip.closest('#chat-references').getBoundingClientRect()
+    const bounds=chip.getBoundingClientRect()
+    return bounds.top>=list.top && bounds.bottom<=list.bottom
+  }),true)
+  await page.getByText(/Draft could not be saved. Edit or send again to retry/).waitFor()
+  assert.equal(state.submissions.length,1)
+  assert.equal(humanReplies().length,1)
+  state.failWrite=null
+  await editReply(detached).click()
+  await editor.waitFor()
+  assert.equal(await editor.inputValue(),detached)
+  await button('Save changes').click()
+  await page.getByText(/Draft could not be saved/).waitFor({state:'hidden'})
+  assert.equal(state.submissions.length,1)
+  await capture('03-detached-saved-narrow')
+  await button('Send message').click()
+  const sent=await state.accept(1)
+  recordAccepted(sent.userItem)
+  await state.emitArtifact()
+  state.complete(1,[{id:'response',kind:'assistant',text:'I reviewed the additional feedback.'}])
+  await page.getByText('I reviewed the additional feedback.',{exact:true}).waitFor()
+  const replies=sent.userItem.references.filter(item=>item.replyToCommentId)
+  assert.equal(sent.userItem.displayText,instruction)
+  assert.deepEqual(replies.map(item=>[item.docId,item.replyToCommentId,item.comment]),[
+    [docId,id,edited],[docId,id,second],[docId,id,detached],
+  ])
+  assert.equal(new Set([id,...replies.map(item=>item.id)]).size,4)
+  assert.deepEqual([...sent.prompt.matchAll(/Follow-up on .* · Comment ID: ([\w-]+)/g)].map(match=>match[1]),[id,id,id])
+  for (const text of [note,edited,second,detached]) assert.ok(sent.prompt.includes(text))
+  assert.ok(!sent.prompt.includes(discard))
+
+  // Reuse the sent follow-up as context. The draft chip inserts its token and retains the thread ID.
+  const sentRefs=page.locator('[data-chat-item="'+sent.userItem.id+'"] .sent-references')
+  if (!await sentRefs.evaluate(node=>node.open)) await sentRefs.locator('summary').click()
+  await sentRefs.getByRole('button',{name:'Insert [@'+replies[0].number+'] into your draft',exact:true}).click()
+  await button('Send message').click()
+  const reused=await state.accept(2)
+  assert.deepEqual(reused.userItem.references.map(item=>[item.id,item.replyToCommentId,item.reused]),[[firstId,id,true]])
+  recordAccepted(reused.userItem)
+  assert.match(reused.prompt,new RegExp('Comment ID: '+id))
+  state.complete(2)
+  await page.locator('#stop').waitFor({state:'hidden'})
+
+  await page.locator('.document-button').click()
+  if (!await sidebar.isVisible()) await button('Comments').click()
+  for (const text of [oldReply,edited,second,detached]) {
+    const row=root.locator('.comment-reply-human').getByText(text,{exact:true})
+    await row.waitFor()
+    assert.equal(await row.count(),1)
+  }
+  assert.equal(await sidebar.locator('.comment-card').count(),3)
+  await action(root,'Resolve').click()
   const archive=sidebar.locator('details')
-  await archive.locator('summary').click()
+  await archive.locator('summary').waitFor()
+  if (!await archive.evaluate(el=>el.open)) await archive.locator('summary').click()
   const resolved=card(archive,rootComment)
   await resolved.getByText('Resolved in Version 4',{exact:true}).waitFor()
-  assert.equal(await reply(resolved).count(),0)
+  assert.equal(await action(resolved,'Reply').count(),0)
   assert.equal(store('snapshot').version,4)
-  await page.setViewportSize({width:1440,height:900})
   const later=store('suggest',{base:4,op:'follow-up-reopen-version',author:'codex',
     edits:[{target:'body',value:body.replace(docSection+'\n\n','')+'\n\nReview this guide quarterly.'}]})
   store('apply',{head:4,ids:[later.proposal_id]})
   await page.locator('#version').getByText('Version 5',{exact:true}).waitFor({state:'attached'})
-  await reply(resolved,'Reopen').click()
+  await action(resolved,'Reopen').click()
   await sidebar.getByText('Comment reopened.',{exact:true}).waitFor()
-  await card(sidebar.locator('section.comment-group'),rootComment).getByRole('button',{name:'Reply',exact:true}).waitFor()
-  assert.equal(store('snapshot').version,5)
-  assert.equal(humanReplies().length,3)
+  await action(card(sidebar.locator('section.comment-group'),rootComment),'Reply').waitFor()
   assert.ok(humanReplies().every(entry=>entry.comment_id===id))
+  assert.equal(humanReplies().length,4)
 
   await button('View document').click()
   await button('Version history').click()
   await page.locator('#history-versions').getByRole('button',{name:/Version 4/}).click()
   await button('Comments').click()
+  if (!await archive.evaluate(el=>el.open)) await archive.locator('summary').click()
   await resolved.getByText('Resolved in Version 4',{exact:true}).waitFor()
-  assert.equal(await reply(resolved).count(),0)
+  assert.equal(await action(resolved,'Reply').count(),0)
 })
 
 test('comments leave the document on resolution and remain in the collapsed archive',async t=>{

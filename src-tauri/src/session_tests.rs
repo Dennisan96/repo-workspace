@@ -563,6 +563,141 @@ fn check_durable_comment_upgrade(version: i64) -> Result<()> {
 }
 
 #[test]
+fn accepted_comment_followups_append_to_exact_threads_once() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let mut db = folders(&fixture.data)?;
+    let folder = fixture.repo.to_str().unwrap();
+    for doc_id in ["source-doc", "selected-doc"] {
+        store::create_document_in(&mut db, doc_id, folder, "codex", "create", doc_id, "Text")?;
+        store::record_comment(
+            &db,
+            doc_id,
+            "root",
+            "other-chat",
+            "first-turn",
+            &json!({"id":"root","docId":doc_id,"comment":"Original question?"}),
+            None,
+        )?;
+    }
+    store::create_document_in(
+        &mut db,
+        "foreign-doc",
+        "/elsewhere",
+        "codex",
+        "create",
+        "Foreign",
+        "Text",
+    )?;
+    store::record_comment(
+        &db,
+        "foreign-doc",
+        "root",
+        "other-chat",
+        "first-turn",
+        &json!({"id":"root","docId":"foreign-doc","comment":"Foreign question?"}),
+        None,
+    )?;
+    session_store::set_active_doc(&db, CHAT, "selected-doc")?;
+    store::post_human_comment_reply(&mut db, "source-doc", "root", "old", "Earlier reply")?;
+    db.execute_batch("ALTER TABLE doc_comment_replies DROP COLUMN after_reply_id;")?;
+    db = folders(&fixture.data)?;
+    let references = json!([
+        {"id":"follow-up-1","docId":"source-doc","replyToCommentId":"root","comment":"Could you elaborate?"},
+        {"id":"follow-up-2","docId":"source-doc","replyToCommentId":"root","comment":"One more detail."},
+        {"id":"follow-up-3","docId":"selected-doc","replyToCommentId":"root","comment":"Different thread."},
+        {"id":"new-root","docId":"selected-doc","comment":"New question"}
+    ]);
+    session_store::save_session_draft(&db, CHAT, "Review", "text", &references, "draft", &[])?;
+    db = folders(&fixture.data)?;
+    assert_eq!(
+        session_store::read_session_draft(&db, CHAT, None)?["references"],
+        references
+    );
+    let mut submission = submission(&fixture, RUN, 0);
+    submission.user_item["references"] = references.clone();
+    submission.user_item["hasCommentIds"] = json!(true);
+    let mut misdirected = submission.clone();
+    misdirected.user_item["references"][0]["docId"] = json!("foreign-doc");
+    assert!(fixture
+        .claim(&misdirected)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("unavailable"));
+    let (mut db, claim, starting) = fixture.claim(&submission)?;
+    assert_eq!(store::addressed_comments_in(&db, "source-doc")?.len(), 1);
+    assert!(store::addressed_comments_in(&db, "selected-doc")?.is_empty());
+    let mut failed = starting.clone();
+    failed.finish(session_store::Status::Failed, None);
+    session_store::update(&mut db, CHAT, &starting, &mut failed)?;
+    drop(claim);
+    assert_eq!(store::addressed_comments_in(&db, "source-doc")?.len(), 1);
+    assert_eq!(
+        session_store::read_session_draft(&db, CHAT, None)?["references"],
+        references
+    );
+    submission.run_id = NEXT_RUN.into();
+    submission.user_item["id"] = json!(NEXT_RUN);
+    submission.expected_revision = failed.revision;
+    let (mut db, claim, previous) = fixture.claim(&submission)?;
+    store::resolve_comment_in(&db, "selected-doc", "root", 1)?;
+    {
+        let tx = db.transaction()?;
+        store::post_comment_reply(
+            &tx,
+            "source-doc",
+            (CHAT, NEXT_RUN),
+            "codex",
+            "answer",
+            "root",
+            "Fast answer",
+        )?;
+        tx.commit()?;
+    }
+    assert_eq!(store::addressed_comments_in(&db, "source-doc")?.len(), 2);
+    let mut accepted = previous.clone();
+    accepted.accept("codex", false);
+    session_store::update(&mut db, CHAT, &previous, &mut accepted)?;
+    drop(claim);
+
+    db = folders(&fixture.data)?;
+    let chat = session_store::read(&db, CHAT)?.chat;
+    let sent = chat["items"][0]["references"].as_array().unwrap();
+    for (original, sent) in references.as_array().unwrap().iter().zip(sent) {
+        for (key, value) in original.as_object().unwrap() {
+            assert_eq!(&sent[key], value);
+        }
+    }
+    session_store::sync_chat_comments(&db, CHAT, &chat)?;
+    assert_eq!(store::document_comments(&db, "source-doc")?.len(), 1);
+    assert_eq!(store::document_comments(&db, "selected-doc")?.len(), 2);
+    let replies = store::addressed_comments_in(&db, "source-doc")?;
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[0]["reply"], "Earlier reply");
+    for (reply, text) in replies[1..]
+        .iter()
+        .zip(["Could you elaborate?", "One more detail."])
+    {
+        assert_eq!(reply["reply"], text);
+        assert_eq!(reply["comment_id"], "root");
+        assert_eq!(reply["turn_id"], NEXT_RUN);
+        assert_eq!(reply["session_id"], CHAT);
+        assert_eq!(reply["author_kind"], "human");
+        assert_eq!(reply["author"], "You");
+        assert_eq!(reply["version"], 1);
+    }
+    assert_eq!(replies[3]["reply"], "Fast answer");
+    let selected = store::addressed_comments_in(&db, "selected-doc")?;
+    assert_eq!(selected.len(), 2);
+    assert!(
+        selected[0]["reply"].is_null(),
+        "The original resolution remains."
+    );
+    assert_eq!(selected[1]["reply"], "Different thread.");
+    Ok(())
+}
+
+#[test]
 fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
     let setup = folders(&fixture.data)?;
@@ -1921,8 +2056,33 @@ fn queue_acceptance_removes_only_the_claimed_item_and_crash_pauses_the_rest() ->
     let fixture = WorkspaceFixture::new()?;
     let (mut db, claim, starting) = fixture.claim(&submission(&fixture, RUN, 0))?;
     let third = "00000000-0000-4000-8000-000000000004";
-    queue_test_message(&fixture, NEXT_RUN, RUN, "First queued turn")?;
-    queue_test_message(&fixture, third, RUN, "Second queued turn")?;
+    let folder = fixture.repo.to_str().unwrap();
+    store::create_document_in(&mut db, "doc", folder, "codex", "create", "Doc", "Text")?;
+    store::record_comment(
+        &db,
+        "doc",
+        "root",
+        CHAT,
+        "earlier",
+        &json!({"id":"root","docId":"doc","comment":"Original question?"}),
+        None,
+    )?;
+    for (id, text) in [
+        (NEXT_RUN, "First queued turn"),
+        (third, "Second queued turn"),
+    ] {
+        session_store::save_session_draft(
+            &db,
+            CHAT,
+            text,
+            id,
+            &json!([{"id":id,"docId":"doc","replyToCommentId":"root","comment":text}]),
+            id,
+            &[],
+        )?;
+        queue_test_message(&fixture, id, RUN, text)?;
+    }
+    assert!(store::addressed_comments_in(&db, "doc")?.is_empty());
     let mut completed = starting.clone();
     completed.accept("codex", false);
     completed.turn_mut().state = session_store::Status::Completed;
@@ -1966,6 +2126,7 @@ fn queue_acceptance_removes_only_the_claimed_item_and_crash_pauses_the_rest() ->
         Some(&queued.claim(NEXT_RUN, session_followup::Dispatch::Automatic)),
         None,
     )?;
+    assert!(store::addressed_comments_in(&db, "doc")?.is_empty());
     assert_eq!(fixture.snapshot()?["queue"][0]["sending"], true);
     assert!(fixture
         .call("remove_followup", json!({"id":NEXT_RUN}))
@@ -1974,6 +2135,14 @@ fn queue_acceptance_removes_only_the_claimed_item_and_crash_pauses_the_rest() ->
     accepted.accept("codex", false);
     session_store::update(&mut db, CHAT, &sending, &mut accepted)?;
     assert_eq!(fixture.snapshot()?["queue"][0]["id"], third);
+    let replies = store::addressed_comments_in(&db, "doc")?;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["reply"], "First queued turn");
+    let retained = session_followup::queued(&db, CHAT, Some(third))?.unwrap();
+    assert_eq!(
+        retained.submission.user_item["references"][0]["replyToCommentId"],
+        "root"
+    );
 
     drop(lock);
     let recovered = fixture.wait(|snapshot| snapshot["turn"]["state"] == "interrupted")?;
@@ -2068,6 +2237,25 @@ fn start_steering_fixture(
 #[test]
 fn native_steer_commands_guard_the_turn_and_preserve_the_draft_on_rejection() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
+    let mut db = folders(&fixture.data)?;
+    store::create_document_in(
+        &mut db,
+        "doc",
+        fixture.repo.to_str().unwrap(),
+        "codex",
+        "create",
+        "Doc",
+        "Text",
+    )?;
+    store::record_comment(
+        &db,
+        "doc",
+        "root",
+        CHAT,
+        "earlier",
+        &json!({"id":"root","docId":"doc","comment":"Original question?"}),
+        None,
+    )?;
     let original = submission(&fixture, RUN, 0);
     start_steering_fixture(
         &fixture,
@@ -2106,15 +2294,19 @@ fn native_steer_commands_guard_the_turn_and_preserve_the_draft_on_rejection() ->
         }}),
     )?;
     let image_id = draft["images"][0]["id"].as_str().unwrap();
+    let references = json!([{
+        "id":"follow-up","docId":"doc","replyToCommentId":"root","comment":"A steered follow-up."
+    }]);
     let draft = fixture.call(
         "save_session_draft",
         json!({
             "text":"Keep this draft","textId":"steer-draft","version":"steer-version",
-            "references":original.user_item["references"]
+            "references":references
         }),
     )?;
     assert!(draft.is_null());
     let mut item = submission(&fixture, fresh, 0);
+    item.user_item["references"] = references.clone();
     item.user_item["images"] = fixture.call("read_session_draft", json!({}))?["images"].clone();
     let steer = |item: &Submission, run: &str| {
         fixture.call(
@@ -2146,7 +2338,13 @@ fn native_steer_commands_guard_the_turn_and_preserve_the_draft_on_rejection() ->
             .contains("new turn"));
     }
     item.settings = json!({"model":"original-model","permissionMode":"on-request"});
-    assert_eq!(steer(&item, RUN)?["pendingSteer"]["id"], fresh);
+    let pending = steer(&item, RUN)?;
+    assert_eq!(pending["pendingSteer"]["id"], fresh);
+    assert_eq!(
+        pending["pendingSteer"]["commentFollowups"][0]["replyToCommentId"],
+        "root"
+    );
+    assert!(store::addressed_comments_in(&db, "doc")?.is_empty());
     let duplicate = "00000000-0000-4000-8000-000000000006";
     assert!(
         queue_test_message(&fixture, duplicate, RUN, "Keep this draft")
@@ -2169,7 +2367,8 @@ fn native_steer_commands_guard_the_turn_and_preserve_the_draft_on_rejection() ->
     let saved = fixture.call("read_session_draft", json!({}))?;
     assert_eq!(saved["text"], "Keep this draft");
     assert_eq!(saved["images"][0]["id"], image_id);
-    assert_eq!(saved["references"], original.user_item["references"]);
+    assert_eq!(saved["references"], references);
+    assert!(store::addressed_comments_in(&db, "doc")?.is_empty());
 
     assert_eq!(promote(third, RUN)?["pendingSteer"]["id"], third);
     assert_eq!(fixture.snapshot()?["queue"][0]["sending"], true);
@@ -2193,6 +2392,10 @@ fn native_steer_commands_guard_the_turn_and_preserve_the_draft_on_rejection() ->
     let waiting = fixture.wait(|shot| shot["turn"]["state"] == "awaiting_input")?;
     assert_eq!(waiting["chat"]["items"][2]["id"], fresh);
     assert_eq!(waiting["chat"]["items"][2]["steered"], true);
+    let replies = store::addressed_comments_in(&db, "doc")?;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["reply"], "A steered follow-up.");
+    assert_eq!(replies[0]["turn_id"], fresh);
     assert_eq!(fixture.call("read_session_draft", json!({}))?["text"], "");
     assert!(steer(&item, RUN)
         .unwrap_err()
