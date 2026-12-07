@@ -23,14 +23,15 @@ const messageFor=error=>String(error?.message || error)
 
 export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
 
-function formatReference({id,number,label,excerpt,comment,suggestion,anchor,baseProposalId,codeEvidenceId,docPath,docTitle,replyToCommentId}, includeId=false, includeDoc=false) {
+function formatReference({id,number,label,excerpt,comment,suggestion,anchor,baseProposalId,codeEvidenceId,docId,docPath,docTitle,replyToCommentId}, includeId=false, includeDoc=false) {
   const quote=excerpt ? '\n'+excerpt.split('\n').map(line=>'> '+line).join('\n') : ''
   const kind=codeEvidenceId ? 'Code evidence for ' : replyToCommentId ? 'Follow-up on ' :
     comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
   const docContext=includeId && includeDoc && !codeEvidenceId ? (docPath ? ' · Document: '+docPath : docTitle ? ' · Document: '+docTitle : '') : ''
   const ids=includeId?(comment?' · Comment ID: '+(replyToCommentId || id):'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
-    (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:'')+docContext:''
+    (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:'')+
+    (replyToCommentId && docId?' · doc_id: '+docId:'')+docContext:''
   const group=includeId && anchor?.members ? '\n\nSelected diagram group members:\n'+anchor.members.map(member=>
     '- '+member.kind+' '+member.id+' '+JSON.stringify(member.label)+
     (member.from && member.to?' (from '+member.from+' to '+member.to+')':'')

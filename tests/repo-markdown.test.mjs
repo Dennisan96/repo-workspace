@@ -1608,7 +1608,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   try {
     const prompt=params.input[0].text
     appendFileSync(data.auditPath,JSON.stringify(prompt)+'\n')
-    const {comments}=tool('list_comments')
+    const {doc_id,comments}=tool('list_comments')
     const root=comments.find(item=>item.reference.comment===data.root)
     assert.ok(root,'MCP can read the original comment')
     const blocks=prompt.split(/(?:^|\n)\[@\d+\] /)
@@ -1625,6 +1625,7 @@ createInterface({input:process.stdin}).on('line',line=>{
         const block=blocks.find(block=>block.includes(followUp))
         assert.ok(block,'The provider prompt contains '+followUp)
         assert.ok(block.includes(root.comment_id),'The follow-up supplies the exact original thread ID')
+        assert.ok(block.includes(doc_id),'The agent can address the thread after switching documents')
         assert.ok(!comments.some(item=>item.reference.comment===followUp),'No follow-up becomes a separate thread')
       }
       assert.ok(root.replies.some(entry=>entry.reply===data.originalAnswer))
@@ -1656,7 +1657,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   page.setDefaultTimeout(10_000)
   const capture=name=>screenshots && page.screenshot({path:join(screenshots,name+'.png')})
   const button=(name,scope=page)=>getButton(scope,name)
-  const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
+  const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor({state:'attached'})
   const card=scope=>scope.locator('.comment-card').filter({hasText:root})
   const peek=page.getByRole('dialog',{name:'Comment thread'})
   const sidebar=page.getByRole('region',{name:'Comments'})
@@ -1666,7 +1667,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   const references=page.getByRole('list',{name:'Document references'})
   const chip=(text,kind='reply')=>button('Edit unsent '+kind+': '+text,references)
   const followUpInput=scope=>scope.getByRole('textbox',{name:'Reply to comment',exact:true})
-  const saveReply=scope=>scope.getByRole('button',{name:/^(?:Save reply|Post reply)$/})
+  const saveReply=scope=>button('Save reply',scope)
   const submittedPrompts=async()=> (await readFile(auditPath,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse)
   const addComment=async (heading,text)=>{
     await page.getByRole('heading',{name:heading,exact:true}).click()
@@ -1689,13 +1690,9 @@ createInterface({input:process.stdin}).on('line',line=>{
     }
     await followUpInput(scope).fill(text)
     assert.equal(await followUpInput(scope).inputValue(),text)
-    // Include the previous action label so a baseline run observes the premature post.
     await saveReply(scope).click()
-    try {
-      await chip(text).or(scope.getByRole('status').filter({hasText:/\S/})).first().waitFor()
-    } finally {
-      if (shot) await capture(shot)
-    }
+    await chip(text).waitFor()
+    if (shot) await capture(shot)
     assert.equal(await followUpInput(scope).isVisible(),false,'Saving closes the reply editor')
     assert.equal(await page.getByText('Reply posted.',{exact:true}).count(),0)
     assert.equal(await scope.getByText(text,{exact:true}).count(),0,'Saving leaves the shared thread unchanged')
@@ -1778,9 +1775,9 @@ createInterface({input:process.stdin}).on('line',line=>{
   assert.equal((await submittedPrompts()).length,2)
 
   await page.reload()
-  await showDocument()
   await version(2)
-  if (!await thread.isVisible()) await button('Comments').click()
+  await showDocument()
+  if (!await sidebar.isVisible()) await button('Comments').click()
   await thread.getByText(finalAnswer,{exact:true}).waitFor()
   const posted=await thread.locator('.comment-reply-text').allTextContents()
   assert.deepEqual(posted.map(value=>value.trim()),[originalAnswer,attached,detached,finalAnswer])
