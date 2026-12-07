@@ -21,13 +21,12 @@
     white-space: nowrap;
   }
 
-  #session-workspace:not(:empty) + #session-title::before {
+  #session-workspace:not(:empty) + .session-heading #session-title::before {
     content: "/";
     margin-inline-end: var(--space-gap);
     color: var(--muted);
   }
 
-  #session-title { min-width: 0; }
   #header-actions { flex: none; }
 
   .sidebar { border-inline-end: 1px solid var(--line); }
@@ -196,6 +195,6 @@
 
   @media (max-width: 460px) {
     #session-workspace:not(:empty) { display: none; }
-    #session-workspace:not(:empty) + #session-title::before { content: none; }
+    #session-workspace:not(:empty) + .session-heading #session-title::before { content: none; }
   }
 }

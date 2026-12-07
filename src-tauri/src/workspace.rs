@@ -2226,7 +2226,11 @@ fn dispatch_workspace(
             unreachable!()
         }
         Command::ListSavedChats {} => saved_chats(root),
-        Command::ListSessions {} => session_store::list_sessions(&folders(root)?, root),
+        Command::ListSessions {} => {
+            let mut catalog = session_store::list_sessions(&folders(root)?, root)?;
+            catalog["dataDirectory"] = json!(std::path::absolute(root)?.to_str());
+            Ok(catalog)
+        }
         Command::ManageSession { operation } => {
             let result = crate::session_management::manage(root, session_id, operation)?;
             if result["deleted"] == true {

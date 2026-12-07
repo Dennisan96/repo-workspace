@@ -12,6 +12,7 @@ import book from 'lucide-static/icons/panels-top-left.svg?raw'
 import panel from 'lucide-static/icons/panel-right.svg?raw'
 import toggle from 'lucide-static/icons/chevrons-up-down.svg?raw'
 import alert from 'lucide-static/icons/circle-alert.svg?raw'
+import info from 'lucide-static/icons/info.svg?raw'
 import drive from 'lucide-static/icons/hard-drive.svg?raw'
 import history from 'lucide-static/icons/history.svg?raw'
 import workflow from 'lucide-static/icons/workflow.svg?raw'
@@ -38,7 +39,7 @@ import keyboard from 'lucide-static/icons/keyboard.svg?raw'
 import expand from 'lucide-static/icons/maximize-2.svg?raw'
 import palette from 'lucide-static/icons/palette.svg?raw'
 
-const icons = {plus, sidebar, close, send, chat, folder, 'folder-open':folderOpen, home, file, book, panel, switch:toggle, alert, drive, history, workflow,
+const icons = {plus, sidebar, close, send, chat, folder, 'folder-open':folderOpen, home, file, book, panel, switch:toggle, alert, info, drive, history, workflow,
   move, cursor, 'square-plus':squarePlus, at, check, loader, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette, settings, 'arrow-left':arrowLeft, cpu, keyboard, expand}
 export function paintIcons(root) {
  for (const slot of root.querySelectorAll('[data-icon]')) {
