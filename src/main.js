@@ -1,4 +1,5 @@
-import { invoke, browserMode, subscribeArtifactUpdates } from './transport.js'
+import { animateIn } from './motion.js'
+import { invoke, browserMode, subscribeArtifactUpdates, subscribeChatUpdates } from './transport.js'
 import { chatDraftKey, mountChat } from './chat.js'
 import { findHarness, harnesses, labelForHarness, loadHarnessCatalog } from './harness-catalog.js'
 import { paintIcons, graphIcon } from './icons.js'
@@ -21,6 +22,18 @@ let savedAppearance = {
   busySubmitBehavior: 'queue',
 }
 let appearance = savedAppearance
+
+const chatSplitKey='workspace.chatSplit'
+function applyChatSplit(ratio) {
+  const html=document.documentElement
+  html.toggleAttribute('data-chat-split',ratio!==null)
+  if (ratio===null) html.style.removeProperty('--chat-split')
+  else html.style.setProperty('--chat-split',String(ratio))
+}
+try {
+  const ratio=Number(sessionStorage.getItem(chatSplitKey))
+  if (ratio>0 && ratio<1) applyChatSplit(ratio)
+} catch {}
 
 const $ = id => document.getElementById(id)
 const legacySettingsPrefix = 'workspace.agent-settings.'
@@ -50,32 +63,22 @@ const settingsPage = mountSettingsPage(document, {
   getWorkspaceScope: () => views.get(current?.id)?.settingsScope ?? null,
   getHarnesses: () => settingsAgents ?? harnesses(),
   onOpenChange(open) {
-    if (open) void refreshSettingsAgents()
+    if (open) {
+      setDrawerOpen(false, false)
+      void refreshSettingsAgents()
+    }
   },
 })
 settingsPage.syncAppearance(appearance)
 
 function showAppearance(next) {
-  if (appearance.theme !== next.theme) {
-    applyTheme(next.theme)
-    for (const {root} of views.values()) orderWorkspacePanes(root)
-  }
+  if (appearance.theme !== next.theme) applyTheme(next.theme)
   if (appearance.docFont !== next.docFont) applyDocFont(next.docFont)
   if (appearance.uiDensity !== next.uiDensity) applyUiDensity(next.uiDensity)
   const busyActionChanged=appearance.busySubmitBehavior!==next.busySubmitBehavior
   appearance = next
   settingsPage.syncAppearance(appearance)
   if (busyActionChanged) for (const view of views.values()) view.updateControls()
-}
-
-function orderWorkspacePanes(root) {
-  const conversation=root.querySelector('.conversation')
-  const paper=root.querySelector('.document')
-  if (document.documentElement.dataset.theme==='manuscript') {
-    if (paper.nextElementSibling!==conversation) paper.after(conversation)
-  } else if (!(conversation.compareDocumentPosition(paper) & Node.DOCUMENT_POSITION_FOLLOWING)) {
-    root.insertBefore(conversation,paper)
-  }
 }
 
 function saveAppearance(key, value) {
@@ -307,10 +310,45 @@ function sessionLabel(record) {
     ? record.title : (record.draft || '').trim().split('\n')[0] || 'New session'
 }
 
+const sidebarHeadings=new Map()
+const sidebarLines=new Map()
+const sidebarEmpty=document.createElement('p')
+sidebarEmpty.className='session-group'
+
+function makeSessionLine(id) {
+  const line=document.createElement('div')
+  line.className='session-line'
+  const row=document.createElement('button')
+  row.className='session-row'
+  row.dataset.session=id
+  const label=document.createElement('span')
+  const dot=document.createElement('i')
+  dot.className='running-dot'
+  dot.setAttribute('aria-hidden','true')
+  row.append(graphIcon('chat'),label)
+  const actions=document.createElement('button')
+  actions.className='icon-button session-actions-trigger'
+  actions.dataset.actions=id
+  actions.setAttribute('aria-haspopup','dialog')
+  actions.textContent='···'
+  const findRecord=()=>records.find(record=>record.id===id)
+  row.onclick=()=>{
+    const record=findRecord()
+    if (record) activate(record)
+  }
+  actions.onclick=()=>{
+    const record=findRecord()
+    if (record) openSessionActions(record,actions)
+  }
+  line.append(row,actions)
+  return {line,row,label,dot,actions}
+}
+
 function drawSidebar() {
   const nav=$('sessions')
   const active=document.activeElement
-  const focused=active instanceof HTMLElement && nav.contains(active) ? active.dataset : null
+  const focused=active instanceof HTMLElement && nav.contains(active) ? active : null
+  const scrollTop=nav.scrollTop
   const previousFolder=repositoryFilter.value
   const available=records.filter(record=>Boolean(record.archivedAt)===showArchived)
   const folders=[...new Set(available.map(record=>record.folder).filter(Boolean))].sort()
@@ -333,55 +371,65 @@ function drawSidebar() {
     if (!groups.has(folder)) groups.set(folder,[])
     groups.get(folder).push(record)
   }
-  nav.replaceChildren()
+  const desired=[]
+  const sessionIds=new Set()
   for (const [folder,sessions] of groups) {
-    const heading=document.createElement('h3')
-    heading.className='session-group'
-    heading.textContent=workspaceName(folder) || 'No workspace'
-    heading.title=folder
-    nav.append(heading)
+    let heading=sidebarHeadings.get(folder)
+    if (!heading) {
+      heading=document.createElement('h3')
+      heading.className='session-group'
+      heading.textContent=workspaceName(folder) || 'No workspace'
+      heading.title=folder
+      sidebarHeadings.set(folder,heading)
+    }
+    desired.push(heading)
     for (const record of sessions) {
-      const line=document.createElement('div')
-      line.className='session-line'
-      const row=document.createElement('button')
-      row.className='session-row'
-      row.dataset.session=record.id
-      row.setAttribute('aria-current',String(record===current))
-      row.append(graphIcon('chat'))
-      const label=document.createElement('span')
-      label.textContent=sessionLabel(record)
-      row.append(label)
-      row.title=[label.textContent,record.folder].filter(Boolean).join(' · ')
-      const view=views.get(record.id)
-      if (view?.running || liveTurn(record.turnState)) {
-        const dot=document.createElement('i')
-        const attention=view?.attention || record.turnState==='awaiting_input'
-        dot.className=attention?'running-dot needs-input':'running-dot'
-        dot.title=attention?'Needs your input':'Working'
-        dot.setAttribute('aria-hidden','true')
-        row.setAttribute('aria-description',dot.title)
-        row.append(dot)
+      sessionIds.add(record.id)
+      let item=sidebarLines.get(record.id)
+      if (!item) {
+        item=makeSessionLine(record.id)
+        sidebarLines.set(record.id,item)
       }
-      row.onclick=()=>activate(record)
-      const actions=document.createElement('button')
-      actions.className='icon-button session-actions-trigger'
-      actions.dataset.actions=record.id
-      actions.setAttribute('aria-label','Actions for '+label.textContent)
-      actions.setAttribute('aria-haspopup','dialog')
-      actions.textContent='···'
-      actions.onclick=()=>openSessionActions(record,actions)
-      line.append(row,actions)
-      nav.append(line)
-      if (focused?.session===record.id) row.focus({preventScroll:true})
-      if (focused?.actions===record.id) actions.focus({preventScroll:true})
+      const {line,row,label,dot,actions}=item
+      const name=sessionLabel(record)
+      if (label.textContent!==name) label.textContent=name
+      row.title=[name,record.folder].filter(Boolean).join(' · ')
+      row.setAttribute('aria-current',String(record===current))
+      actions.setAttribute('aria-label','Actions for '+name)
+      const view=views.get(record.id)
+      const working=view?.running || liveTurn(record.turnState)
+      const attention=view?.attention || record.turnState==='awaiting_input'
+      if (working && !dot.parentElement) row.append(dot)
+      else if (!working) dot.remove()
+      dot.classList.toggle('needs-input',attention)
+      dot.title=attention?'Needs your input':'Working'
+      if (working) row.setAttribute('aria-description',dot.title)
+      else row.removeAttribute('aria-description')
+      desired.push(line)
     }
   }
   if (!groups.size && current) {
-    const empty=document.createElement('p')
-    empty.className='session-group'
-    empty.textContent=search || repositoryFilter.value ? 'No matching sessions' : 'No archived sessions'
-    nav.append(empty)
+    sidebarEmpty.textContent=search || repositoryFilter.value ? 'No matching sessions' : 'No archived sessions'
+    desired.push(sidebarEmpty)
   }
+  for (const [folder,heading] of sidebarHeadings) {
+    if (groups.has(folder)) continue
+    heading.remove()
+    sidebarHeadings.delete(folder)
+  }
+  for (const [id,{line}] of sidebarLines) {
+    if (sessionIds.has(id)) continue
+    line.remove()
+    sidebarLines.delete(id)
+  }
+  if (groups.size || !current) sidebarEmpty.remove()
+  let next=nav.firstElementChild
+  for (const element of desired) {
+    if (element!==next) nav.insertBefore(element,next)
+    next=element.nextElementSibling
+  }
+  if (focused?.isConnected && focused!==document.activeElement) focused.focus({preventScroll:true})
+  if (nav.scrollTop!==scrollTop) nav.scrollTop=scrollTop
   archiveFilter.setAttribute('aria-pressed',String(showArchived))
   $('session-workspace').textContent=workspaceName(current?.folder) || ''
   $('session-title').textContent=current?.title || ''
@@ -400,7 +448,8 @@ function closeSessionActions() {
   sessionDialog.close()
   // Return focus before the user can move to another control.
   const currentTrigger=Array.from($('sessions').querySelectorAll('button.session-actions-trigger')).find(item=>item.getAttribute('data-actions')===managedSession?.id)
-  const target=sessionActionAnchor?.isConnected ? sessionActionAnchor : currentTrigger || $('new-session')
+  const target=sidebar.hidden ? sidebarToggle
+    : sessionActionAnchor?.isConnected ? sessionActionAnchor : currentTrigger || $('new-session')
   target.focus({preventScroll:true})
 }
 function renderSessionAction(kind) {
@@ -472,6 +521,7 @@ sessionDialog.oncancel=event=>{
   if (!managingSession) closeSessionActions()
 }
 function activate(record) {
+  setDrawerOpen(false, false)
   settingsPage.close(false)
   if (record!==current) views.get(current?.id)?.hide()
   current=record
@@ -480,7 +530,7 @@ function activate(record) {
   invoke('set_workspace_pref',{sessionId:record.id,key:'activeSession',value:record.id}).catch(()=>{})
   let view=views.get(record.id)
   if (!view) {view=makeView(record);views.set(record.id,view)}
-  $('workspace').replaceChildren(view.root)
+  if (view.root.parentElement!==$('workspace')) $('workspace').replaceChildren(view.root)
   $('header-actions').replaceChildren(view.subagentButton,view.repositoryButton,view.artifactButton)
   view.show()
   drawSidebar()
@@ -519,9 +569,11 @@ async function refreshCatalog() {
     const request=++catalogRequest
     const before=new Set(serverRecords)
     const requestedAppearanceRevision = appearanceRevision
+    const requestedSidebarRevision=pendingSidebarWrites ? -1 : sidebarRevision
     const data=await invoke('list_sessions',{sessionId:current?.id || startupId})
     if (request!==catalogRequest) return
     readSavedAppearance(data, requestedAppearanceRevision)
+    restoreSidebar(data, requestedSidebarRevision)
     const remoteRecords=data?.sessions || []
     const known=new Map(records.map(r=>[r.id,r]))
     const remoteIds=new Set(remoteRecords.map(record=>record.id))
@@ -581,30 +633,114 @@ async function attachExistingSession(scope,session,pages) {
     activate(record)
   }
 }
-function collapse(value, persist=true) {
-  if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
-  document.body.classList.toggle('collapsed',value)
-  $('sidebar').hidden=value
-  $('compact-new').hidden=!value
-  const toggle=$('sidebar-toggle')
-  toggle.setAttribute('aria-expanded',String(!value))
-  toggle.title=value?'Show sessions':'Hide sessions'
-  toggle.setAttribute('aria-label',toggle.title)
-  if (persist) {
-    invoke('set_workspace_pref',{sessionId:current?.id || startupId,key:'sidebarCollapsed',value:String(value)}).catch(()=>{})
+const narrowSidebar=matchMedia('(max-width: 460px)')
+const sidebar=$('sidebar'), sidebarToggle=$('sidebar-toggle')
+const sidebarClose=$('close-sidebar'), sidebarScrim=$('sidebar-scrim')
+const main=/** @type {HTMLElement} */ (document.querySelector('.main'))
+const sidebarCacheKey='workspace.sidebarCollapsed.cache'
+let desktopCollapsed=document.documentElement.hasAttribute('data-sidebar-collapsed')
+let sidebarTransitionTimer, drawerOpen=false, sidebarRevision=0, sidebarWrites=Promise.resolve(), pendingSidebarWrites=0
+
+function syncSidebar() {
+  const narrow=narrowSidebar.matches
+  const open=narrow ? drawerOpen : !desktopCollapsed
+  sidebar.hidden=!open
+  document.body.toggleAttribute('data-sidebar-ready',true)
+  document.body.toggleAttribute('data-drawer-open',narrow && open)
+  sidebarClose.hidden=!narrow
+  sidebarScrim.hidden=!(narrow && open)
+  main.inert=narrow && open
+  $('compact-new').hidden=open
+  sidebarToggle.setAttribute('aria-expanded',String(open))
+  sidebarToggle.title=open?'Hide sessions':'Show sessions'
+  sidebarToggle.setAttribute('aria-label',sidebarToggle.title)
+  if (narrow && open) {
+    sidebar.setAttribute('role','dialog')
+    sidebar.setAttribute('aria-modal','true')
+  } else {
+    sidebar.removeAttribute('role')
+    sidebar.removeAttribute('aria-modal')
   }
 }
-$('sidebar-toggle').onclick=()=>collapse(!$('sidebar').hidden,true)
+
+function setDrawerOpen(open, restoreFocus=true) {
+  if (drawerOpen===open) return
+  drawerOpen=open
+  syncSidebar()
+  animateIn(sidebar,open?'drawer':null)
+  animateIn(sidebarScrim,open?'fade':null)
+  if (open) sidebarClose.focus({preventScroll:true})
+  else if (restoreFocus) sidebarToggle.focus({preventScroll:true})
+}
+
+function collapse(value, persist=false) {
+  if (persist) {
+    if(current)views.get(current.id)?.trace('ui.session_sidebar',{open:!value})
+    document.body.classList.add('sidebar-transition')
+    clearTimeout(sidebarTransitionTimer)
+    sidebarTransitionTimer=setTimeout(()=>document.body.classList.remove('sidebar-transition'),
+      parseFloat(getComputedStyle(document.body).getPropertyValue('--dur-layout'))+32)
+    const sessionId=current?.id || startupId
+    sidebarRevision++
+    pendingSidebarWrites++
+    sidebarWrites=sidebarWrites.then(()=>invoke('set_workspace_pref',{sessionId,key:'sidebarCollapsed',value:String(value)}))
+      .catch(()=>{}).finally(()=>{pendingSidebarWrites--})
+  } else if (desktopCollapsed!==value) {
+    document.body.classList.remove('sidebar-transition')
+  }
+  desktopCollapsed=value
+  document.documentElement.toggleAttribute('data-sidebar-collapsed',value)
+  try {localStorage.setItem(sidebarCacheKey,String(value))} catch {}
+  syncSidebar()
+}
+
+function restoreSidebar(stored, revision) {
+  if (!pendingSidebarWrites && revision===sidebarRevision) collapse(Boolean(stored?.sidebarCollapsed))
+}
+
+sidebarToggle.onclick=()=>{
+  if (narrowSidebar.matches) setDrawerOpen(!drawerOpen)
+  else {
+    const wasCollapsed=desktopCollapsed
+    // Flush the initial track width as well as any interrupted transition.
+    void document.body.offsetWidth
+    collapse(!wasCollapsed,true)
+    animateIn(sidebar,wasCollapsed?'fade':null)
+  }
+}
+sidebarClose.onclick=sidebarScrim.onclick=()=>setDrawerOpen(false)
+narrowSidebar.addEventListener('change',()=>{
+  const restore=sidebar.contains(document.activeElement) && narrowSidebar.matches
+  document.body.classList.remove('sidebar-transition')
+  setDrawerOpen(false,false)
+  syncSidebar()
+  if (restore) sidebarToggle.focus({preventScroll:true})
+})
+document.addEventListener('keydown',event=>{
+  if (!drawerOpen || event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (event.key==='Escape') {
+    event.preventDefault()
+    setDrawerOpen(false)
+  }
+  if (event.key==='Tab') {
+    const stops=Array.from(sidebar.querySelectorAll('button:not(:disabled),input,select'))
+      .filter(element=>element instanceof HTMLElement && element.offsetWidth)
+    const end=event.shiftKey ? stops[0] : stops.at(-1)
+    if (document.activeElement!==end) return
+    event.preventDefault()
+    const target=event.shiftKey ? stops.at(-1) : stops[0]
+    if (target instanceof HTMLElement) target.focus()
+  }
+})
 $('new-session').onclick=create
 $('compact-new').onclick=create
-collapse(false,false)
+syncSidebar()
 
 /** @typedef {{prompt:HTMLTextAreaElement,harness:HTMLSelectElement} & Record<'open'|'start'|'stop'|'refresh-folder'|'open-existing-session'|'save-repository-document',HTMLButtonElement>} SessionControls */
 
 function makeView(record) {
   const template=/** @type {HTMLTemplateElement} */ ($('session-template'))
   const root=/** @type {HTMLElement} */ (template.content.firstElementChild.cloneNode(true))
-  orderWorkspacePanes(root)
   paintIcons(root)
   /**
    * @template {string} Id
@@ -663,8 +799,23 @@ function makeView(record) {
   const openingFeedback='Opening the document…'
   const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
   let hadArtifact=false
+  const conversation=el('conversation-pane')
   function panel(open,reason){
+    if (!open) endSplitDrag()
+    const changed=docPane.hidden===open
     docPane.hidden=!open
+    root.classList.toggle('has-document',open)
+    if (changed) {
+      const narrowSwap=manuscript() && compactDocument.matches
+      if (open) {
+        animateIn(conversation,null)
+        animateIn(docPane,reason==='user' && !narrowSwap && !document.getSelection()?.toString() ? 'pane' : 'fade')
+      } else {
+        animateIn(docPane,null)
+        if (narrowSwap) animateIn(conversation,'fade')
+      }
+      schedulePreviewWidth()
+    }
     if (!open) artifact.closeCitationCheck()
     if(reason==='user') artifact.setPanelState(open?'open':'closed')
     trace('ui.artifact_panel',{open,reason})
@@ -744,10 +895,117 @@ function makeView(record) {
   })
   const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder,
     documentId:()=>artifact?.docId,viewedCitation:()=>artifact?.viewedCitation})
+  const separator=/** @type {HTMLElement} */ (root.querySelector('.pane-separator'))
+  const splitGraph=el('graph')
+  let splitDrag, splitSettleTimer
+  function splitGeometry() {
+    const chatWidth=conversation.getBoundingClientRect().width
+    const width=chatWidth+docPane.getBoundingClientRect().width
+    const styles=getComputedStyle(root)
+    const minChat=Number(styles.getPropertyValue('--split-min-chat'))
+    const minDoc=Number(styles.getPropertyValue('--split-min-doc'))
+    const scale=Math.min(1,width/(minChat+minDoc))
+    return {width,chatWidth,min:minChat*scale,max:width-minDoc*scale}
+  }
+  function updateSplitAria({width,min,max},chatWidth) {
+    const percent=value=>String(Math.round(100*value/width))
+    separator.setAttribute('aria-valuemin',percent(min))
+    separator.setAttribute('aria-valuemax',percent(max))
+    separator.setAttribute('aria-valuenow',percent(chatWidth))
+  }
+  function resizeSplit(geometry,width) {
+    const chatWidth=Math.max(geometry.min,Math.min(geometry.max,width))
+    const ratio=chatWidth/geometry.width
+    if (splitDrag?.ratio===undefined && !splitSettleTimer) holdSplitGraph()
+    applyChatSplit(ratio)
+    updateSplitAria(geometry,chatWidth)
+    return ratio
+  }
+  function persistChatSplit(ratio) {
+    try {
+      if (ratio===null) sessionStorage.removeItem(chatSplitKey)
+      else sessionStorage.setItem(chatSplitKey,String(ratio))
+    } catch {}
+  }
+  function holdSplitGraph() {
+    // Keep the legacy SVG's own resize observer from redrawing during the gesture.
+    const width=splitGraph.clientWidth
+    if (width) root.style.setProperty('--split-graph-width',width+'px')
+  }
+  function settleSplit() {
+    if (splitDrag) return
+    clearTimeout(splitSettleTimer)
+    splitSettleTimer=null
+    root.style.removeProperty('--split-graph-width')
+    if (!root.isConnected) return
+    artifact.fitGraph()
+    schedulePreviewWidth()
+  }
+  function queueSplitSettle() {
+    clearTimeout(splitSettleTimer)
+    splitSettleTimer=setTimeout(settleSplit,120)
+  }
+  separator.onpointerdown=event=>{
+    if (splitDrag || event.button!==0 || !event.isPrimary) return
+    event.preventDefault()
+    separator.focus({preventScroll:true})
+    separator.setPointerCapture(event.pointerId)
+    splitDrag={id:event.pointerId,startX:event.clientX,direction:manuscript() ? -1 : 1,
+      geometry:splitGeometry(),ratio:undefined}
+    root.dataset.resizing='true'
+  }
+  function moveSplit(event) {
+    if (event.pointerId!==splitDrag?.id) return
+    const {startX,direction,geometry,ratio}=splitDrag
+    const delta=(event.clientX-startX)*direction
+    if (delta || ratio!==undefined) splitDrag.ratio=resizeSplit(geometry,geometry.chatWidth+delta)
+  }
+  function endSplitDrag() {
+    if (!splitDrag) return
+    const {id,ratio}=splitDrag
+    splitDrag=null
+    delete root.dataset.resizing
+    if (separator.hasPointerCapture(id)) separator.releasePointerCapture(id)
+    if (ratio!==undefined) persistChatSplit(ratio)
+    if (ratio!==undefined || splitSettleTimer) settleSplit()
+    else schedulePreviewWidth()
+  }
+  separator.onpointermove=moveSplit
+  separator.onpointerup=event=>{
+    if (event.pointerId!==splitDrag?.id) return
+    moveSplit(event)
+    endSplitDrag()
+  }
+  separator.onpointercancel=separator.onlostpointercapture=event=>{
+    if (event.pointerId===splitDrag?.id) endSplitDrag()
+  }
+  function resetSplit() {
+    if (!document.documentElement.hasAttribute('data-chat-split')) return
+    if (!splitSettleTimer) holdSplitGraph()
+    applyChatSplit(null)
+    persistChatSplit(null)
+    const geometry=splitGeometry()
+    updateSplitAria(geometry,geometry.chatWidth)
+    queueSplitSettle()
+  }
+  separator.ondblclick=resetSplit
+  separator.onkeydown=event=>{
+    if (splitDrag || event.altKey || event.ctrlKey || event.metaKey) return
+    const {key}=event
+    if (!['ArrowLeft','ArrowRight','Home','End','Enter'].includes(key)) return
+    event.preventDefault()
+    if (key==='Enter') {resetSplit();return}
+    const geometry=splitGeometry()
+    const step=(manuscript() ? -24 : 24)*(key==='ArrowLeft' ? -1 : 1)
+    const width=key==='Home' ? geometry.min : key==='End' ? geometry.max : geometry.chatWidth+step
+    persistChatSplit(resizeSplit(geometry,width))
+    queueSplitSettle()
+  }
+
   let previewWidthKey,previewWidthFrame,previewWidthDoc
   let previewWidthWrite=Promise.resolve()
   function recordPreviewWidth(force=false) {
-    if (!binding || folderStale || !root.isConnected || document.hidden) return Promise.resolve()
+    if ((!force && (splitDrag || splitSettleTimer)) || !binding || folderStale || !root.isConnected || document.hidden) return Promise.resolve()
     const docId=artifact?.docId
     const {width,source}=documentPreviewSize(root)
     if (width<3 || width>10_000) return Promise.resolve()
@@ -760,15 +1018,20 @@ function makeView(record) {
     return previewWidthWrite
   }
   function schedulePreviewWidth() {
-    if (previewWidthFrame) return
+    if (previewWidthFrame || splitDrag || splitSettleTimer) return
     previewWidthFrame=requestAnimationFrame(()=>{
       previewWidthFrame=null
+      if (separator.offsetWidth && !splitDrag) {
+        const geometry=splitGeometry()
+        updateSplitAria(geometry,geometry.chatWidth)
+      }
       void recordPreviewWidth()
     })
   }
   const previewObserver=new ResizeObserver(schedulePreviewWidth)
   previewObserver.observe(root)
   previewObserver.observe(el('body'))
+  previewObserver.observe(conversation)
   function locateChatTurn(turnId) {
     if (initializing) {pendingChatTurn=turnId;return}
     if (!root.isConnected) return
@@ -851,6 +1114,7 @@ function makeView(record) {
       commandReady:bound && !archived && !folderStale && !initializing && !choosing,
       documentReady:!artifact.busy,
     })
+    if (folderStale) existingSessions?.close()
     codeEvidence.setAvailability(bound && !archived && !folderStale,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
@@ -873,7 +1137,7 @@ function makeView(record) {
     el('stop').disabled=!chat.canStop
     syncHarnessPicker()
     chat.renderState(artifact.agentReviewReady,{
-      binding,canChooseAgent:!el('harness').disabled,
+      binding,restoring:initializing,canChooseAgent:!el('harness').disabled,
       enabled:bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent),
     })
     const folderName=workspaceName(record.folder)
@@ -915,8 +1179,7 @@ function makeView(record) {
     expand.title=expandLabel
     expand.lastElementChild.textContent=expandLabel
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
-    root.classList.toggle('has-history',record.started || chat.busy)
-    root.classList.toggle('has-document',!docPane.hidden)
+    chat.setLayout(record.started || chat.busy,!docPane.hidden,initializing)
     prompt.placeholder=initializing ? 'Restoring draft…' : docPane.hidden ? promptPlaceholder : 'Reply in chat…'
     if (previewWidthDoc!==artifact.docId) {
       previewWidthDoc=artifact.docId
@@ -1080,7 +1343,7 @@ function makeView(record) {
     if(!bound){folderPicker.open();return}
     const expected=binding
     const targetRunId=chat.runId
-    void recordPreviewWidth(true).then(()=>chat.submit(expected,action,targetRunId))
+    void chat.submit(expected,action,targetRunId,recordPreviewWidth(true))
   }
   composer.onsubmit=e=>{
     e.preventDefault()
@@ -1103,10 +1366,13 @@ function makeView(record) {
     }
     if (chatError) throw chatError
   }
+  if (record.activeDocId || record.repoDocument) root.setAttribute('data-restoring-chat','')
   restore().catch(error=>{status.textContent=String(error)}).finally(()=>{
     initializing=false
     if (!disposed) {
       controls()
+      root.removeAttribute('data-restoring-chat')
+      if (root.isConnected) chat.show()
       openPendingFeedback()
       if (pendingChatTurn) {
         const turnId=pendingChatTurn
@@ -1125,14 +1391,20 @@ function makeView(record) {
     updateControls:controls,
     get settingsScope() {return folderStale ? null : settingsScope},
     hide() {
-      existingSessions.close()
+      endSplitDrag()
+      chat.hide()
       folderPicker.close()
+      repository.close()
+      existingSessions.close()
+      handoff.close()
       chat.closeAgentSettings()
       artifact.closeCitationCheck()
     },
     dispose() {
       existingSessions.close()
       disposed=true
+      endSplitDrag()
+      clearTimeout(splitSettleTimer)
       previewObserver.disconnect()
       if (previewWidthFrame) cancelAnimationFrame(previewWidthFrame)
       artifact.dispose()
@@ -1141,7 +1413,7 @@ function makeView(record) {
     },
     locateTurn:locateChatTurn,
     pollChat() {
-      if (!initializing && !disposed) void chat.poll()
+      if (!initializing && !disposed) void chat.poll().catch(()=>{})
     },
     get running() {return chat.busy},
     get needsPoll() {return chat.busy || liveTurn(record.turnState)},
@@ -1154,7 +1426,7 @@ function makeView(record) {
       if (!initializing && bound && !folderStale) artifact.invalidate()
     },
     show() {
-      if (!initializing) void chat.poll()
+      if (!initializing) {chat.show();void chat.poll().catch(()=>{})}
       trace('ui.session_selected')
       if (chat.parentAttention) exposeRequest()
       folderPicker.close()
@@ -1186,12 +1458,13 @@ async function openWorkspace() {
       for (const key of legacy.keys) localStorage.removeItem(key)
     }
     const requestedAppearanceRevision = appearanceRevision
+    const requestedSidebarRevision=pendingSidebarWrites ? -1 : sidebarRevision
     const stored=await invoke('list_sessions',{sessionId:startupId})
     readSavedAppearance(stored, requestedAppearanceRevision)
     records.length=0
     serverRecords.clear()
     for (const item of stored?.sessions || []) {records.push(item);serverRecords.add(item.id)}
-    collapse(Boolean(stored?.sidebarCollapsed),false)
+    restoreSidebar(stored, requestedSidebarRevision)
     newSession.disabled=compactNew.disabled=false
     const preferredId=sessionStorage.getItem(activeSessionKey) || stored?.activeSession
     const active=records.find(record=>record.id===preferredId) || records.find(record=>!record.archivedAt)
@@ -1211,6 +1484,11 @@ window.addEventListener('focus',()=>{
   views.get(current?.id)?.pollChat()
   if (current) void refreshCatalog()
 })
+let catalogPush
+void subscribeChatUpdates(frame=>{
+  if (frame.kind!=='invalidate' || frame.scope!=='catalog' || !current || catalogPush) return
+  catalogPush=setTimeout(()=>{catalogPush=null;void refreshCatalog()},60)
+}).catch(()=>{})
 void openWorkspace()
 setInterval(()=>views.get(current?.id)?.pollGit(),900)
 setInterval(()=>{

@@ -649,6 +649,94 @@ fn claude_attributes_early_child_messages_and_only_the_verified_child_request() 
     );
 }
 
+#[test]
+fn codex_replays_scoped_command_output_and_public_summaries() {
+    let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), None);
+    codex_initialized(&mut provider);
+    provider.receive(json!({"id":2,"result":{"thread":{"id":CODEX_THREAD}}}));
+    provider.receive(json!({"id":3,"result":{"turn":{"id":"parent-turn"}}}));
+
+    let events = fixture(include_str!("fixtures/codex-output.ndjson"));
+    let actions: Vec<_> = events
+        .into_iter()
+        .map(|event| provider.receive(event))
+        .collect();
+    let child = "subagent:\"child\":entry:\"shell\"";
+    for (at, id, expected) in [(3, "shell", "parent\n"), (4, child, "child\n")] {
+        let (delta, append) = item(&actions[at], id);
+        assert!(append);
+        assert_eq!(delta["kind"], "activity");
+        assert_eq!(delta["output"], expected);
+    }
+    assert_eq!(item(&actions[4], child).0["childId"], "subagent:\"child\"");
+
+    let (summary, append) = item(&actions[5], "progress:reason:0");
+    assert!(append);
+    assert_eq!(summary["kind"], "progress");
+    assert_eq!(summary["output"], "Checking build output.");
+    assert!(actions[6].is_empty());
+    let (summary, append) = item(&actions[7], "progress:reason:0");
+    assert!(!append);
+    assert_eq!(summary["output"], "Checked build output.");
+    assert_eq!(summary["kind"], "progress");
+
+    let (parent, append) = item(&actions[8], "shell");
+    assert!(!append);
+    assert_eq!(parent["state"], "Done");
+    assert_eq!(parent["output"], "authoritative parent\n");
+    let (child, append) = item(&actions[9], child);
+    assert!(!append);
+    assert_eq!(child["state"], "Declined");
+    assert_eq!(child["output"], "");
+    assert!(actions[10..].iter().all(Vec::is_empty));
+
+    let output = format!("{}end", "🌿".repeat(crate::chat_updates::OUTPUT_LIMIT));
+    let completed = provider.receive(json!({"method":"item/completed","params":{
+        "threadId":CODEX_THREAD,"turnId":"parent-turn","item":{
+            "id":"large","type":"commandExecution","status":"failed","aggregatedOutput":output
+        }
+    }}));
+    let (large, _) = item(&completed, "large");
+    let tail = large["output"].as_str().unwrap();
+    assert!(tail.ends_with("end"));
+    assert_eq!(
+        tail.encode_utf16().count(),
+        crate::chat_updates::OUTPUT_LIMIT - 1
+    );
+    assert_eq!(large["outputTruncated"], true);
+}
+
+#[test]
+fn claude_replays_streamed_tool_input_and_authoritative_tool_results() {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    provider.start("Run the fixture").unwrap();
+    provider.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION}));
+    let actions: Vec<_> = fixture(include_str!("fixtures/claude-output.ndjson"))
+        .into_iter()
+        .map(|event| provider.receive(event))
+        .collect();
+
+    assert_eq!(item(&actions[1], "tool").0["title"], "Bash");
+    assert_eq!(item(&actions[1], "tool").0["state"], "Working");
+    let (delta, append) = item(&actions[2], "tool");
+    assert!(append);
+    assert_eq!(delta["output"], "{\"command\":\"printf");
+    assert!(actions[3].is_empty());
+    assert!(actions[5].is_empty());
+    let (input, append) = item(&actions[6], "tool");
+    assert!(!append);
+    assert!(input["detail"].as_str().unwrap().contains("printf hello"));
+    assert_eq!(input["output"], "");
+    let (result, append) = item(&actions[7], "tool");
+    assert!(!append);
+    assert_eq!(result["state"], "Failed");
+    assert_eq!(result["output"], "Command failed.\nExit code 1");
+    let (summary, append) = item(&actions[8], "progress:8aebfa9f-5c03-41f3-b095-0cdb43ab74ce");
+    assert!(!append);
+    assert_eq!(summary["kind"], "progress");
+    assert_eq!(summary["output"], "Checked the command result.");
+}
+
 fn steer_input(id: &str) -> SteerInput {
     SteerInput {
         id: id.into(),
@@ -991,7 +1079,9 @@ fn claude_preview_fixture_routes_opaque_receipts_to_the_completed_tool() {
         });
         if id == "other" {
             assert!(output.is_none());
+            assert_eq!(item(&actions, id).0["output"], report.to_string());
         } else {
+            assert!(item(&actions, id).0.get("output").is_none());
             let (item, completion) = output.expect("preview output action");
             assert_eq!(item, id);
             assert!(completion.call_id.is_none());

@@ -654,14 +654,6 @@ impl Codex {
         }
         match method {
             "serverRequest/resolved" => cx.close_request(&p["requestId"], out),
-            "item/agentMessage/delta" | "item/plan/delta" => {
-                if let (Some(id), Some(delta)) = (string(&p["itemId"]), p["delta"].as_str()) {
-                    if method == "item/agentMessage/delta" && !cx.items.complete_text.contains(id) {
-                        self.transcript.answer(id, &Value::Null);
-                    }
-                    cx.items.text(id, delta, true, false, out);
-                }
-            }
             "item/started" | "item/completed" => {
                 self.parent_item(cx, &p["item"], method == "item/completed", out)
             }
@@ -677,7 +669,7 @@ impl Codex {
                     cx.settings(out);
                 }
             }
-            _ => {}
+            _ => item_delta(&mut cx.items, &mut self.transcript, method, p, out),
         }
     }
 
@@ -1172,18 +1164,9 @@ impl CodexChild {
                         out,
                     );
                 }
-                "item/agentMessage/delta" | "item/plan/delta" => {
-                    if let (Some(id), Some(delta)) = (string(&p["itemId"]), p["delta"].as_str()) {
-                        if method == "item/agentMessage/delta"
-                            && !self.view.items.complete_text.contains(id)
-                        {
-                            self.transcript.answer(id, &Value::Null);
-                        }
-                        self.view.items.text(id, delta, true, false, out);
-                    }
-                }
                 "turn/completed" => {
                     self.turn_items(&cx.cwd, turn, true, out);
+                    self.view.items.streaming_activity.clear();
                     let state = match turn["status"].as_str() {
                         Some("completed") => Some("Done"),
                         Some("failed") => Some("Failed"),
@@ -1197,7 +1180,7 @@ impl CodexChild {
                     }
                     return;
                 }
-                _ => {}
+                _ => item_delta(&mut self.view.items, &mut self.transcript, method, p, out),
             }
         }
         self.view.route(&mut out[start..]);
@@ -1370,40 +1353,93 @@ fn unsupported(cx: &mut Context, id: &Value, method: &str, out: &mut Vec<Action>
     out.push(Action::Write(json!({"id":id,"error":{"code":-32601,"message":format!("This workspace does not support {method}")}})));
 }
 
+fn item_delta(
+    items: &mut Items,
+    transcript: &mut Transcript,
+    method: &str,
+    p: &Value,
+    out: &mut Vec<Action>,
+) {
+    let (Some(id), Some(delta)) = (string(&p["itemId"]), p["delta"].as_str()) else {
+        return;
+    };
+    match method {
+        "item/agentMessage/delta" | "item/plan/delta" => {
+            if method == "item/agentMessage/delta" && !items.complete_text.contains(id) {
+                transcript.answer(id, &Value::Null);
+            }
+            items.text(id, delta, true, false, out);
+        }
+        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta"
+            if items.streaming_activity.contains(id) =>
+        {
+            items.output_delta(id, "activity", delta, out);
+        }
+        "item/reasoning/summaryTextDelta" if !items.completed_summaries.contains(id) => {
+            if let Some(index) = p["summaryIndex"].as_u64() {
+                items.output_delta(&format!("progress:{id}:{index}"), "progress", delta, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
     let Some(id) = string(&i["id"]) else { return };
-    let state = if !completed
-        || matches!(
-            i["status"].as_str(),
-            Some("inProgress" | "in_progress" | "generating")
-        ) {
-        "Working"
-    } else if i["success"] == false {
-        "Failed"
-    } else {
-        match i["status"].as_str() {
-            Some("failed" | "errored") => "Failed",
-            Some("declined") => "Declined",
-            Some("interrupted" | "cancelled") => "Interrupted",
-            _ => "Done",
-        }
+    let state = match i["status"].as_str() {
+        Some("inProgress" | "in_progress" | "generating") => "Working",
+        _ if i["success"] == false => "Failed",
+        Some("failed" | "errored") => "Failed",
+        Some("declined") => "Declined",
+        Some("interrupted" | "cancelled" | "canceled") => "Interrupted",
+        Some("completed") => "Done",
+        _ if completed => "Done",
+        _ => "Working",
     };
     let (title, detail) = match i["type"].as_str() {
         Some("agentMessage" | "plan") => {
             items.text(id, str_or_empty(&i["text"]), false, completed, out);
             return;
         }
-        Some("commandExecution") => (
-            "Run command".into(),
-            join_details([
-                str_or_empty(&i["command"]),
-                str_or_empty(&i["aggregatedOutput"]),
-            ]),
-        ),
-        Some("fileChange") => (
-            "Edit files".into(),
-            join_details(elements(&i["changes"]).map(|change| str_or_empty(&change["path"]))),
-        ),
+        Some("reasoning") => {
+            if completed && items.completed_summaries.insert(id.into()) {
+                for (index, summary) in elements(&i["summary"]).enumerate() {
+                    if let Some(summary) = string(summary) {
+                        progress_summary(format!("progress:{id}:{index}"), summary, out);
+                    }
+                }
+            }
+            return;
+        }
+        Some("commandExecution" | "fileChange") => {
+            // An attachment snapshot can repeat a start after the live stream
+            // has already advanced. Only completion can replace existing output.
+            if !is_terminal(state)
+                && !items.ended_activities.contains_key(id)
+                && !items.streaming_activity.insert(id.into())
+            {
+                return;
+            }
+            let (title, detail) = if i["type"] == "commandExecution" {
+                ("Run command", str_or_empty(&i["command"]).to_owned())
+            } else {
+                (
+                    "Edit files",
+                    join_details(
+                        elements(&i["changes"]).map(|change| str_or_empty(&change["path"])),
+                    ),
+                )
+            };
+            items.activity_with_output(
+                id,
+                Some(title),
+                &detail,
+                state,
+                i["aggregatedOutput"].as_str(),
+                out,
+            );
+            return;
+        }
         Some("imageGeneration") => (
             "Generate image".into(),
             if i["failure"]["type"] == "usageLimitExceeded" {

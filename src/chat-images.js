@@ -1,4 +1,5 @@
 import { graphIcon } from './icons.js'
+import { reconcileChildren } from './chat-dom.js'
 
 export function readImageFile(file) {
   return new Promise((resolve,reject)=>{
@@ -11,14 +12,19 @@ export function readImageFile(file) {
 
 export function renderDraftImages(list,images,read,remove) {
   list.hidden=!images.length
-  list.replaceChildren(...images.map(image=>{
+  const existing=new Map([...list.children].map(item=>[item.dataset.imageId,item]))
+  const children=images.map(image=>{
+    const previous=existing.get(image.id)
+    if (previous) return previous
     const item=document.createElement('li')
+    item.dataset.imageId=image.id
     const preview=document.createElement('img')
     preview.alt=image.name
     preview.loading='lazy'
     const caption=document.createElement('span')
     caption.textContent=image.name
     caption.title=image.name
+    item.append(preview,caption)
     const button=document.createElement('button')
     button.type='button'
     button.className='icon-button remove-chat-image'
@@ -27,10 +33,11 @@ export function renderDraftImages(list,images,read,remove) {
     icon.setAttribute('aria-hidden','true')
     button.append(icon)
     button.onclick=()=>remove(image.id)
-    item.append(preview,caption,button)
+    item.append(button)
     void read(image.id).then(({url})=>{
       if (typeof url==='string') preview.src=url
     }).catch(()=>preview.remove())
     return item
-  }))
+  })
+  reconcileChildren(list,children)
 }

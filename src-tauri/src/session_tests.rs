@@ -61,7 +61,7 @@ impl WorkspaceFixture {
         let claim = session_store::lock(&self.data, CHAT)?.context("chat lock")?;
         let session = self.host.session(CHAT).unwrap();
         let workspace = session.workspace.lock().unwrap();
-        let snapshot = session_store::claim(
+        let (snapshot, _) = session_store::claim(
             &mut db,
             CHAT,
             &Intent {
@@ -72,6 +72,7 @@ impl WorkspaceFixture {
                 resume: submission.resume.as_deref(),
                 external: submission.external,
             },
+            None,
             None,
         )?;
         Ok((db, claim, snapshot))
@@ -579,7 +580,18 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
     submission.user_item["references"] =
         json!([{"id":"streaming-note","docId":"streaming-doc","comment":"Review this."}]);
     let (db, claim, snapshot) = fixture.claim(&submission)?;
+    let claimed = fixture.snapshot()?;
+    assert_eq!(claimed["turn"]["state"], "starting");
+    assert!(
+        claimed.get("streamCursor").is_none(),
+        "legacy progress has no cursor"
+    );
+    let (send, receive) = std::sync::mpsc::channel();
+    fixture.host.chat_updates.attach(move |frame| {
+        let _ = send.send(serde_json::to_value(frame).unwrap());
+    });
     let gate = fixture.home.join("client-saw-partial");
+    let begin = fixture.home.join("begin-output");
     let counter = fixture.home.join("native-answers");
     let mut command = process::Command::new("/bin/sh");
     command.args(["-c", r#"
@@ -591,9 +603,12 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
                     printf '%s\n' '{"id":2,"result":{"thread":{"id":"original"}}}' ;;
                 *'"method":"turn/start"'*)
                     printf '%s\n' '{"id":3,"result":{"turn":{"id":"provider-turn"}}}'
+                    while [ ! -f "$3" ]; do /bin/sleep 0.01; done
                     printf '%s\n' \
                         '{"method":"item/agentMessage/delta","params":{"threadId":"original","turnId":"provider-turn","itemId":"reply","delta":"Streaming "}}' \
                         '{"method":"item/agentMessage/delta","params":{"threadId":"original","turnId":"provider-turn","itemId":"reply","delta":"before input."}}'
+                    /bin/sleep 0.35
+                    printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"original","turnId":"provider-turn","itemId":"reply","delta":" Still streaming."}}'
                     while [ ! -f "$1" ]; do /bin/sleep 0.02; done
                     printf '%s\n' '{"id":77,"method":"item/tool/requestUserInput","params":{"threadId":"original","turnId":"provider-turn","questions":[{"id":"token","header":"Token","question":"Enter the token","isSecret":true,"isOther":true}]}}' ;;
                 *'"id":77,'*)
@@ -602,7 +617,7 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
                     printf '%s\n' '{"method":"turn/completed","params":{"threadId":"original","turn":{"id":"provider-turn","status":"interrupted"}}}' ;;
             esac
         done
-    "#, "workspace-fixture"]).arg(&gate).arg(&counter);
+    "#, "workspace-fixture"]).arg(&gate).arg(&counter).arg(&begin);
     let provider = Provider::new(ProviderKind::Codex, fixture.repo.clone(), None, json!({}))
         .map_err(|error| anyhow!(error))?;
     {
@@ -610,6 +625,7 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
         let mut workspace = session.workspace.lock().unwrap();
         workspace.turn = Some(session_runtime::start(session_runtime::Start {
             db,
+            updates: fixture.host.chat_updates.clone(),
             root: fixture.data.clone(),
             folder: fixture.repo.clone(),
             identity: workspace.folder_identity.clone().unwrap(),
@@ -624,8 +640,37 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
             after_turn: None,
         })?);
     }
-    let streaming =
-        fixture.wait(|shot| shot["chat"]["items"][3]["text"] == "Streaming before input.")?;
+    let accepted = fixture.wait(|shot| shot["turn"]["accepted"] == true)?;
+    assert!(session_store::read(&setup, CHAT)?.delivery);
+    setup.execute_batch("BEGIN IMMEDIATE")?;
+    fs::write(begin, [])?;
+    let mut deltas = Vec::new();
+    while deltas.len() < 2 {
+        let event = receive.recv_timeout(Duration::from_secs(3))?;
+        if event["kind"] == "delta" {
+            deltas.push(event);
+        }
+    }
+    assert_eq!(deltas[0]["ops"][0]["item"]["id"], format!("{RUN}:reply"));
+    assert_eq!(deltas[1]["ops"][0]["text"], " Still streaming.");
+    assert_eq!(deltas[0]["durableRevision"], accepted["revision"]);
+    assert_eq!(deltas[1]["durableRevision"], accepted["revision"]);
+    assert_eq!(fixture.snapshot()?["revision"], accepted["revision"]);
+    setup.execute_batch("COMMIT")?;
+    let text = "Streaming before input. Still streaming.";
+    let streaming = fixture.wait(|shot| shot["chat"]["items"][3]["text"] == text)?;
+    let cursor = &streaming["streamCursor"];
+    assert_eq!(cursor["hostEpoch"], deltas[1]["hostEpoch"]);
+    assert_eq!(cursor["runId"], RUN);
+    assert!(cursor["throughSeq"].as_u64() >= deltas[1]["seq"].as_u64());
+    let checkpoint = loop {
+        let event = receive.recv_timeout(Duration::from_secs(3))?;
+        if event["kind"] == "checkpoint" && event["durableRevision"] == streaming["revision"] {
+            break event;
+        }
+    };
+    assert_eq!(checkpoint["throughSeq"], cursor["throughSeq"]);
+    assert_eq!(checkpoint["ops"], json!([]));
     assert_eq!(streaming["turn"]["state"], "running");
     let reply: String = setup.query_row(
         "SELECT fallback_reply FROM doc_comments WHERE doc_id='streaming-doc' AND comment_id='streaming-note'",
@@ -655,15 +700,15 @@ fn worker_flushes_partial_text_and_delivers_each_answer_once_across_clients() ->
         fixture.call("turn_answer", answer.clone())?["turn"]["requests"],
         json!([])
     );
+    let closed = fixture.snapshot()?;
+    assert_eq!(closed["turn"]["requests"], json!([]));
+    assert!(closed["revision"].as_i64() > waiting["revision"].as_i64());
     assert!(fixture.call("turn_answer", answer).is_err());
 
     fixture.call("turn_stop", json!({"runId":RUN}))?;
     let stopped = fixture.wait(|shot| shot["turn"]["state"] == "interrupted")?;
     assert_eq!(fs::read_to_string(counter)?, "accepted\n");
-    assert_eq!(
-        stopped["chat"]["items"][3]["text"],
-        "Streaming before input."
-    );
+    assert_eq!(stopped["chat"]["items"][3]["text"], text);
     assert_eq!(stopped["turn"]["accepted"], true);
     assert_eq!(fixture.call("turn_stop", json!({"runId":RUN}))?, stopped);
     for file in [
@@ -743,6 +788,7 @@ fn start_identity_fixture(
     let mut workspace = session.workspace.lock().unwrap();
     workspace.turn = Some(session_runtime::start(session_runtime::Start {
         db,
+        updates: fixture.host.chat_updates.clone(),
         root: fixture.data.clone(),
         folder: fixture.repo.clone(),
         identity: workspace.folder_identity.clone().unwrap(),
@@ -1321,7 +1367,7 @@ fn unified_wal_store_migrates_legacy_per_session_dbs_and_client_state() -> Resul
             "userItem":{"id":RUN,"kind":"user","text":"Follow up"}
         }))?;
         let db_path = session_store::db_path(&data);
-        let previous = session_store::claim(
+        let (previous, _) = session_store::claim(
             &mut db,
             chat_b,
             &Intent {
@@ -1332,6 +1378,7 @@ fn unified_wal_store_migrates_legacy_per_session_dbs_and_client_state() -> Resul
                 resume: None,
                 external: false,
             },
+            None,
             None,
         )?;
         let mut next = previous.clone();
@@ -1655,6 +1702,72 @@ fn deleting_a_chat_keeps_the_shared_document_and_rejects_stale_writes() -> Resul
     Ok(())
 }
 
+#[test]
+fn command_output_batches_keep_a_bounded_unicode_tail_and_freeze_terminal_rows() -> Result<()> {
+    use crate::chat_updates::{batch, Op, OUTPUT_LIMIT};
+
+    let fixture = WorkspaceFixture::new()?;
+    let (_, _claim, mut snapshot) = fixture.claim(&submission(&fixture, RUN, 0))?;
+    let id = format!("{RUN}:tool");
+    let delta = |text: &str| json!({"id":id,"kind":"activity","state":"Working","output":text});
+    assert!(snapshot.publish(delta("unmatched"), true).is_none());
+    snapshot.publish(
+        json!({"id":id,"kind":"activity","state":"Working","detail":"printf output"}),
+        false,
+    );
+
+    let mut ops = Vec::new();
+    let wide = format!("A🌿{}", "x".repeat(OUTPUT_LIMIT - 3));
+    for text in [wide.as_str(), "BC"] {
+        batch(&mut ops, snapshot.publish(delta(text), true).unwrap());
+    }
+    let tail = format!("{}BC", "x".repeat(OUTPUT_LIMIT - 3));
+    assert_eq!(
+        ops,
+        vec![Op::AppendOutput {
+            item_id: id.clone(),
+            text: tail.clone(),
+            keep: 0,
+            truncated: true
+        }]
+    );
+    assert_eq!(snapshot.chat["items"][0]["output"], tail);
+    assert_eq!(snapshot.chat["items"][0]["detail"], "printf output");
+    assert_eq!(snapshot.chat["items"][0]["outputTruncated"], true);
+
+    for state in ["Done", "Failed", "Declined", "Interrupted"] {
+        let completion = json!({"id":id,"kind":"activity","state":state,"output":"canonical","outputTruncated":false});
+        assert!(matches!(
+            snapshot.publish(completion, false),
+            Some(Op::UpsertItem { .. })
+        ));
+        assert!(snapshot.publish(delta("late"), true).is_none());
+        assert_eq!(snapshot.chat["items"][0]["state"], state);
+        assert_eq!(snapshot.chat["items"][0]["output"], "canonical");
+        assert_eq!(snapshot.chat["items"][0]["outputTruncated"], false);
+    }
+
+    let summary_id = format!("{RUN}:progress");
+    let summary =
+        json!({"id":summary_id,"kind":"progress","state":"Working","output":"Public summary."});
+    assert!(matches!(
+        snapshot.publish(summary.clone(), true),
+        Some(Op::UpsertItem { .. })
+    ));
+    assert_eq!(
+        snapshot.chat["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "activity")
+            .count(),
+        1
+    );
+    snapshot.finish(session_store::Status::Completed, None);
+    assert!(snapshot.publish(summary, true).is_none());
+    Ok(())
+}
+
 fn queue_test_message(
     fixture: &WorkspaceFixture,
     id: &str,
@@ -1832,7 +1945,7 @@ fn queue_acceptance_removes_only_the_claimed_item_and_crash_pauses_the_rest() ->
             workspace.db.clone().unwrap(),
         )
     };
-    let sending = session_store::claim(
+    let (sending, _) = session_store::claim(
         &mut db,
         CHAT,
         &Intent {
@@ -1844,6 +1957,7 @@ fn queue_acceptance_removes_only_the_claimed_item_and_crash_pauses_the_rest() ->
             external: false,
         },
         Some(&queued.claim(NEXT_RUN, session_followup::Dispatch::Automatic)),
+        None,
     )?;
     assert_eq!(fixture.snapshot()?["queue"][0]["sending"], true);
     assert!(fixture
@@ -1927,6 +2041,7 @@ fn start_steering_fixture(
     let mut workspace = session.workspace.lock().unwrap();
     workspace.turn = Some(session_runtime::start(session_runtime::Start {
         db,
+        updates: fixture.host.chat_updates.clone(),
         root: fixture.data.clone(),
         folder: fixture.repo.clone(),
         identity: workspace.folder_identity.clone().unwrap(),

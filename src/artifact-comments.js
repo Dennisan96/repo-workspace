@@ -1,3 +1,5 @@
+import {animateIn,prefersReducedMotion} from './motion.js'
+import {animateReviewExit,reconcileChildren} from './artifact-render.js'
 import { labelForHarness } from './harness-catalog.js'
 import { markdown } from './markdown.js'
 import { graphIcon } from './icons.js'
@@ -9,22 +11,10 @@ export function isAddressedCommentReply({reply,author_kind,source}) {
   return Boolean(reply && author_kind!=='human' && source!=='chat')
 }
 
-function reconcileChildren(container,nodes) {
-  const keep=new Set(nodes)
-  for (const child of [...container.childNodes]) {
-    if (!keep.has(child)) child.remove()
-  }
-  let cursor=container.firstChild
-  for (const node of nodes) {
-    if (node===cursor) cursor=cursor.nextSibling
-    else container.insertBefore(node,cursor)
-  }
-}
-
 export function mountArtifactComments(root,{
   getDocument,getHistorical,getChatThreads,isBusy,isEditing,beginEdit,endEdit,controls,
   beforeOpen,showPanel,showPeek,restoreReview,referenceTarget,locateAnchor,showChatTurn,
-  openLink,callDocument,refresh,trace,scheduleReferenceHighlights,
+  openLink,callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,
 }) {
   const $=id=>root.querySelector('#'+id)
   const commentsButton=$('document-comments'), commentPanel=$('comment-panel')
@@ -39,9 +29,10 @@ export function mountArtifactComments(root,{
   const summary=part('summary','comment-resolved','Resolved')
   const resolvedCount=part('span','comment-resolved-count','')
   summary.append(resolvedCount)
+  archive.append(summary)
   const panelCards=new Map(), peekCards=new Map(), drafts=new Map(), receipts=new Map()
   const encoder=new TextEncoder()
-  let peekAnchor, peekReplyId
+  let peekAnchor, peekReplyId, peekTarget, peekPlacement, peekExit
 
   function threadKey(docId,id) {
     return JSON.stringify([docId,id])
@@ -125,7 +116,9 @@ export function mountArtifactComments(root,{
     commentFeedback.textContent=''
     root.classList.add('reviewing-comments')
     commentPanel.hidden=false
+    animateIn(commentPanel)
     renderComments(id ? true : undefined)
+    scheduleReferenceHighlights()
     controls()
     const entry=panelCards.get(threadKey(doc.doc_id,id))
     if (entry?.composer && !entry.composer.form.hidden) focusComposer(entry.composer)
@@ -215,14 +208,29 @@ export function mountArtifactComments(root,{
     return [...referenceLayer.querySelectorAll('.document-comment-marker')].find(marker=>marker.dataset.commentAnchor===key)
   }
 
-  function closeCommentPeek(restoreFocus=false) {
+  function closeCommentPeek(restoreFocus=false,fade=false) {
     if (!peekAnchor) return
     const marker=restoreFocus && commentMarker(highlightKey(peekAnchor))
     peekAnchor=null
-    peekReplyId=null
+    peekReplyId=peekTarget=peekPlacement=null
     peekCards.clear()
-    peekThreads.replaceChildren()
-    commentPeek.hidden=true
+    const hide=()=>{
+      commentPeek.hidden=true
+      commentPeek.inert=false
+      peekThreads.replaceChildren()
+    }
+    if (fade && !prefersReducedMotion()) {
+      const exit=animateReviewExit(commentPeek)
+      peekExit=exit
+      commentPeek.inert=true
+      const finish=()=>{
+        if (peekExit!==exit) return
+        hide()
+        peekExit=null
+        exit.cancel()
+      }
+      void exit.finished.then(finish,finish)
+    } else hide()
     restoreReview({peek:true})
     if (marker) marker.focus({preventScroll:true})
     scheduleReferenceHighlights()
@@ -233,12 +241,19 @@ export function mountArtifactComments(root,{
       closeCommentPeek(true)
       return
     }
+    const exit=peekExit
+    peekExit=null
+    exit?.cancel()
+    commentPeek.inert=false
     peekAnchor=source
+    peekPlacement=null
     peekStatus.textContent=''
     peekThreads.scrollTop=0
     showPeek()
     commentPeek.hidden=false
     renderCommentPeek()
+    positionCommentPeek()
+    if (!commentPeek.hidden) animateIn(commentPeek)
     if (!commentPeek.hidden) $('comment-peek-title').focus({preventScroll:true})
     scheduleReferenceHighlights()
     trace('artifact.comment_peek_opened',{version:getHistorical()?.version ?? getDocument().version})
@@ -252,12 +267,12 @@ export function mountArtifactComments(root,{
       dismissUnavailablePeek()
       return
     }
+    peekTarget=referenceTarget(peekAnchor)
     const visible=threads.map(thread=>patchCard(peekCards,thread,true,true))
     reconcileChildren(peekThreads,visible.map(entry=>entry.card))
     forgetMissing(peekCards,visible)
     $('peek-all-comments').onclick=()=>openComments(
       threads.some(thread=>thread.reference.id===peekReplyId) ? peekReplyId : threads.at(-1).reference.id)
-    positionCommentPeek()
   }
   $('close-comment-peek').onclick=()=>closeCommentPeek(true)
 
@@ -348,9 +363,14 @@ export function mountArtifactComments(root,{
     const emptyMessage=threads.length?'No open comments.':'No comments on this version.'
     if (!open.length && empty.textContent!==emptyMessage) empty.textContent=emptyMessage
     if (resolvedCount.textContent!==String(resolved.length)) resolvedCount.textContent=String(resolved.length)
+    // Move cards to the destination before reconciling the source group.
+    for (const [group,cards] of [[openGroup,open],[archive,resolved]]) {
+      for (const card of cards) if (card.parentNode!==group) group.append(card)
+    }
     reconcileChildren(openGroup,[openHeading,...open])
     reconcileChildren(archive,[summary,...resolved])
-    reconcileChildren(list,[open.length ? openGroup : empty,...(resolved.length ? [archive] : [])])
+    archive.hidden=!resolved.length
+    reconcileChildren(list,[open.length ? openGroup : empty,archive])
   }
 
   function syncComposer(entry) {
@@ -495,7 +515,7 @@ export function mountArtifactComments(root,{
     const status=source ? peekStatus : commentFeedback
     let saved=false
     let restorePeekFocus=false
-    let message
+    let message, exit
     status.textContent=''
     beginEdit()
     controls()
@@ -504,17 +524,29 @@ export function mountArtifactComments(root,{
       else await callDocument('resolve_comment',{commentId:id,version:getDocument().version})
       const focused=document.activeElement
       restorePeekFocus=source && peekAnchor===source && (focused===document.body || commentPeek.contains(focused))
+      const card=button.closest('.comment-card')
+      if (card.getClientRects().length) {
+        const destination=source ? $('comment-peek-title') : $('comment-heading')
+        if (restorePeekFocus || card.contains(focused) || focused===document.body) {
+          destination.focus({preventScroll:true})
+        }
+        if (!prefersReducedMotion()) {
+          exit=animateReviewExit(card)
+          await exit.finished.catch(()=>{})
+        }
+      }
       await refresh()
       saved=true
       message=resolution ? 'Comment reopened.' : 'Comment resolved.'
-      if (resolution) $('document-update-status').textContent=message
+      if (resolution) setDocumentStatus(message)
       trace(resolution?'artifact.comment_reopened':'artifact.comment_resolved',{version:getDocument().version})
     } catch (error) {
       message=error.message || String(error)
     } finally {
+      exit?.cancel()
       endEdit()
-      const feedback=source && peekAnchor!==source ? $('document-update-status') : status
-      feedback.textContent=message
+      if (source && peekAnchor!==source) setDocumentStatus(message)
+      else status.textContent=message
       controls()
       if (source) {
         if (peekAnchor===source) (saved || !button.isConnected ? $('comment-peek-title') : button).focus({preventScroll:true})
@@ -530,18 +562,23 @@ export function mountArtifactComments(root,{
 
   function positionCommentPeek() {
     if (!peekAnchor) return
-    const target=referenceTarget(peekAnchor)
+    const target=peekTarget
     const rect=targetRect(target)
     const panel=scroll.getBoundingClientRect()
     const stage=peekAnchor.diagramId && diagramStage(target)?.getBoundingClientRect()
-    if (root.hidden || !root.isConnected || !rect?.width || rect.bottom<=panel.top || rect.top>=panel.bottom ||
-      (stage && (rect.right<=stage.left || rect.left>=stage.right))) {
+    if (root.hidden || !root.isConnected || !rect?.width) {
       dismissUnavailablePeek()
       return
     }
+    if (rect.bottom<panel.top-24 || rect.top>panel.bottom+24 ||
+      (stage && (rect.right<stage.left-24 || rect.left>stage.right+24))) {
+      if (commentPeek.contains(document.activeElement)) commentsButton.focus({preventScroll:true})
+      closeCommentPeek(false,true)
+      return
+    }
     const marker=commentMarker(highlightKey(peekAnchor))?.getBoundingClientRect()
-    placeAnchoredCard(commentPeek,{left:rect.left,right:Math.max(rect.right,marker?.right ?? rect.right),
-      top:rect.top,bottom:rect.bottom},panel)
+    peekPlacement=placeAnchoredCard(commentPeek,{left:rect.left,right:Math.max(rect.right,marker?.right ?? rect.right),
+      top:rect.top,bottom:rect.bottom},panel,peekPlacement)
   }
 
   return {

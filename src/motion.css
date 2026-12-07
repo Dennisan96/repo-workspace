@@ -1,0 +1,80 @@
+@keyframes motion-fade {
+  from {opacity:.45}
+  to {opacity:1}
+}
+
+@keyframes motion-backdrop {
+  from {opacity:0}
+  to {opacity:1}
+}
+
+@keyframes motion-dialog {
+  from {opacity:0;translate:0 var(--offset-dialog)}
+  to {opacity:1;translate:0 0}
+}
+
+dialog[open] {animation:motion-dialog var(--dur-enter) var(--ease-enter)}
+/* The canvas reads screen coordinates as soon as the editor opens. */
+dialog.diagram-canvas-editor[open] {animation-name:motion-fade}
+dialog::backdrop {background:var(--backdrop) !important}
+dialog[open]::backdrop {animation:motion-backdrop var(--dur-enter) var(--ease-standard)}
+
+:where(button,summary,[role="tab"],[role="button"]:not(svg *)) {
+  --interaction-colors:background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard),opacity var(--dur-fast) var(--ease-standard);
+  transition:var(--interaction-colors),translate var(--dur-press) var(--ease-standard);
+}
+
+:where(button,summary,[role="tab"],[role="button"]:not(svg *)):active:not(:disabled,[aria-disabled="true"]) {
+  translate:0 var(--offset-press);
+}
+
+.motion-collapsible {
+  display:grid;
+  grid-template-rows:0fr;
+  transition:grid-template-rows var(--dur-layout) var(--ease-standard);
+}
+
+.motion-collapsible[data-open] {grid-template-rows:1fr}
+.motion-collapsible > * {min-block-size:0;overflow:clip}
+
+details[open] > :not(summary) {animation:motion-fade var(--dur-enter) var(--ease-enter)}
+
+.skeleton-row {display:grid;gap:6px;padding:8px 0}
+.skeleton-line {display:block;width:62%;height:.65em;border-radius:var(--radius-sm);background:var(--fill-hover)}
+.skeleton-line + .skeleton-line {width:42%}
+
+@keyframes motion-activity {
+  50% {opacity:.58}
+}
+
+.running-dot:not(.needs-input) {animation:motion-activity var(--dur-activity) var(--ease-standard) 3}
+
+html.theme-switching :is(.sidebar,.settings-page,.topbar,.workspace-view) {
+  animation:motion-fade var(--dur-enter) var(--ease-enter);
+}
+
+.workspace-view[data-resizing="true"],
+.workspace-view[data-resizing="true"] > :is(.conversation,.document) {transition:none}
+.workspace-view[data-resizing="true"] * {user-select:none}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-press:0ms;
+    --dur-fast:0ms;
+    --dur-enter:0ms;
+    --dur-exit:0ms;
+    --dur-layout:0ms;
+    --dur-activity:0ms;
+    --offset-press:0px;
+    --offset-menu:0px;
+    --offset-dialog:0px;
+    --offset-pane:0px;
+  }
+  *,*::before,*::after,dialog::backdrop {
+    animation:none !important;
+    transition:none !important;
+    scroll-behavior:auto !important;
+  }
+}

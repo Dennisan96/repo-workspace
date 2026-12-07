@@ -127,7 +127,7 @@ export function markDocumentCitations(body) {
       : 'Source '+number+', '+location)
     link.setAttribute('aria-haspopup','dialog')
     link.setAttribute('aria-expanded','false')
-    link.setAttribute('aria-controls','code-evidence-dialog')
+    link.setAttribute('aria-controls','citation-preview')
     link.title=parsed.summary ? parsed.summary+' · '+location : location
     // Keep the original text in the reading DOM for review offsets and copy.
     const original=document.createElement('span')
@@ -215,6 +215,10 @@ export function citationStructure(body) {
   // Compare rendered markup before diagrams hydrate. Only citation destinations
   // and the metadata of generated markers may differ in an in-place update.
   const clone=body.cloneNode(true)
+  for (const element of [clone,...clone.querySelectorAll('[data-source-line],[data-source-end]')]) {
+    element.removeAttribute('data-source-line')
+    element.removeAttribute('data-source-end')
+  }
   for (const anchor of clone.querySelectorAll('.citation-anchor')) anchor.removeAttribute('title')
   for (const link of sourceLinks(clone)) {
     link.setAttribute('href','')
@@ -222,7 +226,7 @@ export function citationStructure(body) {
     for (const attribute of markerMetadata) link.removeAttribute(attribute)
     link.firstElementChild.textContent=''
   }
-  return clone.innerHTML
+  return clone.outerHTML
 }
 
 export function updateCitationLinks(body,next) {
@@ -241,6 +245,10 @@ export function updateCitationLinks(body,next) {
     if (cluster) touchedClusters.add(cluster)
     const label=link.firstElementChild.firstChild
     const updatedLabel=replacement.textContent
+    if (!label) {
+      link.firstElementChild.append(updatedLabel)
+      continue
+    }
     if (label.textContent===updatedLabel) continue
     if (label===anchorNode || label===focusNode) labelSelected=true
     label.nodeValue=updatedLabel

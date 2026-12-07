@@ -2,7 +2,8 @@ const assert=require('node:assert/strict')
 const {createInterface}=require('node:readline')
 const {execFile}=require('node:child_process')
 const {createHash}=require('node:crypto')
-const {mkdirSync,writeFileSync}=require('node:fs')
+const {existsSync,mkdirSync,writeFileSync}=require('node:fs')
+const {setTimeout:delay}=require('node:timers/promises')
 const {join}=require('node:path')
 const {promisify}=require('node:util')
 
@@ -115,6 +116,11 @@ async function run() {
   completed({type:'agentMessage',id:'answer',phase:'final_answer',text:'Preview checks finished.\n\n![Generated preview]('+savedPath+')'})
   writeFileSync(process.env.REPO_WORKSPACE_WEB_DATA+'/fixture-output.json',
     JSON.stringify({hashes:[large.hash,small.hash,receipt.hash,childPreview.hash],serializedSize:serialized.length,savedPath}))
+  const deadline=Date.now()+45_000
+  while (!existsSync(process.env.REPO_WORKSPACE_WEB_DATA+'/finish-preview-turn')) {
+    assert.ok(Date.now()<deadline,'The browser did not release the preview turn.')
+    await delay(20)
+  }
   finish()
   // The workspace must keep the process alive after the terminal notification.
   setTimeout(()=>{

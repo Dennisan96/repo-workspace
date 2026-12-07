@@ -24,17 +24,20 @@ export function targetRect(target) {
 export function anchorRect({element,range,parts,area}) {
   return area?.() || targetRect(parts || range || element)
 }
-export function placeAnchoredCard(card,rect,panel) {
+export function placeAnchoredCard(card,rect,panel,placement) {
   const gap=10
-  const right=rect.right+gap, left=rect.left-card.offsetWidth-gap
-  const besideRight=right+card.offsetWidth<=panel.right-gap
-  const besideLeft=left>=panel.left+gap
-  const x=besideRight ? right : besideLeft ? left : panel.right-card.offsetWidth-gap
-  const above=rect.top-card.offsetHeight-gap
-  const y=besideRight || besideLeft ? rect.top
-    : rect.bottom+gap+card.offsetHeight<=panel.bottom ? rect.bottom+gap : above
-  card.style.left=Math.max(panel.left+gap,x)+'px'
-  card.style.top=Math.max(panel.top+gap,Math.min(y,panel.bottom-card.offsetHeight-gap))+'px'
+  const width=card.offsetWidth,height=card.offsetHeight
+  const right=rect.right+gap, left=rect.left-width-gap
+  const materialResize=!placement || Math.abs(placement.width-panel.width)>24 || Math.abs(placement.height-panel.height)>24
+  const side=materialResize
+    ? right+width<=panel.right-gap ? 'right' : left>=panel.left+gap ? 'left'
+      : rect.bottom+gap+height<=panel.bottom ? 'below' : 'above'
+    : placement.side
+  const x=side==='right' ? right : side==='left' ? left : panel.right-width-gap
+  const y=side==='below' ? rect.bottom+gap : side==='above' ? rect.top-height-gap : rect.top
+  card.style.left=Math.max(panel.left+gap,Math.min(x,panel.right-width-gap))+'px'
+  card.style.top=Math.max(panel.top+gap,Math.min(y,panel.bottom-height-gap))+'px'
+  return materialResize ? {side,width:panel.width,height:panel.height} : placement
 }
 
 export function targetRects(target) {
@@ -48,17 +51,6 @@ export function targetRects(target) {
     }).filter(box=>box.width>0 && box.height>0)
   }
   return target instanceof Range ? citationRangeRects(target) || [...target.getClientRects()] : [targetRect(target)]
-}
-
-export function scrollDiagramTargetIntoView(target) {
-  if (Array.isArray(target) && targetRect(target)) return
-  const stage=diagramStage(target)
-  const left=stage.getBoundingClientRect().left
-  const right=left+stage.clientWidth
-  const label=targetRect(Array.isArray(target)?target[0]:target)
-  if (label.left<left-1 || label.right>right+1) {
-    stage.scrollLeft+=label.left-(left+right-label.width)/2
-  }
 }
 
 export function readProseSelection(body,title) {

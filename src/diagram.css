@@ -223,7 +223,7 @@
 
 .workspace-diagram-svg:has(.workspace-diagram-edge:is(:hover,:focus-visible,[aria-pressed="true"]))
   .workspace-diagram-edge:not(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-wire {
-  opacity: .35;
+  opacity: .62;
 }
 
 .workspace-diagram[data-diagram-editable="true"] .workspace-diagram-node[role="button"] {
@@ -383,6 +383,10 @@
 }
 
 .diagram-canvas-context {
+  box-sizing: border-box;
+  block-size: 66px;
+  overflow: auto;
+  overscroll-behavior: contain;
   border-top: 1px solid var(--diagram-line,#dedbd6);
   border-bottom-left-radius: inherit;
   border-bottom-right-radius: inherit;
@@ -406,7 +410,8 @@
 .diagram-edit-field { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .diagram-edit-field[hidden],
 .diagram-canvas-options button[hidden],
-.diagram-canvas-context[hidden] { display: none; }
+.diagram-canvas-context > [hidden] { display: none; }
+.diagram-context-hint { margin: 0; color: var(--muted,#65606b); font-size: 12px; }
 
 .diagram-canvas-editor select,
 .diagram-inline-label {
@@ -424,6 +429,7 @@
 
 .diagram-edit-instructions,
 .diagram-edit-feedback { margin: 8px 0 0; color: var(--muted,#65606b); font-size: 12px; }
+.diagram-edit-instructions { block-size: 1lh; overflow: auto; }
 
 .diagram-canvas-editor .workspace-diagram { margin: 8px 0; }
 .diagram-canvas-editor .workspace-diagram-stage {
@@ -443,8 +449,10 @@
   border-bottom: 0;
 }
 
-@media (max-width: 360px), (max-width: 420px) and (pointer: fine) {
-  .diagram-edit-instructions { min-height: 2lh; }
+@media (max-width: 600px) {
+  .diagram-edit-instructions { block-size: 2lh; }
+  .diagram-canvas-context { block-size: clamp(66px,14dvh,108px); }
+  .diagram-canvas-editor .workspace-diagram-stage { max-height: min(44dvh,max(100px,calc(88dvh - 320px))); }
 }
 
 .diagram-canvas-editor[data-tool="draw"] .workspace-diagram-stage {
@@ -727,7 +735,7 @@
 .workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="4"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="4"]),
 .workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="5"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="5"]),
 .workspace-diagram-svg:has(.workspace-diagram-series[data-chart-series="6"]:is(:hover,:focus-visible,[aria-pressed="true"])) [data-chart-series]:not([data-chart-series="6"]) {
-  opacity: .34;
+  opacity: .6;
 }
 
 /* ER & Class diagrams */
@@ -834,4 +842,19 @@
 
 .workspace-diagram-relation .workspace-diagram-edge-hit {
   stroke-width: 12;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-diagram:not([data-export-surface]) .workspace-diagram-svg[role="group"] :is(
+    .workspace-diagram-node-box,.workspace-diagram-edge-badge,.workspace-diagram-wire,
+    .workspace-diagram-record-row,.workspace-diagram-record-marker,[data-chart-series],
+    .diagram-plot-hit,.diagram-chart-bar,.diagram-chart-point,.diagram-chart-threshold-badge,.diagram-gantt-mark
+  ) {
+    transition: opacity var(--dur-fast) var(--ease-standard),
+      fill var(--dur-fast) var(--ease-standard),stroke var(--dur-fast) var(--ease-standard);
+  }
+}
+
+.workspace-diagram-stage:is(.moving-diagram-node,.diagram-dragging) svg * {
+  transition: none !important;
 }

@@ -1,3 +1,5 @@
+import { prefersReducedMotion } from './motion.js'
+
 export const DEFAULT_THEME = 'manuscript'
 export const DEFAULT_DOC_FONT = 'theme'
 export const DEFAULT_UI_DENSITY = 'comfortable'
@@ -58,10 +60,20 @@ export function resolveTheme(id) {
   return THEMES.find(theme => theme.id === id) ?? THEMES[0]
 }
 
+let themeMotionTimer
 export function applyTheme(id) {
   const theme = resolveTheme(id)
-  document.documentElement.dataset.theme = theme.id
-  document.documentElement.dataset.colorScheme = theme.mode
+  const root = document.documentElement
+  if (root.dataset.theme !== theme.id && !prefersReducedMotion()) {
+    clearTimeout(themeMotionTimer)
+    root.classList.remove('theme-switching')
+    void root.offsetWidth
+    root.classList.add('theme-switching')
+    themeMotionTimer = setTimeout(() => root.classList.remove('theme-switching'),
+      parseFloat(getComputedStyle(root).getPropertyValue('--dur-enter')))
+  }
+  root.dataset.theme = theme.id
+  root.dataset.colorScheme = theme.mode
   try { localStorage.setItem('workspace.theme', theme.id) } catch {}
   return theme
 }

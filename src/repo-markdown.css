@@ -32,7 +32,6 @@
   color: var(--ink,#292929);
   box-shadow: var(--shadow-lg), var(--specular-top, inset 0 1px 0 rgba(255, 244, 228, 0.07));
 }
-.existing-session-dialog.repository-dialog::backdrop {background:var(--backdrop,#22211c52)}
 .repository-dialog .existing-session-heading-group {min-width:0}
 .repository-dialog .existing-session-heading-group p {font-family:var(--mono,monospace);font-size:11px;overflow-wrap:anywhere}
 .repository-field,#repository-merge-form {display:grid;gap:6px;color:var(--ink,#292929);font-size:12px}
@@ -50,9 +49,6 @@
   border-radius: var(--radius-md, 12px);
   text-align: left;
   align-items: center;
-}
-@media (prefers-reduced-motion: no-preference) {
-  #repository-document-results button { transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease; }
 }
 #repository-document-results button:is(:hover,:focus-visible) {
   background: var(--fill-hover, var(--surface-subtle));
@@ -81,7 +77,14 @@
 .repository-status:not(:empty) {margin-top:9px}
 .repository-dialog-actions {display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:12px}
 .repository-dialog-actions button {min-height:32px}
-#repository-save:has(#repository-conflict:not([hidden])) {width:min(828px,calc(100vw - 24px))}
+#repository-save {width:min(828px,calc(100vw - 24px))}
+.fixed-session-dialog.repository-dialog > .existing-session-footer {
+  grid-template-rows:3em;
+  padding-block:8px;
+  font-size:12px;
+}
+#repository-save-location {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.repository-dialog > .existing-session-footer > .repository-status {margin:0}
 #repository-save-description:not(:first-child) {margin-top:10px}
 #repository-save-form .repository-dialog-actions,#repository-merge-form .repository-dialog-actions {justify-content:flex-end}
 .repository-compare {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px}
@@ -150,7 +153,6 @@
 #repository-roots-form button {justify-self:start;min-height:30px}
 #repository-roots-status:empty,#repository-handoff-status:empty {display:none}
 #repository-load-more {display:flex;margin:7px auto 0}
-#repository-save:has(#repository-diff:not([hidden])) {width:min(740px,calc(100vw - 24px))}
 #repository-diff,#repository-handoff {margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle,#e8e8e6)}
 #repository-diff h3 {color:var(--ink,#292929);font-size:13px;font-weight:610}
 .repository-diff-controls {display:flex;flex-wrap:wrap;gap:3px;margin:4px 0 7px}

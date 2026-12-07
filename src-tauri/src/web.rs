@@ -1,7 +1,7 @@
 // One development server owns this host. Tabs share its workspace sessions.
 // EOF shuts down the host when the development server exits.
 use crate::{
-    artifact_updates, citation_upkeep,
+    artifact_updates, chat_updates, citation_upkeep,
     workspace::{self, Command, ProviderRequest, Shared},
 };
 use anyhow::Result;
@@ -154,6 +154,10 @@ impl Dispatcher {
 
 pub fn serve(root: &Path) -> Result<()> {
     let state = Shared::default();
+    send(json!({"event":"workspace-chat-ready","hostEpoch":state.chat_updates.epoch()}))?;
+    state.chat_updates.attach(|frame| {
+        let _ = send(json!({"event":chat_updates::EVENT, "payload":frame}));
+    });
     let _artifact_watcher = match artifact_updates::watch(root, |revision| {
         let _ = send(json!({"event":artifact_updates::EVENT,"revision":revision}));
     }) {

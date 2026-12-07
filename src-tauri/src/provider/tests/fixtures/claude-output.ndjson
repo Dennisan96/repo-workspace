@@ -1,0 +1,9 @@
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"message","model":"claude-fixture"}}}
+{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool","name":"Bash","input":{}}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"printf"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private text"}}}
+{"type":"stream_event","event":{"type":"content_block_stop","index":1}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"stale"}}}
+{"type":"assistant","message":{"id":"message","content":[{"type":"tool_use","id":"tool","name":"Bash","input":{"command":"printf hello"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool","is_error":true,"content":[{"type":"text","text":"Command failed."},{"type":"text","text":"Exit code 1"}]}]}}
+{"type":"tool_use_summary","uuid":"8aebfa9f-5c03-41f3-b095-0cdb43ab74ce","summary":"Checked the command result.","preceding_tool_use_ids":["tool"],"session_id":"12345678-1234-4234-8234-123456789abc"}

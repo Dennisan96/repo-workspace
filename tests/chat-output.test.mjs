@@ -58,13 +58,13 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
     const context=await browser.newContext({viewport:{width:1280,height:860}})
     const reads=[], errors=[], failures=new Set(), images={}
     let sessionId
-    // The peer sends ordinary Codex text. This overlay feeds the browser the
-    // #109 public native-part shape without depending on #110's adapters.
+    // Supply native output parts and early bindings while leaving completed
+    // Markdown image capture to the real host.
     await context.routeWebSocket('**/api/workspace',socket=>{
       const host=socket.connectToServer()
       socket.onMessage(data=>{
         const frame=JSON.parse(data.toString())
-        if (frame.request.command==='read_session_image') {
+        if (frame.request?.command==='read_session_image') {
           const {id}=frame.request.args
           reads.push(id)
           if (failures.delete(id)) {
@@ -76,8 +76,10 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
       })
       host.onMessage(data=>{
         const frame=JSON.parse(data.toString())
-        const items=frame.result?.chat?.items
-        if (!items || !images.first) {socket.send(data);return}
+        const frames=frame.result?.frames || [frame.payload]
+        const items=frame.result?.chat?.items || frames.flatMap(update=>
+          (update?.ops || []).filter(op=>op.type==='upsertItem').map(op=>op.item))
+        if (!images.first || !items.length) {socket.send(data);return}
         for (const item of items) {
           if (item.id.endsWith(':report')) item.parts=[
             {type:'text',slot:0,text:'Before the first chart.'}, {...images.first,slot:1,caption:'Tool throughput'},
@@ -89,8 +91,12 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
             item.text=''
             item.parts=[{...images.second,slot:0,caption:'Generated forecast'}]
           }
-          if (item.id.endsWith(':answer') && item.markdownImages?.[0]?.imageId) item.parts=[
-            {...item.markdownImages[0],slot:0,caption:'Duplicate generated chart'},
+          if ((item.id.endsWith(':answer') || item.childId && item.kind==='assistant') && !item.markdownImages) {
+            item.markdownImages=[{...images.child,destination:'child.png'}]
+          }
+          const delivery=item.markdownImages?.find(part=>part.destination.includes('week%206'))
+          if (item.id.endsWith(':answer') && delivery?.imageId) item.parts=[
+            {...delivery,slot:0,caption:'Duplicate generated chart'},
           ]
         }
         socket.send(JSON.stringify(frame))
@@ -112,7 +118,7 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
     await writeFile(join(repo,'child.png'),child)
     await writeFile(join(repo,'notes.txt'),'This is not a raster image.')
     await writeFile(join(repo,'oversized.png'),Buffer.alloc(5*1024*1024))
-    for (const [key,bytes] of [['first',chart],['second',forecast]]) {
+    for (const [key,bytes] of [['first',chart],['second',forecast],['child',child]]) {
       const imageId='out-'+createHash('sha256').update(sessionId).update('\0').update(bytes).digest('hex')
       images[key]={type:'image',slot:0,imageId,mime:'image/png',width:640,height:380,byteLength:bytes.length}
       execFileSync('sqlite3',[join(data,'workspace.sqlite'),
@@ -127,12 +133,13 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
     await messages.getByText('View the delivery chart ![Delivery chart](chart',{exact:true}).waitFor()
     const group=messages.locator('.tool-history').first()
     assert.equal(await group.getAttribute('open'),null)
-    assert.equal(await group.locator('.tool-history-count').innerText(),'3 tool calls')
-    assert.match(await group.locator('.tool-history-status').innerText(),/1\sfailed/)
+    const heading=group.locator('.tool-history-heading')
+    assert.match(await heading.getAttribute('aria-label'),/^3 tool calls, .*1 failed/)
+    assert.equal(await heading.innerText(),'')
     assert.ok(!reads.includes(images.first.imageId))
     assert.ok(!reads.includes(images.second.imageId))
 
-    const shortcut=exact(messages,'View Tool throughput')
+    const shortcut=exact(messages.locator('.tool-image-shortcut'),'View Tool throughput')
     failures.add(images.first.imageId)
     await shortcut.press('Enter')
     const viewer=page.getByRole('dialog',{name:'Tool throughput',exact:true})
@@ -150,9 +157,6 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
     await writeFile(join(repo,'continue'),'go')
     await messages.getByText(/within this paragraph/).waitFor({state:'attached'})
     assert.equal(await exact(messages,'View Delivery chart').count(),0)
-    await writeFile(join(repo,'finish'),'All chart checks are complete.')
-    await messages.getByText('All chart checks are complete.',{exact:true}).waitFor({state:'attached'})
-    await exact(messages,'View Delivery chart').waitFor({state:'attached'})
     assert.equal(await page.getByRole('dialog',{name:'draft-upload.png',exact:true}).isVisible(),true)
     assert.equal(await scrollTop(messages),readingPosition)
     await page.keyboard.press('Escape')
@@ -160,9 +164,48 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
     assert.equal(await scrollTop(messages),readingPosition)
     assert.equal(await prompt.inputValue(),'Keep my working draft')
 
+    const readyImage=async trigger=>{
+      await trigger.scrollIntoViewIfNeeded()
+      const img=trigger.locator('img')
+      await img.waitFor()
+      await img.evaluate(el=>el.decode())
+      return img.elementHandle()
+    }
+    const retained=exact(messages,'View Retained chart')
+    const retainedImage=await readyImage(retained)
     await group.locator('.tool-history-heading').click()
     const row=group.locator('.tool-history-row').first()
     await row.locator('summary').click()
+    const toolThumbnail=exact(row,'View Tool throughput')
+    const toolImage=await readyImage(toolThumbnail)
+    await page.getByRole('button',{name:/^Subagents, /}).click()
+    const childDialog=page.locator('.subagent-dialog')
+    await childDialog.getByRole('button',{name:/Marin/}).click()
+    const childThumbnail=exact(childDialog,'View Child distribution')
+    const childImage=await readyImage(childThumbnail)
+    const detached=[]
+    for (const image of [retainedImage,toolImage,childImage]) {
+      await image.evaluate(img=>{
+        img.detached=false
+        new MutationObserver(records=>{
+          for (const record of records) {
+            if ([...record.removedNodes].some(node=>node===img || node.contains(img))) img.detached=true
+          }
+        }).observe(document.body,{childList:true,subtree:true})
+      })
+    }
+    await writeFile(join(repo,'advance'),'go')
+    await messages.getByText('More delivery analysis.',{exact:true}).waitFor({state:'attached'})
+    await childDialog.getByText(/More distribution analysis/).waitFor()
+    await row.getByText('Delivery report output.',{exact:false}).waitFor({state:'attached'})
+    for (const image of [retainedImage,toolImage,childImage]) {
+      detached.push(await image.evaluate(img=>img.detached || !img.isConnected || img.naturalWidth!==640))
+    }
+    assert.deepEqual(detached,[false,false,false])
+    await page.keyboard.press('Escape')
+    await writeFile(join(repo,'finish'),'All chart checks are complete.')
+    await messages.getByText('All chart checks are complete.',{exact:true}).waitFor({state:'attached'})
+    await exact(messages,'View Delivery chart').waitFor({state:'attached'})
     assert.match(await row.innerText(),/Render delivery report/)
     assert.deepEqual((await row.locator('.tool-history-result > *').allTextContents()).map(text=>text.trim()),[
       'Before the first chart.','Tool throughput','Between the two charts.','Tool forecast','After the second chart.',
@@ -182,22 +225,22 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
       await page.setViewportSize({width,height:860})
       await group.locator('.tool-history-heading').click()
       await shortcut.scrollIntoViewIfNeeded()
-      if (evidence) await page.screenshot({path:join(evidence,'tool-group-'+width+'.png')})
+      if (evidence) await page.screenshot({animations:'disabled',path:join(evidence,'tool-group-'+width+'.png')})
       await group.locator('.tool-history-heading').click()
       if (evidence) {
         await row.locator('.tool-history-result').scrollIntoViewIfNeeded()
-        await page.screenshot({path:join(evidence,'tool-result-'+width+'.png')})
+        await page.screenshot({animations:'disabled',path:join(evidence,'tool-result-'+width+'.png')})
       }
       const thumbnail=exact(messages,'View Second look')
       await thumbnail.scrollIntoViewIfNeeded()
       await page.waitForFunction(()=>document.querySelector('[aria-label="View Second look"] img')?.naturalWidth===640)
-      if (evidence) await page.screenshot({path:join(evidence,'root-chat-'+width+'.png')})
+      if (evidence) await page.screenshot({animations:'disabled',path:join(evidence,'root-chat-'+width+'.png')})
       await thumbnail.press('Space')
       const preview=page.getByRole('dialog',{name:'Second look',exact:true})
       await preview.getByRole('img').waitFor()
       const box=await preview.boundingBox()
       assert.ok(box.x>=0 && box.x+box.width<=width)
-      if (evidence) await page.screenshot({path:join(evidence,'root-viewer-'+width+'.png')})
+      if (evidence) await page.screenshot({animations:'disabled',path:join(evidence,'root-viewer-'+width+'.png')})
       await page.keyboard.press('Escape')
       assert.equal(await focusIs(thumbnail),true)
 
@@ -209,7 +252,7 @@ test('chat images stay in their transcripts and survive streaming, renamed sourc
       await childImage.click()
       const childPreview=page.getByRole('dialog',{name:'Child distribution',exact:true})
       await childPreview.getByRole('img').waitFor()
-      if (evidence) await page.screenshot({path:join(evidence,'child-viewer-'+width+'.png')})
+      if (evidence) await page.screenshot({animations:'disabled',path:join(evidence,'child-viewer-'+width+'.png')})
       await page.keyboard.press('Escape')
       assert.equal(await childDialog.isVisible(),true)
       assert.equal(await focusIs(childImage),true)

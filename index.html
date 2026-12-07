@@ -4,29 +4,33 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Repo Workspace</title>
+  <script src="/sidebar-bootstrap.js"></script>
   <link rel="stylesheet" href="/src/style.css">
 </head>
 <body>
-  <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
-    <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong></div>
-    <div class="list-heading"><h2>Sessions</h2><button id="new-session" class="icon-button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span></button></div>
-    <div class="session-filters">
-      <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search"></label>
-      <div class="session-filter-row">
-        <div class="session-repository-field"><select id="session-repository" aria-label="Filter sessions by repository"><option value="">All workspaces</option></select><span data-icon="down"></span></div>
-        <button id="session-archives" type="button" aria-pressed="false" title="Archived sessions">Archived</button>
+  <div class="sidebar-slot">
+    <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
+      <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong><button id="close-sidebar" type="button" class="icon-button" aria-label="Close sessions" hidden><span data-icon="close"></span></button></div>
+      <div class="list-heading"><h2>Sessions</h2><button id="new-session" class="icon-button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span></button></div>
+      <div class="session-filters">
+        <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search"></label>
+        <div class="session-filter-row">
+          <div class="session-repository-field"><select id="session-repository" aria-label="Filter sessions by repository"><option value="">All workspaces</option></select><span data-icon="down"></span></div>
+          <button id="session-archives" type="button" aria-pressed="false" title="Archived sessions">Archived</button>
+        </div>
       </div>
-    </div>
-    <nav id="sessions" aria-label="Sessions"></nav>
-    <div class="sidebar-footer">
-      <button id="settings-trigger" type="button" class="settings-trigger" aria-expanded="false" aria-controls="settings-page" title="Settings (⌘,)">
-        <span data-icon="settings"></span>
-        <span class="settings-trigger-label">Settings</span>
-        <span id="settings-trigger-theme" class="settings-trigger-value">Manuscript</span>
-        <kbd class="settings-trigger-kbd" aria-hidden="true">⌘,</kbd>
-      </button>
-    </div>
-  </aside>
+      <nav id="sessions" aria-label="Sessions"></nav>
+      <div class="sidebar-footer">
+        <button id="settings-trigger" type="button" class="settings-trigger" aria-expanded="false" aria-controls="settings-page" title="Settings (⌘,)">
+          <span data-icon="settings"></span>
+          <span class="settings-trigger-label">Settings</span>
+          <span id="settings-trigger-theme" class="settings-trigger-value">Manuscript</span>
+          <kbd class="settings-trigger-kbd" aria-hidden="true">⌘,</kbd>
+        </button>
+      </div>
+    </aside>
+  </div>
+  <div id="sidebar-scrim" aria-hidden="true" hidden></div>
   <main class="main">
     <header class="topbar"><button id="sidebar-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="true" aria-label="Hide sessions" title="Hide sessions"><span data-icon="sidebar"></span></button><button id="compact-new" class="icon-button" aria-label="New agent session" title="New agent session" hidden><span data-icon="plus"></span></button><span id="session-workspace"></span><span id="session-title"></span><div id="header-actions"></div></header>
     <div id="workspace">
@@ -151,7 +155,7 @@
   <template id="session-template">
     <div class="workspace-view">
       <p class="subagent-announcement" role="status"></p>
-      <section class="conversation" aria-label="Agent chat">
+      <section class="conversation" id="conversation-pane" aria-label="Agent chat">
         <h2 class="margin-heading">Margin notes</h2>
         <div class="chat-center">
           <div class="greeting"><h1>What are we working on?</h1></div>
@@ -159,6 +163,7 @@
           <div class="conversation-status">
             <div id="turn-state" role="status" hidden></div>
             <button id="open-native-handoff" type="button" class="quiet" aria-label="Continue in terminal" title="Continue in terminal" aria-haspopup="dialog" hidden><span data-icon="terminal"></span><span id="native-handoff-return" hidden>Return to chat</span></button>
+            <button id="jump-to-latest" class="quiet chat-jump" type="button" hidden><span data-icon="down"></span>Jump to latest</button>
           </div>
           <div id="turn-message" role="status" hidden></div>
           <div class="turn-recovery" hidden>
@@ -254,6 +259,7 @@
             <p class="subagent-empty"></p>
             <div class="subagent-entries"></div>
           </div>
+          <button class="quiet chat-jump subagent-jump" type="button" hidden><span data-icon="down"></span>Jump to latest</button>
           <div class="subagent-requests" aria-live="polite" hidden></div>
           <p class="subagent-error" role="status" hidden></p>
         </section>
@@ -324,7 +330,7 @@
           <footer class="code-evidence-actions"><button id="capture-code" class="secondary" type="submit">Add to question</button></footer>
         </form>
       </dialog>
-      <dialog id="existing-session-dialog" class="existing-session-dialog" aria-labelledby="existing-session-heading">
+      <dialog id="existing-session-dialog" class="fixed-session-dialog existing-session-dialog" aria-labelledby="existing-session-heading">
         <header class="existing-session-header">
           <div class="existing-session-heading-group">
             <h2 id="existing-session-heading" tabindex="-1">Open existing session</h2>
@@ -351,7 +357,7 @@
           <button id="continue-external-session" type="button" class="secondary" hidden>Continue session</button>
         </footer>
       </dialog>
-      <dialog id="native-handoff" class="existing-session-dialog" aria-labelledby="native-handoff-heading">
+      <dialog id="native-handoff" class="fixed-session-dialog existing-session-dialog" aria-labelledby="native-handoff-heading">
         <header class="existing-session-header">
           <div class="existing-session-heading-group">
             <h2 id="native-handoff-heading">Continue in terminal</h2>
@@ -360,10 +366,13 @@
           <button id="close-native-handoff" type="button" class="icon-button" aria-label="Close terminal handoff" autofocus><span data-icon="close"></span></button>
         </header>
         <div class="native-handoff-content">
-          <dl id="native-handoff-identity" hidden>
-            <dt>Conversation ID</dt>
-            <dd id="native-handoff-id"></dd>
-          </dl>
+          <div class="native-handoff-identity-slot">
+            <div id="native-handoff-identity-placeholder" class="skeleton-row" aria-hidden="true"><span class="skeleton-line"></span></div>
+            <dl id="native-handoff-identity" hidden>
+              <dt>Conversation ID</dt>
+              <dd id="native-handoff-id"></dd>
+            </dl>
+          </div>
           <div id="native-handoff-document" class="native-handoff-document" hidden>
             <div>
               <h3>Repository document</h3>
@@ -373,11 +382,13 @@
             <button id="native-copy-path" type="button" class="quiet" hidden>Copy path</button>
             <button id="native-save-document" type="button" class="quiet" hidden>Save to repository</button>
           </div>
-          <p id="native-handoff-intro">Close this conversation in any other provider window before preparing the command.</p>
-          <div id="native-handoff-command" hidden>
-            <p>Paste the command into a local terminal. Exit the provider CLI before returning to chat.</p>
-            <pre id="native-handoff-shell" tabindex="0" aria-label="Terminal command"></pre>
-            <button id="native-copy-command" type="button" class="secondary">Copy command</button>
+          <div class="native-handoff-command-slot">
+            <p id="native-handoff-intro">Close this conversation in any other provider window before preparing the command.</p>
+            <div id="native-handoff-command" hidden>
+              <p>Paste the command into a local terminal. Exit the provider CLI before returning to chat.</p>
+              <pre id="native-handoff-shell" tabindex="0" aria-label="Terminal command"></pre>
+              <button id="native-copy-command" type="button" class="secondary">Copy command</button>
+            </div>
           </div>
         </div>
         <footer class="existing-session-footer">
@@ -386,7 +397,7 @@
           <button id="native-handoff-action" type="button" class="secondary" disabled>Prepare command</button>
         </footer>
       </dialog>
-      <dialog id="repository-documents" class="existing-session-dialog repository-dialog" aria-labelledby="repository-documents-heading">
+      <dialog id="repository-documents" class="fixed-session-dialog existing-session-dialog repository-dialog" aria-labelledby="repository-documents-heading">
         <header class="existing-session-header">
           <div class="existing-session-heading-group">
             <h2 id="repository-documents-heading">Repository documents</h2>
@@ -425,10 +436,12 @@
           </details>
           <ul id="repository-document-results" aria-label="Markdown documents"></ul>
           <button id="repository-load-more" type="button" class="quiet" hidden>More documents</button>
-          <p id="repository-documents-status" class="repository-status" role="status"></p>
         </div>
+        <footer class="existing-session-footer">
+            <p id="repository-documents-status" class="repository-status" role="status"></p>
+        </footer>
       </dialog>
-      <dialog id="repository-save" class="existing-session-dialog repository-dialog" aria-labelledby="repository-save-heading">
+      <dialog id="repository-save" class="fixed-session-dialog existing-session-dialog repository-dialog" aria-labelledby="repository-save-heading">
         <header class="existing-session-header">
           <div class="existing-session-heading-group">
             <h2 id="repository-save-heading">Save to repository</h2>
@@ -485,7 +498,6 @@
             <p id="repository-diff-status" role="status"></p>
             <div id="repository-diff-lines" role="region" aria-label="Markdown diff" tabindex="0"></div>
           </section>
-          <p id="repository-save-status" class="repository-status" role="status"></p>
           <details id="repository-handoff" hidden>
             <summary>Git handoff</summary>
             <p>Review and commit this Markdown file in your terminal.</p>
@@ -497,7 +509,11 @@
             <p id="repository-handoff-status" role="status"></p>
           </details>
         </div>
+        <footer class="existing-session-footer">
+            <p id="repository-save-status" class="repository-status" role="status"></p>
+        </footer>
       </dialog>
+      <div class="pane-separator" role="separator" aria-label="Chat width" aria-orientation="vertical" aria-controls="conversation-pane" tabindex="0"></div>
       <aside class="document" aria-label="Session document" hidden>
         <header class="doc-toolbar">
           <strong><span data-icon="file"></span>Document</strong>
@@ -563,6 +579,24 @@
             <ul id="citation-check-results" aria-label="Citations"></ul>
           </details>
           <button type="button" class="quiet citation-action" id="citation-check-retry" hidden>Check again</button>
+        </section>
+        <section id="citation-preview" class="citation-popover" role="dialog" aria-labelledby="citation-preview-heading" hidden>
+          <header>
+            <h2 id="citation-preview-heading" tabindex="-1"></h2>
+            <button type="button" class="icon-button" id="citation-preview-close" aria-label="Close source preview"><span data-icon="close"></span></button>
+          </header>
+          <p id="citation-preview-summary" hidden></p>
+          <p id="citation-preview-status" role="status" hidden></p>
+          <p id="citation-preview-version" hidden></p>
+          <pre id="citation-preview-code" tabindex="0" aria-label="Captured code and surrounding lines" hidden></pre>
+          <div class="citation-preview-actions">
+            <button type="button" class="quiet citation-action" id="citation-preview-open" hidden>Open code evidence</button>
+            <button type="button" class="quiet citation-action" id="citation-preview-check" hidden>Check source</button>
+          </div>
+          <details id="citation-source-activity" hidden>
+            <summary>Source activity</summary>
+            <div id="citation-source-activity-content" aria-live="polite"></div>
+          </details>
         </section>
         <dialog id="version-compare" class="existing-session-dialog document-version-compare" aria-labelledby="version-compare-heading">
           <header class="existing-session-header">
