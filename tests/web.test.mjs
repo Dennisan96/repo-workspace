@@ -2430,6 +2430,8 @@ test('preview receipts retain large PNGs and correlate reversed completions acro
     assert.equal(previews[3][1].reason,'Image content is unavailable.')
     const ids=previews.slice(0,3).map(parts=>parts[1].imageId)
     assert.equal(new Set(ids).size,3)
+    const titles=['Large diagram','Second diagram','Opaque receipt diagram']
+    assert.deepEqual(previews.slice(0,3).map(parts=>parts[1].caption),titles)
     const transcriptPath=join(data,'session-events',sessionId+'.jsonl')
     const trace=await readFile(transcriptPath,'utf8')
     assert.ok(trace.includes('call-large-preview'))
@@ -2462,14 +2464,22 @@ test('preview receipts retain large PNGs and correlate reversed completions acro
       assert.equal(createHash('sha256').update(png).digest('hex'),fixture.hashes[index])
       assert.deepEqual([width,height],[previews[index][1].width,previews[index][1].height])
     }
-    if (screenshotDir) {
-      await page.evaluate(url=>{
-        const img=document.createElement('img')
-        img.src=url
-        img.style='position:fixed;z-index:9999;top:20px;right:20px;max-width:60vw;max-height:70vh;background:white'
-        document.body.append(img)
-      },restored.results[0].url)
-      await page.screenshot({path:join(screenshotDir,'output-image-lazy-read.png')})
+    const group=page.locator('#messages .tool-history').first()
+    await group.locator('.tool-history-heading').click()
+    for (const [index,title] of titles.entries()) {
+      const action={name:'View '+title,exact:true}
+      const row=group.locator('.tool-history-row').filter({has:page.getByRole('button',{...action,includeHidden:true})})
+      await row.locator('summary').click()
+      assert.equal(JSON.parse(await row.locator('.tool-history-result pre').innerText()).title,title)
+      const thumbnail=row.getByRole('button',action)
+      await thumbnail.press('Enter')
+      const viewer=page.getByRole('dialog',{name:title,exact:true})
+      const image=viewer.getByRole('img',{name:title,exact:true})
+      await image.waitFor()
+      assert.ok(await image.getAttribute('src')===restored.results[index].url,'The viewer shows the saved bytes for '+title)
+      if (screenshotDir && index===0) await page.screenshot({path:join(screenshotDir,'output-image-lazy-read.png')})
+      await page.keyboard.press('Escape')
+      assert.ok(await thumbnail.evaluate(button=>document.activeElement===button))
     }
     const receipts=execFileSync('sqlite3',[join(data,'workspace.sqlite'),'SELECT count(*) FROM preview_receipts'],{encoding:'utf8'})
     assert.equal(receipts.trim(),'0')

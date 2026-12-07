@@ -9,7 +9,7 @@ function node(tag,className,text='') {
   return Object.assign(document.createElement(tag),{className,textContent:text})
 }
 
-export function mountToolHistory(list) {
+export function mountToolHistory(list,images) {
   const groups=new WeakMap(), rows=new Map(), changed=new Set()
 
   function appendGroup() {
@@ -25,7 +25,7 @@ export function mountToolHistory(list) {
     const body=node('div','tool-history-items')
     root.append(heading,body)
     list.append(root)
-    const group={root,count,status,body,outcomes:new Map()}
+    const group={root,count,status,body,outcomes:new Map(),images:new Map(),shortcut:null,shortcutKey:null}
     groups.set(root,group)
     return group
   }
@@ -36,12 +36,13 @@ export function mountToolHistory(list) {
     const heading=node('summary','tool-history-row-heading')
     const title=node('span','tool-history-row-title')
     const status=node('span','tool-history-row-status')
-    const output=node('pre','tool-history-output')
+    const detail=node('pre','tool-history-output')
+    const output=node('div','tool-history-result')
     heading.append(title,status)
-    heading.onclick=event=>{if (output.hidden) event.preventDefault()}
-    root.append(heading,output)
+    heading.onclick=event=>{if (detail.hidden && output.hidden) event.preventDefault()}
+    root.append(heading,detail,output)
     group.body.append(root)
-    return {group,root,title,status,output}
+    return {group,root,title,status,detail,output}
   }
 
   function update(item) {
@@ -52,9 +53,24 @@ export function mountToolHistory(list) {
     }
     row.title.textContent=item.title || 'Tool call'
     row.status.textContent=item.state || 'Done'
-    row.output.textContent=item.detail || ''
-    row.output.hidden=!item.detail
-    row.root.dataset.output=String(Boolean(item.detail))
+    const detail=item.detail || ''
+    if (row.detail.textContent!==detail) row.detail.textContent=detail
+    row.detail.hidden=!detail
+    const parts=Boolean(item.parts?.length)
+    const value=JSON.stringify(item.parts)
+    if (row.value!==value) {
+      if (parts) images.renderParts(row.output,item)
+      else {
+        images.clear(row.output)
+        row.output.replaceChildren()
+      }
+      row.value=value
+    }
+    row.output.hidden=!parts
+    row.root.dataset.output=String(Boolean(detail) || parts)
+    const pictures=(item.parts || []).filter(part=>part.type==='image')
+    if (pictures.length) row.group.images.set(item.id,pictures)
+    else row.group.images.delete(item.id)
     const state=statusKey(item)
     const outcome=state==='canceled' ? 'cancelled' : state
     const running=toolIsRunning(item), terminal=terminalOutcomes.has(outcome)
@@ -65,6 +81,22 @@ export function mountToolHistory(list) {
 
   function refresh() {
     for (const group of changed) {
+      const pictures=[...group.images].flatMap(([id,parts])=>parts.map(part=>({id,part})))
+      const picture=pictures.find(({part})=>part.imageId) || pictures[0]
+      const key=picture ? JSON.stringify(picture) : null
+      if (group.shortcutKey!==key) {
+        group.shortcut?.remove()
+        group.shortcut=null
+        if (picture) {
+          const {id,part}=picture
+          const shortcut=node('div','tool-image-shortcut')
+          shortcut.append(images.toolShortcut(part,id+':shortcut:'+part.slot))
+          group.root.after(shortcut)
+          groups.set(shortcut,group)
+          group.shortcut=shortcut
+        }
+        group.shortcutKey=key
+      }
       const counts=new Map()
       for (const outcome of group.outcomes.values()) {
         counts.set(outcome,(counts.get(outcome) || 0)+1)
