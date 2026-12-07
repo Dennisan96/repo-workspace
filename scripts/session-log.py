@@ -15,10 +15,13 @@ root = args.data_dir.expanduser().resolve()
 registry = root / "workspace.sqlite"
 if not registry.is_file():
     registry = root / "session-folders.sqlite"
-db = sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True) if registry.is_file() else None
+db = sqlite3.connect(registry.as_uri() + "?mode=rw", uri=True) if registry.is_file() else None
 logs = root / "session-events"
 chat_table = "chats"
 if db:
+    # SQLite may need to create WAL sidecars after the last app host exits.
+    # Open the existing file and restrict this connection to reads.
+    db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='chat_records'").fetchone():
         chat_table = "chat_records"
