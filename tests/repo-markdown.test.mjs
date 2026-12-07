@@ -1682,12 +1682,19 @@ createInterface({input:process.stdin}).on('line',line=>{
       await saveReply(scope).click()
       await scope.getByText('Reply is too long. Shorten it and try again.',{exact:true}).waitFor()
       assert.equal(await followUpInput(scope).inputValue(),tooLong)
+      await followUpInput(scope).press('ControlOrMeta+a')
+      await followUpInput(scope).press('Backspace')
+      assert.equal(await followUpInput(scope).inputValue(),'')
     }
     await followUpInput(scope).fill(text)
+    assert.equal(await followUpInput(scope).inputValue(),text)
     // Include the previous action label so a baseline run observes the premature post.
     await saveReply(scope).click()
-    await chip(text).or(page.getByText('Reply posted.',{exact:true})).first().waitFor()
-    if (shot) await capture(shot)
+    try {
+      await chip(text).or(scope.getByRole('status').filter({hasText:/\S/})).first().waitFor()
+    } finally {
+      if (shot) await capture(shot)
+    }
     assert.equal(await followUpInput(scope).isVisible(),false,'Saving closes the reply editor')
     assert.equal(await page.getByText('Reply posted.',{exact:true}).count(),0)
     assert.equal(await scope.getByText(text,{exact:true}).count(),0,'Saving leaves the shared thread unchanged')
@@ -1698,7 +1705,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
   const showDocument=async()=>{
     if (!await page.locator('#body').isVisible() && !await sidebar.isVisible()) {
-      await page.locator('.document-button').click()
+      await button('Document').click()
     }
   }
 
@@ -1717,7 +1724,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await prompt.fill(message)
   await page.getByRole('button',{name:/^Read addressed comment on Retry policy$/}).click()
   await card(peek).getByText(originalAnswer,{exact:true}).waitFor()
-  await saveFollowUp(card(peek),attachedBeforeEdit,'01-inline-desktop',true)
+  await saveFollowUp(card(peek),attachedBeforeEdit,'01-inline-desktop')
   await chip(sibling).waitFor()
   assert.equal(await prompt.inputValue(),message)
   assert.equal((await submittedPrompts()).length,1)
@@ -1751,7 +1758,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await chip(detached).waitFor()
   await showDocument()
   if (!await thread.isVisible()) await button('Comments').click()
-  await saveFollowUp(thread,removed)
+  await saveFollowUp(thread,removed,undefined,true)
   await showChat()
   await button('Remove reference to '+removed,references).click()
   assert.equal(await chip(removed).count(),0)
