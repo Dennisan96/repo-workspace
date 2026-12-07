@@ -1175,6 +1175,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   resizeReview.observe(scroll)
   resizeReview.observe(root.querySelector('article'))
   $('body').addEventListener('load',scheduleReferenceGeometry,{capture:true,signal})
+  $('body').addEventListener('citation-layout',scheduleReferenceGeometry,{signal})
   document.fonts.addEventListener('loadingdone',()=>{
     for (const pin of referenceLayer.children) referenceWidths.delete(pin)
     scheduleReferenceGeometry()

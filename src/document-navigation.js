@@ -300,6 +300,7 @@ export function mountDocumentNavigation(root,signal) {
     if (event.target.matches('.workspace-diagram-stage')) drawHighlights(event.target)
   },{capture:true,signal})
   body.addEventListener('load',scheduleHighlights,{capture:true,signal})
+  body.addEventListener('citation-layout',scheduleHighlights,{signal})
   window.addEventListener('resize',cancelReveal,{signal})
   const observer=new ResizeObserver(scheduleHighlights)
   observer.observe(scroll)

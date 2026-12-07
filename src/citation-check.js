@@ -244,6 +244,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     // Commit folded state before expanding so CSS transitions animate cleanly.
     void tray.offsetWidth
     cluster.classList.add('is-expanded')
+    cluster.dispatchEvent(new CustomEvent('citation-layout',{bubbles:true}))
   }
 
   function position() {
