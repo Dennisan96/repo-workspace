@@ -67,15 +67,19 @@ impl Child {
         self.route(&mut out[start..]);
     }
 
+    fn entry_id(&self, native_id: &Value) -> String {
+        format!("{}:entry:{native_id}", self.id)
+    }
+
     pub fn route(&self, actions: &mut [Action]) {
         for action in actions {
             match action {
                 Action::Item { item, .. } => {
-                    item["id"] = json!(format!("{}:entry:{}", self.id, item["id"]));
+                    item["id"] = json!(self.entry_id(&item["id"]));
                     item["childId"] = json!(self.id);
                 }
                 Action::Output { item_id, .. } => {
-                    *item_id = format!("{}:entry:{item_id}", self.id);
+                    *item_id = self.entry_id(&json!(item_id));
                 }
                 Action::Request(request) => request["childId"] = json!(self.id),
                 _ => {}
