@@ -79,6 +79,20 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       assert.equal(await dialog.getByText('Unrelated child transcript.').count(),0)
       await dialog.locator('.tool-history-heading').click()
       await dialog.locator('.tool-history-row-title').getByText(provider==='codex'?'Run command':'Read',{exact:true}).waitFor()
+      if (provider==='claude') {
+        const row=dialog.locator('.tool-history-row').filter({hasText:'Retry section found'})
+        await row.locator('summary').click()
+        assert.deepEqual((await row.locator('.tool-history-result > *').allTextContents()).map(text=>text.trim()),
+          ['Retry section found','Image','End of retry excerpt'])
+        const picture=exact(row,'View Image')
+        await picture.press('Enter')
+        const img=page.getByRole('dialog',{name:'Image',exact:true}).getByRole('img')
+        await img.waitFor()
+        assert.deepEqual(await img.evaluate(node=>[node.naturalWidth,node.naturalHeight]),[16,16])
+        await page.keyboard.press('Escape')
+        assert.ok(await picture.evaluate(button=>button===document.activeElement))
+        assert.equal(await page.locator('#messages .chat-image-thumb').count(),0)
+      }
       await dialog.getByText('Approve the retry profile?',{exact:true}).waitFor()
       if (shots) await page.screenshot({path:join(shots,provider+'-transcript.png')})
       await dialog.getByLabel('Use staged rollout').check()

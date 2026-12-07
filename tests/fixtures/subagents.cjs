@@ -113,7 +113,12 @@ function claude() {
         reply(child,child.reply,'response')
       }
       assistant(reviewer.tool,'read',[{type:'tool_use',id:'scan',name:'Read',input:{file_path:'docs/design.md'}}])
-      event({type:'user',parent_tool_use_id:reviewer.tool,message:{content:[{type:'tool_result',tool_use_id:'scan',content:'Retry section found'}]}})
+      event({type:'user',parent_tool_use_id:reviewer.tool,message:{content:[{type:'tool_result',tool_use_id:'scan',content:[
+        {type:'text',text:'Retry section found'},
+        {type:'image',source:{type:'base64',media_type:'image/png',
+          data:'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGOQqzjxnxLMMGrAqAGjBgwXAwC6dV0fK4JiqwAAAABJRU5ErkJggg=='}},
+        {type:'text',text:'End of retry excerpt'},
+      ]}]}})
       done(metrics)
       event({type:'system',subtype:'task_updated',task_id:metrics.id,patch:{status:'running'}})
       event({type:'assistant',session_id:'4f301230-f302-4eed-a038-cd951740ed93',parent_tool_use_id:reviewer.tool,
