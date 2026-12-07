@@ -41,6 +41,7 @@
   animation:chat-breathe var(--dur-activity) infinite alternate;
 }
 .tool-history .lucide-loader-circle {color:var(--ref-ink)}
+.tool-history-status .lucide-loader-circle,
 [data-chat-live] .tool-history .lucide-loader-circle {animation:tool-spin var(--dur-activity) linear infinite}
 @keyframes tool-spin {to {transform:rotate(1turn)}}
 [data-chat-hidden] .message-body[data-chat-streaming]::after,
@@ -64,6 +65,7 @@
 @media (prefers-reduced-motion:reduce) {
   .message-body[data-chat-streaming]::after {display:none}
   #turn-state[data-chat-live]::before,
+  .tool-history-status .lucide-loader-circle,
   [data-chat-live] .tool-history .lucide-loader-circle {animation:none}
   :is(.tool-history,.tool-history-row)::details-content {transition:none}
   #prompt {transition:none}

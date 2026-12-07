@@ -1,5 +1,6 @@
 import { graphIcon } from './icons.js'
 import { reconcileChildren } from './chat-dom.js'
+import { animateIn } from './motion.js'
 
 const workingStates=new Set(['working','running','in_progress','started'])
 const runningStates=new Set([...workingStates,'pending','queued'])
@@ -33,9 +34,15 @@ function showRowStatus(slot,label,icon) {
 function makeGroup() {
   const root=node('details','tool-history')
   const heading=node('summary','tool-history-heading')
+  const count=node('span','tool-history-count')
+  const status=node('span','tool-history-status')
+  const chevron=graphIcon('down')
+  status.setAttribute('aria-hidden','true')
+  chevron.setAttribute('aria-hidden','true')
+  heading.append(count,status,chevron)
   const body=node('div','tool-history-items')
   root.append(heading,body)
-  return {root,body,heading}
+  return {root,body,heading,count,status}
 }
 
 function makeRow() {
@@ -142,16 +149,19 @@ export function mountToolHistory(list,output) {
         const count=counts.get(outcome)
         if (count) outcomes.push(count+' '+(outcome==='error' && count>1 ? 'errors' : outcome))
       }
-      const state=outcomes.length ? 'attention' : running ? 'running' : 'done'
+      const state=running ? 'running' : outcomes.length ? 'attention' : 'done'
       if (running) outcomes.unshift(running+' running')
       const summary=outcomes.join(' · ') || 'Done'
-      group.heading.setAttribute('aria-label',run.length+(run.length===1 ? ' tool call, ' : ' tool calls, ')+summary)
+      const countLabel=run.length+(run.length===1 ? ' tool call' : ' tool calls')
+      if (group.count.textContent!==countLabel) {
+        group.count.textContent=countLabel
+        animateIn(group.count)
+      }
+      group.heading.setAttribute('aria-label',countLabel+', '+summary)
       if (group.root.dataset.state!==state) {
         group.root.dataset.state=state
         const {icon,label}=groupIndicators[state]
-        const mark=graphIcon(icon)
-        mark.setAttribute('aria-hidden','true')
-        group.heading.replaceChildren(mark)
+        group.status.replaceChildren(graphIcon(icon))
         group.heading.title='Tool history · '+label
       }
       children.push(group.root)
