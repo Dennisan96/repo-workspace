@@ -13,11 +13,11 @@
   to {opacity:1;translate:0 0}
 }
 
-dialog[open] {animation:motion-dialog var(--dur-enter) var(--ease-enter)}
+dialog:modal {animation:motion-dialog var(--dur-enter) var(--ease-enter)}
 /* The canvas reads screen coordinates as soon as the editor opens. */
 dialog.diagram-canvas-editor[open] {animation-name:motion-fade}
 dialog::backdrop {background:var(--backdrop) !important}
-dialog[open]::backdrop {animation:motion-backdrop var(--dur-enter) var(--ease-standard)}
+dialog:modal::backdrop {animation:motion-backdrop var(--dur-enter) var(--ease-standard)}
 
 :where(button,summary,[role="tab"],[role="button"]:not(svg *)) {
   --interaction-colors:background-color var(--dur-fast) var(--ease-standard),

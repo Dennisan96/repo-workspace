@@ -1,5 +1,6 @@
 mod artifact_updates;
 mod chat_updates;
+mod chat_visuals;
 mod citation_upkeep;
 mod claude_commands;
 mod claude_sessions;
@@ -197,6 +198,19 @@ fn main() -> Result<()> {
         let run = args[4].to_string_lossy();
         workspace::ensure_id(&run)?;
         return diagram_preview::worker(parent, Path::new(&args[3]), &run);
+    }
+    if args
+        .get(1)
+        .is_some_and(|a| a == "--chat-visual-preview-worker")
+    {
+        ensure!(
+            args.len() == 5,
+            "Expected preview parent, data directory and run ID."
+        );
+        let parent = args[2].to_string_lossy().parse()?;
+        let run = args[4].to_string_lossy();
+        workspace::ensure_id(&run)?;
+        return chat_visuals::worker(parent, Path::new(&args[3]), &run);
     }
     if args.get(1).is_some_and(|a| a == "--resume-native") {
         ensure!(

@@ -3226,6 +3226,8 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "chrono",
+ "cssparser 0.37.0",
+ "html5ever 0.40.1",
  "image",
  "libc",
  "notify",

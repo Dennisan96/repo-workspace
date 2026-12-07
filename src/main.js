@@ -741,7 +741,7 @@ narrowSidebar.addEventListener('change',()=>{
   if (restore) sidebarToggle.focus({preventScroll:true})
 })
 document.addEventListener('keydown',event=>{
-  if (!drawerOpen || event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (!drawerOpen || event.defaultPrevented || document.querySelector('dialog:modal')) return
   if (event.key==='Escape') {
     event.preventDefault()
     setDrawerOpen(false)

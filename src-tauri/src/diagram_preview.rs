@@ -125,7 +125,7 @@ fn executable(path: &Path) -> bool {
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-fn browser() -> Result<PathBuf> {
+pub(crate) fn browser() -> Result<PathBuf> {
     if let Some(path) =
         env::var_os("REPO_WORKSPACE_PREVIEW_BROWSER").filter(|path| !path.is_empty())
     {
@@ -149,7 +149,7 @@ fn browser() -> Result<PathBuf> {
         ["google-chrome", "chromium", "chromium-browser", "msedge"].map(|name| dir.join(name))
     });
     apps.chain(commands).find(|path| executable(path)).context(
-        "Diagram preview needs Chrome or Chromium. Install a browser or set REPO_WORKSPACE_PREVIEW_BROWSER to its executable.",
+        "Preview needs Chrome or Chromium. Install a browser or set REPO_WORKSPACE_PREVIEW_BROWSER to its executable.",
     )
 }
 
@@ -182,10 +182,14 @@ pub fn render(
         "diagram":request.diagram, "scrollX":request.scroll_x, "scrollY":request.scroll_y,
         "panelWidth":width, "widthSource":source,
     });
-    // The harness may kill its whole process group, including this MCP server.
-    // The worker must survive that long enough to stop Chrome and remove its profile.
+    run_worker("--diagram-preview-worker", root, run, &payload)
+}
+
+pub(crate) fn run_worker(mode: &str, root: &Path, run: &str, payload: &Value) -> Result<Preview> {
+    // The renderer must survive harness shutdown long enough to stop Chrome
+    // and remove its temporary profile.
     let mut worker = Command::new(env::current_exe()?)
-        .arg("--diagram-preview-worker")
+        .arg(mode)
         .arg(std::process::id().to_string())
         .arg(root)
         .arg(run)
@@ -193,36 +197,29 @@ pub fn render(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .context("Could not start the diagram preview worker.")?;
+        .context("Could not start the preview worker.")?;
     let mut input = worker.stdin.take().expect("piped preview input");
-    let sent = serde_json::to_writer(&mut input, &payload)
+    let sent = serde_json::to_writer(&mut input, payload)
         .and_then(|()| input.flush().map_err(serde_json::Error::io));
     drop(input);
     let output = worker.wait_with_output()?;
     sent?;
-    ensure!(
-        output.status.success(),
-        "The diagram preview worker stopped."
-    );
-    match serde_json::from_slice(&output.stdout).context("Could not read the diagram preview.")? {
+    ensure!(output.status.success(), "The preview worker stopped.");
+    match serde_json::from_slice(&output.stdout).context("Could not read the preview.")? {
         Outcome::Rendered { preview } => Ok(preview),
         Outcome::Failed { error } => bail!("{error}"),
     }
 }
 
-pub fn worker(parent: libc::pid_t, root: &Path, run: &str) -> Result<()> {
-    let payload = serde_json::from_reader(io::stdin().lock())?;
-    let active = || {
-        ensure!(
-            unsafe { libc::getppid() } == parent,
-            "The workspace closed before the preview completed."
-        );
-        ToolLease::check(root, run)
-    };
-    let result = (|| {
-        active()?;
-        render_headless(&browser()?, &payload, TIMEOUT, active)
-    })();
+pub(crate) fn check_worker(parent: libc::pid_t, root: &Path, run: &str) -> Result<()> {
+    ensure!(
+        unsafe { libc::getppid() } == parent,
+        "The workspace closed before the preview completed."
+    );
+    ToolLease::check(root, run)
+}
+
+pub(crate) fn write_worker_result(result: Result<Preview>) -> Result<()> {
     let outcome = match result {
         Ok(preview) => Outcome::Rendered { preview },
         Err(error) => Outcome::Failed {
@@ -231,6 +228,61 @@ pub fn worker(parent: libc::pid_t, root: &Path, run: &str) -> Result<()> {
     };
     serde_json::to_writer(io::stdout().lock(), &outcome)?;
     Ok(())
+}
+
+pub fn worker(parent: libc::pid_t, root: &Path, run: &str) -> Result<()> {
+    let payload = serde_json::from_reader(io::stdin().lock())?;
+    let active = || check_worker(parent, root, run);
+    write_worker_result((|| {
+        active()?;
+        render_headless(&browser()?, &payload, TIMEOUT, active)
+    })())
+}
+
+pub(crate) fn browser_command(browser: &Path, profile: &Path) -> Command {
+    let mut command = Command::new(browser);
+    command
+        .args([
+            "--headless",
+            "--disable-gpu",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+pub(crate) fn run_browser(
+    command: Command,
+    timeout: Duration,
+    active: impl Fn() -> Result<()>,
+    timeout_message: &str,
+) -> Result<()> {
+    let mut child = Process::spawn(command).context("Could not start the headless browser.")?;
+    let start = Instant::now();
+    loop {
+        active()?;
+        if let Some(status) = child
+            .try_wait()
+            .context("Could not wait for the headless browser.")?
+        {
+            ensure!(
+                status.success(),
+                "The headless browser exited before completing the preview."
+            );
+            return Ok(());
+        }
+        ensure!(start.elapsed() < timeout, "{timeout_message}");
+        thread::sleep(Duration::from_millis(30));
+    }
 }
 
 fn render_headless(
@@ -256,49 +308,17 @@ fn render_headless(
     fs::write(&input, html)?;
     let url = tauri::Url::from_file_path(&input)
         .map_err(|()| anyhow::anyhow!("Could not open the local diagram renderer."))?;
-    let mut command = Command::new(browser);
+    let mut command = browser_command(browser, &profile);
     command
-        .args([
-            "--headless",
-            "--disable-gpu",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-default-apps",
-            "--disable-sync",
-            "--disable-breakpad",
-            "--disable-crash-reporter",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--virtual-time-budget=8000",
-            "--dump-dom",
-        ])
-        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(["--virtual-time-budget=8000", "--dump-dom"])
         .arg(url.as_str())
-        .stdin(Stdio::null())
-        .stdout(fs::File::create(&output)?)
-        .stderr(Stdio::null());
-    let mut child =
-        Process::spawn(command).context("Could not start the headless diagram renderer.")?;
-    let start = Instant::now();
-    loop {
-        active()?;
-        if let Some(status) = child
-            .try_wait()
-            .context("Could not wait for the headless diagram renderer.")?
-        {
-            ensure!(
-                status.success(),
-                "The headless diagram renderer exited before completing."
-            );
-            break;
-        }
-        ensure!(
-            start.elapsed() < timeout,
-            "The headless diagram preview timed out. Try again with a smaller diagram."
-        );
-        thread::sleep(Duration::from_millis(30));
-    }
-    drop(child);
+        .stdout(fs::File::create(&output)?);
+    run_browser(
+        command,
+        timeout,
+        active,
+        "The headless diagram preview timed out. Try again with a smaller diagram.",
+    )?;
     ensure!(
         fs::metadata(&output)?.len() as usize
             <= SHELL.len() + MAX_PNG_BYTES + MAX_REPORT_BYTES + 24 * 1024,

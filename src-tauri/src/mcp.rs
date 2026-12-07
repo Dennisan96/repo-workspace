@@ -244,6 +244,9 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         }}}
     ]);
     if workspace_available {
+        list.as_array_mut()
+            .unwrap()
+            .extend(crate::chat_visuals::tools());
         if capture_available {
             list.as_array_mut().unwrap().extend(comments::tools());
             list.as_array_mut().unwrap().push(json!({
@@ -794,6 +797,14 @@ fn tool_result(
     folder: Option<&FolderGuard<'_>>,
     root: Option<&Path>,
 ) -> Result<Value> {
+    if let Some(name @ (crate::chat_visuals::PREVIEW | crate::chat_visuals::PUBLISH)) =
+        params["name"].as_str()
+    {
+        let (session, run) =
+            session_run.context("Chat visuals need an active Repo Workspace turn.")?;
+        let root = root.context("Chat visuals need a workspace data directory.")?;
+        return crate::chat_visuals::call(db, root, session, run, name, &params["arguments"]);
+    }
     if matches!(
         params["name"].as_str(),
         Some("list_comments" | "reply_to_comment")
@@ -1318,6 +1329,8 @@ mod tests {
                 "patch_document",
                 "suggest_changes",
                 "suggest_diagram",
+                "preview_chat_visual",
+                "publish_chat_visual",
                 "list_comments",
                 "reply_to_comment",
                 "list_documents",

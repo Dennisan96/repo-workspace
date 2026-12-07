@@ -289,7 +289,7 @@ export function mountDocumentNavigation(root,signal) {
   document.addEventListener('keydown',event=>{
     if (event.key.toLowerCase()!=='f' || (!event.metaKey && !event.ctrlKey) || event.altKey ||
       event.shiftKey || event.defaultPrevented || !find.getClientRects().length ||
-      document.querySelector('dialog[open]')) return
+      document.querySelector('dialog:modal')) return
     const focus=document.activeElement
     const selection=focus===document.body && document.getSelection()
     if (!root.contains(focus) && !(selection && !selection.isCollapsed && root.contains(selection.anchorNode))) return
