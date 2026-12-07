@@ -1090,6 +1090,7 @@ function makeView(record) {
       }
     },
     onSwitchChat:sessionId=>{ void switchToSession(sessionId) },
+    showUnsentFeedback,
     showCodeEvidence:codeEvidence,
   })
   const repository=mountRepoMarkdown(root,{
@@ -1295,12 +1296,14 @@ function makeView(record) {
   el('expand-doc').onclick=()=>{const expanded=root.classList.toggle('review-focus');trace('ui.artifact_focus',{expanded});controls();artifact.fitGraph()}
   el('close-doc').onclick=()=>{panel(false,'user');controls();artifactButton.focus()}
   el('document-chat').onclick=()=>{panel(false,'show_chat');controls();prompt.focus()}
-  el('document-unsent').onclick=()=>{
+  function showUnsentFeedback(feedbackId=undefined) {
     root.classList.remove('review-focus')
     if (compactDocument.matches) panel(false,'feedback_ready')
     controls()
     prompt.focus()
+    if (feedbackId) chat.revealFeedback(feedbackId)
   }
+  el('document-unsent').onclick=()=>showUnsentFeedback()
   const harnessPicker=el('harness')
   harnessPicker.append(...harnesses().map(agent=>new Option(agent.label,agent.id)))
   function syncHarnessPicker() {

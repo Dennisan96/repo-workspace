@@ -208,6 +208,8 @@ pub struct PendingSteer {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comment_followups: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_version: Option<String>,
 }
@@ -553,10 +555,11 @@ const SCHEMA_VERSION: i64 = 10;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
-    if check_schema_version(db)? == SCHEMA_VERSION {
+    let version = check_schema_version(db)?;
+    store::ensure_schema(db)?;
+    if version == SCHEMA_VERSION {
         return crate::chat_visuals::ensure_schema(db);
     }
-    store::ensure_schema(db)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     let version = check_schema_version(&tx)?;
     if version < LEGACY_SCHEMA_VERSION {
@@ -1538,6 +1541,12 @@ fn sync_comment_item<'a>(
         let Some(comment_id) = reference["id"].as_str() else {
             continue;
         };
+        if reference.get("replyToCommentId").is_some() {
+            if let Some(doc_id) = reference["docId"].as_str() {
+                store::record_comment(db, doc_id, comment_id, session, turn_id, reference, None)?;
+            }
+            continue;
+        }
         let existing: Option<String> = db
             .query_row(
                 "SELECT doc_id FROM doc_comments WHERE session_id=? AND turn_id=? AND comment_id=?",
@@ -1599,6 +1608,9 @@ fn link_chat_comment_reply(
     let [reference] = references.as_slice() else {
         return Ok(());
     };
+    if reference.get("replyToCommentId").is_some() {
+        return Ok(());
+    }
     let (Some(comment_id), Some(_)) = (
         reference["id"].as_str(),
         reference["comment"]
@@ -2962,7 +2974,15 @@ pub fn claim(
             save_chat(&tx, session, &previous, &current.chat)?;
         }
     }
-    crate::session_images::require_available(&tx, session, &intent.submission.user_item)?;
+    let pinned = active_doc_id(&tx, session)?;
+    let mut user_item = intent.submission.user_item.clone();
+    prepare_comment_followups(
+        &tx,
+        &mut user_item,
+        &intent.submission.binding,
+        pinned.as_deref(),
+    )?;
+    crate::session_images::require_available(&tx, session, &user_item)?;
     if let Some(followup) = followup {
         followup.record(&tx, session)?;
     }
@@ -2973,7 +2993,7 @@ pub fn claim(
         accepted: false,
         uncertain_acknowledged: false,
         requests: Vec::new(),
-        user_item: intent.submission.user_item.clone(),
+        user_item,
         steered_items: Vec::new(),
         pending_steer: None,
         last_steer_error: None,
@@ -2984,7 +3004,7 @@ pub fn claim(
         provisional_identity: None,
     };
     let mut stored_intent = serde_json::to_value(intent)?;
-    stored_intent["documentId"] = json!(active_doc_id(&tx, session)?);
+    stored_intent["documentId"] = json!(pinned);
     tx.execute(
         "INSERT INTO turn_runs VALUES (?,?,?,?,0)",
         params![
@@ -3011,6 +3031,51 @@ pub fn claim(
     current.pending_steer = None;
     current.delivery = false;
     Ok((current, ops))
+}
+
+pub fn prepare_comment_followups(
+    db: &Connection,
+    user_item: &mut Value,
+    binding: &FolderBinding,
+    pinned: Option<&str>,
+) -> Result<()> {
+    let Some(references) = user_item
+        .get_mut("references")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    let followups = references
+        .iter_mut()
+        .filter(|reference| reference.get("replyToCommentId").is_some());
+    let mut after_reply_id = None;
+    for reference in followups {
+        let followup = store::CommentFollowup::from_reference(reference).context(
+            "Supply a document, original comment ID, and a nonempty follow-up of up to 4000 bytes.",
+        )?;
+        ensure!(
+            store::document_meta(db, followup.doc_id)?.is_some_and(|doc| {
+                doc.repo_path == binding.folder
+                    || (doc.repo_path.is_empty() && Some(followup.doc_id) == pinned)
+            }),
+            "The original comment is unavailable in this workspace. Review the draft before sending."
+        );
+        let version = followup.version(db)?
+            .context("The original comment is unavailable in this workspace. Review the draft before sending.")?;
+        // Reserve its position relative to visible replies before the provider
+        // can post an answer, even if acceptance arrives after the tool call.
+        let after = match after_reply_id {
+            Some(after) => after,
+            None => db.query_row(
+                "SELECT coalesce(max(id), 0) FROM doc_comment_replies",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+        };
+        after_reply_id = Some(after);
+        reference["commentFollowup"] = json!({"version":version,"afterReplyId":after});
+    }
+    Ok(())
 }
 
 pub fn update(

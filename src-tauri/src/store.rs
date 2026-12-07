@@ -67,7 +67,10 @@ pub fn schema_version(db: &Connection) -> Result<i64> {
 }
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
-    if schema_version(db)? >= SCHEMA_VERSION && has_comment_state_history(db)? {
+    if schema_version(db)? >= SCHEMA_VERSION
+        && has_comment_state_history(db)?
+        && has_comment_followup_order(db)?
+    {
         return Ok(());
     }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
@@ -80,6 +83,8 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
     if !has_comment_state_history(&tx)? {
         ensure_comment_reply_schema(&tx)?;
         ensure_durable_comments_schema(&tx)?;
+    } else if !has_comment_followup_order(&tx)? {
+        ensure_comment_reply_schema(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -198,6 +203,7 @@ pub fn ensure_comment_reply_schema(db: &Connection) -> Result<()> {
             operation_id TEXT NOT NULL,
             reply TEXT NOT NULL,
             version INTEGER NOT NULL,
+            after_reply_id INTEGER,
             UNIQUE(doc_id, session_id, author, operation_id)
          );
          CREATE INDEX IF NOT EXISTS idx_doc_comment_replies_thread ON doc_comment_replies(doc_id, comment_id);",
@@ -213,7 +219,18 @@ pub fn ensure_comment_reply_schema(db: &Connection) -> Result<()> {
              CHECK(author_kind IN ('human', 'agent'));",
         )?;
     }
+    if !has_comment_followup_order(db)? {
+        db.execute_batch("ALTER TABLE doc_comment_replies ADD COLUMN after_reply_id INTEGER;")?;
+    }
     track_artifact_tables(db, &["doc_comment_replies"])
+}
+
+fn has_comment_followup_order(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('doc_comment_replies') WHERE name='after_reply_id')",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn has_comment_state_history(db: &Connection) -> Result<bool> {
@@ -391,6 +408,89 @@ pub fn find_proposal_doc(
     Ok(None)
 }
 
+pub struct CommentFollowup<'a> {
+    pub doc_id: &'a str,
+    pub root_id: &'a str,
+    pub after_reply_id: Option<i64>,
+    reference_id: &'a str,
+    reply: &'a str,
+    sent_version: Option<i64>,
+}
+
+impl<'a> CommentFollowup<'a> {
+    pub fn from_reference(reference: &'a Value) -> Option<Self> {
+        Some(Self {
+            doc_id: reference["docId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())?,
+            root_id: reference["replyToCommentId"]
+                .as_str()
+                .filter(|id| valid_comment_id(id))?,
+            reference_id: reference["id"].as_str().filter(|id| valid_comment_id(id))?,
+            reply: reference["comment"]
+                .as_str()
+                .filter(|reply| !reply.trim().is_empty() && reply.len() <= 4000)?,
+            sent_version: reference["commentFollowup"]["version"].as_i64(),
+            after_reply_id: reference["commentFollowup"]["afterReplyId"].as_i64(),
+        })
+    }
+
+    pub fn version(&self, db: &Connection) -> Result<Option<i64>> {
+        Ok(db.query_row(
+            "SELECT max(version) FROM doc_versions WHERE doc_id = ?1
+             AND EXISTS(SELECT 1 FROM doc_comments WHERE doc_id = ?1 AND comment_id = ?2)",
+            params![self.doc_id, self.root_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn operation_id(&self) -> String {
+        format!("followup:{}", self.reference_id)
+    }
+
+    fn reply_version(&self, head: i64) -> i64 {
+        self.sent_version
+            .filter(|version| (1..=head).contains(version))
+            .unwrap_or(head)
+    }
+
+    pub fn pending_reply(
+        &self,
+        db: &Connection,
+        session: &str,
+        turn: &str,
+    ) -> Result<Option<Value>> {
+        let Some(version) = self.version(db)? else {
+            return Ok(None);
+        };
+        let published: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM doc_comment_replies
+             WHERE doc_id=? AND session_id=? AND author='You' AND operation_id=?)",
+            params![self.doc_id, session, self.operation_id()],
+            |row| row.get(0),
+        )?;
+        Ok((!published).then(|| json!({
+            "comment_id":self.root_id, "reply":self.reply, "version":self.reply_version(version),
+            "session_id":session, "turn_id":turn, "author":"You", "author_kind":"human",
+            "source":"direct", "pending":true
+        })))
+    }
+
+    fn record(&self, db: &Connection, session: &str, turn: &str) -> Result<()> {
+        let Some(version) = self.version(db)? else {
+            return Ok(());
+        };
+        db.execute(
+            "INSERT INTO doc_comment_replies(doc_id, comment_id, session_id, turn_id, author, operation_id, reply, version, author_kind, after_reply_id)
+             VALUES (?, ?, ?, ?, 'You', ?, ?, ?, 'human', ?)
+             ON CONFLICT(doc_id, session_id, author, operation_id) DO NOTHING",
+            params![self.doc_id, self.root_id, session, turn, self.operation_id(), self.reply,
+                self.reply_version(version), self.after_reply_id],
+        )?;
+        Ok(())
+    }
+}
+
 pub fn record_comment(
     db: &Connection,
     doc_id: &str,
@@ -400,6 +500,14 @@ pub fn record_comment(
     reference: &Value,
     fallback_reply: Option<&str>,
 ) -> Result<()> {
+    if reference.get("replyToCommentId").is_some() {
+        if let Some(followup) =
+            CommentFollowup::from_reference(reference).filter(|followup| followup.doc_id == doc_id)
+        {
+            followup.record(db, session_id, turn_id)?;
+        }
+        return Ok(());
+    }
     if !valid_comment_id(comment_id) {
         return Ok(());
     }
@@ -842,7 +950,8 @@ pub fn addressed_comments_in(db: &Connection, doc_id: &str) -> Result<Vec<Value>
          FROM doc_resolved_comments WHERE doc_id = ?1
          UNION ALL
          SELECT comment_id, version, reply, author, id, nullif(session_id, ''), nullif(turn_id, ''),
-                author_kind, 'direct', id, 0
+                author_kind, 'direct', coalesce(after_reply_id, id),
+                CASE WHEN after_reply_id IS NULL THEN 0 ELSE id + 1 END
          FROM doc_comment_replies WHERE doc_id = ?1
          UNION ALL
          SELECT comment_id, coalesce(fallback_version, (SELECT max(version) FROM doc_versions WHERE doc_id = ?1), 0),
