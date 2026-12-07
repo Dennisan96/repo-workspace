@@ -964,3 +964,49 @@ fn claude_interrupt_closes_active_and_late_child_subagents_and_their_tools() {
         })
     );
 }
+
+#[test]
+fn claude_preview_fixture_routes_opaque_receipts_to_the_completed_tool() {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    provider.start("Preview the design").unwrap();
+    provider.receive(fixture(include_str!("fixtures/claude.ndjson"))[1].clone());
+    provider.receive(json!({
+        "type":"assistant","session_id":CLAUDE_SESSION,"message":{"id":"preview-message","content":[
+            {"type":"tool_use","id":"toolu_a","name":"mcp__workspace_artifacts__preview_diagram","input":{}},
+            {"type":"tool_use","id":"toolu_b","name":"mcp__workspace_artifacts__preview_diagram","input":{}},
+            {"type":"tool_use","id":"other","name":"Read","input":{}}
+        ]}
+    }));
+    for (id, token) in [
+        ("toolu_b", "b".repeat(32)),
+        ("toolu_a", "a".repeat(32)),
+        ("other", "a".repeat(32)),
+    ] {
+        let report = json!({"diagramId":id,"image":{},"_workspacePreviewReceipt":token});
+        let actions = provider.receive(json!({
+            "type":"user","session_id":CLAUDE_SESSION,"message":{"content":[
+                {"type":"tool_result","tool_use_id":id,"content":[{"type":"text","text":report.to_string()}]}
+            ]}
+        }));
+        let output = actions.iter().find_map(|action| match action {
+            Action::Output {
+                item_id,
+                output: crate::output_images::Output::Preview(completion),
+            } => Some((item_id, completion)),
+            _ => None,
+        });
+        if id == "other" {
+            assert!(output.is_none());
+        } else {
+            let (item, completion) = output.expect("preview output action");
+            assert_eq!(item, id);
+            assert!(completion.call_id.is_none());
+            assert_eq!(completion.receipt.as_deref(), Some(token.as_str()));
+            assert!(!completion
+                .fallback_report
+                .as_ref()
+                .unwrap()
+                .contains(&token));
+        }
+    }
+}

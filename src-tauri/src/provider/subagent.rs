@@ -74,6 +74,9 @@ impl Child {
                     item["id"] = json!(format!("{}:entry:{}", self.id, item["id"]));
                     item["childId"] = json!(self.id);
                 }
+                Action::Output { item_id, .. } => {
+                    *item_id = format!("{}:entry:{item_id}", self.id);
+                }
                 Action::Request(request) => request["childId"] = json!(self.id),
                 _ => {}
             }

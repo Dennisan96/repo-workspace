@@ -45,6 +45,10 @@ pub enum Action {
         item: Value,
         append: bool,
     },
+    Output {
+        item_id: String,
+        output: crate::output_images::Output,
+    },
     Request(Value),
     RequestClosed(String),
     Settings(Value),
@@ -534,6 +538,7 @@ struct Items {
     showed_text: bool,
     ended_activities: HashMap<String, String>,
     completed_activity_details: HashSet<String>,
+    preview_tools: HashSet<String>,
 }
 
 impl Items {

@@ -163,6 +163,8 @@ fn run(
     let run_id = snapshot.turn.as_ref().expect("claimed turn").run_id.clone();
     let mut worker = Worker {
         db,
+        folder: folder.clone(),
+        identity: identity.clone(),
         session,
         run_id,
         harness,
@@ -194,6 +196,8 @@ fn run(
 
 struct Worker {
     db: Connection,
+    folder: PathBuf,
+    identity: String,
     session: String,
     run_id: String,
     harness: String,
@@ -452,6 +456,7 @@ impl Worker {
             )
         });
         let mut writes = Vec::new();
+        let mut outputs = Vec::new();
         for action in actions {
             match action {
                 Action::Write(message) => writes.push(message),
@@ -490,6 +495,9 @@ impl Worker {
                         qualify_child(&mut item, &self.run_id);
                         self.snapshot.publish(item, append);
                     }
+                }
+                Action::Output { item_id, output } => {
+                    outputs.push((format!("{}:{item_id}", self.run_id), output));
                 }
                 Action::Request(mut request) if self.stopping.is_none() => {
                     qualify_child(&mut request, &self.run_id);
@@ -548,7 +556,7 @@ impl Worker {
         }
         // Journal intent before provider writes. Persist a closed request before its
         // reply can reach the harness, so a duplicate answer cannot be delivered.
-        self.commit()?;
+        self.commit_with_output(&outputs)?;
         if self.snapshot.active() {
             for message in writes {
                 let writer = self.writer.as_ref().expect("active agent writer");
@@ -567,6 +575,13 @@ impl Worker {
     }
 
     fn commit(&mut self) -> Result<()> {
+        self.commit_with_output(&[])
+    }
+
+    fn commit_with_output(
+        &mut self,
+        outputs: &[(String, crate::output_images::Output)],
+    ) -> Result<()> {
         self.text_flush = None;
         if !self.snapshot.active() {
             self.tools.take();
@@ -579,7 +594,14 @@ impl Worker {
                 );
             }
         }
-        session_store::update(&mut self.db, &self.session, &self.saved, &mut self.snapshot)?;
+        session_store::update_with_output(
+            &mut self.db,
+            &self.session,
+            &self.saved,
+            &mut self.snapshot,
+            (&self.folder, &self.identity),
+            outputs,
+        )?;
         self.saved.clone_from(&self.snapshot);
         Ok(())
     }
