@@ -13,6 +13,149 @@ import { setHarness } from './fixtures/agent-settings.mjs'
 const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/uioAAAAASUVORK5CYII='
 const file=name=>({name,mimeType:'image/png',buffer:Buffer.from(png,'base64')})
 
+test('the active session locator copies only the details needed to read each local timeline', {timeout:120_000}, async ()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-locator-'))
+  const repo=join(dir,'dispatch-studio'), data=join(dir,"studio's local sessions")
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const screenshots=process.env.SESSION_MANAGEMENT_SCREENSHOT_DIR
+  let browser, server
+  try {
+    await mkdir(repo)
+    execFileSync('git',['init','--quiet',repo])
+    const fixture=await readFile(new URL('./fixtures/session-management.cjs',import.meta.url))
+    for (const provider of ['codex','claude']) await writeFile(join(dir,provider),fixture,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=data
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    const url='http://127.0.0.1:'+server.httpServer.address().port
+    browser=await chromium.launch({channel:'chrome'})
+    const context=await browser.newContext({viewport:{width:1310,height:830}})
+    await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:url})
+    const page=await context.newPage()
+    page.setDefaultTimeout(9000)
+    await page.goto(url)
+    const button=(name,where=page)=>where.getByRole('button',{name,exact:true})
+    const sidebar=page.getByRole('navigation',{name:'Sessions'})
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+    const info=button('Copy session locator')
+    const copied=page.getByText('Session locator copied.',{exact:true})
+    const manual=page.getByRole('textbox',{name:'Select and copy the session locator'})
+    const sessionId=()=>page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+    const screenshot=async name=>{
+      if (screenshots) await page.screenshot({path:join(screenshots,name+'.png')})
+    }
+    const send=async text=>{
+      await prompt.fill(text)
+      await prompt.press('Enter')
+      await page.getByText('Response complete',{exact:true}).waitFor()
+    }
+    function parse(text,expectedId) {
+      const match=text.match(/^Repo Workspace session ([a-f0-9-]{36})\nData directory: (".+")$/)
+      assert.ok(match,'The clipboard contains only the locator')
+      const [,key,directory]=match
+      assert.equal(key,expectedId)
+      assert.equal(JSON.parse(directory),data)
+      return ['--data-dir', JSON.parse(directory), '--session', key]
+    }
+    function readTimeline(locator,id,...options) {
+      return execFileSync('python3',['scripts/session-log.py',...parse(locator,id),...options],{encoding:'utf8'})
+    }
+    async function copy() {
+      await info.click()
+      await copied.waitFor()
+      return page.evaluate(()=>navigator.clipboard.readText())
+    }
+
+    await chooseWorkspacePath(page,repo)
+    await send('Check the dispatch schedule')
+    const codexId=await sessionId()
+    await prompt.fill('Keep this unsent dispatch draft')
+    const codexLocator=await copy()
+    await screenshot('locator-wide-success')
+    assert.equal(await prompt.inputValue(),'Keep this unsent dispatch draft')
+    assert.match(readTimeline(codexLocator,codexId),/harness\.start\s+\{"harness": "codex"\}/)
+
+    await button('New agent session').click()
+    await chooseWorkspacePath(page,repo)
+    await setHarness(page,'claude')
+    await send('Review the studio notes')
+    const claudeId=await sessionId()
+    assert.notEqual(claudeId,codexId)
+    await prompt.fill('Keep this unsent studio draft')
+    await page.setViewportSize({width:390,height:844})
+    const claudeLocator=await copy()
+    await screenshot('locator-compact-success')
+    const bounds=await info.boundingBox()
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390,JSON.stringify(bounds))
+    const claudeTimeline=readTimeline(claudeLocator,claudeId)
+    assert.match(claudeTimeline,/harness\.start\s+\{"harness": "claude"\}/)
+    assert.doesNotMatch(claudeTimeline,/"harness": "codex"/)
+    assert.doesNotMatch(readTimeline(codexLocator,codexId),/"harness": "claude"/)
+    assert.match(readTimeline(codexLocator,codexId,'--chat'),/Check the dispatch schedule/)
+    assert.match(readTimeline(claudeLocator,claudeId,'--chat'),/Review the studio notes/)
+
+    await context.clearPermissions()
+    await context.grantPermissions(['clipboard-read'],{origin:url})
+    await info.press('Enter')
+    await manual.waitFor()
+    assert.equal(await manual.inputValue(),claudeLocator)
+    assert.equal(await manual.evaluate(input=>input.value.slice(input.selectionStart,input.selectionEnd)),claudeLocator)
+    assert.equal(await prompt.inputValue(),'Keep this unsent studio draft')
+    await screenshot('locator-compact-fallback')
+    await manual.press('Escape')
+    await manual.waitFor({state:'hidden'})
+    assert.ok(await info.evaluate(button=>button===document.activeElement))
+
+    await context.grantPermissions(['clipboard-write'],{origin:url})
+    // Hold a clipboard response until the chat changes to detect stale feedback.
+    await page.evaluate(()=>{
+      navigator.clipboard.writeText=()=>new Promise((_,reject)=>{window.rejectOldClipboard=reject})
+    })
+    await info.click()
+    await button('Show sessions').click()
+    await button('Check the dispatch schedule',sidebar).click()
+    await page.evaluate(()=>{
+      window.rejectOldClipboard(new Error('Clipboard request expired'))
+      delete navigator.clipboard.writeText
+    })
+    assert.equal(await manual.isVisible(),false)
+    assert.equal(await copy(),codexLocator)
+    assert.equal(await prompt.inputValue(),'Keep this unsent dispatch draft')
+
+    await page.setViewportSize({width:1310,height:830})
+    await button('Actions for Check the dispatch schedule',sidebar).press('Enter')
+    const dialog=page.locator('#session-actions')
+    await button('Rename',dialog).press('Enter')
+    const name=dialog.getByRole('textbox',{name:'Session name'})
+    await name.fill('Renamed dispatch notes')
+    await name.press('Enter')
+    await page.locator('#session-title').getByText('Renamed dispatch notes',{exact:true}).waitFor()
+    assert.equal(await copy(),codexLocator)
+    await page.reload()
+    await page.locator('#session-title').getByText('Renamed dispatch notes',{exact:true}).waitFor()
+    assert.equal(await copy(),codexLocator)
+
+    await button('New agent session').click()
+    await page.locator('#session-title').getByText('New session',{exact:true}).waitFor()
+    const emptyId=await sessionId()
+    const trace=join(data,'session-events',emptyId+'.jsonl')
+    // A selected session normally records a UI event. Simulate an older saved session with no event history.
+    for (let attempt=0;; attempt++) {
+      try {await rm(trace);break}
+      catch (error) {if (error.code!=='ENOENT' || attempt>=40) throw error;await pause(50)}
+    }
+    assert.equal(readTimeline(await copy(),emptyId).trim(),'No event trace recorded for this session.')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('the session sidebar manages chat lifecycles and queued images survive turns and a host restart', {timeout:150_000}, async ()=>{
   const dir=await mkdtemp(join(tmpdir(),'workspace-sessions-'))
   const ops=join(dir,'relay-ops'), studio=join(dir,'planning-studio'), data=join(dir,'data')

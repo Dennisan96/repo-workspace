@@ -114,8 +114,18 @@ h1,h2,h3,p,figure {margin:0}
 .theme-option-badge {flex:none;padding:1px 4px;border-radius:var(--radius-sm);background:var(--accent-soft);color:var(--ink);font-size:10px}
 .running-dot {margin-left:auto;width:6px;height:6px;color:var(--side-status-ok,var(--status-ok));background:currentColor;border-radius:50%;flex:none;box-shadow:0 0 0 2px color-mix(in srgb,currentColor 14%,transparent),0 0 8px color-mix(in srgb,currentColor 50%,transparent)}
 .main {grid-column:2;grid-row:1;display:flex;flex-direction:column;min-width:0;min-height:0}
-.topbar {height:var(--topbar-height);flex:none;display:flex;align-items:center;gap:var(--space-gap);padding:0 var(--space-pad);background:var(--surface-frame)}
-#session-title {color:var(--ink-soft);font-size:12px;font-weight:530;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topbar {position:relative;height:var(--topbar-height);flex:none;display:flex;align-items:center;gap:var(--space-gap);padding:0 var(--space-pad);background:var(--surface-frame)}
+.session-heading {position:relative;display:flex;align-items:center;gap:3px;min-width:0}
+#session-title {min-width:0;color:var(--ink-soft);font-size:12px;font-weight:530;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#session-info {flex:none}
+#session-locator-status,#session-locator-fallback {position:absolute;z-index:9;color:var(--ink);font-size:12px}
+#session-locator-status:not(:empty),#session-locator-fallback {border:1px solid var(--border-strong);border-radius:var(--radius-md);background:var(--surface-elevated);box-shadow:var(--shadow-md)}
+#session-locator-status {inset-block-start:calc(50% + var(--topbar-height) / 2);inset-inline-start:0;white-space:nowrap}
+#session-locator-status:not(:empty) {padding:6px 10px}
+#session-locator-fallback {inset-block-start:100%;inset-inline-start:var(--space-pad);width:min(410px,calc(100% - 2 * var(--space-pad)));padding:6px 10px 10px}
+.session-locator-toolbar {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+#session-locator-close {flex:none}
+#session-locator-text {display:block;width:100%;padding:6px 8px;resize:none;font:11px/1.5 var(--mono);user-select:text}
 #header-actions {margin-left:auto;display:flex;align-items:center;gap:3px}
 .document-button,.subagent-trigger {min-height:30px;border-radius:999px;background:var(--fill-subtle);font-size:12px;color:var(--ink-soft);padding:5px 9px}
 .document-button[aria-expanded="true"] {background:var(--fill-hover);color:var(--ink)}
@@ -753,7 +763,6 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
   #sidebar-toggle,#compact-new,#header-actions {flex:none}
   #sidebar-toggle,#compact-new {width:26px}
   #header-actions {gap:2px}
-  #session-title {min-width:0}
   .topbar .document-button {min-height:30px;padding:4px 5px;gap:3px;font-size:11px;white-space:nowrap}
   .topbar .document-button > svg {width:12px;height:12px}
   .topbar .document-updates {font-size:10px;padding:1px 4px}
