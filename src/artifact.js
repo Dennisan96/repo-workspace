@@ -21,7 +21,7 @@ import { mountArtifactRenderer } from './artifact-render.js'
 import { legacyArtifactKind, mountLegacyDiagram } from './legacy-artifact.js'
 import { anchorRect, diagramStage, highlightKey, mountArtifactTargetLookup, readProseSelection, targetRect, targetRects } from './artifact-selection.js'
 
-/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showCodeEvidence?:{openDocumentSource?:Function,syncDocument?:Function}}} callbacks */
+/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showUnsentFeedback?:(feedbackId:string)=>void,showCodeEvidence?:{openDocumentSource?:Function,syncDocument?:Function}}} callbacks */
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,callbacks={}) {
   const {onNewChatForDocument,onSwitchChat}=callbacks
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})
@@ -37,6 +37,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let diagramEditor
   const historyButton=$('document-history')
   let editingRequests=0, feedbackRequests=0, savingText=false
+  const encoder=new TextEncoder()
   const toolbar=$('selection-actions'), review=$('selection-review'), reviewText=$('selection-review-text')
   const scroll=root.querySelector('.scroll')
   preserveCitationCopy(scroll,signal)
@@ -119,6 +120,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
     referenceTarget,locateAnchor,showChatTurn,openLink:url=>invoke('open_link',{url}),
     callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,
+    saveReply:saveCommentFeedback,revealDraft:feedbackId=>callbacks.showUnsentFeedback?.(feedbackId),
   })
   const documentRenderer=mountArtifactRenderer(root,{
     sessionId,onNewChatForDocument,onSwitchChat,hideToolbar,
@@ -994,7 +996,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const target=event.target.closest('[data-diagram-element]')
     let group
     const hit=chat.pendingFeedback().find(reference=>{
-      if (!reference.comment && !reference.suggestion?.editable) return false
+      if (reference.replyToCommentId || (!reference.comment && !reference.suggestion?.editable)) return false
       const resolved=feedbackTarget(reference)
       if (Array.isArray(resolved)) {
         if (!group && resolved.includes(target)) group=reference
@@ -1025,6 +1027,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const openThreads=historical ? [] : comments.openThreads()
     const pending=new Set(chat.pendingFeedback().map(reference=>reference.id))
     for (const reference of historical ? [] : chat.visibleReferences()) {
+      if (reference.replyToCommentId) continue
       if (reference.docId && doc.doc_id && reference.docId!==doc.doc_id) continue
       if (reference.comment && !pending.has(reference.id) && markedComments.has(reference.id)) continue
       const anchor=referenceAnchor(reference)
@@ -1351,6 +1354,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       $('selection-save').click()
     }
   })
+  function saveCommentFeedback(context,value,feedbackId=undefined) {
+    const comment=value.trim()
+    if (context.replyToCommentId && encoder.encode(comment).length>4000) {
+      throw new Error('Reply is too long. Shorten it and try again.')
+    }
+    const missing=referenceNumbers(comment).find(number=>!chat.draftReferences().some(item=>item.number===number))
+    if (missing!==undefined) {
+      throw new Error('Reference '+tokenFor(missing)+' is unavailable. Remove it or choose a reference to insert.')
+    }
+    return chat.saveFeedback({...context,comment},feedbackId)
+  }
   $('selection-save').onclick=async()=>{
     if (!reviewDraft || savingReview) return
     const draft=reviewDraft
@@ -1358,16 +1372,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const value=mode==='diagram' ? reviewText.value.trim() : reviewText.value
     if (mode==='comment') {
       if (!value.trim()) {reviewText.focus();return}
-      const missing=referenceNumbers(value).find(number=>!chat.draftReferences().some(item=>item.number===number))
-      if (missing!==undefined) {
-        $('selection-feedback').textContent='Reference '+tokenFor(missing)+' is unavailable. Remove it or choose a reference to insert.'
-        return
-      }
       try {
-        chat.saveFeedback({...context,comment:value.trim()},feedbackId)
+        const saved=saveCommentFeedback(context,value,feedbackId)
         closeReview()
         window.getSelection().removeAllRanges()
-        draft.anchor.element.closest('[tabindex]')?.focus({preventScroll:true})
+        if (context.replyToCommentId) callbacks.showUnsentFeedback?.(saved.id)
+        else draft.anchor.element.closest('[tabindex]')?.focus({preventScroll:true})
       } catch(error) { $('selection-feedback').textContent=error.message || String(error) }
       return
     }
@@ -1704,6 +1714,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       comments.closePeek()
       comments.close(false)
       if (historical) showVersion(null)
+      if (reference.replyToCommentId) return comments.open(reference.replyToCommentId)
       return locateAnchor(referenceAnchor(reference))
     },
     get loaded(){return loaded},

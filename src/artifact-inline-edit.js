@@ -73,8 +73,9 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     const wasHidden=review.hidden
     const {mode,key,quote,feedbackId}=draft
     const field=mode==='field'
+    const commentLabel=draft.context?.replyToCommentId ? 'Edit unsent reply' : 'Edit unsent comment'
     review.classList.toggle('inline-selection-review',!!draft.inline)
-    $('selection-review-label').textContent=mode==='comment'?(feedbackId?'Edit unsent comment':'Comment for the agent')
+    $('selection-review-label').textContent=mode==='comment'?(feedbackId?commentLabel:'Comment for the agent')
       : mode==='diagram' ? 'Edit '+draft.context.anchor.elementKind+' label'
       : field ? (markdown?'Edit Markdown':key==='title'?'Edit title':key==='body'?'Edit overview':'Edit label') : 'Replacement text'
     $('selection-save').textContent=feedbackId?'Save changes':mode==='comment'?'Save comment':'Save suggestion'
