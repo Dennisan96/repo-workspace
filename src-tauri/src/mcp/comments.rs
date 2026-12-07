@@ -52,9 +52,9 @@ pub(super) fn call(
         TransactionBehavior::Deferred
     })?;
     session_store::require_binding(&tx, session, binding)?;
-    let (pinned, user_item): (Option<String>, String) = tx
+    let (pinned, progress): (Option<String>, String) = tx
         .query_row(
-            "SELECT json_extract(t.intent, '$.documentId'), json_extract(t.progress, '$.userItem')
+            "SELECT json_extract(t.intent, '$.documentId'), t.progress
          FROM turn_runs t JOIN chat_heads h ON h.session = t.session AND h.run = t.run
          WHERE t.session = ? AND t.run = ?",
             [session, run],
@@ -72,7 +72,8 @@ pub(super) fn call(
             "Document is unavailable in this workspace."
         );
     }
-    let user_item: Value = serde_json::from_str(&user_item)?;
+    let progress: Value = serde_json::from_str(&progress)?;
+    let user_item = &progress["userItem"];
     // The provider can call a tool before its turn-start acknowledgment arrives.
     let submitted = user_item["references"]
         .as_array()
@@ -83,7 +84,8 @@ pub(super) fn call(
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .or(pinned.as_deref());
-            target == Some(doc_id.as_str())
+            reference.get("replyToCommentId").is_none()
+                && target == Some(doc_id.as_str())
                 && reference["id"]
                     .as_str()
                     .is_some_and(store::valid_comment_id)
@@ -92,7 +94,7 @@ pub(super) fn call(
                     .is_some_and(|comment| !comment.trim().is_empty())
         });
     if !posting {
-        return list(&tx, &doc_id, (session, run), submitted);
+        return list(&tx, &doc_id, (session, run), submitted, &progress);
     }
     let comment_id = args
         .get("comment_id")
@@ -131,6 +133,7 @@ fn list<'a>(
     doc_id: &str,
     (session, run): (&str, &str),
     submitted: impl Iterator<Item = &'a Value>,
+    progress: &Value,
 ) -> Result<Value> {
     let mut threads = store::document_comments(db, doc_id)?;
     for reference in submitted {
@@ -146,6 +149,36 @@ fn list<'a>(
     for entry in store::addressed_comments_in(db, doc_id)? {
         if let Some(id) = entry["comment_id"].as_str() {
             addresses.entry(id.to_owned()).or_default().push(entry);
+        }
+    }
+    // A tool call can arrive before the provider's acknowledgment is recorded.
+    // Show only the in-flight message to this turn and leave shared replies untouched.
+    let pending = &progress["pendingSteer"];
+    let messages = [
+        (
+            (progress["accepted"] != true).then_some(run),
+            &progress["userItem"]["references"],
+        ),
+        (pending["id"].as_str(), &pending["commentFollowups"]),
+    ];
+    for (turn, references) in messages {
+        let Some(turn) = turn else { continue };
+        for followup in references
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(store::CommentFollowup::from_reference)
+            .filter(|followup| followup.doc_id == doc_id)
+        {
+            if let Some(entry) = followup.pending_reply(db, session, turn)? {
+                let replies = addresses.entry(followup.root_id.to_owned()).or_default();
+                let position = followup.after_reply_id.and_then(|after| {
+                    replies
+                        .iter()
+                        .position(|reply| reply["reply_id"].as_i64().is_some_and(|id| id > after))
+                });
+                replies.insert(position.unwrap_or(replies.len()), entry);
+            }
         }
     }
     let comments: Vec<_> = threads
@@ -179,6 +212,121 @@ fn list<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submitted_followups_are_visible_to_mcp_before_acknowledgment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = session_store::open(root.path())?;
+        for doc_id in ["pinned", "original"] {
+            store::create_document_in(
+                &mut db, doc_id, "/project", "codex", "create", doc_id, "Text",
+            )?;
+            store::record_comment(
+                &db,
+                doc_id,
+                "root",
+                "other-chat",
+                "first-turn",
+                &json!({"id":"root","docId":doc_id,"comment":"Original question?"}),
+                None,
+            )?;
+        }
+        db.execute_batch(
+            "INSERT INTO bindings VALUES ('chat', '/project');
+             INSERT INTO folder_identities VALUES ('chat', 'identity');
+             INSERT INTO chat_heads VALUES ('chat', 1, 'run');",
+        )?;
+        store::post_human_comment_reply(
+            &mut db,
+            "original",
+            "root",
+            "first-answer",
+            "Earlier reply",
+        )?;
+        let mut user_item = json!({"references":[{
+            "id":"follow-up","docId":"original","replyToCommentId":"root","comment":"What about this?"
+        }]});
+        let binding = session_store::FolderBinding {
+            folder: "/project".into(),
+            identity: "identity".into(),
+        };
+        session_store::prepare_comment_followups(&db, &mut user_item, &binding, Some("pinned"))?;
+        let reference = &user_item["references"][0];
+        db.execute(
+            "INSERT INTO turn_runs VALUES ('run', 'chat', ?, ?, 1)",
+            [
+                json!({"documentId":"pinned","folder":"/project"}).to_string(),
+                json!({"accepted":false,"userItem":user_item}).to_string(),
+            ],
+        )?;
+        let invoke = |db: &mut Connection, name, arguments| {
+            call(
+                db,
+                "codex",
+                &json!({"name":name,"arguments":arguments}),
+                ("chat", "run"),
+                &binding,
+            )
+        };
+        assert_eq!(
+            invoke(&mut db, "list_comments", json!({}))?["comments"][0]["replies"],
+            json!([])
+        );
+        let comments = invoke(&mut db, "list_comments", json!({"doc_id":"original"}))?;
+        assert_eq!(comments["comments"].as_array().unwrap().len(), 1);
+        let thread = &comments["comments"][0];
+        assert_eq!(thread["comment_id"], "root");
+        assert_eq!(thread["reference"]["comment"], "Original question?");
+        assert_eq!(thread["replies"][0]["reply"], "Earlier reply");
+        assert_eq!(thread["replies"][1]["reply"], "What about this?");
+        assert_eq!(thread["replies"][1]["pending"], true);
+        assert_eq!(store::addressed_comments_in(&db, "original")?.len(), 1);
+        assert!(invoke(&mut db, "reply_to_comment", json!({
+            "doc_id":"original","comment_id":"follow-up","reply":"Wrong target","operation_id":"wrong"
+        })).is_err());
+        let answer = invoke(
+            &mut db,
+            "reply_to_comment",
+            json!({
+                "doc_id":"original","comment_id":"root","reply":"Agent answer","operation_id":"answer"
+            }),
+        )?;
+        assert_eq!(answer["comment_id"], "root");
+
+        let comments = invoke(&mut db, "list_comments", json!({"doc_id":"original"}))?;
+        assert_eq!(comments["comments"][0]["replies"][1]["pending"], true);
+        assert_eq!(
+            comments["comments"][0]["replies"][2]["reply"],
+            "Agent answer"
+        );
+        // A steer can also be visible while its acknowledgment is pending.
+        db.execute(
+            "UPDATE turn_runs SET progress = ?",
+            [json!({"accepted":true,"userItem":{},
+                "pendingSteer":{"id":"steer","commentFollowups":[reference]}})
+            .to_string()],
+        )?;
+        let comments = invoke(&mut db, "list_comments", json!({"doc_id":"original"}))?;
+        assert_eq!(comments["comments"][0]["replies"][1]["turn_id"], "steer");
+        assert_eq!(store::addressed_comments_in(&db, "original")?.len(), 2);
+        store::record_comment(
+            &db,
+            "original",
+            "follow-up",
+            "chat",
+            "steer",
+            reference,
+            None,
+        )?;
+        // The same reference can be present in a resubmitted message.
+        let comments = invoke(&mut db, "list_comments", json!({"doc_id":"original"}))?;
+        let replies = comments["comments"][0]["replies"].as_array().unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[1]["author_kind"], "human");
+        assert!(replies[1]["pending"].is_null());
+        assert_eq!(replies[2]["reply"], "Agent answer");
+        Ok(())
+    }
 
     #[test]
     fn comments_use_the_pinned_document_and_upgrade_existing_workspaces() -> Result<()> {

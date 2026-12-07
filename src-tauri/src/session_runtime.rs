@@ -458,6 +458,13 @@ impl Worker {
             &self.harness,
             interrupt,
         )?;
+        let pinned = session_store::turn_doc_id(&tx, &self.session, target_run_id)?;
+        session_store::prepare_comment_followups(
+            &tx,
+            &mut submission.user_item,
+            &submission.binding,
+            pinned.as_deref(),
+        )?;
         let id = submission.run_id;
         let items = self.snapshot.chat["items"].as_array().expect("chat items");
         ensure!(
@@ -488,6 +495,13 @@ impl Worker {
                 id: id.clone(),
                 text,
                 image_ids,
+                comment_followups: user_item["references"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|reference| reference.get("replyToCommentId").is_some())
+                    .cloned()
+                    .collect(),
                 draft_version: draft_version.clone(),
             });
             Some(SteerInput {
