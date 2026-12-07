@@ -279,11 +279,20 @@ impl Claude {
                 if Self::accept(cx, out) {
                     let start = out.len();
                     request(cx, m, out);
-                    if let Some(child) = string(&m["request"]["agent_id"])
+                    let native = &m["request"];
+                    let tool_id = string(&native["tool_use_id"]);
+                    if let Some(child) = string(&native["agent_id"])
                         .and_then(|agent| self.task_tools.get(agent))
-                        .and_then(|tool| self.children.get(tool))
+                        .and_then(|tool| self.children.get_mut(tool))
                     {
+                        child
+                            .view
+                            .items
+                            .claude_tools
+                            .extend(tool_id.map(str::to_owned));
                         child.view.route(&mut out[start..]);
+                    } else if native["agent_id"].is_null() {
+                        cx.items.claude_tools.extend(tool_id.map(str::to_owned));
                     }
                 }
             }
@@ -356,6 +365,8 @@ impl Claude {
                         || !self.task_tools.values().any(|tool| tool == id)
                     {
                         tool_result(&mut cx.items, result, out);
+                    } else {
+                        media::emit(id, media::blocks(&result["content"]), out);
                     }
                 }
             }
@@ -593,7 +604,7 @@ fn stream(items: &mut Items, current: &mut Option<String>, event: &Value, out: &
 }
 
 fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
-    if let Some(id) = string(&result["tool_use_id"]) {
+    if let Some(id) = string(&result["tool_use_id"]).filter(|id| items.claude_tools.contains(*id)) {
         let state = if result["is_error"] == true {
             "Failed"
         } else {
@@ -607,6 +618,8 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
                     crate::preview_receipts::Completion::from_content(None, &result["content"]),
                 ),
             });
+        } else {
+            media::emit(id, media::blocks(&result["content"]), out);
         }
     }
 }
@@ -697,6 +710,7 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
             }
             Some("tool_use") => {
                 if let (Some(id), Some(name)) = (string(&part["id"]), string(&part["name"])) {
+                    items.claude_tools.insert(id.into());
                     if name == "mcp__workspace_artifacts__preview_diagram" {
                         items.preview_tools.insert(id.into());
                     }

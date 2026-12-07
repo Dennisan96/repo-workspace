@@ -4,7 +4,10 @@ use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 use rusqlite::{params, Connection, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Cursor, path::Path};
+use std::{
+    io::Cursor,
+    path::{Path, PathBuf},
+};
 
 mod markdown;
 pub use markdown::capture as capture_markdown;
@@ -15,11 +18,10 @@ pub const MAX_TURN_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGES: usize = 16;
 const MAX_DIMENSION: u32 = 4096;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_PARTS_PER_ITEM: usize = 128;
+pub const MAX_PARTS_PER_ITEM: usize = 128;
 
 // Only carried by in-process provider actions. Transcript metadata is built by the store.
 #[derive(Debug, PartialEq)]
-#[allow(dead_code)] // Workspace and unavailable sources are used by provider normalization.
 pub enum Source {
     Inline {
         mime: String,
@@ -29,7 +31,19 @@ pub enum Source {
         path: String,
         sha256: Option<String>,
     },
+    Generated {
+        base64: Option<String>,
+        artifact: Option<ProviderArtifact>,
+        missing: Unavailable,
+    },
     Unavailable(Unavailable),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ProviderArtifact {
+    pub path: PathBuf,
+    // None uses the session's existing workspace binding.
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +55,11 @@ pub enum Unavailable {
     Missing,
     Changed,
     TurnLimit,
+    ProviderReference,
+    ProviderRedacted,
+    ProviderTruncated,
+    ProviderFailed,
+    ProviderInterrupted,
 }
 
 impl Unavailable {
@@ -53,12 +72,18 @@ impl Unavailable {
             Self::Missing => "Image content is unavailable.",
             Self::Changed => "Image source changed before it could be saved.",
             Self::TurnLimit => "Turn image limit reached.",
+            Self::ProviderReference => {
+                "The provider did not supply bytes for this image reference."
+            }
+            Self::ProviderRedacted => "The provider withheld this result.",
+            Self::ProviderTruncated => "The provider truncated this image result.",
+            Self::ProviderFailed => "Image generation failed.",
+            Self::ProviderInterrupted => "Image generation was interrupted.",
         }
     }
 }
 
 #[derive(Debug, PartialEq)]
-#[allow(dead_code)] // Provider normalization emits ordered native parts.
 pub enum Content {
     Text(String),
     Image {
@@ -75,7 +100,6 @@ pub struct Part {
 
 #[derive(Debug, PartialEq)]
 pub enum Output {
-    #[allow(dead_code)] // Provider normalization emits ordered native parts.
     Parts(Vec<Part>),
     Preview(preview_receipts::Completion),
 }
@@ -231,37 +255,29 @@ fn load(source: &Source, folder: Option<(&Path, &str)>) -> Result<Validated, Una
     match source {
         Source::Inline { mime, base64 } => inline(mime, base64),
         Source::Unavailable(reason) => Err(*reason),
+        Source::Generated {
+            base64,
+            artifact,
+            missing,
+        } => {
+            let inline = base64.as_deref().map(|data| {
+                if data.len() > MAX_ENCODED {
+                    return Err(Unavailable::TooLarge);
+                }
+                let bytes = STANDARD.decode(data).map_err(|_| Unavailable::Invalid)?;
+                validate(bytes, None)
+            });
+            match inline {
+                Some(Ok(image)) => Ok(image),
+                original => artifact.as_ref().map_or_else(
+                    || original.unwrap_or(Err(*missing)),
+                    |artifact| load_artifact(artifact, folder),
+                ),
+            }
+        }
         Source::Workspace { path, sha256 } => {
             let (folder, identity) = folder.ok_or(Unavailable::Unsupported)?;
-            let repo = Repository::open(folder, identity).map_err(|_| Unavailable::Changed)?;
-            // Native tool results can include absolute paths inside the bound folder.
-            let path = Path::new(path);
-            let relative = if path.is_absolute() {
-                path.strip_prefix(folder)
-                    .map_err(|_| Unavailable::Unsupported)?
-            } else {
-                path
-            };
-            let bytes = repo
-                .read_regular(
-                    relative.to_str().ok_or(Unavailable::Unsupported)?,
-                    MAX_BYTES,
-                )
-                .map_err(|error| {
-                    if let Some(error) =
-                        error.downcast_ref::<crate::repo_markdown::RegularReadError>()
-                    {
-                        return match error {
-                            crate::repo_markdown::RegularReadError::TooLarge(_) => {
-                                Unavailable::TooLarge
-                            }
-                            crate::repo_markdown::RegularReadError::Changed => Unavailable::Changed,
-                        };
-                    }
-                    Unavailable::Missing
-                })?
-                .ok_or(Unavailable::Missing)?;
-            repo.path().map_err(|_| Unavailable::Changed)?;
+            let bytes = read_path(folder, identity, Path::new(path))?;
             if sha256
                 .as_ref()
                 .is_some_and(|expected| !expected.eq_ignore_ascii_case(&digest(&bytes)))
@@ -271,6 +287,45 @@ fn load(source: &Source, folder: Option<(&Path, &str)>) -> Result<Validated, Una
             validate(bytes, None)
         }
     }
+}
+
+fn load_artifact(
+    artifact: &ProviderArtifact,
+    folder: Option<(&Path, &str)>,
+) -> Result<Validated, Unavailable> {
+    let bytes = if let Some(root) = &artifact.root {
+        let identity = crate::workspace::folder_identity(root).map_err(|_| Unavailable::Missing)?;
+        read_path(root, &identity, &artifact.path)?
+    } else {
+        let (root, identity) = folder.ok_or(Unavailable::Unsupported)?;
+        read_path(root, identity, &artifact.path)?
+    };
+    validate(bytes, None)
+}
+
+fn read_path(root: &Path, identity: &str, path: &Path) -> Result<Vec<u8>, Unavailable> {
+    let repo = Repository::open(root, identity).map_err(|_| Unavailable::Changed)?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root)
+            .map_err(|_| Unavailable::Unsupported)?
+    } else {
+        path
+    };
+    let bytes = repo
+        .read_regular(
+            relative.to_str().ok_or(Unavailable::Unsupported)?,
+            MAX_BYTES,
+        )
+        .map_err(
+            |error| match error.downcast_ref::<crate::repo_markdown::RegularReadError>() {
+                Some(crate::repo_markdown::RegularReadError::TooLarge(_)) => Unavailable::TooLarge,
+                Some(crate::repo_markdown::RegularReadError::Changed) => Unavailable::Changed,
+                None => Unavailable::Missing,
+            },
+        )?
+        .ok_or(Unavailable::Missing)?;
+    repo.path().map_err(|_| Unavailable::Changed)?;
+    Ok(bytes)
 }
 
 struct Budget {
@@ -326,7 +381,30 @@ impl Budget {
                     } else {
                         load(source, folder)
                     };
-                    self.image_part(db, session, input.slot, caption.as_deref(), image)?
+                    let source_path = match (source, &image) {
+                        (
+                            Source::Generated {
+                                artifact: Some(artifact),
+                                base64,
+                                ..
+                            },
+                            Ok(image),
+                        ) if base64.is_none()
+                            || load_artifact(artifact, folder)
+                                .is_ok_and(|saved| saved.bytes == image.bytes) =>
+                        {
+                            artifact.path.to_str()
+                        }
+                        _ => None,
+                    };
+                    let mut part =
+                        self.image_part(db, session, input.slot, caption.as_deref(), image)?;
+                    if part["imageId"].is_string() {
+                        if let Some(path) = source_path {
+                            part["sourcePath"] = json!(path);
+                        }
+                    }
+                    part
                 }
             };
             match index {

@@ -1,3 +1,8 @@
+#[path = "codex/media.rs"]
+mod output;
+use output::{Scope, Transcript};
+use std::time::Duration;
+
 use super::*;
 
 pub(super) static REGISTRATION: Registration = Registration {
@@ -162,9 +167,27 @@ pub(super) struct Codex {
     next_attachment: usize,
     pending_steer: Option<(String, String)>,
     next_steer: usize,
+    transcript: Transcript,
+    terminal: Option<Reconciliation>,
+    history: HashMap<String, HistoryRequest>,
+    queried: HashSet<(String, String)>,
+    next_history: usize,
+}
+
+struct Reconciliation {
+    grace: Instant,
+    deadline: Instant,
+}
+
+struct HistoryRequest {
+    thread: String,
+    turn: String,
+    page: u8,
 }
 
 struct CodexChild {
+    thread: String,
+    transcript: Transcript,
     view: Child,
     turn: Option<String>,
     saw_task: bool,
@@ -208,6 +231,7 @@ impl Adapter for Codex {
     fn receive(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
         if m.get("method").is_none() {
             self.response(cx, m, out);
+            self.reconcile(cx, out);
             return;
         }
         if cx.identity.is_none() {
@@ -228,7 +252,10 @@ impl Adapter for Codex {
                 Some("Codex sent too many events before accepting the prompt.".into()),
                 out,
             ),
-            Phase::Accepted => self.event(cx, &m, out),
+            Phase::Accepted => {
+                self.event(cx, &m, out);
+                self.reconcile(cx, out);
+            }
             _ => {}
         }
     }
@@ -243,12 +270,45 @@ impl Adapter for Codex {
         }
     }
 
+    fn settle_deadline(&self) -> Option<Instant> {
+        self.terminal.as_ref().map(|terminal| {
+            let pending_generation = self.transcript.pending_generation()
+                || self
+                    .children
+                    .values()
+                    .any(|child| child.transcript.pending_generation());
+            if self.history.is_empty() && !pending_generation {
+                terminal.grace
+            } else {
+                terminal.deadline
+            }
+        })
+    }
+
+    fn settle(&mut self, cx: &mut Context, out: &mut Vec<Action>) {
+        if self.terminal.take().is_some() {
+            self.history.clear();
+            self.flush_output(out);
+            cx.finish(None, out);
+        }
+    }
+
+    fn flush_output(&mut self, out: &mut Vec<Action>) {
+        self.transcript.finish(out);
+        for child in self.children.values_mut() {
+            child.flush_output(out);
+        }
+    }
+
     fn steer(
         &mut self,
         cx: &mut Context,
         steer: SteerInput,
         out: &mut Vec<Action>,
     ) -> Result<(), String> {
+        if self.terminal.is_some() {
+            return Err("This turn has ended.".into());
+        }
         if self.pending_steer.is_some() {
             return Err("Codex is still confirming the previous steer.".into());
         }
@@ -278,6 +338,10 @@ impl Adapter for Codex {
 impl Codex {
     fn response(&mut self, cx: &mut Context, m: Value, out: &mut Vec<Action>) {
         let result = &m["result"];
+        if let Some(request) = string(&m["id"]).and_then(|id| self.history.remove(id)) {
+            self.history_page(cx, request, result, out);
+            return;
+        }
         if self
             .pending_steer
             .as_ref()
@@ -582,13 +646,18 @@ impl Codex {
             return;
         }
         if m["id"].is_string() || m["id"].as_i64().is_some() {
-            request(cx, m, out);
+            if self.terminal.is_none() {
+                request(cx, m, out);
+            }
             return;
         }
         match method {
             "serverRequest/resolved" => cx.close_request(&p["requestId"], out),
             "item/agentMessage/delta" | "item/plan/delta" => {
                 if let (Some(id), Some(delta)) = (string(&p["itemId"]), p["delta"].as_str()) {
+                    if method == "item/agentMessage/delta" && !cx.items.complete_text.contains(id) {
+                        self.transcript.answer(id, &Value::Null);
+                    }
                     cx.items.text(id, delta, true, false, out);
                 }
             }
@@ -596,7 +665,8 @@ impl Codex {
                 self.parent_item(cx, &p["item"], method == "item/completed", out)
             }
             "turn/completed" => self.complete(cx, &p["turn"], out),
-            "error" if p["willRetry"] != true => {
+            "error" if p["willRetry"] != true && self.terminal.is_none() => {
+                self.flush_output(out);
                 let error = cx.setting_recovery(codex_error(&p["error"], "Codex failed."));
                 cx.finish(Some(error), out);
             }
@@ -626,6 +696,8 @@ impl Codex {
             self.children.insert(
                 id.into(),
                 CodexChild {
+                    thread: id.into(),
+                    transcript: Transcript::default(),
                     view: Child::new(id),
                     turn: None,
                     saw_task: false,
@@ -657,7 +729,7 @@ impl Codex {
                 || (child.turn.is_none() && turn["status"] == "inProgress")
             {
                 child.turn = Some(turn_id.into());
-                child.turn_items(turn, turn["status"] != "inProgress", out);
+                child.turn_items(&cx.cwd, turn, turn["status"] != "inProgress", out);
             }
         }
     }
@@ -733,7 +805,22 @@ impl Codex {
                 }
                 item(&mut cx.items, i, completed, out);
             }
-            _ => item(&mut cx.items, i, completed, out),
+            _ => {
+                item(&mut cx.items, i, completed, out);
+                if let Some(thread) = parent {
+                    self.transcript.item(
+                        Scope {
+                            thread,
+                            turn: self.turn_id.as_deref(),
+                            parent: true,
+                        },
+                        &cx.cwd,
+                        i,
+                        completed,
+                        out,
+                    );
+                }
+            }
         }
     }
 
@@ -741,9 +828,13 @@ impl Codex {
         for completed in elements(&turn["items"]) {
             self.parent_item(cx, completed, true, out);
         }
+        if self.terminal.is_some() {
+            return;
+        }
         let error = match turn["status"].as_str() {
             Some("completed") => None,
             Some("interrupted") => {
+                self.flush_output(out);
                 cx.end(
                     Action::Interrupted(codex_error(&turn["error"], "Turn stopped.")),
                     out,
@@ -756,7 +847,117 @@ impl Codex {
             ))),
             _ => Some("Codex did not report a recognized terminal turn status.".into()),
         };
-        cx.finish(error, out);
+        if cx.private || cx.stopping || turn["status"] != "completed" {
+            self.flush_output(out);
+            cx.finish(error, out);
+            return;
+        }
+        // The workspace launches one app-server per turn. Keep its connection
+        // open briefly for late notifications and exact-turn history reads.
+        cx.close_requests(out);
+        let now = Instant::now();
+        self.terminal = Some(Reconciliation {
+            grace: now + Duration::from_millis(160),
+            deadline: now + Duration::from_millis(900),
+        });
+    }
+
+    fn reconcile(&mut self, cx: &Context, out: &mut Vec<Action>) {
+        if self.terminal.is_none() {
+            return;
+        }
+        let mut scopes = Vec::new();
+        if self.transcript.needs_history() {
+            if let (Some(thread), Some(turn)) = (&cx.identity, &self.turn_id) {
+                scopes.push((thread.clone(), turn.clone()));
+            }
+        }
+        for (thread, child) in &self.children {
+            if child.transcript.needs_history() {
+                if let Some(turn) = &child.turn {
+                    scopes.push((thread.clone(), turn.clone()));
+                }
+            }
+        }
+        for (thread, turn) in scopes {
+            if self.queried.len() >= crate::output_images::MAX_IMAGES {
+                break;
+            }
+            if self.queried.insert((thread.clone(), turn.clone())) {
+                self.request_history(
+                    HistoryRequest {
+                        thread,
+                        turn,
+                        page: 1,
+                    },
+                    None,
+                    out,
+                );
+            }
+        }
+    }
+
+    fn request_history(
+        &mut self,
+        request: HistoryRequest,
+        cursor: Option<&str>,
+        out: &mut Vec<Action>,
+    ) {
+        let id = format!("workspace-output-history-{}", self.next_history);
+        self.next_history += 1;
+        out.push(rpc(
+            &id,
+            "thread/items/list",
+            json!({
+                "threadId": request.thread, "turnId": request.turn, "limit": 16,
+                "sortDirection": "desc", "cursor": cursor
+            }),
+        ));
+        self.history.insert(id, request);
+    }
+
+    fn history_page(
+        &mut self,
+        cx: &mut Context,
+        mut request: HistoryRequest,
+        result: &Value,
+        out: &mut Vec<Action>,
+    ) {
+        for entry in elements(&result["data"])
+            .take(16)
+            .filter(|entry| entry["turnId"] == request.turn)
+        {
+            let item = &entry["item"];
+            if Some(request.thread.as_str()) == cx.identity.as_deref() {
+                if self.transcript.wants(item) {
+                    self.parent_item(cx, item, true, out);
+                }
+            } else if let Some(child) = self
+                .children
+                .get_mut(&request.thread)
+                .filter(|child| child.turn.as_deref() == Some(request.turn.as_str()))
+            {
+                if child.transcript.wants(item) {
+                    child.transcript_item(&cx.cwd, item, true, out);
+                }
+            }
+        }
+        let pending = if Some(request.thread.as_str()) == cx.identity.as_deref() {
+            self.transcript.needs_history()
+        } else {
+            self.children.get(&request.thread).is_some_and(|child| {
+                child.turn.as_deref() == Some(request.turn.as_str())
+                    && child.transcript.needs_history()
+            })
+        };
+        if pending && request.page < 3 {
+            if let Some(cursor) =
+                string(&result["nextCursor"]).filter(|cursor| cursor.len() <= 2048)
+            {
+                request.page += 1;
+                self.request_history(request, Some(cursor), out);
+            }
+        }
     }
 }
 
@@ -797,13 +998,25 @@ impl CodexChild {
         }
     }
 
-    fn turn_items(&mut self, turn: &Value, complete: bool, out: &mut Vec<Action>) {
+    fn flush_output(&mut self, out: &mut Vec<Action>) {
+        let start = out.len();
+        self.transcript.finish(out);
+        self.view.route(&mut out[start..]);
+    }
+
+    fn turn_items(&mut self, cwd: &Path, turn: &Value, complete: bool, out: &mut Vec<Action>) {
         for entry in elements(&turn["items"]) {
-            self.transcript_item(entry, complete, out);
+            self.transcript_item(cwd, entry, complete, out);
         }
     }
 
-    fn transcript_item(&mut self, entry: &Value, complete: bool, out: &mut Vec<Action>) {
+    fn transcript_item(
+        &mut self,
+        cwd: &Path,
+        entry: &Value,
+        complete: bool,
+        out: &mut Vec<Action>,
+    ) {
         let start = out.len();
         if entry["type"] == "userMessage" {
             let text = join_details(elements(&entry["content"]).filter_map(|part| {
@@ -821,6 +1034,17 @@ impl CodexChild {
             }
         } else {
             item(&mut self.view.items, entry, complete, out);
+            self.transcript.item(
+                Scope {
+                    thread: &self.thread,
+                    turn: self.turn.as_deref(),
+                    parent: false,
+                },
+                cwd,
+                entry,
+                complete,
+                out,
+            );
         }
         self.view.route(&mut out[start..]);
         if !self.saw_task && entry["type"] == "userMessage" {
@@ -841,9 +1065,13 @@ impl CodexChild {
         let turn_id = string(&p["turnId"]).or_else(|| string(&turn["id"]));
         if method == "turn/started" {
             if let Some(id) = turn_id {
+                if self.turn.as_deref().is_some_and(|previous| previous != id) {
+                    self.flush_output(out);
+                    self.transcript = Transcript::default();
+                }
                 self.turn = Some(id.into());
                 self.view.header(None, None, Some("Running"), out);
-                self.turn_items(turn, false, out);
+                self.turn_items(&cx.cwd, turn, false, out);
             }
             return;
         }
@@ -861,15 +1089,25 @@ impl CodexChild {
                 "serverRequest/resolved" => cx.close_request(&p["requestId"], out),
                 "thread/status/changed" => return self.thread_status(&p["status"], out),
                 "item/started" | "item/completed" => {
-                    return self.transcript_item(&p["item"], method == "item/completed", out);
+                    return self.transcript_item(
+                        &cx.cwd,
+                        &p["item"],
+                        method == "item/completed",
+                        out,
+                    );
                 }
                 "item/agentMessage/delta" | "item/plan/delta" => {
                     if let (Some(id), Some(delta)) = (string(&p["itemId"]), p["delta"].as_str()) {
+                        if method == "item/agentMessage/delta"
+                            && !self.view.items.complete_text.contains(id)
+                        {
+                            self.transcript.answer(id, &Value::Null);
+                        }
                         self.view.items.text(id, delta, true, false, out);
                     }
                 }
                 "turn/completed" => {
-                    self.turn_items(turn, true, out);
+                    self.turn_items(&cx.cwd, turn, true, out);
                     let state = match turn["status"].as_str() {
                         Some("completed") => Some("Done"),
                         Some("failed") => Some("Failed"),
@@ -1054,8 +1292,14 @@ fn unsupported(cx: &mut Context, id: &Value, method: &str, out: &mut Vec<Action>
 
 fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
     let Some(id) = string(&i["id"]) else { return };
-    let state = if !completed {
+    let state = if !completed
+        || matches!(
+            i["status"].as_str(),
+            Some("inProgress" | "in_progress" | "generating")
+        ) {
         "Working"
+    } else if i["success"] == false {
+        "Failed"
     } else {
         match i["status"].as_str() {
             Some("failed" | "errored") => "Failed",
@@ -1080,6 +1324,19 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
             "Edit files".into(),
             join_details(elements(&i["changes"]).map(|change| str_or_empty(&change["path"]))),
         ),
+        Some("imageGeneration") => (
+            "Generate image".into(),
+            if i["failure"]["type"] == "usageLimitExceeded" {
+                "The provider's image generation limit was reached.".into()
+            } else {
+                String::new()
+            },
+        ),
+        Some("imageView") => ("View image".into(), str_or_empty(&i["path"]).into()),
+        Some("functionCallOutput") => (
+            string(&i["name"]).unwrap_or("Function result").into(),
+            str_or_empty(&i["namespace"]).into(),
+        ),
         Some("mcpToolCall" | "dynamicToolCall") => (
             string(&i["tool"]).unwrap_or("Call tool").to_owned(),
             str_or_empty(&i["server"]).into(),
@@ -1103,20 +1360,4 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
         _ => return,
     };
     items.activity(id, Some(&title), &detail, state, out);
-    if completed
-        && state == "Done"
-        && i["type"] == "mcpToolCall"
-        && i["server"] == "workspace_artifacts"
-        && i["tool"] == "preview_diagram"
-    {
-        out.push(Action::Output {
-            item_id: id.into(),
-            output: crate::output_images::Output::Preview(
-                crate::preview_receipts::Completion::from_content(
-                    Some(id),
-                    &i["result"]["content"],
-                ),
-            ),
-        });
-    }
 }
