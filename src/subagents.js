@@ -13,7 +13,7 @@ function displayStatus(node,state) {
   node.dataset.state=statusStyle(state)
 }
 
-export function mountSubagents(root,openLink) {
+export function mountSubagents(root,openLink,images) {
   const button=element('button','subagent-trigger')
   const summary=element('span','subagent-count')
   button.type='button'
@@ -32,15 +32,16 @@ export function mountSubagents(root,openLink) {
   const rows=new Map(), children=new Map(), messages=new Map(), pending=new Map(), errors=new Map()
   const follow=mountChatScroll(scroll,$('subagent-jump'),history)
   const anchors=new Map()
-  let tools=mountToolHistory(history), selected, needsInput=0
+  let tools=mountToolHistory(history,images), selected, needsInput=0
 
   function select(id) {
     if (selected && dialog.open && scroll.clientHeight) anchors.set(selected,follow.capture())
     selected=id
     for (const view of messages.values()) view.renderer?.dispose()
     messages.clear()
+    images.clear(history)
     history.replaceChildren()
-    tools=mountToolHistory(history)
+    tools=mountToolHistory(history,images)
     follow.pause()
     list.hidden=Boolean(id)
     transcript.hidden=!id
@@ -64,6 +65,7 @@ export function mountSubagents(root,openLink) {
     const ids=new Set(entries.map(entry=>entry.id))
     for (const [id,view] of messages) {
       if (!ids.has(id)) {
+        images.clear(view.card)
         view.renderer?.dispose()
         messages.delete(id)
       }
@@ -81,7 +83,10 @@ export function mountSubagents(root,openLink) {
         messages.set(entry.id,view)
       }
       const text=entry.text || ''
-      if (view.renderer) view.renderer.render(text,entry.id===live)
+      if (view.renderer) {
+        view.renderer.render(text,entry.id===live)
+        images.renderOutput(view.card,entry.parts)
+      }
       else if (view.text!==text) view.body.textContent=text
       view.text=text
       return view.card

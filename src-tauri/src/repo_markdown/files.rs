@@ -16,6 +16,23 @@ use std::{
 pub const LIMIT: u64 = 512_000;
 const READ_FILE: i32 = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
 
+#[derive(Debug)]
+pub enum RegularReadError {
+    TooLarge(usize),
+    Changed,
+}
+
+impl std::fmt::Display for RegularReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(limit) => write!(f, "The source exceeds {limit} bytes."),
+            Self::Changed => f.write_str("The file changed while it was being read. Try again."),
+        }
+    }
+}
+
+impl std::error::Error for RegularReadError {}
+
 pub struct Repository {
     root: File,
     path: PathBuf,
@@ -242,20 +259,20 @@ impl Repository {
         );
         ensure!(
             before.len() <= limit as u64,
-            "The source exceeds {limit} bytes."
+            RegularReadError::TooLarge(limit)
         );
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
             .take(limit as u64 + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= limit, "The source exceeds {limit} bytes.");
-        let current = raw_open(&directory, &filename, READ_FILE, 0)
-            .context("The file changed while it was being read. Try again.")?;
+        ensure!(bytes.len() <= limit, RegularReadError::TooLarge(limit));
+        let current =
+            raw_open(&directory, &filename, READ_FILE, 0).context(RegularReadError::Changed)?;
         ensure!(
             before.len() == bytes.len() as u64
                 && same_state(&before, &file.metadata()?)
                 && same_state(&before, &current.metadata()?),
-            "The file changed while it was being read. Try again."
+            RegularReadError::Changed
         );
         Ok(Some(bytes))
     }

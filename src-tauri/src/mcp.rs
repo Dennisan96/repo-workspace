@@ -925,7 +925,16 @@ fn tool_result(
         let doc_id = resolve_document(db, &params["arguments"], session_run)?;
         let request = preview_request(db, doc_id.as_deref(), params["arguments"].clone())?;
         let root = root.context("Diagram preview needs a workspace data directory.")?;
-        let preview = diagram_preview::render(db, session, doc_id.as_deref(), request, root, run)?;
+        let mut preview =
+            diagram_preview::render(db, session, doc_id.as_deref(), request, root, run)?;
+        let call_id = (author == "codex")
+            .then(|| params["_meta"]["callId"].as_str())
+            .flatten();
+        // A full image remains usable in the MCP result even if receipt storage fails.
+        if let Err(error) = crate::preview_receipts::stage(db, session, run, call_id, &mut preview)
+        {
+            eprintln!("Could not save diagram preview receipt: {error}");
+        }
         return Ok(json!({"content":[
             {"type":"text","text":preview.report.to_string()},
             {"type":"image","mimeType":"image/png","data":preview.png}

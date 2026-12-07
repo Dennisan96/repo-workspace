@@ -634,19 +634,29 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
         } else {
             "Done"
         };
-        let content = &result["content"];
-        let parts;
-        let output = if let Some(text) = content.as_str() {
-            text
+        if items.preview_tools.contains(id) && state == "Done" {
+            items.activity(id, None, "", state, out);
+            out.push(Action::Output {
+                item_id: id.into(),
+                output: crate::output_images::Output::Preview(
+                    crate::preview_receipts::Completion::from_content(None, &result["content"]),
+                ),
+            });
         } else {
-            parts = join_details(elements(content).filter_map(|part| {
-                (part["type"] == "text")
-                    .then_some(part["text"].as_str())
-                    .flatten()
-            }));
-            &parts
-        };
-        items.activity_with_output(id, None, "", state, Some(output), out);
+            let content = &result["content"];
+            let parts;
+            let output = if let Some(text) = content.as_str() {
+                text
+            } else {
+                parts = join_details(elements(content).filter_map(|part| {
+                    (part["type"] == "text")
+                        .then_some(part["text"].as_str())
+                        .flatten()
+                }));
+                &parts
+            };
+            items.activity_with_output(id, None, "", state, Some(output), out);
+        }
     }
 }
 
@@ -742,6 +752,9 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
             }
             Some("tool_use") => {
                 if let (Some(id), Some(name)) = (string(&part["id"]), string(&part["name"])) {
+                    if name == "mcp__workspace_artifacts__preview_diagram" {
+                        items.preview_tools.insert(id.into());
+                    }
                     let input = &part["input"];
                     let (title, detail) = if matches!(name, "Agent" | "Task") {
                         (

@@ -1140,4 +1140,20 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
         _ => return,
     };
     items.activity(id, Some(&title), &detail, state, out);
+    if completed
+        && state == "Done"
+        && i["type"] == "mcpToolCall"
+        && i["server"] == "workspace_artifacts"
+        && i["tool"] == "preview_diagram"
+    {
+        out.push(Action::Output {
+            item_id: id.into(),
+            output: crate::output_images::Output::Preview(
+                crate::preview_receipts::Completion::from_content(
+                    Some(id),
+                    &i["result"]["content"],
+                ),
+            ),
+        });
+    }
 }

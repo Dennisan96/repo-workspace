@@ -41,7 +41,8 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
   const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed)
-  const toolHistory=mountToolHistory(list)
+  const chatImages=mountChatImages(id=>call('read_session_image',{id}))
+  const toolHistory=mountToolHistory(list,chatImages)
   const scroll=mountChatScroll(list,$('jump-to-latest'))
   const layout=mountChatComposer(root,prompt,scroll.changed)
   const markdown=new Map(), referenceChips=new Map(), userContent=new WeakMap()
@@ -53,7 +54,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       if (/^https?:\/\//i.test(link.href)) call('open_link',{url:link.href}).catch(error=>{status.textContent=String(error)})
     }
   }
-  const subagents=mountSubagents(root,openLink)
+  const subagents=mountSubagents(root,openLink,chatImages)
   const localSubmissions=new Map()
   let turn=null,remote=null,remoteHarness,settings={},revision,nativeHandoff=false
   /** @type {{id:string,references:{id:string}[],uncertain?:boolean} | null} */
@@ -77,7 +78,6 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
     submission.references.some(reference=>reference.id===id) ||
     activeTurn(turn) && !turn.accepted && turn.userItem?.references?.some(reference=>reference.id===id)
 
-  const chatImages=mountChatImages(id=>call('read_session_image',{id}))
   const attachmentList=$('chat-images'), imageFile=$('image-file')
   function setImages(next) {
     if (sameValue(images,next)) return
@@ -643,6 +643,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
       } else delivery?.remove()
       if (item.kind==='assistant') {
         if (!markdown.has(id)) markdown.set(id,mountChatMarkdown(body,scroll.changed))
+        chatImages.renderOutput(card,item.parts)
         return card
       }
       if (item.kind==='user') {

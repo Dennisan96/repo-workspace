@@ -183,6 +183,8 @@ fn run(
         pending: Vec::new(),
         delta_flush: None,
         writing: false,
+        folder: folder.clone(),
+        identity: identity.clone(),
         session,
         run_id,
         harness,
@@ -233,6 +235,8 @@ struct Worker {
     pending: Vec<Op>,
     delta_flush: Option<Instant>,
     writing: bool,
+    folder: PathBuf,
+    identity: String,
     session: String,
     run_id: String,
     harness: String,
@@ -518,6 +522,7 @@ impl Worker {
             self.flush_delta();
         }
         let mut writes = Vec::new();
+        let mut outputs = Vec::new();
         for action in actions {
             match action {
                 Action::Write(message) => writes.push(message),
@@ -560,6 +565,9 @@ impl Worker {
                             chat_updates::batch(&mut self.pending, op);
                         }
                     }
+                }
+                Action::Output { item_id, output } => {
+                    outputs.push((format!("{}:{item_id}", self.run_id), output));
                 }
                 Action::Request(mut request) if self.stopping.is_none() => {
                     qualify_child(&mut request, &self.run_id);
@@ -624,7 +632,7 @@ impl Worker {
         }
         // Journal intent before provider writes. Persist a closed request before its
         // reply can reach the harness, so a duplicate answer cannot be delivered.
-        self.commit()?;
+        self.commit_with_output(&outputs)?;
         if self.snapshot.active() {
             for message in writes {
                 let writer = self.writer.as_ref().expect("active agent writer");
@@ -679,6 +687,13 @@ impl Worker {
     }
 
     fn commit(&mut self) -> Result<()> {
+        self.commit_with_output(&[])
+    }
+
+    fn commit_with_output(
+        &mut self,
+        outputs: &[(String, crate::output_images::Output)],
+    ) -> Result<()> {
         self.finish_routine(true)?;
         self.text_flush = None;
         if !self.snapshot.active() {
@@ -692,14 +707,39 @@ impl Worker {
                 );
             }
         }
-        if self.saved.as_ref() == &self.snapshot {
+        if outputs.is_empty() && self.saved.as_ref() == &self.snapshot {
             self.pending.clear();
             return Ok(());
         }
         self.seq += 1;
         self.snapshot.stream_cursor = Some(self.updates.cursor(&self.run_id, self.seq));
-        self.disk.write(&self.saved, &self.snapshot, false)?;
-        let result = self.disk.results.recv()??;
+        let result = if outputs.is_empty() {
+            self.disk.write(&self.saved, &self.snapshot, false)?;
+            self.disk.results.recv()??
+        } else {
+            let mut result = self.snapshot.clone();
+            session_store::update_with_output(
+                &mut self.db,
+                &self.session,
+                &self.saved,
+                &mut result,
+                (&self.folder, &self.identity),
+                outputs,
+            )?;
+            // Image IDs only become readable after commit. Publish the finalized
+            // items after any pending text or activity operations in this frame.
+            let items = self.snapshot.chat["items"]
+                .as_array_mut()
+                .expect("chat items");
+            let stored = result.chat["items"].as_array().expect("chat items");
+            for (item, stored) in items.iter_mut().zip(stored) {
+                if item != stored {
+                    item.clone_from(stored);
+                    self.pending.push(Op::upsert(stored.clone()));
+                }
+            }
+            result
+        };
         let ops = std::mem::take(&mut self.pending);
         self.publish_checkpoint(result, true, ops)
     }

@@ -23,8 +23,27 @@ export function mountChatImages(read) {
   }) : null
 
   function clear(scope) {
-    for (const item of scope.querySelectorAll('.chat-images > li')) {
+    for (const item of scope.querySelectorAll('.chat-images > li, .chat-output-image')) {
       if (pending.delete(item)) observer?.unobserve(item)
+    }
+  }
+
+  function load(item,id,preview,eager,onError) {
+    const show=()=>{
+      if (!previews.has(id)) {
+        previews.set(id,read(id).catch(error=>{
+          previews.delete(id)
+          throw error
+        }))
+      }
+      return previews.get(id).then(({url})=>{
+        if (typeof url==='string') preview.src=url
+      }).catch(onError)
+    }
+    if (eager || !observer) void show()
+    else {
+      pending.set(item,show)
+      observer.observe(item)
     }
   }
 
@@ -57,23 +76,7 @@ export function mountChatImages(read) {
         button.onclick=()=>remove(image.id)
         item.append(button)
       }
-      const show=()=>{
-        if (!previews.has(image.id)) {
-          previews.set(image.id,read(image.id).catch(error=>{
-            previews.delete(image.id)
-            throw error
-          }))
-
-        }
-        return previews.get(image.id).then(({url})=>{
-          if (typeof url==='string') preview.src=url
-        }).catch(()=>preview.remove())
-      }
-      if (remove || !observer) void show()
-      else {
-        pending.set(item,show)
-        observer.observe(item)
-      }
+      load(item,image.id,preview,Boolean(remove),()=>preview.remove())
       return item
     })
     for (const item of existing.values()) {
@@ -82,5 +85,55 @@ export function mountChatImages(read) {
     reconcileChildren(list,children)
   }
 
-  return {render,clear,dispose:()=>observer?.disconnect()}
+  const outputContent=new WeakMap()
+  function renderOutput(scope,parts) {
+    let output=scope.querySelector(':scope > .chat-output-parts')
+    if (!parts?.length) {
+      if (output) {
+        clear(output)
+        output.remove()
+      }
+      return
+    }
+    const content=JSON.stringify(parts)
+    if (output && outputContent.get(output)===content) return
+    if (output) clear(output)
+    else {
+      output=document.createElement('div')
+      output.className='chat-output-parts'
+      scope.append(output)
+    }
+    outputContent.set(output,content)
+    output.replaceChildren(...parts.map(part=>{
+      if (part.type==='text') {
+        const text=document.createElement('pre')
+        text.className='tool-history-output'
+        text.textContent=part.text
+        return text
+      }
+      const figure=document.createElement('figure')
+      figure.className='chat-output-image'
+      const caption=document.createElement('figcaption')
+      caption.textContent=part.caption || 'Agent output image'
+      const unavailable=reason=>{
+        caption.textContent=(part.caption || 'Agent output image')+' · '+reason
+      }
+      if (part.imageId) {
+        const preview=document.createElement('img')
+        preview.alt=caption.textContent
+        preview.loading='lazy'
+        preview.width=part.width
+        preview.height=part.height
+        figure.append(preview)
+        load(figure,part.imageId,preview,false,()=>{
+          preview.remove()
+          unavailable('Image content is unavailable.')
+        })
+      } else unavailable(part.reason || 'Image content is unavailable.')
+      figure.append(caption)
+      return figure
+    }))
+  }
+
+  return {render,renderOutput,clear,dispose:()=>observer?.disconnect()}
 }

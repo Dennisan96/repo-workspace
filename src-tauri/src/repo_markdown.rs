@@ -2,8 +2,8 @@ mod files;
 mod git;
 
 use anyhow::{bail, ensure, Context, Result};
-pub use files::Repository;
 use files::{hash, Source, LIMIT};
+pub use files::{RegularReadError, Repository};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

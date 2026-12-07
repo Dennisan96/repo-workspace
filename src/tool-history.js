@@ -74,7 +74,7 @@ function makeRow() {
   const status=node('span','tool-history-row-status')
   const output=node('pre','tool-history-output')
   heading.append(title,status)
-  heading.onclick=event=>{if (output.hidden) event.preventDefault()}
+  heading.onclick=event=>{if (root.dataset.output!=='true') event.preventDefault()}
   root.append(heading,output)
   return {root,title,status,output,group:null,item:null}
 }
@@ -95,7 +95,7 @@ function updateOutput(output,item,open) {
   output.scrollTop=following ? output.scrollHeight : top
 }
 
-export function mountToolHistory(list) {
+export function mountToolHistory(list,images) {
   const rows=new Map(), progress=new Map()
   function reconcile(items,card) {
     const children=[], used=new Set(), groups=new Set()
@@ -137,6 +137,7 @@ export function mountToolHistory(list) {
         let row=rows.get(item.id)
         if (!row) {
           row=makeRow()
+          row.root.dataset.chatItem=item.id
           rows.set(item.id,row)
         }
         row.group=group
@@ -149,8 +150,9 @@ export function mountToolHistory(list) {
           if (row.item?.title!==item.title || !row.item) row.title.textContent=item.title || 'Tool call'
           if (row.item?.state!==item.state || !row.item) row.status.textContent=item.state || 'Done'
           updateOutput(row.output,item,row.root.open)
+          images.renderOutput(row.root,item.parts)
           row.item=item
-          row.root.dataset.output=String(!row.output.hidden)
+          row.root.dataset.output=String(!row.output.hidden || Boolean(item.parts?.length))
           row.root.dataset.state=live ? 'running' : terminal ? 'attention' : 'done'
         }
         return row.root
@@ -170,7 +172,10 @@ export function mountToolHistory(list) {
       group.root.dataset.state=outcomes.length ? 'attention' : running ? 'running' : 'done'
       children.push(group.root)
     }
-    for (const id of rows.keys()) if (!used.has(id)) rows.delete(id)
+    for (const [id,row] of rows) if (!used.has(id)) {
+      images.clear(row.root)
+      rows.delete(id)
+    }
     for (const id of progress.keys()) if (!used.has(id)) progress.delete(id)
     reconcileChildren(list,children)
   }

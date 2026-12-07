@@ -532,7 +532,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
@@ -567,6 +567,21 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
         if !has_steer_target {
             tx.execute_batch("ALTER TABLE session_followups ADD COLUMN steer_for_run TEXT")?;
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS preview_receipts(
+                session TEXT NOT NULL,
+                run TEXT NOT NULL REFERENCES turn_runs(run) ON DELETE CASCADE,
+                receipt TEXT NOT NULL,
+                call_id TEXT,
+                owner TEXT,
+                report TEXT NOT NULL,
+                png BLOB NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                PRIMARY KEY(run,receipt),
+                UNIQUE(run,call_id)
+             );",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -2816,6 +2831,36 @@ pub fn update_in(
     previous: &Snapshot,
     snapshot: &mut Snapshot,
 ) -> Result<()> {
+    update_turn(tx, session, previous, snapshot, None, &[])
+}
+
+pub fn update_with_output(
+    db: &mut Connection,
+    session: &str,
+    previous: &Snapshot,
+    snapshot: &mut Snapshot,
+    folder: (&Path, &str),
+    outputs: &[(String, crate::output_images::Output)],
+) -> Result<()> {
+    if outputs.is_empty() {
+        return update(db, session, previous, snapshot);
+    }
+    let mut next = snapshot.clone();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    update_turn(&tx, session, previous, &mut next, Some(folder), outputs)?;
+    tx.commit()?;
+    *snapshot = next;
+    Ok(())
+}
+
+fn update_turn(
+    tx: &rusqlite::Transaction<'_>,
+    session: &str,
+    previous: &Snapshot,
+    snapshot: &mut Snapshot,
+    folder: Option<(&Path, &str)>,
+    outputs: &[(String, crate::output_images::Output)],
+) -> Result<()> {
     let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
     ensure!(
         tx.execute(
@@ -2824,6 +2869,17 @@ pub fn update_in(
         )? == 1,
         "The agent turn no longer owns this chat."
     );
+    if !outputs.is_empty() {
+        let run = turn.run_id.clone();
+        crate::output_images::persist(tx, session, &run, folder, snapshot, outputs)?;
+    }
+    let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
+    if !turn.state.active() {
+        tx.execute(
+            "DELETE FROM preview_receipts WHERE session=? AND run=?",
+            params![session, turn.run_id],
+        )?;
+    }
     ensure!(
         tx.execute(
             "UPDATE turn_runs SET progress=?, delivery=? WHERE run=? AND session=?",
