@@ -851,6 +851,9 @@ pub enum Command {
     ReadSessionImage {
         id: String,
     },
+    ReadSessionVisual {
+        id: String,
+    },
     SavePendingSubmission {
         run_id: String,
         text: String,
@@ -1862,6 +1865,7 @@ pub fn dispatch(
                 | Command::AddSessionImage { .. }
                 | Command::RemoveSessionImage { .. }
                 | Command::ReadSessionImage { .. }
+                | Command::ReadSessionVisual { .. }
                 | Command::RestoreFollowup { .. }
                 | Command::ReadSessionDraft { .. }
                 | Command::SaveSessionDraft { .. }
@@ -2303,6 +2307,9 @@ fn dispatch_workspace(
         }
         Command::ReadSessionImage { id } => {
             crate::session_images::read(&folders(root)?, session_id, &id)
+        }
+        Command::ReadSessionVisual { id } => {
+            crate::chat_visuals::read(&folders(root)?, session_id, &id)
         }
         Command::SavePendingSubmission {
             run_id,

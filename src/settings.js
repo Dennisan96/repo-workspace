@@ -285,7 +285,7 @@ export function mountSettingsPage(root, {
   }
   for (const item of sections) item.onclick = () => select(item.dataset.settingsSection)
   root.addEventListener('keydown', event => {
-    if (event.isComposing || root.querySelector('dialog[open]')) return
+    if (event.isComposing || root.querySelector('dialog:modal')) return
     const shortcut = event.key === ',' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
     if (!shortcut && !(event.key === 'Escape' && isOpen())) return
     event.preventDefault()

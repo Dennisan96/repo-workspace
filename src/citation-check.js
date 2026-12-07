@@ -590,7 +590,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     if (expandedCluster && (!root.contains(event.target) || !isControl(event))) collapseCluster(false)
   },{capture:true,signal})
   document.addEventListener('keydown',event=>{
-    if (event.key==='Escape' && !document.querySelector('dialog[open]')) {
+    if (event.key==='Escape' && !document.querySelector('dialog:modal')) {
       if (active) {
         event.preventDefault()
         event.stopPropagation()
