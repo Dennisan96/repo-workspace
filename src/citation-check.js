@@ -130,6 +130,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
       tray.style.overflowY=''
       tray.style.transformOrigin=''
     }
+    cluster.dispatchEvent(new CustomEvent('citation-layout',{bubbles:true}))
   }
 
   function clusterAnchorRect(cluster) {
