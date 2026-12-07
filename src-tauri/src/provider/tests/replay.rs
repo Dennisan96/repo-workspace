@@ -543,16 +543,11 @@ fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery
         .discover_commands(Path::new("/repo"), avoid_binary)
         .is_err());
     let missing_project = ProviderKind::Claude
-        .discover_sessions(
-            Path::new("/nonexistent-fixture-repo"),
-            None,
-            None,
-            avoid_binary,
-        )
+        .list_sessions(Path::new("/nonexistent-fixture-repo"), None, avoid_binary)
         .unwrap_err();
     assert!(missing_project.to_string().contains("selected folder"));
     assert!(ProviderKind::Codex
-        .discover_sessions(Path::new("/repo"), Some(""), None, avoid_binary)
+        .read_session(Path::new("/repo"), "", None, avoid_binary)
         .is_err());
 }
 

@@ -30,7 +30,7 @@ const labelFor=part=>part.caption || 'Image'
 
 // Each mount owns its session's reads and one viewer. Native history can use the
 // same renderer by supplying a reader scoped to its transcript.
-export function mountChatOutput(root,read) {
+export function mountChatOutput(root,read,{autoLoad=true}={}) {
   const dialog=el('dialog','chat-image-viewer')
   const heading=el('h2')
   heading.id='chat-image-'+crypto.randomUUID()
@@ -65,7 +65,8 @@ export function mountChatOutput(root,read) {
       return Promise.resolve(url)
     }
     if (pending.has(id)) return pending.get(id)
-    const result=Promise.resolve().then(()=>read(id)).then(({url})=>{
+    const result=Promise.resolve().then(()=>read(id)).then(({url,reason})=>{
+      if (reason) throw Object.assign(new Error(reason),{imageReason:reason})
       if (!/^data:image\/(?:png|jpeg|webp);base64,/.test(url)) throw new Error('Image data unavailable.')
       if (!disposed) {
         cache.set(id,url)
@@ -103,9 +104,9 @@ export function mountChatOutput(root,read) {
         }
         throw error
       })
-    }).catch(()=>{
+    }).catch(error=>{
       if (active!==view || !dialog.open) return
-      const message=el('p','','The image could not be loaded.')
+      const message=el('p','',error.imageReason || 'The image could not be loaded.')
       const retry=el('button','chat-image-retry','Retry')
       retry.type='button'
       retry.onclick=()=>{
@@ -183,7 +184,7 @@ export function mountChatOutput(root,read) {
         if (button.isConnected) frame.append(el('span','chat-image-thumb-error','Load image'))
       })
     })
-    observer.observe(button)
+    if (autoLoad) observer.observe(button)
     return button
   }
 
@@ -235,39 +236,93 @@ export function mountChatOutput(root,read) {
     })))
   }
 
+  function fillMarkdownImages(scopes,item,reuse) {
+    const bound=new Map(), shown=new Set(), occurrences=new Map()
+    for (const part of item.markdownImages || []) {
+      const destination=assistantMarkdown.normalizeLink(part.destination)
+      if (!bound.has(destination)) bound.set(destination,[])
+      bound.get(destination).push(part)
+    }
+    for (const scope of scopes) {
+      for (const slot of scope.querySelectorAll('[data-chat-image]')) {
+        const destination=slot.dataset.chatImage
+        const index=occurrences.get(destination) || 0
+        occurrences.set(destination,index+1)
+        const part=bound.get(destination)?.[index]
+        if (part?.imageId) shown.add(part.imageId)
+        const key=item.id+':markdown:'+destination+':'+index
+        const child=image(key,{...part,caption:slot.dataset.imageCaption},reuse)
+        if (slot.firstChild!==child) slot.replaceChildren(child)
+      }
+    }
+    return shown
+  }
+
+  // Native history can interleave message text and images in provider order.
+  function renderMessage(body,item) {
+    let parts=item.parts || []
+    if (item.text && !parts.some(part=>part.type==='text')) {
+      parts=[{type:'text',slot:'body',text:item.text},...parts]
+    }
+    const assistant=item.kind==='assistant'
+    reconcile(body,reuse=>{
+      const blocks=new Map()
+      for (const part of parts) {
+        if (part.type!=='text') continue
+        const block=reuse(item.id+':text:'+part.slot,part.text,()=>{
+          const node=el('div')
+          if (assistant) node.innerHTML=assistantMarkdown.render(part.text)
+          else node.textContent=part.text
+          return node
+        })
+        blocks.set(part.slot,block)
+      }
+      const shown=assistant ? fillMarkdownImages(blocks.values(),item,reuse) : new Set()
+      const children=[]
+      for (const part of parts) {
+        if (part.type==='text') children.push(blocks.get(part.slot))
+        else if (part.type==='image' && !shown.has(part.imageId)) children.push(image(item.id+':part:'+part.slot,part,reuse))
+      }
+      if (body.firstChild instanceof Text) body.firstChild.remove()
+      reconcileChildren(body,children)
+    })
+  }
+
   function mountAssistant(body,changed) {
     const gallery=el('div','chat-output-parts')
     gallery.hidden=true
     body.after(gallery)
-    let item, painted=false
+    let item, renderer, painted=false
     function syncImages() {
-      const bound=new Map(), shown=new Set(), occurrences=new Map()
-      for (const part of item.markdownImages || []) {
-        const destination=assistantMarkdown.normalizeLink(part.destination)
-        if (!bound.has(destination)) bound.set(destination,[])
-        bound.get(destination).push(part)
-      }
       reconcile(body,reuse=>{
-        for (const slot of body.querySelectorAll('[data-chat-image]')) {
-          const destination=slot.dataset.chatImage
-          const index=occurrences.get(destination) || 0
-          occurrences.set(destination,index+1)
-          const part=bound.get(destination)?.[index]
-          if (part?.imageId) shown.add(part.imageId)
-          const key=item.id+':markdown:'+destination+':'+index
-          const child=image(key,{...part,caption:slot.dataset.imageCaption},reuse)
-          if (slot.firstChild!==child) slot.replaceChildren(child)
-        }
+        const shown=fillMarkdownImages([body],item,reuse)
+        renderParts(gallery,item.id,(item.parts || []).filter(part=>!part.imageId || !shown.has(part.imageId)))
       })
-      renderParts(gallery,item.id,(item.parts || []).filter(part=>!part.imageId || !shown.has(part.imageId)))
     }
-    const renderer=mountChatMarkdown(body,assistantMarkdown,()=>{
-      painted=true
-      syncImages()
-      changed()
-    })
     return {
       render(next,streaming,atPaintFrame){
+        if (next.parts?.some(part=>part.type==='text')) {
+          if (renderer) {
+            renderer.dispose()
+            renderer=null
+            body.removeAttribute('data-chat-streaming')
+            renderParts(gallery,next.id,[])
+          }
+          if (item!==next) {
+            renderMessage(body,next)
+            changed()
+          }
+          item=next
+          return
+        }
+        if (!renderer) {
+          if (item) reconcile(body,()=>body.replaceChildren())
+          renderer=mountChatMarkdown(body,assistantMarkdown,()=>{
+            painted=true
+            syncImages()
+            changed()
+          })
+        }
         const imagesChanged=item?.markdownImages!==next.markdownImages || item?.parts!==next.parts
         item=next
         painted=false
@@ -277,12 +332,13 @@ export function mountChatOutput(root,read) {
           changed()
         }
       },
-      dispose:renderer.dispose,
+      dispose:()=>renderer?.dispose(),
     }
   }
 
   return {
     mountAssistant,
+    renderMessage,
     renderParts,
     renderSent:(scope,item)=>reconcile(scope,reuse=>reconcileChildren(scope,item.images.map(attachment=>
       image(item.id+':sent:'+attachment.id,{imageId:attachment.id,caption:attachment.name},reuse,'li')))),
@@ -301,6 +357,8 @@ export function mountChatOutput(root,read) {
     get open(){return dialog.open},
     dispose(){
       disposed=true
+      active=null
+      if (dialog.open) dialog.close()
       observer.disconnect()
       cache.clear()
       dialog.remove()

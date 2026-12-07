@@ -2,7 +2,7 @@ use super::{load, Budget, Source, Unavailable, MAX_IMAGES, MAX_PARTS_PER_ITEM};
 use crate::session_store::Snapshot;
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::Path};
 
@@ -24,50 +24,61 @@ pub fn capture(
         {
             continue;
         }
-        let Some(text) = item["text"].as_str().filter(|text| text.contains("![")) else {
+        capture_item(db, session, folder, &mut budget, item)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn capture_item(
+    db: &Connection,
+    session: &str,
+    folder: (&Path, &str),
+    budget: &mut Budget,
+    item: &mut Value,
+) -> anyhow::Result<()> {
+    let Some(text) = item["text"].as_str().filter(|text| text.contains("![")) else {
+        return Ok(());
+    };
+    let native: Vec<_> = item["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "image" && part["imageId"].is_string())
+        .collect();
+    let mut paths = HashMap::new();
+    let mut bindings = Vec::new();
+    for (slot, destination) in destinations(text).take(MAX_PARTS_PER_ITEM).enumerate() {
+        // Link destinations can contain arbitrary prose or inline data. The
+        // renderer supplies a fallback when a destination has no binding.
+        if destination.len() > 4096 {
             continue;
+        }
+        let path = percent_decode_str(&destination).decode_utf8().ok();
+        let part = if let Some(part) = paths.get(path.as_deref().unwrap_or(&destination)) {
+            Value::clone(part)
+        } else {
+            let part = capture_path(
+                db,
+                session,
+                folder,
+                budget,
+                &native,
+                &destination,
+                path.as_deref(),
+            )?;
+            paths.insert(
+                path.as_deref().unwrap_or(&destination).to_owned(),
+                part.clone(),
+            );
+            part
         };
-        let native: Vec<_> = item["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "image" && part["imageId"].is_string())
-            .collect();
-        let mut paths = HashMap::new();
-        let mut bindings = Vec::new();
-        for (slot, destination) in destinations(text).take(MAX_PARTS_PER_ITEM).enumerate() {
-            // Link destinations can contain arbitrary prose or inline data. The
-            // renderer supplies a fallback when a destination has no binding.
-            if destination.len() > 4096 {
-                continue;
-            }
-            let path = percent_decode_str(&destination).decode_utf8().ok();
-            let part = if let Some(part) = paths.get(path.as_deref().unwrap_or(&destination)) {
-                Value::clone(part)
-            } else {
-                let part = capture_path(
-                    db,
-                    session,
-                    folder,
-                    &mut budget,
-                    &native,
-                    &destination,
-                    path.as_deref(),
-                )?;
-                paths.insert(
-                    path.as_deref().unwrap_or(&destination).to_owned(),
-                    part.clone(),
-                );
-                part
-            };
-            let mut binding = part;
-            binding["slot"] = json!(slot);
-            binding["destination"] = json!(destination);
-            bindings.push(binding);
-        }
-        if !bindings.is_empty() {
-            item["markdownImages"] = json!(bindings);
-        }
+        let mut binding = part;
+        binding["slot"] = json!(slot);
+        binding["destination"] = json!(destination);
+        bindings.push(binding);
+    }
+    if !bindings.is_empty() {
+        item["markdownImages"] = json!(bindings);
     }
     Ok(())
 }
@@ -93,7 +104,7 @@ fn destinations(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 fn capture_path(
-    db: &Transaction<'_>,
+    db: &Connection,
     session: &str,
     folder: (&Path, &str),
     budget: &mut Budget,
@@ -143,4 +154,57 @@ fn is_local_path(path: &str) -> bool {
         && !path.contains('\0')
         && !path.starts_with("//")
         && !path.split('/').next().unwrap_or_default().contains(':')
+}
+
+pub fn native_sources(text: &str) -> Vec<(String, super::Part)> {
+    destinations(text)
+        .take(MAX_PARTS_PER_ITEM)
+        .enumerate()
+        .filter_map(|(slot, destination)| {
+            if destination.len() > 4096 || is_inline(&destination) {
+                return None;
+            }
+            let path = percent_decode_str(&destination).decode_utf8().ok();
+            let source = match path.as_deref().filter(|path| is_local_path(path)) {
+                Some(path) => Source::Workspace {
+                    path: path.trim_start_matches("./").into(),
+                    sha256: None,
+                },
+                None => Source::Unavailable(Unavailable::ProviderReference),
+            };
+            Some((
+                destination,
+                super::Part {
+                    slot: slot as u32,
+                    content: super::Content::Image {
+                        source,
+                        caption: None,
+                    },
+                },
+            ))
+        })
+        .collect()
+}
+
+fn is_inline(destination: &str) -> bool {
+    destination
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+pub fn redact_inline(text: &str) -> Option<String> {
+    if !text.contains("![") {
+        return None;
+    }
+    let inline = destinations(text)
+        .filter(|destination| is_inline(destination))
+        .collect::<Vec<_>>();
+    if inline.is_empty() {
+        return None;
+    }
+    let mut clean = text.to_owned();
+    for destination in inline {
+        clean = clean.replace(&destination, "image-unavailable:");
+    }
+    Some(clean)
 }

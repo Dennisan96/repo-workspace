@@ -323,6 +323,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if (cmd==='read_session_image') {
       state.imageReads ||= []
       state.imageReads.push(data.id)
+      if (state.readSavedImage) return state.readSavedImage(data)
       const image=state.drafts.get(sessionId)?.images?.find(image=>image.id===data.id)
       if (!image) throw new Error('Image not found')
       return {url:'data:'+image.mime+';base64,'+image.data}
@@ -378,7 +379,23 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if(cmd==='list_harness_commands') return state.discoverCommands?.(state.bindings.get(sessionId),data.harness) || []
     if(cmd==='list_harness_settings') return state.discoverSettings?.(data.harness) || {}
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
-    if(cmd==='read_external_session') return state.readExternal?.(data)
+    if(cmd==='read_external_session') return {...await state.readExternal?.(data),pageId:data.cursor || 'latest'}
+    if(cmd==='read_external_session_image') return state.readExternalImage?.(data)
+    if(cmd==='attach_external_session') {
+      const folder=state.bindings.get(sessionId)
+      assert.deepEqual(data.binding,binding(folder))
+      const known=state.sessions.find(s=>s.upstreamId===data.upstreamId && s.folder===folder && s.harness===data.harness)
+      if (known) return known
+      const history=await Promise.all(data.pages.map(({cursor})=>state.readExternal({...data,cursor})))
+      const {session}=history[0]
+      const id=data.upstreamId
+      const record={id,title:session.title,folder,harness:data.harness,started:true,nativeChat:true,external:true,upstreamId:id}
+      const items=history.reverse().flatMap(page=>page.messages).map(item=>({...item,id:'native:'+data.harness+':'+item.id}))
+      state.bindings.set(id,folder)
+      state.sessions.unshift(record)
+      storeSnapshot(id,{remote:id,harness:data.harness,external:true,commands:[],items},null)
+      return record
+    }
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
     if(cmd==='record_diagram_preview_width') {
       state.previewWidths?.push({width:data.width,source:data.source})
@@ -1017,6 +1034,56 @@ test('saved sessions preview without launching an agent and continue by their or
   await page.getByText('Continuing the saved analysis.',{exact:true}).waitFor()
   assert.equal(await prompt.inputValue(),'')
   assert.equal(await references.isVisible(),false)
+})
+
+test('native picture preview closes independently and keeps the draft across session switches', async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:390,height:844}})
+  const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQdSgAAAEzAMbZkzyyAAAAAElFTkSuQmCC'
+  const sessions=['First','Second'].map((title,index)=>({id:'picture-session-'+index,title,folder:state.folder,source:'cli'}))
+  state.listExternal=()=>({sessions,nextCursor:null})
+  state.readExternal=({upstreamId})=>({
+    session:sessions.find(session=>session.id===upstreamId),
+    messages:[{id:'shared-item',kind:'assistant',parts:[{type:'image',slot:0,imageId:upstreamId,caption:'Native picture'}]}],
+    nextCursor:null,
+  })
+  const reads=[]
+  state.readExternalImage=({upstreamId,imageId,cursor})=>{
+    assert.equal(upstreamId,imageId)
+    assert.equal(cursor,null)
+    reads.push(imageId)
+    return {url:png}
+  }
+  state.readSavedImage=()=>({url:png})
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Keep the original draft')
+  const opener=page.getByRole('button',{name:'Open existing session',exact:true})
+  const picker=page.getByRole('dialog',{name:'Open existing session'})
+  await opener.click()
+  for (const [index,session] of sessions.entries()) {
+    await picker.getByRole('button',{name:new RegExp(session.title)}).click()
+    const picture=picker.getByRole('button',{name:'View Native picture',exact:true})
+    await picture.waitFor()
+    assert.equal(reads.length,index)
+    await picture.click()
+    const viewer=page.getByRole('dialog',{name:'Native picture',exact:true})
+    await viewer.locator('img').waitFor()
+    await page.keyboard.press('Escape')
+    await viewer.waitFor({state:'hidden'})
+    await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='View Native picture')
+    if (!index) await picker.getByRole('button',{name:'Saved sessions',exact:true}).click()
+  }
+  assert.deepEqual(reads,sessions.map(s=>s.id))
+  await page.keyboard.press('Escape')
+  await picker.waitFor({state:'hidden'})
+  await page.waitForFunction(()=>document.activeElement?.id==='open-existing-session')
+  assert.equal(await prompt.inputValue(),'Keep the original draft')
+  assert.equal([...state.chats.values()].filter(snapshot=>snapshot.chat.remote).length,0)
+  await opener.click()
+  await picker.getByRole('button',{name:/Second/}).click()
+  await picker.getByRole('button',{name:'Continue session'}).click()
+  await page.locator('#messages img[alt="Native picture"]').waitFor()
+  await page.reload()
+  await page.locator('#messages img[alt="Native picture"]').waitFor()
 })
 
 test('reopening a repository restores the paragraph draft and its original base', async t => {

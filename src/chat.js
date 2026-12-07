@@ -647,7 +647,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         return card
       }
       if (item.kind==='user') {
-        const content=JSON.stringify([item.displayText ?? item.text,item.pending ? null : item.references,item.images])
+        const content=JSON.stringify([item.displayText ?? item.text,item.pending ? null : item.references,item.images,item.parts])
         if (userContent.get(card)===content) return card
         userContent.set(card,content)
       }
@@ -687,6 +687,7 @@ export function mountChat({record,root,call,changed,saveRecord,trace,referencesC
         }
         card.querySelector('.message-body').replaceChildren(body,details)
       }
+      else if (item.kind==='user' && item.parts?.length) output.renderMessage(body,item)
       else body.textContent=item.displayText ?? item.text
       if (item.kind==='user' && item.images?.length) {
         const attachments=existingImages || node('ul','chat-images sent-images')

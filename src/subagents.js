@@ -78,13 +78,15 @@ export function mountSubagents(root,openLink,output) {
         const body=element('div','message-body')
         card.append(element('span','byline',speaker),body)
         const renderer=entry.kind==='assistant' ? output.mountAssistant(body,follow.changed) : null
-        view={card,body,renderer,text:undefined}
+        view={card,body,renderer,item:null}
         messages.set(entry.id,view)
       }
-      const text=entry.text || ''
       if (view.renderer) view.renderer.render(entry,entry.id===live)
-      else if (view.text!==text) view.body.textContent=text
-      view.text=text
+      else if (view.item!==entry) {
+        if (entry.kind==='user' && entry.parts?.length) output.renderMessage(view.body,entry)
+        else if (!view.item || view.item.text!==entry.text || view.item.parts?.length) view.body.textContent=entry.text || ''
+      }
+      view.item=entry
       return view.card
     })
     follow.changed()

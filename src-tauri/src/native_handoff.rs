@@ -1,3 +1,4 @@
+use crate::native_history::{self, Entry, Page};
 use crate::{
     provider::ProviderKind,
     session_store::{self, FolderBinding, Snapshot, Status},
@@ -112,12 +113,7 @@ fn terminal_command(root: &Path, session: &str, token: &str) -> Result<String> {
     ))
 }
 
-fn checked_page(
-    kind: ProviderKind,
-    folder: &Path,
-    id: &str,
-    cursor: Option<&str>,
-) -> Result<Value> {
+fn checked_page(kind: ProviderKind, folder: &Path, id: &str, cursor: Option<&str>) -> Result<Page> {
     let page = kind.read_session(folder, id, cursor, binary).map_err(|error| {
         anyhow::anyhow!(
             "Could not verify the original {} conversation. Open it in its original folder with the same local provider profile, then try again. {error}",
@@ -125,16 +121,16 @@ fn checked_page(
         )
     })?;
     ensure!(
-        page["session"]["id"] == id && page["session"]["folder"].as_str().map(Path::new) == Some(folder),
+        page.session["id"] == id && page.session["folder"].as_str().map(Path::new) == Some(folder),
         "{} returned a different conversation or workspace. Open the original folder and try again.",
         kind.label()
     );
     Ok(page)
 }
 
-fn check_idle(kind: ProviderKind, page: &Value) -> Result<()> {
+fn check_idle(kind: ProviderKind, page: &Page) -> Result<()> {
     ensure!(
-        page["session"]["active"] != true,
+        page.session["active"] != true,
         "This conversation is in use in {}. Close it there and try again.",
         kind.label()
     );
@@ -154,41 +150,33 @@ fn check_resume(kind: ProviderKind, folder: &Path, id: &str) -> Result<()> {
     })
 }
 
-fn messages(page: &Value) -> Result<&[Value]> {
-    page["messages"]
-        .as_array()
-        .map(Vec::as_slice)
-        .context("The provider did not return readable conversation history.")
-}
-
 fn history_after(
     kind: ProviderKind,
     folder: &Path,
     id: &str,
-    mut page: Value,
+    mut page: Page,
     anchor: Option<&str>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Entry>> {
     let mut pages = Vec::new();
     let mut cursors = HashSet::new();
     loop {
         check_idle(kind, &page)?;
-        let messages = messages(&page)?;
         if let Some(position) =
-            anchor.and_then(|anchor| messages.iter().rposition(|item| item["id"] == anchor))
+            anchor.and_then(|anchor| page.entries.iter().rposition(|item| item.id() == anchor))
         {
-            pages.push(messages[position + 1..].to_vec());
+            pages.push(page.entries.split_off(position + 1));
             break;
         }
-        pages.push(messages.to_vec());
-        let Some(cursor) = page["nextCursor"].as_str() else {
+        pages.push(page.entries);
+        let Some(cursor) = page.next else {
             ensure!(anchor.is_none(), "The provider history changed while you were away. End the handoff to keep the saved chat and its conversation ID.");
             break;
         };
         ensure!(
-            pages.len() < 10 && cursors.insert(cursor.to_owned()),
+            pages.len() < 10 && cursors.insert(cursor.clone()),
             "The new conversation history could not be read in full. End the handoff to keep the saved chat and its conversation ID."
         );
-        page = checked_page(kind, folder, id, Some(cursor))?;
+        page = checked_page(kind, folder, id, Some(&cursor))?;
     }
     Ok(pages.into_iter().rev().flatten().collect())
 }
@@ -265,15 +253,10 @@ pub fn request(
             let mut scanned = 1;
             let anchor = loop {
                 check_idle(kind, &page)?;
-                if let Some(message) = messages(&page)?.last() {
-                    break Some(
-                        message["id"]
-                            .as_str()
-                            .context("The provider returned a message without an ID.")?
-                            .to_owned(),
-                    );
+                if let Some(message) = page.entries.last() {
+                    break Some(message.id().to_owned());
                 }
-                let Some(cursor) = page["nextCursor"].as_str() else {
+                let Some(cursor) = page.next.as_deref() else {
                     break None;
                 };
                 ensure!(scanned < 10, "The provider history could not be checked. Try opening the conversation in the original CLI.");
@@ -329,24 +312,18 @@ pub fn request(
                 Err(_) => Vec::new(),
             };
             let items = current.chat["items"].as_array_mut().expect("chat items");
-            let mut known = items
-                .iter()
-                .filter_map(|item| item["id"].as_str().map(str::to_owned))
-                .collect::<HashSet<_>>();
-            let before = items.len();
-            for mut item in after {
-                let Some(id) = item["id"].as_str() else {
-                    continue;
-                };
-                let id = format!("native:{}:{id}", kind.as_str());
-                if known.insert(id.clone()) {
-                    item["id"] = json!(id);
-                    items.push(item);
-                }
-            }
-            let added = items.len() - before;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             session_store::require_binding(&tx, session, binding)?;
+            require_folder(folder, &binding.identity)?;
+            let added = native_history::stored_items(
+                &tx,
+                session,
+                kind,
+                id,
+                (folder, &binding.identity),
+                items,
+                [Ok(after)],
+            )?;
             require_folder(folder, &binding.identity)?;
             if added != 0 {
                 tx.execute(
