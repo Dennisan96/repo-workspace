@@ -188,6 +188,7 @@ struct HistoryRequest {
 struct CodexChild {
     thread: String,
     transcript: Transcript,
+    turn_completed: bool,
     view: Child,
     turn: Option<String>,
     saw_task: bool,
@@ -294,9 +295,9 @@ impl Adapter for Codex {
     }
 
     fn flush_output(&mut self, out: &mut Vec<Action>) {
-        self.transcript.finish(out);
+        self.transcript.publish(true, out);
         for child in self.children.values_mut() {
-            child.flush_output(out);
+            child.publish_output(true, out);
         }
     }
 
@@ -698,6 +699,7 @@ impl Codex {
                 CodexChild {
                     thread: id.into(),
                     transcript: Transcript::default(),
+                    turn_completed: false,
                     view: Child::new(id),
                     turn: None,
                     saw_task: false,
@@ -863,17 +865,15 @@ impl Codex {
     }
 
     fn reconcile(&mut self, cx: &Context, out: &mut Vec<Action>) {
-        if self.terminal.is_none() {
-            return;
-        }
         let mut scopes = Vec::new();
-        if self.transcript.needs_history() {
+        if self.terminal.is_some() && self.transcript.needs_history() {
             if let (Some(thread), Some(turn)) = (&cx.identity, &self.turn_id) {
                 scopes.push((thread.clone(), turn.clone()));
             }
         }
         for (thread, child) in &self.children {
-            if child.transcript.needs_history() {
+            if (self.terminal.is_some() || child.turn_completed) && child.transcript.needs_history()
+            {
                 if let Some(turn) = &child.turn {
                     scopes.push((thread.clone(), turn.clone()));
                 }
@@ -998,9 +998,9 @@ impl CodexChild {
         }
     }
 
-    fn flush_output(&mut self, out: &mut Vec<Action>) {
+    fn publish_output(&mut self, finalizing: bool, out: &mut Vec<Action>) {
         let start = out.len();
-        self.transcript.finish(out);
+        self.transcript.publish(finalizing, out);
         self.view.route(&mut out[start..]);
     }
 
@@ -1047,6 +1047,9 @@ impl CodexChild {
             );
         }
         self.view.route(&mut out[start..]);
+        if self.turn_completed {
+            self.publish_output(false, out);
+        }
         if !self.saw_task && entry["type"] == "userMessage" {
             if let Some(task) = elements(&entry["content"]).find_map(|part| {
                 (part["type"] == "text")
@@ -1066,8 +1069,9 @@ impl CodexChild {
         if method == "turn/started" {
             if let Some(id) = turn_id {
                 if self.turn.as_deref().is_some_and(|previous| previous != id) {
-                    self.flush_output(out);
+                    self.publish_output(true, out);
                     self.transcript = Transcript::default();
+                    self.turn_completed = false;
                 }
                 self.turn = Some(id.into());
                 self.view.header(None, None, Some("Running"), out);
@@ -1115,6 +1119,10 @@ impl CodexChild {
                         _ => None,
                     };
                     self.view.header(None, None, state, out);
+                    self.turn_completed = state.is_some();
+                    if self.turn_completed {
+                        self.publish_output(false, out);
+                    }
                     return;
                 }
                 _ => {}

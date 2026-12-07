@@ -7,6 +7,7 @@ use crate::output_images::{
 pub(super) struct Transcript {
     final_answer: Option<String>,
     last_answer: Option<String>,
+    published_answer: Option<String>,
     generated: Vec<Generation>,
     withheld: HashMap<String, Withheld>,
     resolved: HashSet<String>,
@@ -14,7 +15,7 @@ pub(super) struct Transcript {
 
 struct Generation {
     id: String,
-    source: Source,
+    source: Option<Source>,
     pending: bool,
     needs_history: bool,
 }
@@ -151,7 +152,7 @@ impl Transcript {
             None if self.generated.len() < crate::output_images::MAX_PARTS_PER_ITEM => {
                 self.generated.push(Generation {
                     id: id.into(),
-                    source: Source::Unavailable(Unavailable::ProviderInterrupted),
+                    source: Some(Source::Unavailable(Unavailable::ProviderInterrupted)),
                     pending: true,
                     needs_history: false,
                 });
@@ -173,12 +174,13 @@ impl Transcript {
             Some("failed" | "errored" | "declined" | "interrupted" | "cancelled")
         ) {
             image.needs_history = false;
-            image.source =
-                Source::Unavailable(if matches!(status, Some("interrupted" | "cancelled")) {
+            image.source = Some(Source::Unavailable(
+                if matches!(status, Some("interrupted" | "cancelled")) {
                     Unavailable::ProviderInterrupted
                 } else {
                     Unavailable::ProviderFailed
-                });
+                },
+            ));
             return;
         }
         if matches!(status, Some("in_progress" | "inProgress" | "generating")) {
@@ -186,7 +188,7 @@ impl Transcript {
             return;
         }
         if index >= MAX_IMAGES {
-            image.source = Source::Unavailable(Unavailable::TurnLimit);
+            image.source = Some(Source::Unavailable(Unavailable::TurnLimit));
             return;
         }
         let data = string(&item["result"])
@@ -202,10 +204,10 @@ impl Transcript {
             Unavailable::Missing
         };
         image.needs_history = artifact.is_none() && data.is_none_or(|data| data == "[redacted]");
-        if image.needs_history && matches!(image.source, Source::Generated { .. }) {
+        if image.needs_history && matches!(image.source, Some(Source::Generated { .. }) | None) {
             return;
         }
-        image.source = Source::Generated {
+        image.source = Some(Source::Generated {
             base64: data
                 .filter(|data| *data != "[redacted]" && data.len() <= MAX_ENCODED)
                 .map(str::to_owned),
@@ -217,7 +219,7 @@ impl Transcript {
             } else {
                 missing
             },
-        };
+        });
     }
 
     pub fn pending_generation(&self) -> bool {
@@ -246,33 +248,40 @@ impl Transcript {
         })
     }
 
-    pub fn finish(&mut self, out: &mut Vec<Action>) {
-        for (id, withheld) in self.withheld.drain() {
-            media::emit(&id, withheld.parts, out);
+    pub fn publish(&mut self, finalizing: bool, out: &mut Vec<Action>) {
+        for (id, withheld) in &mut self.withheld {
+            media::emit(id, std::mem::take(&mut withheld.parts), out);
         }
-        if self.generated.is_empty() {
+        // Keep the native IDs and their original slots for late events, but
+        // release each payload as soon as it is handed to session storage.
+        let parts: Vec<_> = self
+            .generated
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, image)| finalizing || !image.pending)
+            .filter_map(|(slot, image)| {
+                Some(media::part(
+                    slot,
+                    media::image(image.source.take()?, Some("Generated image")),
+                ))
+            })
+            .collect();
+        if parts.is_empty() {
             return;
         }
-        let generated = std::mem::take(&mut self.generated);
-        let id = self
-            .final_answer
-            .take()
-            .or_else(|| self.last_answer.take())
-            .unwrap_or_else(|| format!("generated-answer:{}", generated[0].id));
+        let id = self.published_answer.get_or_insert_with(|| {
+            self.final_answer
+                .clone()
+                .or_else(|| self.last_answer.clone())
+                .unwrap_or_else(|| format!("generated-answer:{}", self.generated[0].id))
+        });
         // The final assistant item can be empty on the wire. Upsert it without
         // a text field so an existing streamed or completed answer keeps its prose.
         out.push(Action::Item {
             item: json!({"id":id,"kind":"assistant"}),
             append: false,
         });
-        let parts = generated
-            .into_iter()
-            .enumerate()
-            .map(|(slot, image)| {
-                media::part(slot, media::image(image.source, Some("Generated image")))
-            })
-            .collect();
-        media::emit(&id, parts, out);
+        media::emit(id, parts, out);
     }
 }
 

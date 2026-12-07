@@ -141,6 +141,60 @@ fn codex_settles_late_replayed_and_child_generation_on_each_final_answer() {
 }
 
 #[test]
+fn finished_child_publishes_images_before_the_parent_finishes() {
+    let mut provider = start_codex();
+    provider.receive(json!({"method":"thread/started","params":{"thread":{"id":CHILD,"parentThreadId":CODEX_THREAD}}}));
+    let image = |id: &str| {
+        codex_event(
+            CHILD,
+            CHILD_TURN,
+            json!({"id":id,"type":"imageGeneration","status":"completed","result":PNG}),
+        )
+    };
+    let answer = r#"subagent:"image-child":entry:"generated-answer:first""#;
+    provider.receive(image("first"));
+    let done = json!({"method":"turn/completed","params":{"threadId":CHILD,"turn":{"id":CHILD_TURN,"status":"completed","items":[]}}});
+    let completed = provider.receive(done.clone());
+    assert_eq!(parts(&completed, answer)[0].slot, 0);
+    assert_eq!(parts(&provider.receive(image("late")), answer)[0].slot, 1);
+    for event in [image("first"), done] {
+        assert!(!provider
+            .receive(event)
+            .iter()
+            .any(|action| matches!(action, Action::Output { .. })));
+    }
+    assert!(provider.settle_deadline().is_none());
+}
+
+#[test]
+fn completed_child_reads_withheld_output_while_the_parent_is_active() {
+    let mut provider = start_codex();
+    provider.receive(json!({"method":"thread/started","params":{"thread":{"id":CHILD,"parentThreadId":CODEX_THREAD}}}));
+    let mut tool = json!({"id":"plot","type":"mcpToolCall","status":"completed","server":"charts","tool":"preview",
+        "result":{"content":[{"type":"text","text":"[redacted]"}]}});
+    provider.receive(codex_event(CHILD, CHILD_TURN, tool.clone()));
+    let actions = provider.receive(json!({"method":"turn/completed","params":{"threadId":CHILD,"turn":{"id":CHILD_TURN,"status":"completed"}}}));
+    let request = write(&actions);
+    assert_eq!(request["params"]["threadId"], CHILD);
+    assert_eq!(request["params"]["turnId"], CHILD_TURN);
+    let id = r#"subagent:"image-child":entry:"plot""#;
+    assert!(matches!(
+        &parts(&actions, id)[0].content,
+        Content::Image {
+            source: Source::Unavailable(Unavailable::ProviderRedacted),
+            ..
+        }
+    ));
+    tool["result"]["content"] = json!([{"type":"image","mimeType":"image/png","data":PNG}]);
+    let recovered = provider
+        .receive(json!({"id":request["id"],"result":{"data":[{"turnId":CHILD_TURN,"item":tool}]}}));
+    assert!(
+        matches!(&parts(&recovered,id)[0].content, Content::Image { source:Source::Inline {base64,..}, .. } if base64 == PNG)
+    );
+    assert!(provider.settle_deadline().is_none());
+}
+
+#[test]
 fn codex_reconciles_only_matching_history_and_finishes_unavailable_references() {
     let mut provider = start_codex();
     let withheld = json!({"id":"tool","type":"mcpToolCall","tool":"Read","server":"fixture","status":"completed","result":{"content":[{"type":"text","text":"[redacted]"}]}});

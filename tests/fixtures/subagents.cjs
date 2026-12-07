@@ -17,6 +17,7 @@ const children=[
   {id:'reviewer-beta',tool:'tool-metrics',name:'Sable',task:'Check the metrics contract.',reply:'Queue age is sampled once per minute.'},
 ]
 const [reviewer,metrics]=children
+const png='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGOQqzjxnxLMMGrAqAGjBgwXAwC6dV0fK4JiqwAAAABJRU5ErkJggg=='
 
 function codex() {
   const parent='parent-thread', turn='parent-turn'
@@ -65,6 +66,7 @@ function codex() {
         item(child.id,'turn-'+child.id,{type:'agentMessage',id:'response',text:child.reply})
       }
       item(reviewer.id,'turn-'+reviewer.id,{type:'commandExecution',id:'scan',command:'read retry design',status:'completed',aggregatedOutput:'Retry section found'})
+      item(metrics.id,'turn-'+metrics.id,{type:'imageGeneration',id:'metrics-chart',status:'completed',result:png})
       childDone(metrics)
       event('turn/completed','unrelated-thread',{turn:{id:'turn-'+reviewer.id,status:'failed'}})
       when('request-input',()=>{
@@ -115,8 +117,7 @@ function claude() {
       assistant(reviewer.tool,'read',[{type:'tool_use',id:'scan',name:'Read',input:{file_path:'docs/design.md'}}])
       event({type:'user',parent_tool_use_id:reviewer.tool,message:{content:[{type:'tool_result',tool_use_id:'scan',content:[
         {type:'text',text:'Retry section found'},
-        {type:'image',source:{type:'base64',media_type:'image/png',
-          data:'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGOQqzjxnxLMMGrAqAGjBgwXAwC6dV0fK4JiqwAAAABJRU5ErkJggg=='}},
+        {type:'image',source:{type:'base64',media_type:'image/png',data:png}},
         {type:'text',text:'End of retry excerpt'},
       ]}]}})
       done(metrics)
