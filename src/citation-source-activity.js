@@ -1,5 +1,6 @@
 import {part} from './dom.js'
 import {citationKey} from './document-citations.js'
+import {skeletonRows} from './motion.js'
 
 const outcomes={
   repaired:'Source updated automatically',
@@ -11,15 +12,16 @@ const outcomes={
 export function mountCitationSourceActivity(details,invoke) {
   const content=details.querySelector('div')
   let source, request=0
+  const isOpen=()=>details.open && !details.closest('dialog:not([open])')
 
   async function read() {
-    if (!source || !details.open) return
+    if (!source || !isOpen()) return
     const current=++request
     const {docId,version,href,label}=source
-    content.textContent='Loading source activity…'
+    content.replaceChildren(part('p','','Loading source activity…'),...skeletonRows(2))
     try {
       const {entries}=await invoke('read_citation_upkeep_history',{docId,version})
-      if (current!==request || !details.open) return
+      if (current!==request || !isOpen()) return
       const matches=entries.filter(entry=>citationKey(entry.href,entry.label)===citationKey(href,label))
       if (!matches.length) {
         content.textContent='No automatic updates recorded for this source in version '+version+'.'
@@ -43,7 +45,7 @@ export function mountCitationSourceActivity(details,invoke) {
       }
       content.replaceChildren(list)
     } catch {
-      if (current!==request || !details.open) return
+      if (current!==request || !isOpen()) return
       const retry=part('button','quiet citation-action','Retry')
       retry.type='button'
       retry.onclick=read

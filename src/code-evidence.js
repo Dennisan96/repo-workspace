@@ -3,6 +3,7 @@ import { part } from './dom.js'
 import { browserMode } from './transport.js'
 import { citationId, isPortableCodeLink } from './document-citations.js'
 import { mountCitationSourceActivity } from './citation-source-activity.js'
+import { scrollIntoViewSmooth, skeletonRows } from './motion.js'
 
 function sourceLines(text) {
   const lines=text.split(/\r?\n/)
@@ -27,7 +28,30 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
   const path=el('code-path'), first=el('code-start'), last=el('code-end'), symbol=el('code-symbol')
   const options=el('code-path-options'), matchLabel=el('code-symbol-matches'), matches=el('code-symbol-line')
   const inspectButton=el('inspect-code'), captureButton=el('capture-code')
-  let source, lines=[], rows=[], sequence=0, busy=false, afterClose, activeViewed
+  const body=document.createElement('div')
+  body.className='code-evidence-body'
+  body.append(...[...dialog.children].slice(1))
+  dialog.append(body)
+  let source, lines=[], rows=[], sequence=0, busy=false, afterClose, inspectionPath, clearLinkFeedback, activeViewed
+
+  function nextRequest() {
+    clearLinkFeedback?.()
+    return ++sequence
+  }
+
+  function loadingPreview() {
+    preview.hidden=false
+    preview.setAttribute('aria-busy','true')
+    if (!rows.length) preview.replaceChildren(...skeletonRows(6))
+  }
+
+  function finishLoadingPreview() {
+    preview.removeAttribute('aria-busy')
+    if (!rows.length) {
+      preview.hidden=true
+      preview.replaceChildren()
+    }
+  }
 
   function syncFooter() {
     if (!footer) return
@@ -71,13 +95,15 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     for (const row of rows) row.classList.toggle('selected',Number(row.dataset.line)>=start && Number(row.dataset.line)<=end)
   }
 
-  function reset(title,metadata,picking,{keepSiblings=false,keepRestore=false}={}) {
-    ++sequence
-    if (!keepRestore) afterClose=undefined
+  function reset(title,metadata,picking,{keepSiblings=false}={}) {
+    nextRequest()
+    afterClose=undefined
     activeViewed=null
     sourceActivity(null)
     source=undefined
+    inspectionPath=undefined
     busy=false
+    inspectButton.disabled=false
     heading.textContent=title
     setSummary('')
     location.textContent=metadata
@@ -103,6 +129,9 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     captureForm.hidden=true
     preview.hidden=true
     preview.replaceChildren()
+    setInspectionStale(false)
+    preview.removeAttribute('aria-busy')
+    body.scrollTop=0
     rows=[]
     report()
     if (!dialog.open) dialog.showModal()
@@ -110,16 +139,13 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     else if (!keepSiblings) heading.focus()
   }
 
-  function clearInspection() {
-    source=undefined
-    captureForm.hidden=true
-    preview.hidden=true
-    location.textContent=folder()
+  function setInspectionStale(stale) {
+    first.disabled=last.disabled=symbol.disabled=matches.disabled=captureButton.disabled=stale
+    preview.toggleAttribute('data-stale',stale && Boolean(rows.length))
   }
 
   trigger.onclick=async()=>{
     inspectForm.reset()
-    inspectButton.disabled=false
     options.replaceChildren()
     reset('Attach code evidence',folder(),true)
     const current=sequence
@@ -132,6 +158,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
   }
   el('close-code-evidence').onclick=()=>dialog.close()
   dialog.addEventListener('close',()=>{
+    if (dialog.open) return
     activeViewed=null
     sourceActivity(null)
     const restore=afterClose
@@ -139,16 +166,27 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     restore?.()
   })
   path.oninput=()=>{
-    if (source && source.path!==path.value) clearInspection()
+    if (inspectionPath===path.value) return
+    if (inspectionPath!==undefined) {
+      nextRequest()
+      inspectionPath=undefined
+      busy=inspectButton.disabled=false
+      source=undefined
+      setInspectionStale(true)
+      finishLoadingPreview()
+    }
     report()
   }
   inspectForm.onsubmit=async event=>{
     event.preventDefault()
     if (busy) return
     const requested=path.value
-    const current=++sequence
+    const current=nextRequest()
+    inspectionPath=requested
     busy=inspectButton.disabled=true
-    clearInspection()
+    source=undefined
+    setInspectionStale(true)
+    loadingPreview()
     report('Inspecting file…')
     try {
       const result=await call('inspect_code_file',{path:requested})
@@ -162,14 +200,17 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
       first.placeholder='1'
       matches.replaceChildren()
       matchLabel.hidden=true
-      captureButton.disabled=false
       renderPreview(1,lines.length)
+      setInspectionStale(false)
       captureForm.hidden=false
       report()
     } catch(error) {
       if (dialog.open && current===sequence) report(error.message || String(error))
     } finally {
-      if (current===sequence) busy=inspectButton.disabled=false
+      if (dialog.open && current===sequence) {
+        busy=inspectButton.disabled=false
+        finishLoadingPreview()
+      }
     }
   }
 
@@ -199,7 +240,8 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     if (!matches.value) return
     first.value=last.value=matches.value
     showRange()
-    rows[Number(matches.value)-1]?.scrollIntoView({block:'nearest'})
+    const row=rows[Number(matches.value)-1]
+    if (row) scrollIntoViewSmooth(preview,row)
   }
 
   matches.onchange=chooseMatch
@@ -224,7 +266,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     event.preventDefault()
     if (!source || busy) return
     const [startLine,endLine]=range()
-    const current=++sequence
+    const current=nextRequest()
     busy=captureButton.disabled=inspectButton.disabled=true
     report('Capturing code evidence…')
     try {
@@ -257,7 +299,10 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     remoteLink.onclick=event=>{
       if (browserMode) return
       event.preventDefault()
-      call('open_link',{url:remoteLink.href}).catch(error=>report(error.message || String(error)))
+      const current=sequence
+      call('open_link',{url:remoteLink.href}).catch(error=>{
+        if (dialog.open && current===sequence) report(error.message || String(error))
+      })
     }
   }
 
@@ -279,22 +324,26 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     sourceActivity(viewed,'repo-evidence:'+id,label)
     const current=sequence
     report('Opening the captured source…')
+    loadingPreview()
     try {
       const result=await call('open_code_evidence',{id})
       if (!dialog.open || current!==sequence) return
       displayEvidence(result)
     } catch(error) {
       if (dialog.open && current===sequence) report(error.message || String(error))
+    } finally {
+      if (dialog.open && current===sequence) finishLoadingPreview()
     }
   }
 
-  async function openCitation(href,label,viewed) {
+  async function openCitation(href,label,viewed,link) {
     const external=/^https?:\/\//i.test(href)
     if (!external) {
       reset('Code evidence',label,false)
       sourceActivity(viewed,href,label)
       const current=sequence
       report('Opening the cited source…')
+      loadingPreview()
       try {
         const result=await call('open_code_citation',{href,label,docId:viewed?.docId || documentId()})
         if (!dialog.open || current!==sequence) return
@@ -302,13 +351,21 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
         else report('This code citation could not be resolved.')
       } catch(error) {
         if (dialog.open && current===sequence) report(error.message || String(error))
+      } finally {
+        if (dialog.open && current===sequence) finishLoadingPreview()
       }
       return
     }
-    const request=++sequence
+    const request=nextRequest()
+    link.setAttribute('aria-busy','true')
+    const clear=clearLinkFeedback=()=>{
+      link.removeAttribute('aria-busy')
+      clearLinkFeedback=undefined
+    }
     const current=()=>{
       const displayed=viewedCitation()
-      return request===sequence && (!viewed || (displayed?.docId===viewed.docId && displayed.version===viewed.version))
+      return request===sequence && link.isConnected &&
+        (!viewed || (displayed?.docId===viewed.docId && displayed.version===viewed.version))
     }
     try {
       const result=await call('open_code_citation',{href,label,docId:viewed?.docId || documentId()})
@@ -326,17 +383,18 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
       sourceActivity(viewed,href,label)
       showRemote(href)
       report(error.message || String(error))
+    } finally {
+      if (clearLinkFeedback===clear) clear()
     }
   }
 
-  async function openDocumentSource({trigger:sourceEl,viewed,siblings=[],restore,onCheck,switching=false}) {
-    const href=sourceEl.getAttribute('href') || ''
-    const label=sourceEl.textContent
+  async function openDocumentSource({entry,viewed,siblings,restore,onCheck,result=null,switching=false}) {
+    const {trigger:sourceEl,href,label,summary: fallbackSummary,location}=entry
     const id=citationId(href)
-    const fallbackSummary=sourceEl.dataset.sourceSummary || ''
-    reset('Code evidence',sourceEl.dataset.sourceLocation || label,false,{keepSiblings:switching,keepRestore:switching})
+    reset('Code evidence',location || label,false,{keepSiblings:switching})
     activeViewed=viewed
     afterClose=()=>restore?.(sourceEl)
+    syncDocument(viewedCitation())
     setSummary(fallbackSummary)
     if (siblingsEl) {
       if (siblings.length>=2) {
@@ -344,18 +402,17 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
           const tab=document.createElement('button')
           tab.type='button'
           tab.className='code-evidence-sibling'
-          if (link===sourceEl) tab.setAttribute('aria-current','true')
-          tab.append(
-            part('span','code-evidence-sibling-title',link.dataset.sourceTitle || link.dataset.sourceLocation || ''),
-            part('span','code-evidence-sibling-meta',link.dataset.sourceMeta || ''),
-          )
+          if (link===entry) tab.setAttribute('aria-current','true')
+          tab.append(part('span','code-evidence-sibling-title',link.title || link.location),
+            part('span','code-evidence-sibling-meta',link.meta))
           tab.onclick=()=>{
-            if (link===sourceEl) return
-            void openDocumentSource({trigger:link,viewed,siblings,restore,onCheck,switching:true})
+            if (link===entry) return
+            void openDocumentSource({entry:link,viewed,siblings,restore,onCheck,switching:true})
           }
           return tab
         }))
         siblingsEl.hidden=false
+        if (switching) siblingsEl.querySelector('[aria-current="true"]')?.focus({preventScroll:true})
       } else {
         siblingsEl.replaceChildren()
         siblingsEl.hidden=true
@@ -377,9 +434,12 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
         }
       }
     }
-    report('Opening source…')
+    if (!result) {
+      report('Opening source…')
+      loadingPreview()
+    }
     try {
-      const result=id ? await call('open_code_evidence',{id})
+      result ??= id ? await call('open_code_evidence',{id})
         : await call('open_code_citation',{href,label,docId:viewed?.docId || documentId()})
       if (!dialog.open || current!==sequence) return
       if (!result.evidence) {
@@ -393,8 +453,9 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
       if (/^https?:\/\//i.test(href)) showRemote(href)
       report(error.message || String(error))
     } finally {
-      if (dialog.open && current===sequence && checkButton && !checkButton.hidden) {
-        checkButton.removeAttribute('aria-disabled')
+      if (dialog.open && current===sequence) {
+        finishLoadingPreview()
+        if (checkButton && !checkButton.hidden) checkButton.removeAttribute('aria-disabled')
       }
     }
   }
@@ -415,23 +476,25 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     if (isPortableCodeLink(href) && link.closest('.document,#change-queue,.message-body')) {
       event.preventDefault()
       event.stopPropagation()
-      void openCitation(href,link.textContent,viewed)
+      if (link.getAttribute('aria-busy')!=='true') void openCitation(href,link.textContent,viewed,link)
     }
   },{capture:true})
+
+  function syncDocument(viewed) {
+    if (!dialog.open || !activeViewed || !versionNote) return
+    if (viewed?.docId!==activeViewed.docId) {
+      dialog.close()
+      return
+    }
+    versionNote.hidden=activeViewed.version===viewed.version
+    versionNote.textContent='Source from version '+activeViewed.version
+    syncFooter()
+  }
 
   return {
     open,
     openDocumentSource,
-    syncDocument(viewed) {
-      if (!dialog.open || !activeViewed || !versionNote) return
-      if (viewed?.docId!==activeViewed.docId) {
-        dialog.close()
-        return
-      }
-      versionNote.hidden=activeViewed.version===viewed.version
-      versionNote.textContent='Source from version '+activeViewed.version
-      syncFooter()
-    },
+    syncDocument,
     setAvailability(bound,busy){trigger.hidden=!bound;trigger.disabled=busy},
   }
 }

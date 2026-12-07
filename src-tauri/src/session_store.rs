@@ -1,3 +1,4 @@
+use crate::chat_updates::{output_tail, Cursor, Op, OUTPUT_LIMIT};
 use crate::{provider::ProviderKind, store};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{
@@ -219,9 +220,9 @@ struct ProvisionalIdentity {
     external: bool,
 }
 
-#[derive(Clone, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct Completion {
+pub struct Completion {
     id: i64,
     run_id: String,
 }
@@ -232,13 +233,24 @@ pub struct Snapshot {
     pub chat: Value,
     pub turn: Option<Turn>,
     #[serde(rename = "unreadCompletion", skip_serializing_if = "Option::is_none")]
-    unread_completion: Option<Completion>,
+    pub unread_completion: Option<Completion>,
+    #[serde(rename = "streamCursor", skip_serializing_if = "Option::is_none")]
+    pub stream_cursor: Option<Cursor>,
     #[serde(rename = "pendingSteer", skip_serializing_if = "Option::is_none")]
     pub pending_steer: Option<PendingSteer>,
     #[serde(rename = "nativeHandoff", skip_serializing_if = "std::ops::Not::not")]
     pub native_handoff: bool,
     #[serde(skip)]
     pub delivery: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Progress<T> {
+    #[serde(flatten)]
+    turn: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_cursor: Option<Cursor>,
 }
 
 impl Snapshot {
@@ -262,7 +274,7 @@ impl Snapshot {
         self.turn_mut().pending_steer = None;
     }
 
-    pub fn steer_accept(&mut self, id: &str, mut item: Value) {
+    pub fn steer_accept(&mut self, id: &str, mut item: Value) -> Op {
         self.steer_clear_pending();
         let turn = self.turn_mut();
         item["id"] = json!(id);
@@ -272,7 +284,8 @@ impl Snapshot {
         self.chat["items"]
             .as_array_mut()
             .expect("chat items")
-            .push(item);
+            .push(item.clone());
+        Op::upsert(item)
     }
 
     pub fn steer_reject(&mut self, id: String, reason: String, retry_as_next_turn: bool) {
@@ -310,35 +323,79 @@ impl Snapshot {
         }
     }
 
-    pub fn publish(&mut self, item: Value, append: bool) {
-        let Some(id) = item["id"].as_str() else {
-            return;
-        };
+    pub fn publish(&mut self, mut item: Value, append: bool) -> Option<Op> {
+        let id = item["id"].as_str()?.to_owned();
         let items = self.chat["items"].as_array_mut().expect("chat items");
-        if let Some(previous) = items.iter_mut().find(|entry| entry["id"] == id) {
-            if let (Some(previous), Some(item)) = (previous.as_object_mut(), item.as_object()) {
-                let text = append.then(|| {
-                    let mut full = previous
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    full.push_str(item.get("text").and_then(Value::as_str).unwrap_or_default());
-                    Value::String(full)
-                });
-                previous.extend(item.clone());
-                if let Some(text) = text {
-                    previous.insert("text".into(), text);
+        let output = append && item["output"].is_string();
+        let Some(previous) = items.iter_mut().find(|entry| entry["id"] == id) else {
+            if output {
+                if item["kind"] != "progress" {
+                    return None;
                 }
+                let text = item["output"].as_str()?;
+                let tail = output_tail(text, OUTPUT_LIMIT);
+                let truncated = item["outputTruncated"] == true || tail.len() < text.len();
+                let tail = tail.to_owned();
+                set_output(&mut item, tail, truncated);
             }
+            items.push(item.clone());
+            return Some(Op::upsert(item));
+        };
+        if output {
+            if previous["kind"] != item["kind"] || !activity_running(previous) {
+                return None;
+            }
+            let delta = item["output"].as_str()?;
+            let text = output_tail(delta, OUTPUT_LIMIT);
+            let delta_truncated = item["outputTruncated"] == true || text.len() < delta.len();
+            let old = previous["output"].as_str().unwrap_or_default();
+            let retained = if delta_truncated {
+                ""
+            } else {
+                output_tail(old, OUTPUT_LIMIT - text.encode_utf16().count())
+            };
+            let keep = retained.encode_utf16().count();
+            let truncated = previous["outputTruncated"] == true
+                || retained.len() < old.len()
+                || delta_truncated;
+            set_output(previous, [retained, text].concat(), truncated);
+            return Some(Op::AppendOutput {
+                item_id: id,
+                text: text.into(),
+                keep,
+                truncated,
+            });
+        }
+        let previous = previous.as_object_mut()?;
+        let item = item.as_object_mut()?;
+        let mut appended = None;
+        if append {
+            let text = item.remove("text");
+            let text = text.as_ref().and_then(Value::as_str).unwrap_or_default();
+            if let Some(Value::String(full)) = previous.get_mut("text") {
+                full.push_str(text);
+                appended = Some(text.to_owned());
+            } else {
+                item.insert("text".into(), Value::String(text.to_owned()));
+            }
+        }
+        let changed = item
+            .iter()
+            .any(|(key, value)| previous.get(key) != Some(value));
+        previous.extend(std::mem::take(item));
+        if changed || appended.is_none() {
+            Some(Op::upsert(Value::Object(previous.clone())))
         } else {
-            items.push(item);
+            Some(Op::AppendText {
+                item_id: id,
+                text: appended?,
+            })
         }
     }
 
-    pub fn accept(&mut self, harness: &str, external: bool) {
+    pub fn accept(&mut self, harness: &str, external: bool) -> Option<Op> {
         if self.turn_mut().accepted {
-            return;
+            return None;
         }
         self.promote_identity();
         let turn = self.turn_mut();
@@ -386,19 +443,24 @@ impl Snapshot {
                     .is_some_and(|id| id.starts_with(&prefix))
             })
             .unwrap_or(items.len());
-        items.insert(index, item);
+        let before_id = items
+            .get(index)
+            .and_then(|item| item["id"].as_str())
+            .map(str::to_owned);
+        items.insert(index, item.clone());
+        Some(Op::UpsertItem { item, before_id })
     }
 
-    pub fn lost(&mut self, error: String) {
+    pub fn lost(&mut self, error: String) -> Vec<Op> {
         let state = if self.delivery && !self.turn_mut().accepted {
             Status::Uncertain
         } else {
             Status::Interrupted
         };
-        self.finish(state, Some(error));
+        self.finish(state, Some(error))
     }
 
-    pub fn finish(&mut self, status: Status, error: Option<String>) {
+    pub fn finish(&mut self, status: Status, error: Option<String>) -> Vec<Op> {
         if let Some(pending) = &self.pending_steer {
             self.steer_reject(
                 pending.id.clone(),
@@ -422,25 +484,44 @@ impl Snapshot {
             .flatten()
             .filter(|_| turn.accepted)
             .map(|text| json!({"id":format!("{prefix}error"),"kind":"notice","text":text}));
+        let mut ops = Vec::new();
         for item in self.chat["items"].as_array_mut().expect("chat items") {
             if item["id"]
                 .as_str()
                 .is_some_and(|id| id.starts_with(&prefix))
-            {
-                close_activity(
+                && close_activity(
                     item,
                     if status == Status::Completed {
                         "Ended"
                     } else {
                         "Interrupted"
                     },
-                );
+                )
+            {
+                ops.push(Op::upsert(item.clone()));
             }
         }
-        if let Some(item) = notice {
-            self.publish(item, false);
+        if let Some(op) = notice.and_then(|item| self.publish(item, false)) {
+            ops.push(op);
         }
+        ops
     }
+}
+
+fn set_output(item: &mut Value, output: String, truncated: bool) {
+    item["output"] = Value::String(output);
+    item["outputTruncated"] = Value::Bool(truncated);
+}
+
+fn activity_running(item: &Value) -> bool {
+    matches!(
+        item["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "working" | "running" | "in_progress" | "pending" | "started" | "queued"
+    )
 }
 
 fn close_activity(item: &mut Value, state: &str) -> bool {
@@ -453,16 +534,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
         item["state"] = json!("Tracking ended");
         return true;
     }
-    if item["kind"] != "activity"
-        || !matches!(
-            item["state"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str(),
-            "working" | "running" | "in_progress" | "pending" | "started" | "queued"
-        )
-    {
+    if !matches!(item["kind"].as_str(), Some("activity" | "progress")) || !activity_running(item) {
         return false;
     }
     item["state"] = json!(state);
@@ -2423,6 +2495,16 @@ pub fn acknowledge_completion(db: &Connection, session: &str, id: i64) -> Result
     )? == 1)
 }
 
+pub fn chat_revision(db: &Connection, session: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(h.revision, CASE WHEN c.session IS NULL THEN 0 ELSE 1 END)
+         FROM (SELECT ? AS session) LEFT JOIN chats c USING (session)
+         LEFT JOIN chat_heads h USING (session)",
+        [session],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
     let (revision, data, progress, delivery, native_handoff, unread_completion) = db.query_row(
         "SELECT coalesce(h.revision, CASE WHEN c.data IS NULL THEN 0 ELSE 1 END),
@@ -2462,17 +2544,36 @@ pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
     if !chat["items"].is_array() {
         chat["items"] = empty_list();
     }
-    let turn: Option<Turn> = progress.as_deref().map(serde_json::from_str).transpose()?;
+    let progress: Option<Progress<Turn>> =
+        progress.as_deref().map(serde_json::from_str).transpose()?;
+    let (turn, stream_cursor) = match progress {
+        Some(progress) => (Some(progress.turn), progress.stream_cursor),
+        None => (None, None),
+    };
     let pending_steer = turn.as_ref().and_then(|turn| turn.pending_steer.clone());
     Ok(Snapshot {
         revision,
         chat,
         turn,
         unread_completion,
+        stream_cursor,
         pending_steer,
         native_handoff,
         delivery,
     })
+}
+
+pub fn chat_head(db: &Connection, session: &str) -> Result<(i64, Option<String>)> {
+    Ok(db.query_row(
+        "SELECT coalesce(h.revision, CASE WHEN c.session IS NULL THEN 0 ELSE 1 END),
+                    json_extract(r.progress, '$.state')
+             FROM (SELECT ? AS session) s
+             LEFT JOIN chats c USING (session)
+             LEFT JOIN chat_heads h USING (session)
+             LEFT JOIN turn_runs r ON r.run = h.run",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 pub fn snapshot(
@@ -2480,46 +2581,47 @@ pub fn snapshot(
     root: &Path,
     session: &str,
     since: Option<i64>,
-) -> Result<Option<Snapshot>> {
+) -> Result<(Option<Snapshot>, bool)> {
     if let Some(since) = since {
         // Check the head without loading the transcript while a client waits for updates.
-        let (revision, state): (i64, Option<String>) = db.query_row(
-            "SELECT coalesce(h.revision, CASE WHEN c.session IS NULL THEN 0 ELSE 1 END),
-                    json_extract(r.progress, '$.state')
-             FROM (SELECT ? AS session) s
-             LEFT JOIN chats c USING (session)
-             LEFT JOIN chat_heads h USING (session)
-             LEFT JOIN turn_runs r ON r.run = h.run",
-            [session],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (revision, state) = chat_head(db, session)?;
         if revision == since {
             if !matches!(
                 state.as_deref(),
                 Some("starting" | "running" | "awaiting_input")
             ) {
-                return Ok(None);
+                return Ok((None, false));
             }
             let Some(_claim) = lock(root, session)? else {
-                return Ok(None);
+                return Ok((None, false));
             };
             let recovered = recover_locked(db, root, session)?;
-            return Ok((recovered.revision != since).then_some(recovered));
+            let changed = recovered.revision != since;
+            return Ok((changed.then_some(recovered), changed));
         }
     }
-    let snapshot = recover(db, root, session)?;
-    Ok((since != Some(snapshot.revision)).then_some(snapshot))
+    let (snapshot, recovered) = recover_progress(db, root, session)?;
+    Ok((
+        (since != Some(snapshot.revision)).then_some(snapshot),
+        recovered,
+    ))
 }
 
 pub fn recover(db: &mut Connection, root: &Path, session: &str) -> Result<Snapshot> {
+    Ok(recover_progress(db, root, session)?.0)
+}
+
+fn recover_progress(db: &mut Connection, root: &Path, session: &str) -> Result<(Snapshot, bool)> {
     let snapshot = read(db, session)?;
     if !snapshot.active() {
-        return Ok(snapshot);
+        return Ok((snapshot, false));
     }
     let Some(_claim) = lock(root, session)? else {
-        return Ok(snapshot);
+        return Ok((snapshot, false));
     };
-    recover_locked(db, root, session)
+    let recovered = recover_locked(db, root, session)?;
+    let changed = recovered.revision != snapshot.revision;
+    Ok((recovered, changed))
 }
 
 pub fn recover_locked(db: &mut Connection, root: &Path, session: &str) -> Result<Snapshot> {
@@ -2530,6 +2632,7 @@ pub fn recover_locked(db: &mut Connection, root: &Path, session: &str) -> Result
         }
         let previous = snapshot.clone();
         snapshot.lost("The workspace closed before the agent finished.".into());
+        snapshot.stream_cursor = None;
         update(db, session, &previous, &mut snapshot)?;
     }
     Ok(snapshot)
@@ -2544,6 +2647,7 @@ pub fn acknowledge_uncertain(db: &mut Connection, session: &str, run: &str) -> R
         .filter(|turn| turn.run_id == run && turn.state == Status::Uncertain)
         .context("This uncertain delivery is no longer current. Refresh the chat.")?;
     turn.uncertain_acknowledged = true;
+    snapshot.stream_cursor = None;
     update(db, session, &previous, &mut snapshot)?;
     Ok(snapshot)
 }
@@ -2640,7 +2744,8 @@ pub fn claim(
     session: &str,
     intent: &Intent<'_>,
     followup: Option<&crate::session_followup::Claim<'_>>,
-) -> Result<Snapshot> {
+    stream_cursor: Option<Cursor>,
+) -> Result<(Snapshot, Vec<Op>)> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut current = read(&tx, session)?;
     ensure!(!current.active(), "Another turn is active in this chat.");
@@ -2673,13 +2778,15 @@ pub fn claim(
         }),
         "{CHANGED_FOLDER}"
     );
+    let mut ops = Vec::new();
     if current.turn.is_none() {
         // Earlier app versions could save live activity without a durable turn to recover.
-        let mut changed = false;
         for item in current.chat["items"].as_array_mut().expect("chat items") {
-            changed |= close_activity(item, "Interrupted");
+            if close_activity(item, "Interrupted") {
+                ops.push(Op::upsert(item.clone()));
+            }
         }
-        if changed {
+        if !ops.is_empty() {
             tx.execute(
                 "UPDATE chats SET data=? WHERE session=?",
                 params![serde_json::to_string(&current.chat)?, session],
@@ -2715,7 +2822,10 @@ pub fn claim(
             run,
             session,
             stored_intent.to_string(),
-            serde_json::to_string(&turn)?
+            serde_json::to_string(&Progress {
+                turn: &turn,
+                stream_cursor: stream_cursor.clone()
+            })?
         ],
     )
     .context("Could not claim this turn ID.")?;
@@ -2728,9 +2838,10 @@ pub fn claim(
     tx.commit()?;
     current.revision = revision;
     current.turn = Some(turn);
+    current.stream_cursor = stream_cursor;
     current.pending_steer = None;
     current.delivery = false;
-    Ok(current)
+    Ok((current, ops))
 }
 
 pub fn update(
@@ -2816,7 +2927,10 @@ fn update_turn(
         tx.execute(
             "UPDATE turn_runs SET progress=?, delivery=? WHERE run=? AND session=?",
             params![
-                serde_json::to_string(turn)?,
+                serde_json::to_string(&Progress {
+                    turn,
+                    stream_cursor: snapshot.stream_cursor.clone()
+                })?,
                 snapshot.delivery,
                 turn.run_id,
                 session

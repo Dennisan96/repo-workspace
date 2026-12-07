@@ -135,8 +135,29 @@ function segmentIntersects(start,end,box) {
   return enter<=leave
 }
 
+/** @template T @param {(event:T)=>void} update */
+export function diagramPointerFrame(update) {
+  let frame, latest
+  function cancel() {
+    if (frame!==undefined) cancelAnimationFrame(frame)
+    frame=latest=undefined
+  }
+  return {
+    schedule(event) {
+      latest=event
+      frame ??= requestAnimationFrame(()=>{
+        const event=latest
+        frame=latest=undefined
+        update(event)
+      })
+    },
+    cancel,
+  }
+}
+
 export function mountDiagramMarquee(container,{allowed,preview,commit}) {
   let drag
+  const pointerFrame=diagramPointerFrame(update)
   function point(event,stage,svg) {
     const bounds=stage.getBoundingClientRect()
     const x=Math.max(bounds.left,Math.min(event.clientX,bounds.left+stage.clientWidth))
@@ -158,6 +179,8 @@ export function mountDiagramMarquee(container,{allowed,preview,commit}) {
     if (!drag) return
     const {stage,id,frame}=drag
     drag=null
+    pointerFrame.cancel()
+    stage.classList.remove('diagram-dragging')
     frame.remove()
     if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id)
     document.removeEventListener('keydown',escape,true)
@@ -179,9 +202,11 @@ export function mountDiagramMarquee(container,{allowed,preview,commit}) {
     const {start,stage,svg,frame,parts}=drag
     if (!frame.isConnected) {
       if (Math.hypot(event.clientX-drag.x,event.clientY-drag.y)<5) return
+      stage.classList.add('diagram-dragging')
       svg.append(frame)
     }
     const box=selectionBox(start,point(event,stage,svg))
+    if (drag.box && ['x','y','width','height'].every(key=>drag.box[key]===box[key])) return drag.selected
     drag.box=box
     for (const [name,value] of Object.entries({x:box.x,y:box.y,width:box.width,height:box.height})) {
       frame.setAttribute(name,value)
@@ -197,7 +222,10 @@ export function mountDiagramMarquee(container,{allowed,preview,commit}) {
       }
       return part.points.some((end,index)=>index>0 && segmentIntersects(part.points[index-1],end,box))
     }).map(part=>part.element) : []
-    preview(selected)
+    if (!drag.selected || selected.length!==drag.selected.length || selected.some((part,index)=>part!==drag.selected[index])) {
+      drag.selected=selected
+      preview(selected)
+    }
     return selected
   }
   container.addEventListener('pointerdown',event=>{
@@ -221,13 +249,15 @@ export function mountDiagramMarquee(container,{allowed,preview,commit}) {
     document.addEventListener('lostpointercapture',cancelPointer,true)
     window.addEventListener('blur',cancel)
   })
-  container.addEventListener('pointermove',update)
+  container.addEventListener('pointermove',event=>{
+    if (event.pointerId===drag?.id) pointerFrame.schedule(event)
+  })
   container.addEventListener('pointerup',event=>{
     if (event.pointerId!==drag?.id) return
     const parts=update(event)
     const {box,stage,svg}=drag
-    cancel()
     if (parts?.length) commit(parts,()=>visibleBox(box,stage,svg))
+    cancel()
   })
   container.addEventListener('pointercancel',cancelPointer)
   return cancel
@@ -237,6 +267,7 @@ const MOVE_KEYS={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1
 
 export function mountDiagramNodeMove(container,{prepare,started,preview,ended,commit,signal}) {
   let move, cancelledPointer, swallowClick=false
+  const pointerFrame=diagramPointerFrame(track)
   const svgPoint=(event,svg)=>new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse())
   const nodeToMove=element=>element.closest('.workspace-diagram[data-diagram-editable="true"] .workspace-diagram-node[role="button"]')
 
@@ -271,7 +302,7 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
     const diagram=figureDiagrams.get(move.figure)
     const nodes=diagram.nodes.map(node=>node.id===move.id?{...node,position}:node)
     // Keep the viewport stable while the pointer or keyboard changes the geometry.
-    renderFlow(move.svg,{...diagram,nodes},true,{keepFrame:true})
+    renderFlow(move.svg,{...diagram,nodes},true,{keepFrame:true,editable:editorFrames.has(move.svg)})
     preview(move.node,!move.pointer)
   }
 
@@ -279,19 +310,44 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
     if (!move) return
     const {node,context,stage,svg,figure,pointer,active,original,position}=move
     move=null
+    pointerFrame.cancel()
     if (!active) {
       ended(context)
       return
     }
     node.classList.remove('moving-node-target')
     stage.classList.remove('moving-diagram-node')
-    renderFlow(svg,figureDiagrams.get(figure),true,{keepFrame:true})
+    const diagram=figureDiagrams.get(figure)
+    const editable=editorFrames.has(svg)
+    const restore=()=>{
+      if (svg.isConnected && figureDiagrams.get(figure)===diagram) {
+        renderFlow(svg,diagram,true,{keepFrame:true,editable})
+      }
+    }
+    const moved=position.some((value,index)=>value!==original[index])
+    if (!save || !moved) restore()
     if (pointer) {
       if (!save) cancelledPointer=pointer.id
       if (stage.hasPointerCapture(pointer.id)) stage.releasePointerCapture(pointer.id)
     }
     ended(context)
-    if (save && position.some((value,index)=>value!==original[index])) commit(context,position)
+    if (!save || !moved) return
+    let handedOff=false
+    try {
+      const committed=commit(context,position)
+      if (editable) handedOff=committed!==false
+      else {
+        const editor=figure.closest('.document')?.querySelector('.diagram-canvas-editor[open]')
+        if (editor) {
+          handedOff=true
+          // Restore the reading figure before the editor returns focus to it.
+          // A successful save replaces the reading figure with the new version.
+          editor.addEventListener('close',restore,{capture:true,once:true})
+        }
+      }
+    } finally {
+      if (!handedOff) restore()
+    }
   }
 
   container.addEventListener('pointerdown',event=>{
@@ -302,26 +358,32 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
     const {x,y}=svgPoint(event,node.ownerSVGElement)
     begin(node,{id:event.pointerId,touch:event.pointerType==='touch',x,y,clientX:event.clientX,clientY:event.clientY})
   })
-  function track(event) {
+  function startTracking(event) {
     const pointer=move?.pointer
     if (event.pointerId!==pointer?.id) return false
     if (!move.active) {
       if (Math.hypot(event.clientX-pointer.clientX,event.clientY-pointer.clientY)<5) return false
       activate()
     }
+    return true
+  }
+  function track(event) {
+    const pointer=move.pointer
     const {x,y}=svgPoint(event,move.svg)
     update([move.original[0]+x-pointer.x,move.original[1]+y-pointer.y])
-    return true
   }
   // Chromium can pan even with touch-action on an SVG box. Handle only
   // gestures that started on a node and crossed the move threshold.
   container.addEventListener('touchmove',event=>{
     if (move?.pointer?.touch && move.active && event.cancelable) event.preventDefault()
   },{passive:false})
-  document.addEventListener('pointermove',track,{signal})
+  document.addEventListener('pointermove',event=>{
+    if (startTracking(event)) pointerFrame.schedule(event)
+  },{signal})
   document.addEventListener('pointerup',event=>{
     const active=event.pointerId===move?.pointer?.id
-    if (event.pointerId===cancelledPointer || (active && move.active && track(event))) {
+    if (event.pointerId===cancelledPointer || (active && startTracking(event))) {
+      if (active) track(event)
       cancelledPointer=undefined
       swallowClick=true
       setTimeout(()=>{ swallowClick=false },0)
@@ -369,6 +431,7 @@ export function mountDiagramNodeMove(container,{prepare,started,preview,ended,co
 export function fitDocumentDiagrams(container) {
   for (const figure of container.querySelectorAll('.workspace-diagram')) {
     const stage=figure.querySelector('.workspace-diagram-stage')
+    if (stage.matches('.moving-diagram-node,.diagram-dragging')) continue
     const svg=stage.querySelector('svg')
     const frame=editorFrames.get(svg)
     if (frame) fitEditorFrame(stage,svg,frame)

@@ -157,6 +157,8 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await page.getByText('Claude accepted the message.',{exact:true}).waitFor()
     const claudeId=await sessionId()
     await page.setViewportSize({width:390,height:844})
+    const openDrawer=()=>button('Show sessions').click()
+    const closeDrawer=()=>button('Close sessions').click()
     await attach('whiteboard.png')
     await send('Interpret the whiteboard')
     await queue.getByText('Interpret the whiteboard',{exact:true}).waitFor()
@@ -165,6 +167,7 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await screenshot('02-claude-queued-compact')
     const bounds=await queue.boundingBox()
     assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390,JSON.stringify(bounds))
+    await openDrawer()
     const filter=page.getByRole('combobox',{name:'Filter sessions by repository'})
     await filter.selectOption(await realpath(studio))
     assert.equal(await button('Dispatch notes',sidebar).count(),0)
@@ -174,6 +177,7 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await button('Dispatch notes',sidebar).waitFor()
     assert.equal(await button('Hold Claude turn',sidebar).count(),0)
     await search.fill('')
+    await closeDrawer()
     await page.goto('about:blank')
     await peer.close()
     await server.close()
@@ -195,10 +199,12 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     assert.deepEqual(claude.map(item=>item.resumed),[false,true])
     assert.deepEqual(claude[1].input[1],{type:'image',source:{type:'base64',media_type:'image/png',data:png}})
 
+    await openDrawer()
     await button('Actions for Hold Claude turn',sidebar).press('Enter')
     await button('Archive…',dialog).press('Enter')
     await button('Archive session',dialog).press('Enter')
     await dialog.waitFor({state:'hidden'})
+    await openDrawer()
     await button('Dispatch notes',sidebar).waitFor()
     assert.equal(await sessionId(),codexId)
     await button('Archived').press('Enter')
@@ -209,6 +215,7 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await screenshot('03-archived-compact')
     await button('Restore session').press('Enter')
     await prompt.waitFor()
+    await openDrawer()
     await button('Actions for Hold Claude turn',sidebar).press('Enter')
     await button('Delete…',dialog).press('Enter')
     await button('Cancel',dialog).press('Enter')
@@ -217,8 +224,10 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     await button('Delete…',dialog).press('Enter')
     await button('Delete session',dialog).press('Enter')
     await dialog.waitFor({state:'hidden'})
+    await openDrawer()
     await button('Dispatch notes',sidebar).waitFor()
     await page.reload()
+    await openDrawer()
     await button('Dispatch notes',sidebar).waitFor()
     assert.equal(await button('Hold Claude turn',sidebar).count(),0)
     await page.waitForFunction(()=>document.querySelector('#prompt').value==='Verify the retry schedule')
@@ -262,20 +271,24 @@ test('unread replies rank across workspaces until their completed chat is visibl
     const context=await browser.newContext({viewport:{width:1280,height:820}})
     const page=await context.newPage()
     page.setDefaultTimeout(12000)
-    let polls=0, acknowledgements=0
+    let catalogReads=0, acknowledgements=0, claudeSessionId
     let delayCompletion=false
     const resumeChat=Promise.withResolvers()
+    const heldCheckpoint=Promise.withResolvers()
     await page.routeWebSocket('**/api/workspace',socket=>{
       const host=socket.connectToServer()
       socket.onMessage(payload=>{
         const {request}=JSON.parse(payload)
-        if (request.command==='turn_snapshot') polls++
-        if (request.command==='acknowledge_completion') acknowledgements++
+        if (request?.command==='list_sessions') catalogReads++
+        if (request?.command==='acknowledge_completion') acknowledgements++
         host.send(payload)
       })
       host.onMessage(payload=>{
-        const {result}=JSON.parse(payload)
-        if (delayCompletion && result?.turn?.state==='completed' && result.chat?.harness==='claude') {
+        const {result,payload:frame}=JSON.parse(payload)
+        const completedChat=result?.turn?.state==='completed' && result.chat?.harness==='claude'
+        const completedFrame=frame?.kind==='checkpoint' && frame.sessionId===claudeSessionId && frame.turn?.state==='completed'
+        if (delayCompletion && (completedFrame || completedChat)) {
+          if (completedFrame) heldCheckpoint.resolve(frame)
           void resumeChat.promise.then(()=>socket.send(payload))
         } else socket.send(payload)
       })
@@ -316,6 +329,7 @@ test('unread replies rank across workspaces until their completed chat is visibl
     await setHarness(page,'claude')
     await send(claude)
     await page.getByText('Claude accepted the message.',{exact:true}).waitFor()
+    claudeSessionId=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
     await button('New agent session').click()
     await prompt.fill('Keep this draft while replies come in')
     await release('codex')
@@ -325,6 +339,8 @@ test('unread replies rank across workspaces until their completed chat is visibl
     delayCompletion=true
     await release('claude')
     await order(claude,codex)
+    const checkpoint=await heldCheckpoint.promise
+    assert.equal(checkpoint.unreadCompletion.runId,checkpoint.turn.runId)
     assert.equal(await button(codex,sidebar).evaluate(row=>row===document.activeElement),true)
     assert.equal(await sidebar.locator('.session-row').first().getAttribute('aria-description'),'Unread reply. planning-studio')
     delayCompletion=false
@@ -334,6 +350,7 @@ test('unread replies rank across workspaces until their completed chat is visibl
     assert.equal(await button(claude,sidebar).count(),1)
     await screenshot('unread-replies-desktop')
     await page.setViewportSize({width:390,height:844})
+    await button('Show sessions').click()
     await screenshot('unread-replies-narrow')
     await page.waitForFunction(()=>{
       const bounds=document.querySelector('#sessions .session-unread')?.getBoundingClientRect()
@@ -368,12 +385,27 @@ test('unread replies rank across workspaces until their completed chat is visibl
     await order(claude,codex)
     await page.waitForFunction(()=>document.querySelector('#prompt')?.value==='Keep this draft while replies come in')
     await page.setViewportSize({width:390,height:844})
+    await button('Show sessions').click()
     await button(claude,sidebar).press('Enter')
     await page.getByText('Claude accepted the message.',{exact:true}).waitFor()
     await order(codex)
-    assert.equal(await button(claude,sidebar).getAttribute('aria-current'),'true')
+    assert.equal(await page.locator('#session-title').textContent(),claude)
+    assert.equal(await button('Show sessions').getAttribute('aria-expanded'),'false')
     await screenshot('unread-replies-opened-narrow')
     await page.setViewportSize({width:1280,height:820})
+
+    // A completion in the focused chat is acknowledged while the other reply stays unread.
+    await rm(join(dir,'release-claude'))
+    await send('Hold the foreground planning summary')
+    await page.locator('#turn-state[data-state="running"]').waitFor()
+    const seenBefore=acknowledgements
+    await release('claude')
+    await page.locator('#turn-state[data-state="completed"]').waitFor()
+    for (let attempt=0; acknowledgements===seenBefore; attempt++) {
+      assert.ok(attempt<120,'The visible foreground reply was never acknowledged.')
+      await pause(40)
+    }
+    await order(codex)
 
     // A new completion in the selected chat can remain unread while another tab has focus.
     await rm(join(dir,'release-claude'))
@@ -396,11 +428,11 @@ test('unread replies rank across workspaces until their completed chat is visibl
       return list.querySelector('.chat-item.assistant:last-child').getBoundingClientRect().top>
         list.getBoundingClientRect().bottom
     })
-    const beforeFocus={polls,acknowledgements}
+    const beforeFocus={catalogReads,acknowledgements}
     await foreground(page)
     await page.waitForFunction(()=>document.hasFocus())
-    for (let attempt=0; polls<beforeFocus.polls+2; attempt++) {
-      assert.ok(attempt<120,'The focused chat did not poll again.')
+    for (let attempt=0; catalogReads===beforeFocus.catalogReads; attempt++) {
+      assert.ok(attempt<120,'The window did not refresh the catalog on focus.')
       await pause(40)
     }
     assert.equal(acknowledgements,beforeFocus.acknowledgements)
@@ -410,18 +442,18 @@ test('unread replies rank across workspaces until their completed chat is visibl
     await order(codex)
     await peer.close()
 
-    // A completion in the focused chat is acknowledged while the other reply stays unread.
+    // The drawer covers the selected chat. Closing it reveals the new reply.
     await rm(join(dir,'release-claude'))
-    await send('Hold the foreground planning summary')
+    await send('Hold the mobile planning reply')
     await page.locator('#turn-state[data-state="running"]').waitFor()
+    await page.setViewportSize({width:390,height:844})
+    await button('Show sessions').click()
     await release('claude')
-    await page.locator('#turn-state[data-state="completed"]').waitFor()
-    await page.waitForFunction(async ()=>{
-      const {invoke}=await import('/src/transport.js')
-      const catalog=await invoke('list_sessions',{sessionId:sessionStorage.getItem('workspace.activeSession')})
-      return catalog.sessions.filter(row=>row.unreadCompletion).map(row=>row.title).join() === 'Hold the dispatch review'
-    })
+    await order(claude,codex)
+    await button('Close sessions').click()
     await order(codex)
+    await page.setViewportSize({width:1280,height:820})
+
     await button(codex,sidebar).press('Enter')
     await page.getByText('Codex accepted the message.',{exact:true}).waitFor()
     await order()
@@ -452,13 +484,14 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     browser=await chromium.launch({channel:'chrome'})
     const page=await browser.newPage({viewport:{width:1280,height:820}})
     page.setDefaultTimeout(12000)
-    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    const url='http://127.0.0.1:'+server.httpServer.address().port
+    await page.goto(url)
     const prompt=page.getByRole('textbox',{name:'Message',exact:true})
     const queue=page.getByRole('region',{name:'Queue tray'})
     const row=text=>queue.getByRole('listitem').filter({hasText:text})
     const primary=page.locator('#start:visible')
     const send=async (value,key='Enter')=>{await prompt.fill(value);await prompt.press(key)}
-    const sent=text=>page.locator('.chat-item.user').filter({hasText:text})
+    const sent=text=>page.locator('.chat-item.user:not([data-pending])').filter({hasText:text})
     const screenshot=async name=>{
       const directory=process.env.STEERING_SCREENSHOT_DIR
       if (directory) await page.screenshot({path:join(directory,name+'.png'),animations:'disabled'})
@@ -481,6 +514,18 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await chooseWorkspacePath(page,repo)
     await send('Hold Codex release notes')
     await page.getByText('Codex accepted the message.',{exact:true}).waitFor()
+    const peer=await browser.newPage({viewport:{width:1280,height:820}})
+    const sessionId=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+    await peer.addInitScript(id=>sessionStorage.setItem('workspace.activeSession',id),sessionId)
+    const peerFrames=[]
+    peer.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+      const message=JSON.parse(payload)
+      if (message.event==='workspace-chat-update') peerFrames.push(message.payload)
+    }))
+    await peer.goto(url)
+    await peer.getByText('Codex accepted the message.',{exact:true}).waitFor()
+    const original=peer.locator('.chat-item.user').filter({hasText:'Hold Codex release notes'})
+    const originalCard=await original.elementHandle()
     await send('Summarize the release risks')
     await row('Summarize the release risks').waitFor()
     assert.equal(await primary.getAttribute('aria-label'),'Queue message')
@@ -491,6 +536,11 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await page.setViewportSize({width:1280,height:820})
     await prompt.press('ControlOrMeta+Enter')
     await sent('Keep the scope on the release').waitFor()
+    await peer.locator('.chat-item.user').getByText('Keep the scope on the release',{exact:true}).waitFor()
+    assert.ok(peerFrames.some(frame=>frame.kind==='checkpoint' && frame.ops.some(op=>
+      op.type==='upsertItem' && op.item.steered && op.item.text==='Keep the scope on the release')))
+    assert.equal(await original.evaluate((card,before)=>card===before,originalCard),true)
+    await peer.close()
     await expectDraft('')
 
     await send('Save a note about the rollout')
@@ -512,7 +562,10 @@ test('busy composer shortcuts, queue steering, and Claude resume work through th
     await page.setViewportSize({width:1280,height:820})
 
     await send('Keep this rejected draft','ControlOrMeta+Enter')
-    await page.waitForFunction(()=>document.querySelector('#start')?.disabled===true)
+    await page.waitForFunction(()=>{
+      const button=document.querySelector('#start')
+      return button?.disabled===true && /being steered/.test(button.title || '')
+    })
     assert.match(await primary.getAttribute('title'),/being steered/)
     assert.equal(await prompt.inputValue(),'Keep this rejected draft')
     await writeFile(join(dir,'reject-steer'),'')

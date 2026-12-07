@@ -1,5 +1,7 @@
 import MarkdownIt from 'markdown-it'
 import { graphIcon } from './icons.js'
+import { mountChatMarkdown } from './chat-markdown.js'
+import { reconcileChildren } from './chat-dom.js'
 
 const assistantMarkdown=new MarkdownIt({html:false,linkify:false,breaks:false})
 // Parse blocked image destinations so they can show a label and reason.
@@ -12,7 +14,12 @@ assistantMarkdown.renderer.rules.link_open=(tokens,index,options,_env,renderer)=
   if (href!==-1 && !validateLink(token.attrs[href][1])) token.attrs.splice(href,1)
   return renderer.renderToken(tokens,index,options)
 }
-assistantMarkdown.renderer.rules.image=(tokens,index,options,env,renderer)=>env.image(tokens[index],options,renderer)
+assistantMarkdown.renderer.rules.image=(tokens,index,options,env,renderer)=>{
+  const token=tokens[index]
+  const escape=assistantMarkdown.utils.escapeHtml
+  const caption=renderer.renderInlineAsText(token.children,options,env) || 'Image'
+  return '<span data-chat-image="'+escape(token.attrGet('src'))+'" data-image-caption="'+escape(caption)+'"></span>'
+}
 const el=(tag,className='',text='')=>Object.assign(document.createElement(tag),{className,textContent:text})
 const imageIcon=name=>{
   const icon=graphIcon(name)
@@ -181,96 +188,160 @@ export function mountChatOutput(root,read,{autoLoad=true}={}) {
     return button
   }
 
-  function render(scope,draw) {
+  function reconcile(scope,draw) {
     const previous=renders.get(scope) || new Map()
     const next=new Map()
     const focused=scope.contains(document.activeElement) && document.activeElement instanceof HTMLElement
       ? document.activeElement.dataset.imageTrigger : undefined
-    const result=draw((part,key)=>{
-      const signature=JSON.stringify(part)
+    draw((key,signature,create)=>{
       const saved=previous.get(key)
-      const node=saved?.signature===signature ? saved.node : thumbnail(part,key)
+      const node=saved?.signature===signature ? saved.node : create()
       next.set(key,{signature,node})
       return node
     })
-    scope.replaceChildren(result)
     for (const [key,{node}] of previous) {
       if (node===next.get(key)?.node) continue
-      observer.unobserve(node)
-      observed.delete(node)
+      const button=node.matches('.chat-image-thumb') ? node : node.querySelector('.chat-image-thumb')
+      if (button) {
+        observer.unobserve(button)
+        observed.delete(button)
+      }
     }
-    if (focused) next.get(focused)?.node.focus({preventScroll:true})
+    if (focused && document.activeElement?.getAttribute('data-image-trigger')!==focused) {
+      scope.querySelector('[data-image-trigger="'+CSS.escape(focused)+'"]')?.focus({preventScroll:true})
+    }
     renders.set(scope,next)
   }
 
-  function appendParts(container,parts,item,thumb) {
-    for (const part of parts) {
-      if (part.type==='text') container.append(el('pre','tool-history-output',part.text || ''))
-      if (part.type==='image') container.append(thumb(part,item.id+':part:'+part.slot))
-    }
-  }
-
-  function renderAssistant(scope,item) {
-    render(scope,thumb=>{
-      const content=document.createDocumentFragment()
-      const bound=new Map(), shown=new Set(), images=[]
-      for (const part of item.markdownImages || []) {
-        const destination=assistantMarkdown.normalizeLink(part.destination)
-        if (!bound.has(destination)) bound.set(destination,[])
-        bound.get(destination).push(part)
-      }
-      const env={image:(token,options,renderer)=>{
-        const part=bound.get(token.attrGet('src'))?.shift()
-        const caption=renderer.renderInlineAsText(token.children,options,env) || 'Image'
-        if (part?.imageId) shown.add(part.imageId)
-        const index=images.push({...part,caption})-1
-        return '<span data-chat-image="'+index+'"></span>'
-      }}
-      const markdownFragment=text=>{
-        const template=el('template')
-        template.innerHTML=assistantMarkdown.render(text,env)
-        for (const placeholder of template.content.querySelectorAll('[data-chat-image]')) {
-          const index=Number(placeholder.dataset.chatImage)
-          placeholder.replaceWith(thumb(images[index],item.id+':markdown:'+index))
-        }
-        return template.content
-      }
-      const parts=item.parts || []
-      if (!parts.some(part=>part.type==='text')) content.append(markdownFragment(item.text || ''))
-      const fragments=parts.map(part=>part.type==='text' ? markdownFragment(part.text) : null)
-      parts.forEach((part,index)=>{
-        if (fragments[index]) content.append(fragments[index])
-        else if (part.type==='image' && !shown.has(part.imageId)) content.append(thumb(part,item.id+':part:'+part.slot))
-      })
-      return content
+  function image(key,part,reuse,wrap=undefined) {
+    const signature=JSON.stringify([part.imageId,part.caption,part.reason])
+    return reuse(key,signature,()=>{
+      const thumb=thumbnail(part,key)
+      if (!wrap) return thumb
+      const row=el(wrap)
+      row.append(thumb)
+      return row
     })
   }
 
+  function renderParts(scope,id,parts) {
+    if (scope.hidden && !parts.length) return
+    scope.hidden=!parts.length
+    reconcile(scope,reuse=>reconcileChildren(scope,parts.map(part=>{
+      const key=id+':part:'+part.slot
+      if (part.type==='image') return image(key,part,reuse)
+      const text=reuse(key,'text',()=>el('pre','tool-history-output'))
+      if (text.textContent!==part.text) text.textContent=part.text || ''
+      return text
+    })))
+  }
+
+  function fillMarkdownImages(scopes,item,reuse) {
+    const bound=new Map(), shown=new Set(), occurrences=new Map()
+    for (const part of item.markdownImages || []) {
+      const destination=assistantMarkdown.normalizeLink(part.destination)
+      if (!bound.has(destination)) bound.set(destination,[])
+      bound.get(destination).push(part)
+    }
+    for (const scope of scopes) {
+      for (const slot of scope.querySelectorAll('[data-chat-image]')) {
+        const destination=slot.dataset.chatImage
+        const index=occurrences.get(destination) || 0
+        occurrences.set(destination,index+1)
+        const part=bound.get(destination)?.[index]
+        if (part?.imageId) shown.add(part.imageId)
+        const key=item.id+':markdown:'+destination+':'+index
+        const child=image(key,{...part,caption:slot.dataset.imageCaption},reuse)
+        if (slot.firstChild!==child) slot.replaceChildren(child)
+      }
+    }
+    return shown
+  }
+
+  // Native history can interleave message text and images in provider order.
+  function renderMessage(body,item) {
+    let parts=item.parts || []
+    if (item.text && !parts.some(part=>part.type==='text')) {
+      parts=[{type:'text',slot:'body',text:item.text},...parts]
+    }
+    const assistant=item.kind==='assistant'
+    reconcile(body,reuse=>{
+      const blocks=new Map()
+      for (const part of parts) {
+        if (part.type!=='text') continue
+        const block=reuse(item.id+':text:'+part.slot,part.text,()=>{
+          const node=el('div')
+          if (assistant) node.innerHTML=assistantMarkdown.render(part.text)
+          else node.textContent=part.text
+          return node
+        })
+        blocks.set(part.slot,block)
+      }
+      const shown=assistant ? fillMarkdownImages(blocks.values(),item,reuse) : new Set()
+      const children=[]
+      for (const part of parts) {
+        if (part.type==='text') children.push(blocks.get(part.slot))
+        else if (part.type==='image' && !shown.has(part.imageId)) children.push(image(item.id+':part:'+part.slot,part,reuse))
+      }
+      if (body.firstChild instanceof Text) body.firstChild.remove()
+      reconcileChildren(body,children)
+    })
+  }
+
+  function mountAssistant(body,changed) {
+    const gallery=el('div','chat-output-parts')
+    gallery.hidden=true
+    body.after(gallery)
+    let item, renderer, painted=false
+    function syncImages() {
+      reconcile(body,reuse=>{
+        const shown=fillMarkdownImages([body],item,reuse)
+        renderParts(gallery,item.id,(item.parts || []).filter(part=>!part.imageId || !shown.has(part.imageId)))
+      })
+    }
+    return {
+      render(next,streaming,atPaintFrame){
+        if (next.parts?.some(part=>part.type==='text')) {
+          if (renderer) {
+            renderer.dispose()
+            renderer=null
+            body.removeAttribute('data-chat-streaming')
+            renderParts(gallery,next.id,[])
+          }
+          if (item!==next) {
+            renderMessage(body,next)
+            changed()
+          }
+          item=next
+          return
+        }
+        if (!renderer) {
+          if (item) reconcile(body,()=>body.replaceChildren())
+          renderer=mountChatMarkdown(body,assistantMarkdown,()=>{
+            painted=true
+            syncImages()
+            changed()
+          })
+        }
+        const imagesChanged=item?.markdownImages!==next.markdownImages || item?.parts!==next.parts
+        item=next
+        painted=false
+        renderer.render(item.text || '',streaming,atPaintFrame)
+        if (!painted && imagesChanged) {
+          syncImages()
+          changed()
+        }
+      },
+      dispose:()=>renderer?.dispose(),
+    }
+  }
+
   return {
-    renderAssistant,
-    renderParts:(scope,item)=>render(scope,thumb=>{
-      const content=document.createDocumentFragment()
-      appendParts(content,item.parts,item,thumb)
-      return content
-    }),
-    renderUser:(scope,item)=>render(scope,thumb=>{
-      const content=document.createDocumentFragment()
-      if (!item.parts.some(part=>part.type==='text')) content.append(item.text || '')
-      for (const part of item.parts) {
-        if (part.type==='text') content.append(el('div','',part.text))
-        else if (part.type==='image') content.append(thumb(part,item.id+':part:'+part.slot))
-      }
-      return content
-    }),
-    renderSent:(scope,item)=>render(scope,thumb=>{
-      const content=document.createDocumentFragment()
-      for (const image of item.images) {
-        const row=el('li')
-        row.append(thumb({imageId:image.id,caption:image.name},item.id+':sent:'+image.id))
-        content.append(row)
-      }
-      return content
-    }),
+    mountAssistant,
+    renderMessage,
+    renderParts,
+    renderSent:(scope,item)=>reconcile(scope,reuse=>reconcileChildren(scope,item.images.map(attachment=>
+      image(item.id+':sent:'+attachment.id,{imageId:attachment.id,caption:attachment.name},reuse,'li')))),
     toolShortcut:(part,key)=>{
       if (!part.imageId) return el('span','tool-image-missing','Image unavailable')
       const button=triggerFor(part,'tool-image-open',key)

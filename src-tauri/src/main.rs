@@ -1,4 +1,5 @@
 mod artifact_updates;
+mod chat_updates;
 mod citation_upkeep;
 mod claude_commands;
 mod claude_sessions;
@@ -232,6 +233,10 @@ fn main() -> Result<()> {
     });
     let app = builder
         .setup(|app| {
+            let handle = app.handle().clone();
+            app.state::<Shared>().chat_updates.attach(move |frame| {
+                let _ = handle.emit(chat_updates::EVENT, frame);
+            });
             let handle = app.handle().clone();
             match artifact_updates::watch(&app.path().app_data_dir()?, move |revision| {
                 let _ = handle.emit(artifact_updates::EVENT, revision);

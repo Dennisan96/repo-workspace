@@ -1,3 +1,5 @@
+import { scrollIntoViewSmooth, showButtonFeedback } from './motion.js'
+
 const quote = value=>"'"+value.replaceAll("'","'\\''")+"'"
 
 export function mountRepoGit(root,{call,folder,getSaveState}) {
@@ -7,6 +9,8 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
   const diskButton=$('repository-diff-disk'), headButton=$('repository-diff-head')
   const feedback=$('repository-diff-status'), lines=$('repository-diff-lines')
   const handoff=$('repository-handoff')
+  const dialog=/** @type {HTMLDialogElement} */ (diff.closest('dialog'))
+  const body=/** @type {HTMLElement} */ (diff.closest('.repository-dialog-content'))
   let scope, generation=0, git=null, nextPoll=0, refreshing=false
   let compareRequest=0, base='working_tree'
 
@@ -98,7 +102,7 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
     diff.setAttribute('aria-busy','true')
     try {
       const result=await call('compare_repo_document',{path,version:state.version,docId:state.docId,base})
-      if (request!==compareRequest) return
+      if (request!==compareRequest || !dialog.open) return
       const destination='workspace version '+state.version
       const label=base==='head' ? 'HEAD' : 'Working tree'
       const before=result.baseline==='no_head' ? 'No HEAD commit yet.'
@@ -120,11 +124,11 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
         lines.append(hunk)
       }
     } catch(error) {
-      if(request===compareRequest) feedback.textContent=error.message || String(error)
+      if(request===compareRequest && dialog.open) feedback.textContent=error.message || String(error)
     } finally {
-      if (request===compareRequest) {
+      if (request===compareRequest && dialog.open) {
         diff.setAttribute('aria-busy','false')
-        diff.scrollIntoView({block:'nearest'})
+        scrollIntoViewSmooth(body,diff)
       }
     }
   }
@@ -137,17 +141,20 @@ export function mountRepoGit(root,{call,folder,getSaveState}) {
   diskButton.onclick=()=>void compare('working_tree')
   headButton.onclick=()=>void compare('head')
 
-  async function copy(id) {
+  async function copy(button,id) {
+    const request=compareRequest
     const status=$('repository-handoff-status')
     status.textContent=''
     try {
       await navigator.clipboard.writeText($(id).textContent)
+      if (request!==compareRequest || !dialog.open) return
       status.textContent='Copied to clipboard.'
+      showButtonFeedback(button,'Copied')
     } catch {
-      status.textContent='Select the command text to copy it.'
+      if (request===compareRequest && dialog.open) status.textContent='Select the command text to copy it.'
     }
   }
-  $('repository-copy-commit').onclick=()=>void copy('repository-commit-command')
-  $('repository-copy-pr').onclick=()=>void copy('repository-pr-command')
+  $('repository-copy-commit').onclick=event=>void copy(event.currentTarget,'repository-commit-command')
+  $('repository-copy-pr').onclick=event=>void copy(event.currentTarget,'repository-pr-command')
   return {setContext,poll,refresh,resetDiff,draw,dispose:()=>window.removeEventListener('focus',focus)}
 }

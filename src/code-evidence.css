@@ -1,6 +1,7 @@
 .code-evidence-dialog {
   width: min(730px,calc(100vw - 24px));
-  max-height: min(760px,calc(100dvh - 32px));
+  height: min(600px,calc(100dvh - 32px));
+  box-sizing: border-box;
   padding: 0;
   margin: auto;
   border: 1px solid var(--rim-strong, var(--border-strong));
@@ -16,6 +17,7 @@
   backdrop-filter: blur(6px);
 }
 .code-evidence-dialog .existing-session-header {flex:none}
+.code-evidence-body {display:flex;flex:1;flex-direction:column;min-height:0;overflow:auto;overscroll-behavior:contain}
 #code-evidence-summary {
   margin: 4px 0 0;
   font-size: 13.5px;
@@ -143,6 +145,7 @@
 .code-evidence-range label:has(#code-symbol) span {display:contents;color:var(--muted,#65616a)}
 .code-evidence-range label:has(select) {min-width:130px}
 .code-evidence-preview {
+  flex: 1;
   min-height: 40px;
   overflow: auto;
   margin: 12px 18px 10px;
@@ -153,8 +156,13 @@
   overscroll-behavior: contain;
   tab-size: 4;
 }
-.code-evidence-picker .code-evidence-preview {margin-top:0;margin-bottom:0;min-height:80px;max-height:340px}
+.code-evidence-picker .code-evidence-preview {margin-top:0;margin-bottom:0;min-height:80px}
+.code-evidence-preview[data-stale],.code-evidence-form :is(input,select):disabled {opacity:.55}
+.code-evidence-preview > .skeleton-row {padding-inline:14px}
 .code-evidence-row {display:grid;grid-template-columns:52px minmax(0,1fr);min-width:max-content;padding:0 8px 0 0}
+.code-evidence-row,.code-evidence-number {
+  transition:background-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard);
+}
 .code-evidence-picker .code-evidence-row {cursor:text}
 .code-evidence-row code {white-space:pre;font:inherit;padding-inline-start:10px}
 .code-evidence-number {
@@ -182,10 +190,16 @@
 .code-evidence-chat-source:hover {color:var(--ink,#292929);text-decoration:underline}
 .message-body a[href^="repo-evidence:"] {color:var(--ink,#292929);text-decoration:underline;text-decoration-color:var(--border-strong,#b9ac9b);text-underline-offset:2px}
 .message-body a[href^="repo-evidence:"]:hover {background:var(--fill-hover,rgba(0,0,0,0.06))}
+:is(.document,#change-queue,.message-body) a[aria-busy="true"] {
+  background:var(--cite-bg-hover,#d8ebe9);
+  outline:2px solid var(--cite-border,#a7c8c5);
+  border-radius:3px;
+  cursor:progress;
+}
 @media (max-width:720px) {
   .code-evidence-dialog:not(.code-evidence-picker) .code-evidence-row {min-width:0;grid-template-columns:42px minmax(0,1fr)}
   .code-evidence-dialog:not(.code-evidence-picker) .code-evidence-row code {white-space:pre-wrap;overflow-wrap:anywhere}
 }
 @media (max-height:460px) {
-  .code-evidence-dialog[open] {overflow:auto}
+  .code-evidence-dialog .code-evidence-preview {min-height:96px}
 }

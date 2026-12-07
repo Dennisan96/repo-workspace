@@ -1,3 +1,4 @@
+import { animateIn, skeletonRows } from './motion.js'
 import { mountChatOutput } from './chat-output.js'
 
 function element(tag,cls,text='') {
@@ -43,11 +44,13 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     close.disabled=back.disabled=attaching
   }
 
-  async function load(action,apply,message,again) {
+  async function load(action,apply,message,again,initialResults) {
     const current=++sequence
     busy=true
     retryAction=null
     status.textContent=message
+    const placeholders=initialResults ? skeletonRows(4) : []
+    initialResults?.append(...placeholders)
     controls()
     try {
       const result=await action()
@@ -59,7 +62,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
       status.textContent=error.message || String(error)
       retryAction=again
     } finally {
-      if (current===sequence) {
+      for (const row of placeholders) row.remove()
+      if (current===sequence && dialog.open) {
         busy=false
         controls()
       }
@@ -89,7 +93,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
         list.append(button)
       }
       if (!seen.size && !listCursor) status.textContent='No saved sessions for this folder.'
-    },cursor?'Loading more sessions…':'Finding saved sessions…',()=>listSessions(cursor))
+    },cursor?'Loading more sessions…':'Finding saved sessions…',()=>listSessions(cursor),cursor ? null : list)
   }
 
   function clearPreview() {
@@ -115,6 +119,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     },{autoLoad:false})
     listView.hidden=true
     preview.hidden=false
+    animateIn(listView,null)
+    animateIn(preview)
     preview.scrollTop=0
     title.focus({preventScroll:true})
     if (read) readHistory(null)
@@ -137,6 +143,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
         throw new Error('Native transcript unavailable. '+(error.message || String(error)))
       }
     }, result=>{
+      messages.querySelectorAll('.skeleton-row').forEach(row=>row.remove())
       session=result.session
       olderCursor=result.nextCursor
       title.textContent=session.title || 'Untitled session'
@@ -155,9 +162,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
         const body=element('div','message-body')
         if (item.childId) row.classList.add('child')
         const speaker=childNames.get(item.childId) || (item.childId ? 'Subagent' : agent)
-        if (item.kind==='assistant') output.renderAssistant(body,item)
-        else if (item.kind==='activity') output.renderParts(body,item)
-        else if (item.kind==='user' && item.parts?.length) output.renderUser(body,item)
+        if (item.kind==='assistant' || (item.kind==='user' && item.parts?.length)) output.renderMessage(body,item)
+        else if (item.kind==='activity') output.renderParts(body,item.id,item.parts || [])
         else body.textContent=item.kind==='subagent' ? item.task || '' : item.text
         const label=item.kind==='subagent' ? childNames.get(item.id) :
           item.kind==='activity' ? (item.childId ? speaker+' · ' : '')+item.title :
@@ -174,7 +180,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
       if (session.active) status.textContent=readOnlyReview ? 'This conversation is currently in use in '+agent+'.' :
         'This session is in use. Close it in '+agent+' before continuing here.'
       else if (!history.size && !olderCursor) status.textContent='This session has no messages to preview.'
-    },cursor?'Loading earlier messages…':'Loading transcript…',()=>readHistory(cursor))
+    },cursor?'Loading earlier messages…':'Loading transcript…',()=>readHistory(cursor),cursor ? null : messages)
   }
 
   function openDialog(next,control) {
@@ -198,7 +204,6 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     clearPreview()
     seen.clear()
     list.replaceChildren()
-    messages.replaceChildren()
     preview.hidden=true
     listView.hidden=false
     status.textContent=''
@@ -241,6 +246,8 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     status.textContent=''
     preview.hidden=true
     listView.hidden=false
+    animateIn(preview,null)
+    animateIn(listView)
     clearPreview()
     selection?.button.focus({preventScroll:true})
     controls()

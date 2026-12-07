@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -480,12 +480,38 @@ pub fn block(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueView {
+    followup: Value,
+    queue: Vec<Value>,
+    queue_paused_reason: Option<String>,
+}
+
 pub fn add_to_snapshot(db: &Connection, session: &str, value: &mut Value) -> Result<()> {
+    let view = view(db, session)?;
+    if !view.queue.is_empty() || !value.is_null() {
+        let Value::Object(fields) = serde_json::to_value(view)? else {
+            unreachable!("queue view is an object");
+        };
+        if value.is_null() {
+            *value = Value::Object(fields);
+        } else {
+            value
+                .as_object_mut()
+                .context("Chat snapshot is not an object.")?
+                .extend(fields);
+        }
+    }
+    Ok(())
+}
+
+pub fn view(db: &Connection, session: &str) -> Result<QueueView> {
     // Read the queue and turn together so a newly accepted item cannot still appear to be sending.
     let tx = db.unchecked_transaction()?;
     let queued_items = ordered(&tx, session)?;
-    if queued_items.is_empty() && value.is_null() {
-        return Ok(());
+    if queued_items.is_empty() {
+        return Ok(QueueView::default());
     }
     let turn = tx
         .query_row(
@@ -518,10 +544,11 @@ pub fn add_to_snapshot(db: &Connection, session: &str, value: &mut Value) -> Res
         })
     }).collect::<Vec<_>>();
     tx.commit()?;
-    value["followup"] = queue.first().cloned().unwrap_or(Value::Null);
-    value["queue"] = json!(queue);
-    value["queuePausedReason"] = json!(paused);
-    Ok(())
+    Ok(QueueView {
+        followup: queue.first().cloned().unwrap_or(Value::Null),
+        queue,
+        queue_paused_reason: paused,
+    })
 }
 
 fn finish(tx: rusqlite::Transaction<'_>, session: &str, mut response: Value) -> Result<Value> {

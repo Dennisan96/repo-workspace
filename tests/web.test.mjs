@@ -284,8 +284,8 @@ test('the browser workspace picker browses by keyboard and recovers from a stale
       let homeRequest,draftRequest
       socket.onMessage(message=>{
         const {id,request}=JSON.parse(message)
-        if (holdHome && request.command==='list_folders' && request.args.path==='~') homeRequest=id
-        if (waitingForDraft && request.command==='read_session_draft') draftRequest=id
+        if (holdHome && request?.command==='list_folders' && request.args.path==='~') homeRequest=id
+        if (waitingForDraft && request?.command==='read_session_draft') draftRequest=id
         upstream.send(message)
       })
       upstream.onMessage(message=>{
@@ -494,6 +494,7 @@ test('Codex skills are discovered before the first turn and submitted by exact p
     await send.click()
     const checkSkill=join(south,'.agents/skills/release-check/SKILL.md')
     await page.getByText('Attached release-check at '+checkSkill,{exact:true}).waitFor()
+    await page.getByText('Response complete',{exact:true}).waitFor()
 
     await prompt.fill('Use $release-no')
     await menu.getByRole('button',{name:/tools\/skills\/release-notes/}).click()
@@ -651,18 +652,22 @@ createInterface({input:process.stdin}).on('line',line=>{
     const page = await browserContext.newPage()
     page.setDefaultTimeout(30000)
     page.on('dialog', dialog => dialog.accept())
-    let pausePolls=false
+    let primarySocket,holdChatUpdates=false
     let reviewGate=null
-    const blockedPolls=[]
+    const blockedUpdates=[]
     await page.routeWebSocket('**/api/workspace', socket=>{
+      primarySocket=socket
       const upstream=socket.connectToServer()
       socket.onMessage(message=>{
         const {request}=JSON.parse(message)
-        if (pausePolls && request.command==='turn_snapshot' && request.args.since!==undefined) {
-          blockedPolls.push(()=>upstream.send(message))
-        } else if (reviewGate && request.command==='list_changes') {
+        if (reviewGate && request?.command==='list_changes') {
           reviewGate.promise.then(()=>upstream.send(message))
         } else upstream.send(message)
+      })
+      upstream.onMessage(message=>{
+        if (holdChatUpdates && JSON.parse(message).event==='workspace-chat-update') {
+          blockedUpdates.push(message)
+        } else socket.send(message)
       })
     })
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
@@ -743,7 +748,8 @@ createInterface({input:process.stdin}).on('line',line=>{
       await activityTab.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'11-restored-attention.png')})
     }
     await activityTab.close()
-    pausePolls=true
+    // Simulate a stale approval while allowing its forced recovery snapshot.
+    holdChatUpdates=true
     try {
       await secondAllow.click()
       await secondAllow.waitFor({state:'hidden'})
@@ -755,8 +761,8 @@ createInterface({input:process.stdin}).on('line',line=>{
         await page.screenshot({path:join(process.env.CROSS_CLIENT_SCREENSHOT_DIR,'stale-approval-closed.png')})
       }
     } finally {
-      pausePolls=false
-      for (const forward of blockedPolls.splice(0)) forward()
+      holdChatUpdates=false
+      for (const message of blockedUpdates.splice(0)) primarySocket.send(message)
       await writeFile(join(dir,'finish-approval'),'')
     }
     await page.locator('#stop').waitFor({state:'hidden'})
@@ -802,7 +808,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       peerSocket=socket
       const upstream=socket.connectToServer()
       socket.onMessage(message=>{
-        if (JSON.parse(message).request.command==='snapshot') peerSnapshots++
+        if (JSON.parse(message).request?.command==='snapshot') peerSnapshots++
         upstream.send(message)
       })
       upstream.onMessage(message=>{
@@ -1572,7 +1578,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
       if (!socket.url().endsWith('/api/workspace')) return
       workspaceSocket=socket
       socket.on('framesent',({payload})=>{
-        if (JSON.parse(payload).request.command==='snapshot') artifactReads++
+        if (JSON.parse(payload).request?.command==='snapshot') artifactReads++
       })
     })
     const nextArtifactPush=()=>workspaceSocket.waitForEvent('framereceived',{
@@ -1611,7 +1617,10 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     const status=page.locator('#diagram-move-preview')
     const editor=page.getByRole('dialog',{name:'Edit diagram · Event routing'})
     const saveCanvas=()=>editor.getByRole('button',{name:'Commit version',exact:true}).click()
-    const cancelCanvas=()=>editor.getByRole('button',{name:'Cancel',exact:true}).click()
+    const cancelCanvas=async()=>{
+      await editor.getByRole('button',{name:'Cancel',exact:true}).click()
+      await page.locator('.diagram-canvas-editor').waitFor({state:'detached'})
+    }
     const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
     const dragRouter=async (dx,dy)=>{
       await box('router').scrollIntoViewIfNeeded()
@@ -1619,15 +1628,15 @@ test('document diagram shortcuts commit through the canvas while agent proposals
       await page.mouse.move(node.x+node.width/2,node.y+node.height/2)
       await page.mouse.down()
       await page.mouse.move(node.x+node.width/2+dx,node.y+node.height/2+dy,{steps:6})
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)))
     }
     await dragRouter(32,16)
     const draftMove=await point('router')
     await page.mouse.up()
     await editor.waitFor()
     assert.deepEqual(await point('router',editor),draftMove)
-    assert.deepEqual(await point('router'),router)
+    assert.deepEqual(await point('router'),draftMove)
     await cancelCanvas()
-    await editor.waitFor({state:'hidden'})
     assert.deepEqual(await point('router'),router)
     await changes.click()
     await queue.getByRole('button',{name:'Accept all',exact:true}).click()
@@ -1676,7 +1685,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     await page.mouse.up()
     await editor.waitFor()
     assert.deepEqual(await point('router',editor),moved)
-    assert.deepEqual(await point('router'),router)
+    assert.deepEqual(await point('router'),moved)
     assert.deepEqual(await point('email',editor),worker)
     assert.deepEqual(await point('webhook',editor),webhooks)
     const movedPort=await part('send',editor).locator('.workspace-diagram-wire').evaluate(el=>{
@@ -1752,7 +1761,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     await page.keyboard.press('Enter')
     await editor.waitFor()
     assert.deepEqual(await point('audit',editor),[audit[0],audit[1]+40])
-    assert.deepEqual(await point('audit'),audit)
+    assert.deepEqual(await point('audit'),[audit[0],audit[1]+40])
     await part('audit',editor).locator(':scope:focus').waitFor()
     if (screenshots) await page.screenshot({path:join(screenshots,'04-narrow-keyboard-draft.png')})
     await saveCanvas()
@@ -1773,13 +1782,14 @@ test('document diagram shortcuts commit through the canvas while agent proposals
         touchPoints:[{...contact,x:x+step*dx,y:y+step*5}]})
     }
     await figure.locator('.moving-node-target').waitFor()
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)))
     const touched=await point('router')
     assert.notDeepEqual(touched,moved)
     await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
     await editor.waitFor()
     assert.deepEqual(await point('router',editor),touched)
+    assert.deepEqual(await point('router'),touched)
     await cancelCanvas()
-    await editor.waitFor({state:'hidden'})
     assert.deepEqual(await point('router'),moved)
     assert.notEqual(await wire.getAttribute('d'),originalPath)
 
@@ -1902,6 +1912,7 @@ test('Appearance syncs across browser tabs and restores SQLite preferences after
     await first.locator('html[data-doc-font="serif"][data-density="compact"]').waitFor()
     assert.deepEqual(await first.evaluate(()=>Object.fromEntries(Object.entries(localStorage))), {
       'workspace.theme':'obsidian','workspace.docFont':'serif','workspace.uiDensity':'compact',
+      'workspace.sidebarCollapsed.cache':'false',
     })
     await trigger(first).click()
     assert.equal(await font(first).getByRole('radio',{name:'Serif',exact:true}).getAttribute('aria-checked'),'true')
@@ -2007,7 +2018,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#prompt').fill('Unsent draft stored only in SQLite')
 
     assert.deepEqual(await firstPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable','workspace.sidebarCollapsed.cache':'false'})
     await firstPage.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const {activeSession}=await invoke('list_sessions',{sessionId:crypto.randomUUID()})
@@ -2027,7 +2038,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await secondPage.goto(url)
     await secondPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
     assert.deepEqual(await secondPage.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+      {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable','workspace.sidebarCollapsed.cache':'false'})
     await secondPage.waitForFunction(()=>document.querySelector('#prompt')?.value==='Unsent draft stored only in SQLite')
     await secondPage.getByRole('button', {name:'Edit unsent comment: Keep alpha crisp.', exact:true}).waitFor()
     await secondPage.locator('#document-changes').click()
@@ -2074,6 +2085,7 @@ test('native history previews scoped pictures and atomically attaches paged Code
     const url='http://127.0.0.1:'+port
     browser=await chromium.launch({channel:'chrome'})
     page=await browser.newPage({viewport:{width:1320,height:850}})
+    page.setDefaultTimeout(15000)
     await page.goto(url)
     const png=async(width,label)=>page.evaluate(({width,label})=>{
       const canvas=document.createElement('canvas')
@@ -2165,6 +2177,16 @@ test('native history previews scoped pictures and atomically attaches paged Code
       assert.equal(await image.evaluate(async img=>{await img.decode();return img.naturalWidth}),width)
       return {trigger,imageDialog}
     }
+    // A separate browser context receives catalog changes only from the host.
+    const peer=await browser.newPage()
+    const catalogUpdates=new Set()
+    peer.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+      const {event,payload:frame}=JSON.parse(String(payload))
+      if (event==='workspace-chat-update' && frame.scope==='catalog') catalogUpdates.add(frame.sessionId)
+    }))
+    await peer.goto(url)
+    const peerSessions=peer.getByRole('navigation',{name:'Sessions'})
+    await peerSessions.waitFor()
     for (const provider of ['codex','claude']) {
       await setHarness(page,provider)
       const prompt=page.getByRole('textbox',{name:'Message',exact:true})
@@ -2251,6 +2273,9 @@ test('native history previews scoped pictures and atomically attaches paged Code
       await exact(picker,'Continue session').click()
       await picker.waitFor({state:'hidden'})
       await page.locator('#messages').getByText(provider==='codex' ? 'Original Codex question' : 'Original Claude question',{exact:true}).waitFor()
+      await exact(peerSessions,label).waitFor()
+      const attachedId=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+      assert.ok(catalogUpdates.has(attachedId),'The host published the newly attached session to the other browser.')
       assert.ok(Number(db('SELECT count(*) FROM session_images'))>Number(before))
       assert.equal(db("SELECT count(*) FROM chats WHERE instr(data,'data:image')>0"),'0')
       const workspaceImage=await view(page.locator('#messages'),'Workspace overview',420)
@@ -2263,8 +2288,21 @@ test('native history previews scoped pictures and atomically attaches paged Code
           ['Original Codex question','Attached image','End of original question'])
         await page.getByRole('button',{name:'New agent session',exact:true}).click()
         await chooseWorkspacePath(page,repo)
+      } else {
+        await page.getByRole('button',{name:/Subagents, 1 total/}).click()
+        const dialog=page.locator('.subagent-dialog')
+        await dialog.locator('.subagent-row').click()
+        const message=dialog.locator('.assistant .message-body').filter({hasText:'The child checked the delivery stages.'})
+        assert.deepEqual((await message.locator(':scope > *').allTextContents()).slice(0,3).map(text=>text.trim()),
+          ['The child checked the delivery stages.','Claude child picture','After the child chart.'])
+        const childImage=await view(message,'Claude child picture',320)
+        await page.keyboard.press('Escape')
+        await childImage.imageDialog.waitFor({state:'hidden'})
+        await page.keyboard.press('Escape')
+        await dialog.waitFor({state:'hidden'})
       }
     }
+    await peer.close()
     await rename(source,source+'.moved')
     await rename(claude,claude+'.moved')
     await rename(codex,codex+'.moved')
@@ -2274,7 +2312,9 @@ test('native history previews scoped pictures and atomically attaches paged Code
     const saved=await view(page.locator('#messages'),'Workspace overview',420)
     await page.keyboard.press('Escape')
     await saved.imageDialog.waitFor({state:'hidden'})
-    await view(page.locator('#messages'),'Claude image-only reply',420)
+    const imageOnly=await view(page.locator('#messages'),'Claude image-only reply',420)
+    await page.keyboard.press('Escape')
+    await imageOnly.imageDialog.waitFor({state:'hidden'})
   } catch(error) {
     if (shots && page) await page.screenshot({path:join(shots,'native-history-failure.png')})
     throw error
@@ -2485,6 +2525,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       assert.equal(await returned.count(),1)
       await prompt.press('Enter')
       await page.getByText('Resumed the workspace conversation.',{exact:true}).waitFor()
+      await page.getByText('Response complete',{exact:true}).waitFor()
       const audit=(await readFile(mark(provider,'audit'),'utf8')).trim().split('\n').map(JSON.parse)
       assert.deepEqual(audit.filter(entry=>entry.mode==='terminal'),[
         {mode:'terminal',args:provider==='codex' ? ['resume','--no-daemon','--',id] : ['--resume',id],cwd:repo},
@@ -2633,6 +2674,367 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
   }
 })
 
+test('chat push streams before SQLite checkpoints, isolates subscriptions, and recovers across reconnects', {timeout:90_000}, async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-chat-stream-'))
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const repo=join(dir,'streaming-repo'), thread='54c0e3ee-3eb3-470e-b33d-1e247679fa62'
+  const otherSession='c0000000-0000-4000-8000-000000000001'
+  const outputPattern=/\[(\d+):(\d+)\]/g
+  let browser, server
+  async function start(port) {
+    server=await createServer({configFile:'vite.web.config.js',server:{port,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    return server.httpServer.address().port
+  }
+  try {
+    await mkdir(repo)
+    await writeFile(join(dir,'codex'),`#!/usr/bin/env node
+const {existsSync,appendFileSync,writeFileSync}=require('node:fs')
+const {createInterface}=require('node:readline')
+const thread=${JSON.stringify(thread)}
+const dir=${JSON.stringify(dir)}
+const send=message=>process.stdout.write(JSON.stringify(message)+'\\n')
+const delta=(delta,itemId='reply')=>send({method:'item/agentMessage/delta',params:{threadId:thread,itemId,delta}})
+createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',line=>{
+  const {id,method}=JSON.parse(line)
+  if(method==='initialize') send({id,result:{}})
+  if(method==='skills/list') send({id,result:{data:[]}})
+  if(method==='thread/start'||method==='thread/resume') send({id,result:{thread:{id:thread}}})
+  if(method!=='turn/start') return
+  appendFileSync(dir+'/submissions','submitted\\n')
+  writeFileSync(dir+'/host-pid',String(process.ppid))
+  send({id,result:{turn:{id:'turn'}}})
+  delta('Live partial. ')
+  let i=0
+  const timer=setInterval(()=>{
+    if(i<36){
+      if(i>=18&&!existsSync(dir+'/continue')) return
+      delta('['+i+':'+Date.now()+']')
+      i++
+    }else if(existsSync(dir+'/overflow')){
+      clearInterval(timer)
+      delta('Large frame '+ 'x'.repeat(288*1024),'large')
+    }
+  },11)
+})
+`,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    const port=await start(5298)
+    const url='http://127.0.0.1:'+port
+    browser=await chromium.launch({channel:'chrome'})
+    async function openPage(preferred) {
+      const context=await browser.newContext()
+      const page=await context.newPage()
+      page.setDefaultTimeout(20_000)
+      await page.addInitScript(sessionId=>{
+        if (sessionId) sessionStorage.setItem('workspace.activeSession',sessionId)
+        window.chatFixtureSnapshots=0
+        window.WebSocket=class extends window.WebSocket {
+          constructor(url,protocols) {
+            super(url,protocols)
+            if (new URL(url).pathname==='/api/workspace') window.chatFixtureSocket=this
+          }
+          send(data) {
+            const message=JSON.parse(data)
+            if (message.request?.command==='turn_submit') window.chatFixtureSubmission=message
+            if (message.request?.command==='turn_snapshot') window.chatFixtureSnapshots++
+            super.send(data)
+          }
+        }
+      },preferred)
+      await page.goto(url)
+      return page
+    }
+    const first=await openPage()
+    await chooseWorkspacePath(first,repo)
+    const sessionId=await first.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+    assert.ok(sessionId)
+    await first.evaluate(async id=>{
+      const {invoke}=await import('/src/transport.js')
+      await invoke('upsert_session',{sessionId:id,session:{title:'Isolated session',harness:'codex'}})
+    },otherSession)
+    const [peer,isolated]=await Promise.all([openPage(sessionId),openPage(otherSession)])
+    await isolated.locator('#session-title').getByText('Isolated session',{exact:true}).waitFor()
+    async function subscribe(page,id) {
+      await page.evaluate(async id=>{
+        const transport=await import('/src/transport.js')
+        window.chatFixtureTransport=transport
+        window.chatFixtureFrames=[]
+        await transport.subscribeChatUpdates(frame=>window.chatFixtureFrames.push({frame,at:Date.now()}))
+        await transport.subscribeChatSession(id)
+      },id)
+      await page.waitForFunction(()=>window.chatFixtureTransport.getChatStreamState().healthy)
+    }
+    await Promise.all([subscribe(first,sessionId),subscribe(peer,sessionId),subscribe(isolated,otherSession)])
+    const read=page=>page.evaluate(async sessionId=>{
+      const {invoke}=await import('/src/transport.js')
+      return invoke('turn_snapshot',{sessionId})
+    },sessionId)
+
+    await peer.locator('#repo').filter({hasText:'streaming-repo'}).waitFor()
+    const pollCounts=await Promise.all([first,peer].map(page=>page.evaluate(()=>window.chatFixtureSnapshots)))
+    const message=first.getByRole('textbox',{name:'Message',exact:true})
+    await message.fill('Exercise the chat stream')
+    await message.press('Enter')
+    for (const page of [first,peer]) {
+      await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+        frame.kind==='delta'&&frame.ops.some(op=>op.item?.text?.includes('Live partial.'))))
+    }
+    for (const page of [first,peer]) await page.locator('#messages .assistant').getByText(/Live partial\./).waitFor()
+    // The fixture is still holding the turn open. Give both fallback timers a chance to run.
+    await first.waitForTimeout(1300)
+    assert.deepEqual(await Promise.all([first,peer].map(page=>page.evaluate(()=>window.chatFixtureSnapshots))),pollCounts)
+    assert.equal((await read(peer)).turn.state,'running')
+    const screenshot=process.env.CHAT_STREAM_SCREENSHOT
+    if (screenshot) await first.screenshot({path:screenshot})
+    assert.ok(await isolated.evaluate(sessionId=>window.chatFixtureFrames.some(({frame})=>
+      frame.sessionId===sessionId&&frame.kind==='invalidate'&&frame.scope==='catalog'),sessionId))
+    assert.deepEqual(await isolated.evaluate(()=>window.chatFixtureFrames
+      .filter(({frame})=>frame.kind!=='invalidate'||frame.scope!=='catalog')),[])
+
+    for (const page of [first,peer]) {
+      await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+        frame.kind==='delta'&&frame.ops.some(op=>op.text?.includes('[17:'))))
+    }
+    const before=await read(peer)
+    assert.equal(before.streamCursor.runId,before.turn.runId)
+    const generation=await peer.evaluate(async()=>{
+      const transport=await import('/src/transport.js')
+      const {generation}=transport.getChatStreamState()
+      window.chatFixtureSocket.close()
+      return generation
+    })
+    await writeFile(join(dir,'continue'),'go')
+    await peer.waitForFunction(old=>{
+      const state=window.chatFixtureTransport.getChatStreamState()
+      return state.healthy&&state.generation>old
+    },generation)
+    await first.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+      frame.kind==='delta'&&frame.ops.some(op=>op.text?.includes('[35:'))))
+    await peer.locator('#messages .assistant').getByText(/\[35:/).waitFor()
+    const replay=await peer.evaluate(async ({sessionId,before})=>{
+      const {replayChatUpdates}=await import('/src/transport.js')
+      return replayChatUpdates(sessionId,before.streamCursor,before.revision)
+    },{sessionId,before})
+    assert.equal(replay.hostEpoch,before.streamCursor.hostEpoch)
+    assert.ok(replay.frames.some(frame=>frame.kind==='delta'),JSON.stringify({cursor:before.streamCursor,replay}))
+    for (let i=0;i<replay.frames.length;i++) {
+      assert.equal(replay.frames[i].seq,before.streamCursor.throughSeq+i+1)
+    }
+    for (const page of [first,peer]) {
+      const captured=await page.evaluate(()=>window.chatFixtureFrames)
+      const samples=captured.flatMap(({at,frame})=>frame.kind==='delta'
+        ?frame.ops.flatMap(op=>Array.from((op.text??op.item?.text??'').matchAll(/\[(\d+):(\d+)\]/g),match=>at-Number(match[2])))
+        :[]).sort((a,b)=>a-b)
+      assert.ok(samples.length>=18)
+      const p95=samples[Math.ceil(samples.length*.95)-1]
+      t.diagnostic(`provider fixture to browser p95: ${p95} ms (${samples.length} samples)`)
+      const limit=process.env.CI ? 250 : 100
+      assert.ok(p95<limit,`expected provider-to-browser p95 (${p95} ms) < ${limit} ms`)
+    }
+    assert.match((await read(first)).chat.items.find(item=>item.id.endsWith(':reply')).text,outputPattern)
+
+    const submit=await first.evaluate(()=>window.chatFixtureSubmission)
+    const queuedId='d0000000-0000-4000-8000-000000000001'
+    const nextId='d0000000-0000-4000-8000-000000000002'
+    const draftVersion='fixture-followup-draft'
+    const queueItem=(id,text,version)=>first.evaluate(async ({sessionId,request,id,text,version,runId})=>{
+      const {invoke}=window.chatFixtureTransport
+      await invoke('save_session_draft',{sessionId,text,textId:id,references:[],version})
+      await invoke('queue_followup',{sessionId,afterRun:runId,draftVersion:version,submission:{
+        ...request.args,runId:id,prompt:text,userItem:{id,kind:'user',text},
+      }})
+    },{...submit,id,text,version,runId:before.turn.runId})
+    const queue=peer.getByRole('region',{name:'Queue tray'})
+    const queueRows=queue.getByRole('listitem')
+    const expectQueue=async ids=>{
+      await peer.waitForFunction(ids=>{
+        const latest=window.chatFixtureFrames.findLast(({frame})=>frame.scope==='followup')?.frame
+        return latest?.queue?.map(item=>item.id).join(',')===ids.join(',') &&
+          (latest?.followup?.id ?? null)===(ids[0] ?? null)
+      },ids)
+      await peer.waitForFunction(ids=>Array.from(document.querySelectorAll('#queue-items > [data-id]'),
+        row=>row.dataset.id).join(',')===ids.join(','),ids)
+    }
+    await queueItem(queuedId,'Queued fixture follow-up',draftVersion)
+    await queueItem(nextId,'Second fixture follow-up','fixture-next-draft')
+    await expectQueue([queuedId,nextId])
+    await queueRows.first().getByText('Queued fixture follow-up',{exact:true}).waitFor()
+    await queueRows.last().getByText('Second fixture follow-up',{exact:true}).waitFor()
+    const draftFrame=await peer.evaluate(version=>window.chatFixtureFrames.find(({frame})=>
+      frame.scope==='draft'&&frame.draftVersion===version)?.frame,draftVersion)
+    assert.deepEqual(Object.keys(draftFrame).sort(),
+      ['draftVersion','durableRevision','hostEpoch','kind','runId','scope','seq','sessionId','v'])
+    await first.evaluate(({sessionId,nextId,queuedId})=>window.chatFixtureTransport.invoke('reorder_followup',
+      {sessionId,id:nextId,beforeId:queuedId}),{sessionId,nextId,queuedId})
+    await expectQueue([nextId,queuedId])
+    await first.evaluate(({sessionId,nextId})=>
+      window.chatFixtureTransport.invoke('restore_followup',{sessionId,id:nextId}),{sessionId,nextId})
+    await expectQueue([queuedId])
+    await first.evaluate(sessionId=>window.chatFixtureTransport.invoke('clear_queue',{sessionId}),sessionId)
+    await expectQueue([])
+    await queue.waitFor({state:'hidden'})
+
+    await writeFile(join(dir,'overflow'),'go')
+    // The peer must have automatically restored its subscription to receive this.
+    for (const page of [first,peer]) {
+      await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
+        frame.kind==='invalidate'&&frame.scope==='snapshot'))
+    }
+    const durableDeadline=Date.now()+5_000
+    while (!(await read(peer)).chat.items.some(item=>item.text?.length>288*1024)) {
+      assert.ok(Date.now()<durableDeadline,'The overflowed frame never became durable.')
+      await new Promise(resolve=>setTimeout(resolve,50))
+    }
+    assert.ok(await isolated.evaluate(()=>window.chatFixtureFrames.every(({frame})=>frame.scope==='catalog')))
+
+    const hostPid=Number(await readFile(join(dir,'host-pid'),'utf8'))
+    assert.ok(hostPid>1&&hostPid!==process.pid)
+    process.kill(hostPid,'SIGKILL')
+    await peer.waitForFunction(oldEpoch=>{
+      const state=window.chatFixtureTransport.getChatStreamState()
+      return state.healthy&&state.hostEpoch!==oldEpoch
+    },replay.hostEpoch)
+    const recovered=await read(peer)
+    assert.equal(recovered.streamCursor,undefined)
+    assert.equal(recovered.turn.state,'interrupted')
+    assert.equal(recovered.turn.runId,before.turn.runId)
+    assert.ok(recovered.chat.items.some(item=>item.text?.startsWith('Live partial.')))
+    const duplicate=await peer.evaluate(async ({sessionId,request})=>{
+      const {invoke}=await import('/src/transport.js')
+      return invoke(request.command,{sessionId,...request.args})
+    },submit)
+    assert.equal(duplicate.turn.state,'interrupted')
+    assert.equal(await readFile(join(dir,'submissions'),'utf8'),'submitted\n')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('command output streams into an expanded tool row and reconciles on completion', {timeout:90_000}, async ()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-command-output-'))
+  const repo=join(dir,'streaming-repo')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser,server
+  try {
+    await mkdir(repo)
+    const fixture=String.raw`#!/usr/bin/env node
+const {existsSync}=require('node:fs')
+const {createInterface}=require('node:readline')
+const threadId='54c0e3ee-3eb3-470e-b33d-1e247679fa62', turnId='turn'
+const dir=__FIXTURE_DIRECTORY__
+const send=message=>process.stdout.write(JSON.stringify(message)+'\n')
+const event=(method,params)=>send({method,params:{threadId,turnId,...params}})
+const shell=(method,status,aggregatedOutput)=>event(method,{item:{
+  id:'shell',type:'commandExecution',command:'npm run build',status,aggregatedOutput
+}})
+const delta=text=>event('item/commandExecution/outputDelta',{itemId:'shell',delta:text})
+const summary=(method,delta)=>event(method,{itemId:'reason',summaryIndex:0,delta})
+createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',line=>{
+  const {id,method}=JSON.parse(line)
+  if(method==='initialize') send({id,result:{}})
+  if(method==='skills/list') send({id,result:{data:[]}})
+  if(method==='thread/start') send({id,result:{thread:{id:threadId}}})
+  if(method!=='turn/start') return
+  send({id,result:{turn:{id:turnId}}})
+  shell('item/started','inProgress',null)
+  delta('Starting build\n'+'x'.repeat(240)+'\n')
+  const progress=setInterval(()=>{
+    if (!existsSync(dir+'/progress')) return
+    clearInterval(progress)
+    delta('Compiled workspace\n')
+    delta('Bundling renderers…\n')
+    summary('item/reasoning/summaryTextDelta','Checking the ')
+    summary('item/reasoning/summaryTextDelta','generated assets.')
+    summary('item/reasoning/textDelta','PRIVATE THINKING')
+    const complete=setInterval(()=>{
+      if (!existsSync(dir+'/finish')) return
+      clearInterval(complete)
+      shell('item/completed','completed','Build complete.\n')
+      delta('STALE OUTPUT')
+      event('turn/completed',{turn:{id:turnId,status:'completed'}})
+    },20)
+  },20)
+})
+`
+    await writeFile(join(dir,'codex'),fixture.replace('__FIXTURE_DIRECTORY__',()=>JSON.stringify(dir)),{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5194,strictPort:true,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1280,height:840}})
+    const frames=[]
+    page.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+      const message=JSON.parse(String(payload))
+      if (message.event==='workspace-chat-update') frames.push(message.payload)
+    }))
+    await page.goto('http://127.0.0.1:5194')
+    await chooseWorkspacePath(page,repo)
+    const message=page.getByRole('textbox',{name:'Message',exact:true})
+    await message.fill('Build the workspace')
+    await message.press('Enter')
+    const group=page.locator('#messages > .tool-history')
+    await group.getByLabel('1 tool call, 1 running',{exact:true}).click()
+    const row=group.locator('.tool-history-row')
+    await row.getByText('Run command',{exact:true}).click()
+    const output=row.locator('pre')
+    await output.getByText(/Starting build/).waitFor()
+    const horizontal=await output.evaluate(pre=>{
+      // Exercise scroll preservation with an unwrapped terminal line.
+      pre.style.whiteSpace='pre'
+      pre.scrollLeft=80
+      window.originalOutput=pre.firstChild
+      return pre.scrollLeft
+    })
+    assert.ok(horizontal>0)
+    await writeFile(join(dir,'progress'),'go')
+    await output.getByText(/Bundling renderers…/).waitFor()
+    await row.getByRole('img',{name:'Working',exact:true}).waitFor()
+    assert.equal(await output.evaluate(pre=>pre.firstChild===window.originalOutput),true)
+    assert.equal(await output.evaluate(pre=>pre.scrollLeft),horizontal)
+    await output.evaluate(pre=>pre.style.removeProperty('white-space'))
+    await row.evaluate(element=>element.scrollIntoView({block:'nearest'}))
+    const progress=page.locator('#messages > .provider-progress')
+    await progress.getByText('Progress summary',{exact:true}).click()
+    await progress.getByText('Checking the generated assets.',{exact:true}).waitFor()
+    assert.equal(await group.locator('.tool-history-row').count(),1)
+    assert.equal(await group.getByLabel('1 tool call, 1 running',{exact:true}).isVisible(),true)
+    assert.doesNotMatch(await page.locator('#messages').innerText(),/PRIVATE THINKING/)
+
+    const live=frames.filter(frame=>frame.kind==='delta').flatMap(frame=>frame.ops)
+    assert.ok(live.some(op=>op.type==='appendOutput' && op.text.includes('Compiled workspace')))
+    const screenshots=process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR
+    if (screenshots) await page.screenshot({path:join(screenshots,'live-command-output.png')})
+
+    await writeFile(join(dir,'finish'),'go')
+    await page.getByText('Response complete',{exact:true}).waitFor()
+    await output.getByText(/Build complete/).waitFor()
+    await row.getByRole('img',{name:'Done',exact:true}).waitFor()
+    assert.equal(await output.textContent(),'npm run build\nBuild complete.\n')
+    assert.equal(await row.evaluate(details=>details.open),true)
+    assert.equal(await group.evaluate(details=>details.open),true)
+    await page.reload()
+    await group.getByLabel('1 tool call, Done',{exact:true}).click()
+    await row.getByText('Run command',{exact:true}).click()
+    assert.equal(await output.textContent(),'npm run build\nBuild complete.\n')
+  } finally {
+    await browser?.close()
+    await server?.close()
+    if (oldPath===undefined) delete process.env.PATH
+    else process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('preview receipts retain large PNGs and provider image output survives the browser bridge', {timeout:120_000}, async()=>{
   const {createHash}=await import('node:crypto')
   const dir=await mkdtemp(join(tmpdir(),'workspace-output-images-'))
@@ -2659,6 +3061,17 @@ test('preview receipts retain large PNGs and provider image output survives the 
     browser=await chromium.launch({channel:'chrome'})
     const page=await browser.newPage({viewport:{width:1280,height:830}})
     page.setDefaultTimeout(30000)
+    const frames=[]
+    page.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+      const message=JSON.parse(String(payload))
+      if (message.event==='workspace-chat-update') frames.push(message.payload)
+    }))
+    const row=id=>page.locator('.tool-history-row[data-chat-item$=":call-'+id+'"]')
+    const openPreview=async id=>{
+      const preview=row(id)
+      await preview.locator('summary').click()
+      return preview
+    }
     await page.goto(origin)
     await chooseWorkspacePath(page,repo)
     const draftPng='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Zgn0AAAAASUVORK5CYII='
@@ -2667,11 +3080,23 @@ test('preview receipts retain large PNGs and provider image output survives the 
     await page.getByRole('textbox',{name:'Message',exact:true}).fill('Check the output preview receipts.')
     await page.getByRole('button',{name:'Send message'}).click()
     await page.locator('#stop').waitFor({state:'visible'})
-    await page.locator('#stop').waitFor({state:'hidden'})
-    assert.match(await page.locator('body').innerText(),/Preview checks finished\./)
     await page.getByRole('list',{name:'Sent images'}).getByText('fixture-upload.png',{exact:true}).waitFor()
+    await page.locator('#messages > .tool-history > summary').click()
+    const large=await openPreview('large-preview')
+    const image=large.getByRole('img',{name:'Large diagram'})
+    await image.scrollIntoViewIfNeeded()
+    await large.locator('img[src]').waitFor()
+    await image.evaluate(img=>img.decode())
+    assert.ok(await page.locator('#stop').isVisible())
+    assert.match(await large.locator('.chat-output-parts pre').textContent(),/"diagramId":"large-preview"/)
     const screenshotDir=process.env.OUTPUT_IMAGE_SCREENSHOT_DIR
     if (screenshotDir) await page.screenshot({path:join(screenshotDir,'output-image-session.png')})
+    const missingPreview=await openPreview('missing-preview')
+    await missingPreview.getByText('Image content is unavailable.',{exact:true}).waitFor()
+    assert.equal(await missingPreview.locator('img').count(),0)
+    await writeFile(join(data,'finish-preview-turn'),'go')
+    await page.locator('#stop').waitFor({state:'hidden'})
+    await page.getByText('Preview checks finished.',{exact:true}).waitFor()
 
     const {sessionId,items,revision}=await page.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
@@ -2683,8 +3108,9 @@ test('preview receipts retain large PNGs and provider image output survives the 
     assert.ok(fixture.serializedSize>6*1024*1024)
     assert.ok(!JSON.stringify(items).includes('base64'))
     assert.ok(!JSON.stringify(items).includes('...'))
-    const previews=['large-preview','small-preview','receipt-only','missing-preview'].map(id=>
-      items.find(item=>item.id.endsWith(':call-'+id))?.parts)
+    const previewItems=['large-preview','small-preview','receipt-only','missing-preview'].map(id=>
+      items.find(item=>item.id.endsWith(':call-'+id)))
+    const previews=previewItems.map(item=>item.parts)
     for (const [index,id] of ['large-preview','small-preview','receipt-only'].entries()) {
       assert.equal(JSON.parse(previews[index][0].text).diagramId,id)
       assert.equal(previews[index][1].type,'image')
@@ -2695,6 +3121,12 @@ test('preview receipts retain large PNGs and provider image output survives the 
     assert.equal(previews[3][1].reason,'Image content is unavailable.')
     const ids=previews.slice(0,3).map(parts=>parts[1].imageId)
     assert.equal(new Set(ids).size,3)
+    const checkpoints=frames.filter(frame=>frame.sessionId===sessionId && frame.kind==='checkpoint')
+    const pushedPreviews=checkpoints.flatMap(frame=>frame.ops).filter(op=>
+      op.type==='upsertItem' && previewItems.some(item=>item.id===op.item.id) && op.item.parts?.[1]?.imageId)
+    assert.deepEqual([...new Set(pushedPreviews.map(op=>op.item.parts[1].imageId))],[ids[1],ids[0],ids[2]])
+    assert.doesNotMatch(JSON.stringify(checkpoints),/base64|iVBORw0KGgo|_workspacePreviewReceipt/)
+    assert.equal(createHash('sha256').update(Buffer.from((await image.getAttribute('src')).split(',')[1],'base64')).digest('hex'),fixture.hashes[0])
     const titles=['Large diagram','Second diagram','Opaque receipt diagram']
     assert.deepEqual(previews.slice(0,3).map(parts=>parts[1].caption),titles)
     const providerItem=id=>items.find(item=>item.id.endsWith(':'+id))
@@ -2734,6 +3166,16 @@ test('preview receipts retain large PNGs and provider image output survives the 
     assert.ok(trace.includes('call-large-preview'))
     assert.ok(!trace.includes('base64') && !trace.includes('iVBORw0KGgo') && !trace.includes('_workspacePreviewReceipt'))
 
+    await page.reload()
+    await page.locator('#messages > .tool-history > summary').click()
+    const restoredRow=await openPreview('large-preview')
+    const restoredPreview=restoredRow.getByRole('img',{name:'Large diagram'})
+    await restoredPreview.scrollIntoViewIfNeeded()
+    await restoredRow.locator('img[src]').waitFor()
+    await restoredPreview.evaluate(img=>img.decode())
+    assert.deepEqual(await restoredPreview.evaluate(img=>[img.naturalWidth,img.naturalHeight]),
+      [previews[0][1].width,previews[0][1].height])
+
     await server.close()
     await rename(repo,repo+'-moved')
     const reopened=await serve()
@@ -2762,7 +3204,7 @@ test('preview receipts retain large PNGs and provider image output survives the 
       const part=index===3 ? childPreview.parts[1] : previews[index][1]
       assert.deepEqual([width,height],[part.width,part.height])
     }
-    const group=page.locator('#messages .tool-history').first()
+    const group=page.locator('#messages > .tool-history').first()
     const generated=page.locator('#messages').getByRole('button',{name:'View Generated preview',exact:true})
     await generated.press('Enter')
     const generatedImage=page.getByRole('dialog',{name:'Generated preview',exact:true}).getByRole('img')
@@ -2775,7 +3217,9 @@ test('preview receipts retain large PNGs and provider image output survives the 
       const action={name:'View '+title,exact:true}
       const row=group.locator('.tool-history-row').filter({has:page.getByRole('button',{...action,includeHidden:true})})
       await row.locator('summary').click()
-      assert.equal(JSON.parse(await row.locator('.tool-history-result pre').innerText()).title,title)
+      const report=row.locator('.tool-history-result pre')
+      await report.waitFor({state:'visible'})
+      assert.equal(JSON.parse(await report.textContent()).title,title)
       const thumbnail=row.getByRole('button',action)
       await thumbnail.press('Enter')
       const viewer=page.getByRole('dialog',{name:title,exact:true})

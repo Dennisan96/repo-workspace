@@ -1,4 +1,9 @@
+import './chat-fluency.css'
 import { mountChatOutput } from './chat-output.js'
+import { mountChatScroll } from './chat-scroll.js'
+import { mountChatStream } from './chat-stream.js'
+import { mountChatComposer } from './chat-composer.js'
+import { reconcileChildren } from './chat-dom.js'
 import { mountAgentSettings } from './agent-settings.js'
 import { findHarness, labelForHarness } from './harness-catalog.js'
 import { mountCommentMentions } from './comment-mentions.js'
@@ -12,7 +17,7 @@ import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
 const activeTurn=turn=>['starting','running','awaiting_input'].includes(turn?.state)
 const requiresDeliveryReview=turn=>turn?.state==='uncertain' && !turn.uncertainAcknowledged
-const sameValue=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+const sameValue=(a,b)=>a===b || JSON.stringify(a)===JSON.stringify(b)
 const messageFor=error=>String(error?.message || error)
 
 export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
@@ -38,7 +43,10 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed)
   const readImage=id=>call('read_session_image',{id})
   const output=mountChatOutput(root,readImage)
-  let toolHistory=mountToolHistory(list,output)
+  const toolHistory=mountToolHistory(list,output)
+  const scroll=mountChatScroll(list,$('jump-to-latest'),list,()=>!output.open)
+  const layout=mountChatComposer(root,prompt,scroll.changed)
+  const markdown=new Map(), referenceChips=new Map(), userContent=new WeakMap()
   const entries=new Map(), cards=new Map(), requests=new Map()
   const openLink=event=>{
     const link=event.target.closest('a')
@@ -49,16 +57,17 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   }
   const subagents=mountSubagents(root,openLink,output)
   const localSubmissions=new Map()
-  let turn=null,remote=null,remoteHarness,settings={},revision,follow=true,nativeHandoff=false
+  let turn=null,remote=null,remoteHarness,settings={},revision,nativeHandoff=false
   let unreadCompletion, acknowledgedCompletion=0, acknowledgingCompletion=false
   /** @type {{id:string,references:{id:string}[],uncertain?:boolean} | null} */
   let submission=null
-  let stopping,polling,connectionProblem='',operationError=''
+  let stopping,polling,forcePolling,connectionProblem='',operationError='',optimistic,scrollAnchor
   let draft={text:record.draft || '',textId:'initial',references:record.references || [],skills:[],version:''}
   let images=[], imagePending=false, queueMutation=false
   let queue=[], queuePausedReason=null, queueEpoch=0, queueBinding, queueEdit=null
   let saveDraftPromise=Promise.resolve(), savingDraftCount=0, draftSaveError='', preparingSubmit=false
   const dirty=new Set()
+  let latestAssistant,paintFrame=0
   const referenceList=$('chat-references')
   const reviewQueue=$('chat-review-queue')
   const restoredDraft=compactDraft(draft.references,draft.text)
@@ -315,15 +324,17 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     } finally {
       queueMutation=false
       queueEpoch++
+      void syncDraft(false)
       changed()
     }
   }
   async function refreshQueue() {
     try {
+      const epoch=queueEpoch
       const latest=await call('turn_snapshot',{})
       if (disposed) return
       applySnapshot(latest)
-      applyQueue(latest)
+      if (epoch===queueEpoch) applyQueue(latest)
     } catch {
       // The next chat poll refreshes the tray after a connection interruption.
     }
@@ -391,6 +402,9 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     }
   }
   syncChannel?.addEventListener('message',draftChangedElsewhere)
+  function visibilityChanged() {root.toggleAttribute('data-chat-hidden',document.hidden)}
+  document.addEventListener('visibilitychange',visibilityChanged)
+  visibilityChanged()
 
   function sentReferences() {
     return [...new Map(Array.from(entries.values()).flatMap(item=>item.references || [])
@@ -433,10 +447,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   function locateTurn(id) {
     const card=cards.get(id)
     if (!card) return false
-    follow=false
-    card.tabIndex=-1
-    card.scrollIntoView({block:'nearest'})
-    card.focus({preventScroll:true})
+    scroll.locate(card)
     return true
   }
   const {render:renderHighlights,dispose:disposeHighlights}=mountReferenceHighlights(prompt,draftReferences)
@@ -461,7 +472,6 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     prompt.focus()
   }
   function renderReferences() {
-    referenceList.replaceChildren()
     referenceList.hidden=!record.references?.length
     referenceList.setAttribute('aria-label',record.references.some(item=>item.codeEvidenceId) ? 'Chat references' : 'Document references')
     const pending=pendingFeedback()
@@ -469,8 +479,17 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const summary=counts.filter(([count])=>count).map(([count,name])=>count+' '+name+(count===1?'':'s')).join(' and ')
     reviewQueue.hidden=!summary
     reviewQueue.textContent=summary ? 'Unsent · '+summary+' · Sends with your message' : ''
+    const chips=[]
     for (const reference of record.references || []) {
-      const item=node('li','chat-reference')
+      const fingerprint=JSON.stringify([reference,pending.includes(reference),Boolean(sending(reference.id)),
+        record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
+      const previous=referenceChips.get(reference.id)
+      if (previous?.fingerprint===fingerprint) {
+        chips.push(previous.item)
+        continue
+      }
+      const item=previous?.item || node('li','chat-reference')
+      referenceChips.set(reference.id,{item,fingerprint})
       const label=referenceLabel(reference)
       item.title=formatReference(reference)
       const insert=node('button','reference-insert')
@@ -496,11 +515,15 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       const linked=record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))
       remove.disabled=linked || Boolean(sending(reference.id))
       if (linked) remove.title='Referenced by another unsent comment'
-      remove.onclick=()=>removeReference(reference)
-      item.append(badge,insert,remove)
-      referenceList.append(item)
+      remove.onclick=()=>removeReference(draftReferences().find(other=>other.id===reference.id))
+      item.replaceChildren(badge,insert,remove)
+      chips.push(item)
     }
+    reconcileChildren(referenceList,chips)
+    const ids=new Set(record.references.map(reference=>reference.id))
+    for (const id of referenceChips.keys()) if (!ids.has(id)) referenceChips.delete(id)
     renderHighlights()
+    layout.size()
     mentions.refresh()
   }
   renderReferences()
@@ -580,22 +603,57 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     insertReference(editor,reference.number,range)
   }
   const items=()=>Array.from(entries.values())
-  function paint() {
-    for(const id of dirty) {
-      const item=entries.get(id)
-      if(item.kind==='activity') {
-        toolHistory.update(item)
-        continue
-      }
+  function paint(frameTime=undefined) {
+    if (paintFrame) cancelAnimationFrame(paintFrame)
+    paintFrame=0
+    const pending=optimistic || (activeTurn(turn) && !turn.accepted && turn.userItem
+      ? {...turn.userItem,pending:'Sending…'} : null)
+    const visible=pending && !entries.has(pending.id) ? [...entries.values(),pending] : items()
+    const keep=new Set(visible.map(item=>item.id))
+    const live=!restoring && !stopping && (turn?.state==='running' || turn?.state==='starting')
+    const nextAssistant=live && visible.findLast(item=>item.kind==='assistant' && item.id.startsWith(turn.runId+':'))?.id
+    if (latestAssistant) dirty.add(latestAssistant)
+    if (nextAssistant) dirty.add(nextAssistant)
+    if (pending) dirty.add(pending.id)
+    latestAssistant=nextAssistant
+    for (const [id,card] of cards) {
+      if (keep.has(id)) continue
+      output.clear(card)
+      markdown.get(id)?.dispose()
+      markdown.delete(id)
+      cards.delete(id)
+    }
+    toolHistory.reconcile(visible,item=>{
+      const {id}=item
       let card=cards.get(id)
-      if(!card) {
+      if (!card) {
         card=node('div','chat-item '+item.kind)
+        card.dataset.chatItem=id
         card.append(node('span','byline',item.kind==='user'?'You':item.kind==='assistant'?labelForHarness(record.harness):item.kind==='archive'?'Earlier conversation':'Session update'),node('div','message-body'))
-        list.append(card);cards.set(id,card)
+        cards.set(id,card)
+      } else if (!dirty.has(id) && !card.hasAttribute('data-pending')) return card
+      const body=card.querySelector('.message-body')
+      card.toggleAttribute('data-pending',Boolean(item.pending))
+      let delivery=card.querySelector('.chat-delivery')
+      if (item.pending) {
+        if (!delivery) {
+          delivery=node('div','chat-delivery')
+          delivery.setAttribute('role','status')
+          card.append(delivery)
+        }
+        if (delivery.textContent!==item.pending) delivery.textContent=item.pending
+      } else delivery?.remove()
+      if (item.kind==='assistant') {
+        if (!markdown.has(id)) markdown.set(id,output.mountAssistant(body,scroll.changed))
+        return card
       }
-      if (item.kind==='user') output.clear(card.lastChild)
-      if(item.kind==='assistant')output.renderAssistant(card.lastChild,item)
-      else if(item.kind==='user' && item.references?.length && item.displayText!==undefined) {
+      if (item.kind==='user') {
+        const content=JSON.stringify([item.displayText ?? item.text,item.pending ? null : item.references,item.images,item.parts])
+        if (userContent.get(card)===content) return card
+        userContent.set(card,content)
+      }
+      const existingImages=card.querySelector('.sent-images')
+      if(item.kind==='user' && !item.pending && item.references?.length && item.displayText!==undefined) {
         const body=node('div','sent-draft')
         body.append(...referenceFragments(item.displayText,item.references))
         const details=node('details','sent-references')
@@ -628,32 +686,32 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
           } else row.append(node('span','',referenceLabel(reference)))
           details.append(row)
         }
-        card.lastChild.replaceChildren(body,details)
+        card.querySelector('.message-body').replaceChildren(body,details)
       }
-      else if (item.kind==='user' && item.parts?.length) output.renderUser(card.lastChild,item)
-      else card.lastChild.textContent=item.displayText ?? item.text
+      else if (item.kind==='user' && item.parts?.length) output.renderMessage(body,item)
+      else body.textContent=item.displayText ?? item.text
       if (item.kind==='user' && item.images?.length) {
-        const attachments=node('ul','chat-images sent-images')
+        const attachments=existingImages || node('ul','chat-images sent-images')
         attachments.setAttribute('aria-label','Sent images')
         output.renderSent(attachments,item)
-        card.lastChild.append(attachments)
+        if (!existingImages) body.after(attachments)
+      } else if (existingImages) {
+        output.clear(existingImages)
+        existingImages.remove()
       }
+      return card
+    })
+    for (const id of dirty) {
+      const item=entries.get(id)
+      if (item?.kind==='assistant') markdown.get(id)?.render(item,id===latestAssistant,frameTime!==undefined)
     }
-    toolHistory.refresh()
     dirty.clear()
-    restoreFollowPosition()
+    scroll.changed()
   }
-  function restoreFollowPosition() {
-    if (follow && !output.open) list.scrollTop=list.scrollHeight
+  function schedulePaint() {
+    if (!paintFrame) paintFrame=requestAnimationFrame(paint)
   }
-  // Let a reader scroll back while the answer is streaming.
-  list.onscroll=()=>{follow=list.scrollHeight-list.scrollTop-list.clientHeight<48}
   list.onclick=openLink
-  function put(item) {
-    if (sameValue(entries.get(item.id),item)) return false
-    entries.set(item.id,item);dirty.add(item.id)
-    return true
-  }
 
   function restoreItem(item,legacy) {
     if (legacy && toolIsRunning(item)) item.state='Interrupted'
@@ -665,7 +723,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
           .filter(number=>ids.has(number)).map(number=>[number,ids.get(number)]))
       }
     }
-    return put(item)
+    return item
   }
 
   function syncRequests(next) {
@@ -825,10 +883,21 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     })()
   }
 
-  let documentOnly=false,disposed=false
-  function applySnapshot(snapshot) {
-    if (disposed || !snapshot?.chat || (revision!==undefined && snapshot.revision<=revision)) return
+  let documentOnly=false,disposed=false,restoring=true
+  const stream=mountChatStream(record.id,{read:readSnapshot,publish:renderSnapshot,advance:next=>{revision=next},invalidate(frame){
+    if (frame.scope==='draft') {
+      if (frame.draftVersion!==draft.version) void saveDraftPromise.then(()=>syncDraft(false))
+    } else if (frame.scope==='followup') {
+      queueEpoch++
+      applyQueue(frame)
+    }
+  }})
+  const applySnapshot=stream.apply
+  function renderSnapshot(snapshot) {
+    if (disposed) return
     const {chat,turn:nextTurn}=snapshot
+    const firstSnapshot=revision===undefined
+    const beforeHandoff=nativeHandoff, beforeDocument=documentOnly, beforeRemote=remote
     const parentItems=chat.items.filter(item=>item.kind!=='subagent' && !item.childId)
     revision=snapshot.revision
     nativeHandoff=snapshot.nativeHandoff===true
@@ -857,17 +926,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     }
     commandPicker.setCommands(chat.commands || [])
 
-    const receivedIds=parentItems.map(item=>item.id)
-    const rebuilt=[...entries.keys()].some((id,index)=>id!==receivedIds[index])
-    const scrollBeforeRebuild=rebuilt && (!follow || output.open) ? list.scrollTop : undefined
-    if (rebuilt) {
-      output.clear(list)
-      list.replaceChildren()
-      toolHistory=mountToolHistory(list,output)
-      cards.clear()
-      entries.clear()
-    }
-    let transcriptChanged=false
+    let transcriptChanged=parentItems.length!==entries.size
+    const nextEntries=new Map()
     for (const item of parentItems) {
       if (item.kind==='user' && !entries.has(item.id)) {
         if (item.images?.length) {
@@ -876,26 +936,39 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
         }
         consumeSubmission(item.id)
       }
-      transcriptChanged=restoreItem(item,!turn) || transcriptChanged
+      const previous=entries.get(item.id)
+      const restored=restoreItem(item,!turn)
+      if (!sameValue(previous,restored)) dirty.add(item.id)
+      nextEntries.set(item.id,dirty.has(item.id) ? restored : previous)
+      if (optimistic?.id===item.id && item.kind==='user') optimistic=null
     }
-    if (turn && !activeTurn(turn) && !turn.accepted) {
+    transcriptChanged ||= dirty.size>0 || [...entries.keys()].some((id,index)=>id!==parentItems[index]?.id)
+    entries.clear()
+    for (const [id,item] of nextEntries) entries.set(id,item)
+    if (optimistic && optimistic.id===turn?.runId) {
+      if (!activeTurn(turn)) optimistic=null
+      else if (!turn.accepted) optimistic.pending='Sending…'
+    }
+    if (turn && !activeTurn(turn) && !turn.accepted && (previous?.runId!==turn.runId || previous?.state!==turn.state)) {
       localSubmissions.delete(turn.runId)
       call('delete_pending_submission',{runId:turn.runId}).catch(()=>{})
     }
-    syncRequests(turn)
+    const turnChanged=!sameValue(previous,turn)
+    if (turnChanged) syncRequests(turn)
     subagents.render(chat.items,requests)
-    if (transcriptChanged) {
-      paint()
-      if (scrollBeforeRebuild!==undefined) list.scrollTop=scrollBeforeRebuild
-      renderHighlights()
+    const userChanged=transcriptChanged && parentItems.some(item=>item.kind==='user' && dirty.has(item.id))
+    if (userChanged) {
       mentions.refresh()
       referencesChanged()
     }
+    if (!activeTurn(turn) || previous?.accepted!==turn?.accepted || revision===0) paint()
+    else if (transcriptChanged || previous?.state!==turn?.state || optimistic) schedulePaint()
     if (previous?.state!==turn?.state || previous?.runId!==turn?.runId || previous?.accepted!==turn?.accepted) {
       renderReferences()
       if (turn && !activeTurn(turn)) trace('chat.finish',{state:turn.state,accepted:turn.accepted},turn.runId)
     }
-    changed()
+    if (firstSnapshot || turnChanged || userChanged || beforeHandoff!==nativeHandoff || beforeDocument!==documentOnly ||
+      beforeRemote!==remote || Object.keys(metadata).length) changed()
     if (unreadCompletion && unreadCompletion.id!==previousCompletion?.id) {
       void acknowledgeVisibleCompletion().then(seen=>{if (!seen) completionUpdated()})
     }
@@ -904,12 +977,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   async function acknowledgeVisibleCompletion() {
     const completion=unreadCompletion
     if (!completion || completion.id<=acknowledgedCompletion || acknowledgingCompletion ||
-        !root.isConnected || document.visibilityState!=='visible' || !document.hasFocus() ||
+        !root.isConnected || root.closest('[inert]') || document.visibilityState!=='visible' || !document.hasFocus() ||
         document.querySelector('dialog[open]') || !list.getClientRects().length) return false
     const {runId}=completion
     let reply
     for (const [id,item] of entries) {
-      if (item.kind==='assistant' && id.startsWith(runId+':')) reply=cards.get(id)?.lastElementChild
+      if (item.kind==='assistant' && id.startsWith(runId+':')) reply=cards.get(id)?.querySelector('.message-body')
     }
     const completedStatus=turn?.runId===runId && turnStatus.dataset.state==='completed'
     const target=reply || (completedStatus ? turnStatus : cards.get(runId))
@@ -934,43 +1007,58 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     }
   }
 
-  async function poll(force=false) {
-    if (disposed || (polling && !force)) return
-    if (!force) polling=true
-    try {
-      void syncDraft(false)
-      const uncertain=submission?.uncertain ? submission : null
-      const epoch=queueEpoch
-      const snapshot=await call('turn_snapshot',force || uncertain || revision===undefined ? {} : {since:revision})
-      if (disposed) return
-      const recovered=Boolean(connectionProblem)
-      connectionProblem=''
-      applySnapshot(snapshot)
-      if (!queueMutation && epoch===queueEpoch) applyQueue(snapshot)
-      if (uncertain && submission===uncertain) {
-        submission=null
-        if (snapshot?.turn?.runId!==uncertain.id && !snapshot?.chat?.items?.some(item=>item.id===uncertain.id)) {
-          localSubmissions.delete(uncertain.id)
-          call('delete_pending_submission',{runId:uncertain.id}).catch(()=>{})
-          operationError='No turn was started. Your draft is ready to send.'
-        } else operationError=''
-        renderReferences()
-        changed()
+  function readSnapshot(force=false) {
+    if (disposed) return Promise.resolve()
+    const pending=force ? forcePolling : forcePolling || polling
+    if (pending) return pending
+    const request=(async()=>{
+      try {
+        if (!restoring) void syncDraft(false)
+        const uncertain=submission?.uncertain ? submission : null
+        const epoch=queueEpoch
+        const snapshot=await call('turn_snapshot',force || uncertain || revision===undefined ? {} : {since:revision})
+        if (disposed) return
+        const recovered=Boolean(connectionProblem)
+        connectionProblem=''
+        if (!queueMutation && epoch===queueEpoch) applyQueue(snapshot)
+        if (uncertain && submission===uncertain) {
+          submission=null
+          if (snapshot?.turn?.runId!==uncertain.id && !snapshot?.chat?.items?.some(item=>item.id===uncertain.id)) {
+            optimistic=null
+            localSubmissions.delete(uncertain.id)
+            call('delete_pending_submission',{runId:uncertain.id}).catch(()=>{})
+            operationError='No turn was started. Your draft is ready to send.'
+          } else operationError=''
+          paint()
+          renderReferences()
+          changed()
+        }
+        if (recovered) changed()
+        return snapshot
+      } catch (error) {
+        if (!connectionProblem) {
+          connectionProblem='Chat connection lost. Reconnecting…'
+          changed()
+        }
+        if (force) throw error
+      } finally {
+        if (force) forcePolling=null
+        else polling=null
       }
-      if (recovered) changed()
-      return snapshot
-    } catch (error) {
-      if (!connectionProblem) {
-        connectionProblem='Chat connection lost. Reconnecting…'
-        changed()
-      }
-      if (force) throw error
-    } finally {
-      if (!force) polling=false
-    }
+    })()
+    if (force) forcePolling=request
+    else polling=request
+    return request
   }
 
-  function renderState(reviewReady,{binding,enabled,canChooseAgent}) {
+  async function poll(force=false) {
+    if (!force && !submission?.uncertain) return stream.tick()
+    const snapshot=await readSnapshot(force)
+    applySnapshot(snapshot)
+    return snapshot
+  }
+
+  function renderState(reviewReady,{binding,enabled,canChooseAgent,restoring}) {
     const state=turn?.state
     const reviewDelivery=requiresDeliveryReview(turn)
     const interrupted=turn?.steeredStop ? 'Working…' : turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
@@ -980,7 +1068,9 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       completed:reviewReady ? 'Ready for document review' : 'Response complete',
       failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
     })[state]
-    turnStatus.hidden=!label
+    turnStatus.hidden=restoring || !label
+    turnStatus.toggleAttribute('data-chat-live',!stopping && !nativeHandoff && !connectionProblem && (state==='starting' || state==='running'))
+    root.toggleAttribute('data-chat-live',activeTurn(turn) && state!=='awaiting_input' && !connectionProblem && !stopping)
     turnStatus.dataset.state=nativeHandoff ? 'native_handoff' : sending ? 'starting' : state || ''
     const archivedError=entries.get(turn?.runId+':error')?.text
     const headline=label===archivedError ? label?.replace(/\.$/,'') : label
@@ -1026,6 +1116,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   function updatePrompt(selectedSkill=undefined) {
     if (record.draft!==prompt.value) draft.textId=crypto.randomUUID()
     record.draft=prompt.value
+    layout.size()
     saveDraft(selectedSkill,prompt.selectionStart)
     changed()
   }
@@ -1038,10 +1129,9 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     (steerMode()==='interrupt_and_resume' && queuedAtCapacity() ? 'Queue is full (16 messages)' : '')
   const draftReady=()=>!queueMutation && !imagePending && !preparingSubmit
     && Boolean(record.draft.trim() || images.length || draftReferences().length)
-  function composeSubmission(binding,settings) {
+  function composeSubmission(binding,settings,id=crypto.randomUUID()) {
     const draftText=prompt.value.trim()
     const references=[...draftReferences()]
-    const id=crypto.randomUUID()
     const instruction=draftText || (references.some(isReviewItem) ? 'Review the queued items below.' : images.length ? 'Review the attached image content.' : '')
     const ids=new Map(references.map(item=>[item.number,item.id]))
     const contextItems=references.map(item=>({...item,links:Object.fromEntries(
@@ -1071,7 +1161,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       ...(Object.keys(settings).length ? {settings} : {})}
   }
 
-  async function submit(binding,action,targetRunId) {
+  async function submit(binding,action,targetRunId,prepareContext=Promise.resolve()) {
     if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
     if (commandPicker.openSkillShortcut(draft.skills)) return
     if (action!=='send' && (!activeTurn(turn) || turn.runId!==targetRunId)) {
@@ -1081,18 +1171,33 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     }
     if (action==='queue' && composerQueueBlock() || action==='steer' && composerSteerBlock() ||
       action==='send' && activeTurn(turn)) return
+    if (!draftReady()) return
+    const id=crypto.randomUUID()
     preparingSubmit=true
+    if (action==='send') {
+      layout.prepare()
+      optimistic={id,kind:'user',text:prompt.value.trim(),images:[...images],pending:'Preparing…'}
+      if (!optimistic.text && !images.length) optimistic.text='Review the queued items below.'
+      operationError=''
+      scroll.pin()
+      paint()
+      changed()
+    }
     try {
-      await submitDraft(binding,action,targetRunId)
+      await submitDraft(binding,action,targetRunId,id,prepareContext)
     } catch (error) {
       operationError=error.staleFolder ? '' : 'Could not prepare your message. Send again to retry. '+messageFor(error)
       changed()
     } finally {
       preparingSubmit=false
+      if (optimistic?.id===id && !submission?.uncertain && !(activeTurn(turn) && turn.runId===id)) {
+        optimistic=null
+        paint()
+      }
       changed()
     }
   }
-  async function submitDraft(binding,action,targetRunId) {
+  async function submitDraft(binding,action,targetRunId,id,prepareContext) {
     await saveDraftPromise
     if (draftSaveError || !draft.version) {
       saveDraft()
@@ -1112,13 +1217,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const draftText=raw.trim()
     const references=[...draftReferences()]
     if (nativeHandoff || (!draftText && !references.length && !images.length)) return
+    await prepareContext
     const {settings,error}=await agentSettings.read()
     if (draft.version!==version) return
     if (error) {agentSettings.open();return}
     agentSettings.close()
     mentions.dismiss()
-    const payload=composeSubmission(binding,settings)
-    const id=payload.runId
+    const payload=composeSubmission(binding,settings,id)
     if (action!=='send') {
       queueMutation=true
       queueEpoch++
@@ -1139,6 +1244,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       } finally {
         queueMutation=false
         queueEpoch++
+        void syncDraft(false)
         changed()
       }
       return
@@ -1147,7 +1253,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     await call('save_pending_submission',{runId:id,...sent})
     submission={id,references}
     localSubmissions.set(id,sent)
-    follow=true
+    if (optimistic) optimistic={...payload.userItem,pending:'Preparing…'}
     commandPicker.submitted()
     operationError=''
     renderReferences()
@@ -1167,6 +1273,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
         }
       } catch {
         submission.uncertain=true
+        if (optimistic) optimistic.pending='Delivery unconfirmed'
+        paint()
         operationError='Delivery could not be confirmed. Your draft is saved while chat reconnects.'
       }
     } finally {
@@ -1180,6 +1288,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     if (!activeTurn(turn) || stopping) return
     const runId=turn.runId
     stopping=runId
+    paint()
     operationError=''
     changed()
     try {
@@ -1207,7 +1316,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   }
 
   return {
-    get busy(){return Boolean(submission || activeTurn(turn))},
+    get busy(){return Boolean(optimistic || submission || activeTurn(turn))},
     get documentOnly(){return documentOnly},
     get hasConversationIdentity(){return Boolean(remote)},
     get nativeHandoff(){return nativeHandoff},
@@ -1257,23 +1366,33 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       insertReference(editor,reference.number)
       return reference
     },
+    setLayout:layout.setLayout,
+    hide(){scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
+    show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
-    acknowledgeVisibleCompletion,restoreFollowPosition,
+    acknowledgeVisibleCompletion,
     dispose() {
       disposed=true
+      cancelAnimationFrame(paintFrame)
+      stream.dispose()
+      scroll.dispose()
+      layout.dispose()
+      subagents.dispose()
+      for (const renderer of markdown.values()) renderer.dispose()
       agentSettings.dispose()
       commandPicker.dispose()
       disposeHighlights()
       output.dispose()
       syncChannel?.removeEventListener('message',draftChangedElsewhere)
+      document.removeEventListener('visibilitychange',visibilityChanged)
     },
     async setDocumentHarness(harness,binding) {
       applySnapshot(await call('set_document_harness',{harness,binding,expectedRevision:revision}))
     },
     commandScopeChanged(){settings={};commandPicker.reset()},
     async restore() {
+      const snapshot=await stream.start().catch(()=>null)
       await syncDraft(true)
-      const snapshot=await poll(true).catch(()=>null)
       if (disposed || snapshot?.revision!==0 || !record.started || record.nativeChat) return
       const screen=await call('read_screen')
       const items=[]

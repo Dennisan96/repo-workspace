@@ -106,6 +106,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   }
   state.complete=(index,items=[])=>state.update(index,{state:'completed',requests:[],items})
   const mutations=new Set(['create_document','suggest','apply','dismiss','commit_changes','resolve_comment','reopen_comment'])
+  state.push=frame=>page.evaluate(payload=>window.pushWorkspaceChat(payload),{v:1,hostEpoch:'fixture',...frame})
   state.emitArtifact=()=>Promise.all(context.pages().map(tab=>tab.evaluate(()=>window.pushWorkspaceArtifact?.()).catch(()=>{})))
   const store = (cmd,args) => {
     const result=JSON.parse(execFileSync(resolve('src-tauri/target/debug/examples/test_host'),[db],{
@@ -164,6 +165,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return storeSnapshot(sessionId,JSON.parse(data.data),null)
     }
     if(cmd==='read_chat') return state.chats.has(sessionId) ? JSON.stringify(snapshot(sessionId).chat) : null
+    if(cmd==='chat_stream_replay') {
+      if (!state.pushEnabled) throw new Error('Push unavailable in this fixture')
+      return {hostEpoch:'fixture',frames:[]}
+    }
     if(cmd==='turn_snapshot') {
       state.snapshotCounts.set(sessionId,(state.snapshotCounts.get(sessionId) || 0)+1)
       await state.beforeSnapshot?.(data)
@@ -212,6 +217,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return storeSnapshot(sessionId,current.chat,{...current.turn,uncertainAcknowledged:true})
     }
     if(cmd==='list_sessions') {
+      await state.beforeCatalogRead?.()
       return {
         sessions:state.sessions.map(s=>({...s,draft:state.drafts.get(s.id)?.text ?? s.draft ?? '',
           turnState:snapshot(s.id).turn?.state,turnRevision:snapshot(s.id).revision})),
@@ -302,10 +308,29 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }
     if(cmd===state.failWrite) throw new Error('Fixture storage failure')
     if(cmd==='save_session_draft') {
-      state.drafts.set(sessionId,{text:data.text,textId:data.textId,references:data.references,version:data.version})
+      state.drafts.set(sessionId,{images:state.drafts.get(sessionId)?.images,text:data.text,textId:data.textId,references:data.references,version:data.version})
       return null
     }
+    if (cmd==='add_session_image' || cmd==='remove_session_image') {
+      const previous=state.drafts.get(sessionId) || {text:'',textId:'initial',references:[]}
+      const images=previous.images || []
+      const draft={...previous,version:crypto.randomUUID(),images:cmd==='add_session_image'
+        ? [...images,{id:crypto.randomUUID(),name:data.image.name,mime:data.image.mime,data:data.image.data}]
+        : images.filter(image=>image.id!==data.id)}
+      state.drafts.set(sessionId,draft)
+      return draft
+    }
+    if (cmd==='read_session_image') {
+      state.imageReads ||= []
+      state.imageReads.push(data.id)
+      if (state.readSavedImage) return state.readSavedImage(data)
+      const image=state.drafts.get(sessionId)?.images?.find(image=>image.id===data.id)
+      if (!image) throw new Error('Image not found')
+      return {url:'data:'+image.mime+';base64,'+image.data}
+    }
     if(cmd==='save_pending_submission') {
+      await state.beforePendingSubmission?.()
+
       state.pendingSubmissions.set(sessionId+':'+data.runId,{text:data.text,textId:data.textId,references:data.references})
       return null
     }
@@ -356,7 +381,6 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if(cmd==='list_external_sessions') return state.listExternal?.(data)
     if(cmd==='read_external_session') return {...await state.readExternal?.(data),pageId:data.cursor || 'latest'}
     if(cmd==='read_external_session_image') return state.readExternalImage?.(data)
-    if(cmd==='read_session_image') return state.readSavedImage?.(data)
     if(cmd==='attach_external_session') {
       const folder=state.bindings.get(sessionId)
       assert.deepEqual(data.binding,binding(folder))
@@ -373,7 +397,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return record
     }
     if(cmd==='read_screen') return state.screens.get(sessionId) || null
-    if(cmd==='record_diagram_preview_width') return null
+    if(cmd==='record_diagram_preview_width') {
+      state.previewWidths?.push({width:data.width,source:data.source})
+      return null
+    }
     if(cmd==='snapshot') {
       await state.beforeArtifactSnapshot?.()
       if (state.artifactSnapshot) return state.artifactSnapshot(data)
@@ -391,6 +418,11 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     window.pushWorkspaceArtifact=()=>{
       for (const [id,{event,handler}] of listeners) {
         if (event==='workspace-artifact-update') callbacks.get(handler)?.({id,event,payload:sequence++})
+      }
+    }
+    window.pushWorkspaceChat=payload=>{
+      for (const [id,{event,handler}] of listeners) {
+        if (event==='workspace-chat-update') callbacks.get(handler)?.({id,event,payload})
       }
     }
     window.__TAURI_INTERNALS__ = {
@@ -428,6 +460,107 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   }
   await open()
   return {page,open,state,store}
+}
+
+for (const theme of ['manuscript','editorial']) {
+  test(`the split pane resizes and restores both panes in ${theme}`,async t=>{
+    const {page,open,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
+    if (theme==='editorial') {
+      await page.locator('#settings-trigger').click()
+      await page.locator('[data-theme-option="editorial"]').click()
+      await page.getByRole('button',{name:'Back to workspace'}).click()
+    }
+    const separator=page.getByRole('separator',{name:'Chat width'})
+    const workspaceView=page.locator('.workspace-view')
+    const chat=page.getByRole('region',{name:'Agent chat'})
+    const doc=page.getByRole('complementary',{name:'Session document'})
+    const graph=page.locator('#graph')
+    const button=name=>page.getByRole('button',{name,exact:true})
+    await page.exposeFunction('lastSplitPreview',()=>state.previewWidths?.at(-1))
+    const waitForWidth=(width,source)=>page.waitForFunction(async expected=>{
+      const measured=await window.lastSplitPreview()
+      return measured?.source===expected.source && measured.width===expected.width
+    },{width,source})
+    const center=async()=>{
+      const {x,y,width,height}=await separator.boundingBox()
+      return {x:x+width/2,y:y+height/2}
+    }
+    const frames=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    const expected=theme==='manuscript' ? -1 : 1
+    await separator.waitFor()
+    await page.waitForFunction(()=>document.querySelector('.pane-separator').hasAttribute('aria-valuenow'))
+    assert.equal(await separator.getAttribute('aria-orientation'),'vertical')
+    assert.equal(await separator.getAttribute('tabindex'),'0')
+    assert.equal(Math.sign((await doc.boundingBox()).x-(await chat.boundingBox()).x),expected)
+    await frames()
+    const start=await center()
+    const originalChatWidth=(await chat.boundingBox()).width
+    const originalGraph=await graph.getAttribute('viewBox')
+    state.previewWidths=[]
+
+    await page.mouse.move(start.x,start.y)
+    await page.mouse.down()
+    assert.equal(await workspaceView.getAttribute('data-resizing'),'true')
+    await page.mouse.move(start.x-80,start.y+20,{steps:4})
+    await frames()
+    assert.ok(Math.abs((await center()).x-(start.x-80))<1)
+    assert.ok(Math.abs((await chat.boundingBox()).width-(originalChatWidth-80*expected))<1)
+    assert.equal(await graph.getAttribute('viewBox'),originalGraph)
+    assert.deepEqual(state.previewWidths,[])
+    await page.mouse.up()
+    await frames()
+    assert.equal(await workspaceView.getAttribute('data-resizing'),null)
+    assert.notEqual(await graph.getAttribute('viewBox'),originalGraph)
+    const openWidth=await doc.locator('#body').evaluate(node=>node.clientWidth)
+    await waitForWidth(openWidth,'open_panel')
+    assert.deepEqual(state.previewWidths,[{width:openWidth,source:'open_panel'}])
+
+    const dragged=await center()
+    await button('Close document').click()
+    await separator.waitFor({state:'hidden'})
+    await waitForWidth(openWidth,'expected_panel')
+    await button('Document').click()
+    await open()
+    assert.ok(Math.abs((await center()).x-dragged.x)<1)
+    await separator.press('ArrowRight')
+    assert.ok(Math.abs((await center()).x-dragged.x-24)<1)
+    await separator.press('ArrowLeft')
+    assert.ok(Math.abs((await center()).x-dragged.x)<1)
+
+    await separator.press('Home')
+    assert.equal((await chat.boundingBox()).width,260)
+    assert.equal(await separator.getAttribute('aria-valuenow'),await separator.getAttribute('aria-valuemin'))
+    await separator.press('End')
+    assert.ok(Math.abs((await doc.boundingBox()).width-320)<1)
+    assert.equal(await separator.getAttribute('aria-valuenow'),await separator.getAttribute('aria-valuemax'))
+    const edge=await center()
+    await page.mouse.move(edge.x,edge.y)
+    await page.mouse.down()
+    await page.mouse.move(expected===1 ? 1319 : 0,edge.y)
+    await page.mouse.up()
+    assert.ok(Math.abs((await doc.boundingBox()).width-320)<1)
+
+    await separator.dblclick()
+    assert.equal((await chat.boundingBox()).width,originalChatWidth)
+    await separator.press('ArrowLeft')
+    await separator.press('Enter')
+    assert.equal((await chat.boundingBox()).width,originalChatWidth)
+
+    await button('Expand review').click()
+    await separator.waitFor({state:'hidden'})
+    await button('Show chat').click()
+    await separator.waitFor()
+    for (const width of [800,390]) {
+      await page.setViewportSize({width,height:860})
+      await separator.waitFor({state:'hidden'})
+      await doc.waitFor()
+    }
+    await page.setViewportSize({width:900,height:860})
+    await separator.waitFor()
+    await separator.press('End')
+    assert.ok(Math.abs((await doc.boundingBox()).width-320)<1)
+    assert.ok((await chat.boundingBox()).width>=260)
+  })
 }
 
 test('Settings applies appearance choices and returns to the active session', async t=>{
@@ -750,11 +883,14 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     assert.ok(layout.prompt>=160 && layout.reading>=180 && layout.toolRows<=2,JSON.stringify(layout))
     assert.match(await documentToggle.innerText(),/Document\s*Changes/)
   }
-  const sidebar=page.getByRole('complementary',{name:'Agent sessions'})
-  await sidebar.waitFor()
+  const sidebar=page.getByRole('dialog',{name:'Agent sessions'})
+  const openDrawer=()=>button('Show sessions').tap()
+  const savedCollapse=state.prefs.sidebarCollapsed
+  await page.locator('#sidebar').waitFor({state:'hidden'})
   await assertCompactNavigation()
   const draft='Follow up on fallback ownership.'
   await prompt.fill(draft)
+  await openDrawer()
   await sidebar.getByRole('button',{name:'New agent session'}).tap()
   await page.locator('#open').tap()
   const picker=page.getByRole('dialog',{name:'Recent workspaces'})
@@ -765,6 +901,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await picker.waitFor({state:'hidden'})
   const otherTitle='Inspect settlement alert routing and reviewer notifications'
   await prompt.fill(otherTitle)
+  await openDrawer()
   const sessions=sidebar.getByRole('navigation',{name:'Sessions'})
   for (const title of [originalTitle,otherTitle]) {
     const label=sessions.getByRole('button',{name:title,exact:true}).locator('span')
@@ -775,17 +912,28 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   assert.equal(await prompt.inputValue(),draft)
   await page.getByText('Delivery retries keep one dispatch record per delivery.',{exact:false}).waitFor()
   await assertCompactNavigation()
+  await openDrawer()
+  assert.equal(await page.locator('.main').evaluate(main=>main.inert),true)
   if (process.env.DOC01_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'compact-chat-with-sessions.png')})
   }
-  await button('Hide sessions').tap()
-  await sidebar.waitFor({state:'hidden'})
-  assert.equal(state.prefs.sidebarCollapsed,'true')
+  await sidebar.getByRole('button',{name:'Close sessions'}).tap()
+  await page.locator('#sidebar').waitFor({state:'hidden'})
+  assert.equal(state.prefs.sidebarCollapsed,savedCollapse)
   await button('New agent session').waitFor()
   await assertCompactNavigation()
-  await button('Show sessions').tap()
+  await openDrawer()
   await sidebar.waitFor()
-  assert.equal(state.prefs.sidebarCollapsed,'false')
+  await page.keyboard.press('Escape')
+  await page.locator('#sidebar').waitFor({state:'hidden'})
+  assert.equal(state.prefs.sidebarCollapsed,savedCollapse)
+  assert.equal(await page.locator('#sidebar-toggle:focus').count(),1)
+  await openDrawer()
+  await sidebar.getByRole('button',{name:/^Settings/}).tap()
+  await page.getByRole('region',{name:'Settings',exact:true}).waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('#sidebar-toggle:focus').count(),1)
+  assert.equal(await prompt.inputValue(),draft)
 
   await documentToggle.tap()
   await changes.getByRole('button',{name:'View document'}).tap()
@@ -819,9 +967,21 @@ test('saved sessions preview without launching an agent and continue by their or
   const open=page.getByRole('button',{name:'Open existing session',exact:true})
   const picker=page.getByRole('dialog',{name:'Open existing session'})
   const proceed=picker.getByRole('button',{name:'Continue session'})
+  let releaseListing
+  const firstListing=new Promise(resolve=>{releaseListing=resolve})
+  const listExternal=state.listExternal
+  state.listExternal=async args=>{await firstListing;return listExternal(args)}
   await open.click()
+  await picker.locator('[aria-busy="true"] .skeleton-row').first().waitFor()
+  const frame=()=>picker.evaluate(dialog=>{
+    const size=element=>[element.offsetWidth,element.offsetHeight,element.offsetTop]
+    return [dialog,...dialog.querySelectorAll('.existing-session-header,.existing-session-footer')].map(size)
+  })
+  const loadingFrame=await frame()
+  releaseListing()
   await picker.getByRole('button',{name:/Running analysis/}).click()
   await picker.getByText(/This session is in use/).waitFor()
+  assert.deepEqual(await frame(),loadingFrame)
   assert.equal(await proceed.isDisabled(),true)
   await picker.getByRole('button',{name:'Saved sessions'}).click()
   await picker.getByRole('button',{name:'More sessions'}).click()
@@ -1025,15 +1185,31 @@ test('editing a preview starts from the visible wording and selects the revision
 })
 
 test('collapse the session list and create a new chat at the minimum window size',async t=>{
-  const {page}=await workspace(t)
+  const {page,state}=await workspace(t)
   await page.setViewportSize({width:900,height:580})
   await page.locator('#close-doc').click()
   await page.locator('#sidebar-toggle').click()
   assert.equal(await page.locator('#sidebar').isVisible(),false)
+  await page.waitForFunction(()=>localStorage.getItem('workspace.sidebarCollapsed.cache')==='true')
+  let releaseCatalog
+  const pendingCatalog=new Promise(resolve=>{releaseCatalog=resolve})
+  state.beforeCatalogRead=()=>pendingCatalog
+  await page.reload()
+  await page.locator('#sidebar-toggle[aria-expanded="false"]').waitFor()
+  assert.equal(await page.locator('#sidebar').isHidden(),true)
+  assert.equal(await page.evaluate(()=>document.body.classList.contains('sidebar-transition')),false)
+  releaseCatalog()
   await page.locator('#compact-new').click()
   assert.equal(await page.locator('#repo').innerText(),'Select workspace')
   await page.locator('#sidebar-toggle').click()
   assert.equal(await page.locator('.session-row').count(),2)
+  const row=page.locator('.session-row').first()
+  await row.focus()
+  const node=await row.elementHandle()
+  Object.assign(state.sessions[0],{title:'Renamed during refresh',customTitle:true})
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await row.getByText('Renamed during refresh',{exact:true}).waitFor()
+  assert.equal(await node.evaluate(element=>element.isConnected && element===document.activeElement),true)
   assert.equal(await page.evaluate(()=>document.body.scrollWidth<=innerWidth),true)
 })
 
@@ -1146,7 +1322,10 @@ test('tool history reports a failed source search among 36 calls and follows tra
 
   const groups=page.locator('#messages > .tool-history')
   const first=groups.first()
-  await first.getByText('2 running',{exact:true}).waitFor()
+  const heading=first.locator('.tool-history-heading')
+  await first.getByLabel('2 tool calls, 2 running',{exact:true}).waitFor()
+  await heading.locator('.lucide-loader-circle').waitFor()
+  assert.equal(await heading.innerText(),'')
   assert.equal(await groups.count(),1)
   assert.equal(await first.locator('.tool-history-row').first().isVisible(),false)
   await first.locator('.tool-history-heading').press('Enter')
@@ -1156,7 +1335,8 @@ test('tool history reports a failed source search among 36 calls and follows tra
 
   const failed=activity('b','Run command','rg -n obsoleteTheme src\nProcess exited with code 1','Failed')
   state.update(0,{items:[failed]})
-  await first.getByText('1 running · 1 failed',{exact:true}).waitFor()
+  await first.getByLabel('2 tool calls, 1 running · 1 failed',{exact:true}).waitFor()
+  await heading.locator('.lucide-circle-alert').waitFor()
 
   state.complete(0,[
     activity('a','Run command','git status --short\n M src/theme.js','Done'),
@@ -1166,21 +1346,21 @@ test('tool history reports a failed source search among 36 calls and follows tra
     reply('end','One file changed.'),
   ])
 
-  await first.getByText('1 failed',{exact:true}).waitFor()
+  await first.getByLabel('36 tool calls, 1 failed',{exact:true}).waitFor()
   await command.getByText('M src/theme.js',{exact:false}).waitFor()
   assert.equal(await first.locator('.tool-history-row').count(),36)
   assert.equal(await page.locator('.approval').count(),0)
   assert.equal(await groups.count(),2)
-  assert.equal(await groups.last().locator('.tool-history-status').textContent(),'Done')
+  await groups.last().getByLabel('1 tool call, Done',{exact:true}).locator('.lucide-check').waitFor()
   assert.equal(await groups.last().locator('.tool-history-row').first().isVisible(),false)
   const order=await page.locator('#messages > *').evaluateAll(elements=>elements.map(el=>
-    el.querySelector('.message-body, .tool-history-count').textContent.trim()))
-  assert.deepEqual(order,['Check what changed','I’ll check the repository.','36 tool calls',
-    'The theme changed. I’ll check the diff.','1 tool call','One file changed.'])
+    el.querySelector('.tool-history-heading')?.getAttribute('aria-label') || el.querySelector('.message-body').textContent.trim()))
+  assert.deepEqual(order,['Check what changed','I’ll check the repository.','36 tool calls, 1 failed',
+    'The theme changed. I’ll check the diff.','1 tool call, Done','One file changed.'])
 
   await page.locator('#stop').waitFor({state:'hidden'})
   await page.reload()
-  await first.getByText('1 failed',{exact:true}).waitFor()
+  await first.getByLabel('36 tool calls, 1 failed',{exact:true}).waitFor()
   assert.equal(await groups.count(),2)
   const failure=first.locator('.tool-history-row').nth(1)
   assert.equal(await failure.isVisible(),false)
@@ -1200,29 +1380,28 @@ test('tool history keeps mixed terminal outcomes readable while calls are runnin
   const states=['Working','Queued','Failed','Declined','Interrupted','Stopped','Cancelled','Canceled','Unsupported','Error','ERROR','Done']
   await state.accept(0,{items:states.map((state,i)=>({id:'tool-'+i,kind:'activity',title:'Tool '+(i+1),state}))})
   const group=page.locator('#messages > .tool-history')
-  const status=group.getByText('2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',{exact:true})
-  await status.waitFor()
+  const heading=group.getByLabel('12 tool calls, 2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',{exact:true})
+  await heading.locator('.lucide-circle-alert').waitFor()
   for (const width of [1280,900,390,320]) {
     await page.setViewportSize({width,height:740})
-    const heading=await group.locator('.tool-history-heading').boundingBox()
-    const counts=await status.boundingBox()
-    assert.ok(heading.x>=0 && heading.x+heading.width<=width)
-    assert.ok(counts.x>=heading.x && counts.x+counts.width<=heading.x+heading.width)
-    const countLines=await group.locator('.tool-history-count').evaluate(el=>{
-      const range=document.createRange()
-      range.selectNodeContents(el)
-      return range.getClientRects().length
-    })
-    assert.equal(countLines,1)
-    assert.equal(await status.evaluate(el=>el.scrollWidth<=el.clientWidth),true)
+    const bounds=await heading.boundingBox()
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=width)
+    assert.equal(await heading.locator('svg').count(),1)
+    assert.equal(await heading.innerText(),'')
   }
   if (process.env.HARNESS_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'tool-history-mixed-320.png')})
   }
   await page.reload()
-  await status.waitFor()
-  await group.locator('.tool-history-heading').press('Enter')
-  assert.deepEqual(await group.locator('.tool-history-row-status').allTextContents(),states)
+  await heading.press('Enter')
+  const statuses=group.locator('.tool-history-row-status')
+  assert.deepEqual(await statuses.evaluateAll(nodes=>nodes.map(el=>el.title)),states)
+  assert.deepEqual((await statuses.allTextContents()).map(text=>text.trim()),
+    states.map(state=>['Working','Done'].includes(state) ? '' : state))
+  const spinner=statuses.first().getByRole('img',{name:'Working',exact:true})
+  await spinner.waitFor()
+  await page.emulateMedia({reducedMotion:'reduce'})
+  assert.equal(await spinner.evaluate(el=>getComputedStyle(el).animationName),'none')
 })
 
 test('Claude tool results update the same collapsed activity group',async t=>{
@@ -1236,8 +1415,7 @@ test('Claude tool results update the same collapsed activity group',async t=>{
     {id:'c2',kind:'activity',title:'Read',detail:'package.json',state:'Done'},
   ]})
   const group=page.locator('.tool-history')
-  await group.getByText('2 tool calls',{exact:true}).waitFor()
-  assert.equal(await group.locator('.tool-history-status').textContent(),'Done')
+  await group.getByLabel('2 tool calls, Done',{exact:true}).locator('.lucide-check').waitFor()
   assert.equal(await group.locator('.tool-history-row').first().isVisible(),false)
   await group.locator('.tool-history-heading').click()
   assert.deepEqual(await group.locator('.tool-history-row-title').allTextContents(),['Read','Read'])
@@ -1531,6 +1709,7 @@ test('failed draft and submission writes keep the typed message available to ret
   await send.click()
   await page.getByText(/Could not prepare your message/).waitFor()
   assert.equal(state.submissions.length,0)
+  assert.equal(await page.locator('#messages [data-pending]').count(),0)
   assert.equal(await prompt.inputValue(),'Keep this newer edit')
   state.failWrite=null
   await send.click()
@@ -1586,6 +1765,9 @@ test('a lost submit receipt reattaches without retransmitting the message',async
   await prompt.fill('Retain the message during reconnect')
   await page.getByRole('button',{name:'Send message'}).click()
   await page.getByText('Delivery could not be confirmed. Your draft is saved while chat reconnects.',{exact:true}).waitFor()
+  const pending=page.locator('#messages [data-pending]')
+  await pending.getByText('Delivery unconfirmed').waitFor()
+  await pending.evaluate(card=>{window.uncertainCard=card})
   assert.equal(await prompt.inputValue(),'Retain the message during reconnect')
   assert.equal(await page.getByRole('button',{name:'Send message'}).isVisible(),false)
   state.beforeSnapshot=null
@@ -1594,6 +1776,7 @@ test('a lost submit receipt reattaches without retransmitting the message',async
   await page.getByText('Received once.',{exact:true}).waitFor()
   assert.equal(await prompt.inputValue(),'')
   assert.equal(await page.locator('#messages .user').count(),1)
+  assert.ok(await page.locator('#messages .user').evaluate(card=>card===window.uncertainCard))
   assert.equal(state.submitAttempts,1)
 })
 
@@ -1620,6 +1803,35 @@ test('Claude project commands appear before launching a chat',async t=>{
   assert.equal(await prompt.inputValue(),'/review-route ')
   assert.deepEqual(folders,[state.folder])
   assert.equal(state.submissions.length,0)
+})
+
+test('skill navigation uses the current caret even before selectionchange fires',async t=>{
+  const {page,state}=await workspace(t,false)
+  state.harnesses.find(harness=>harness.id==='codex').canDiscoverCommands=true
+  state.discoverCommands=()=>['release-notes','release-check','release-plan'].map(name=>({
+    name,path:state.folder+'/'+name+'/SKILL.md',
+  }))
+  await page.reload()
+  await setHarness(page,'codex')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const draft='Use $release-ch tomorrow.'
+  const chooseBeforeSelectionChange=(caret,key)=>prompt.evaluate((el,{caret,key})=>{
+    el.setSelectionRange(caret,caret)
+    // Navigate in the same task, before Chrome delivers selectionchange.
+    el.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}))
+  },{caret,key})
+
+  for (const key of ['ArrowDown','ArrowUp']) {
+    await prompt.fill(draft)
+    const broad='Use $release'.length
+    await prompt.evaluate((el,caret)=>el.setSelectionRange(caret,caret),broad)
+    await page.getByRole('button',{name:'$release-notes',exact:true}).waitFor()
+    const end='Use $release-ch'.length
+    await chooseBeforeSelectionChange(end,key)
+    assert.equal(await page.locator('#commands button:focus').textContent(),'$release-check')
+    await page.keyboard.press('Enter')
+    assert.equal(await prompt.inputValue(),'Use $release-check tomorrow.')
+  }
 })
 
 test('a registered provider works without UI changes and unavailable sessions keep their provider',async t=>{
@@ -2872,16 +3084,22 @@ test('Document sources preview captured lines, check committed versions on deman
     return {sourceAvailable:true,evidence:{startLine:14,endLine:15,source:{path:'index.js',text:capturedLines.join('\n'),revision:{committed:true,commit:'a'.repeat(40)}}}}
   }
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-reading-desktop.png')})
+  const preview=page.locator('#citation-preview')
+  const openEvidence=()=>preview.getByRole('button',{name:'Open code evidence',exact:true}).click()
   await sources.first().press('Space')
+  await preview.getByText('Admit the next task',{exact:false}).waitFor()
+  if (screenshots) await page.screenshot({path:join(screenshots,'citation-preview-desktop.png')})
+  await openEvidence()
   await evidence.getByText('Admit the next task',{exact:false}).waitFor()
   await evidence.getByRole('button',{name:'Check source',exact:true}).click()
   await evidence.getByText('The code at this location has changed.',{exact:true}).waitFor()
   assert.equal(await evidence.locator('#code-evidence-preview').isVisible(),true)
-  if (screenshots) await page.screenshot({path:join(screenshots,'citation-preview-desktop.png')})
+  if (screenshots) await page.screenshot({path:join(screenshots,'citation-evidence-desktop.png')})
   await page.keyboard.press('Escape')
   await evidence.waitFor({state:'hidden'})
-  assert.equal(await sources.first().evaluate(element=>element===document.activeElement),true)
+  await page.waitForFunction(element=>element===document.activeElement,await sources.first().elementHandle())
   await sources.first().click()
+  await openEvidence()
   await evidence.waitFor()
   await evidence.getByRole('button',{name:'Close code evidence',exact:true}).click()
   await evidence.waitFor({state:'hidden'})
@@ -2889,9 +3107,9 @@ test('Document sources preview captured lines, check committed versions on deman
   await evidence.getByText('Git commit '+ 'a'.repeat(40),{exact:false}).waitFor()
   await page.keyboard.press('Escape')
   await sources.first().press('Enter')
-  await evidence.waitFor()
+  await preview.locator('pre').waitFor()
   await page.keyboard.press('Escape')
-  await evidence.waitFor({state:'hidden'})
+  await preview.waitFor({state:'hidden'})
   assert.equal(await sources.first().evaluate(element=>element===document.activeElement),true)
   assert.deepEqual(requests,[])
   await button('Find').click()
@@ -2989,7 +3207,7 @@ test('Document sources preview captured lines, check committed versions on deman
   await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-reading-390.png')})
   await sources.first().click()
-  await evidence.locator('#code-evidence-preview').waitFor()
+  await preview.locator('pre').waitFor()
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-preview-390.png')})
   await page.keyboard.press('Escape')
   await check.press('Enter')
@@ -3107,9 +3325,12 @@ test('Co-anchored citations collapse compactly and flow open with distinguishing
     assert.ok(rowBoxes[i].top>=rowBoxes[i-1].bottom-1,'Expected one citation per vertical row')
   }
 
-  // Clicking a row directly opens the full Code evidence dialog with inline sibling tabs and subtle Check source.
+  // A tray row previews the source before opening code evidence with sibling controls.
   const evidence=page.getByRole('dialog',{name:'Code evidence',exact:true})
   await multiCluster.locator('a[data-source-title="Session binding"]').click()
+  const preview=page.locator('#citation-preview')
+  await preview.getByText('Session binding',{exact:true}).waitFor()
+  await preview.getByRole('button',{name:'Open code evidence',exact:true}).click()
   await evidence.waitFor()
   if (screenshots) {
     await page.waitForTimeout(150)
@@ -3189,6 +3410,31 @@ test('Co-anchored citations collapse compactly and flow open with distinguishing
   assert.ok(trayBounds.left>=0 && trayBounds.right<=trayBounds.viewport+1,'Tray should clamp within 390px viewport')
   await page.keyboard.press('Escape')
   await page.waitForFunction(()=>!document.querySelector('.citation-cluster.is-expanded'))
+
+  // Moving a capture and updating its summary keeps the cluster and selection in place.
+  const previousMarker=multiCluster.locator('a[data-source-title="Session binding"]')
+  const previousAnchor=await anchor.elementHandle()
+  const markerHandle=await previousMarker.elementHandle()
+  const offsets=await previousMarker.evaluate(marker=>{
+    const label=marker.firstElementChild.firstChild
+    document.getSelection().setBaseAndExtent(label,1,label,8)
+    return document.getSelection().toString()
+  })
+  const renewed={...refs[0],id:'f'.repeat(64),
+    label:'Verified current behavior · Active session binding · src-tauri/src/workspace.rs:44–62 (submit_turn) (ffffffffffff)'}
+  const repair=store('suggest',{base:2,op:'citation-cluster-renewed',edits:[{
+    target:'body',value:'## Architecture\n\n'+markdown.replace(mdLink(refs[0]),mdLink(renewed)),
+  }]})
+  store('apply',{head:2,ids:[repair.proposal_id]})
+  const updatedMarker=multiCluster.locator('a[data-source-title="Active session binding"]')
+  await updatedMarker.waitFor({state:'attached'})
+  assert.equal(await anchor.evaluate((node,previous)=>node===previous,previousAnchor),true)
+  assert.match(await anchor.getAttribute('title'),/^Active session binding · spawn_turn/)
+  assert.equal(await updatedMarker.getAttribute('href'),'repo-evidence:'+renewed.id)
+  assert.deepEqual(await updatedMarker.evaluate((node,previous)=>{
+    const selection=document.getSelection()
+    return [node===previous,selection.anchorNode===node.firstElementChild.firstChild,selection.toString()]
+  },markerHandle),[true,true,offsets])
 })
 
 test('Citation upkeep stays quiet and keeps workspace settings and evidence version-scoped',async t=>{
@@ -3334,6 +3580,7 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   const sourceOne=tab=>tab.getByRole('button',{name:/^Source 1, src\/transport\.js:/})
   const evidenceDialog=tab=>tab.getByRole('dialog',{name:'Code evidence',exact:true})
   await sourceOne(page).click()
+  await button(page,'Open code evidence').click()
   await evidenceDialog(page).getByText(sourceText,{exact:false}).waitFor()
   assert.deepEqual(checkNotes,[])
   await evidenceDialog(page).getByRole('button',{name:'Check source',exact:true}).click()
@@ -3352,6 +3599,7 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await other.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   assert.equal(await sourceOne(other).getAttribute('href'),repaired.href)
   await other.getByRole('button',{name:/^Source 2,/}).click()
+  await button(other,'Open code evidence').click()
   await evidenceDialog(other).getByText('Source activity',{exact:true}).click()
   await evidenceDialog(other).getByText('Two passages match the original capture.').waitFor()
   await capture(other,'06-unresolved-source-390')
@@ -3367,6 +3615,7 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await capture(other,'08-repair-in-history-390')
   await button(other,'Version 2').click()
   await sourceOne(other).click()
+  await button(other,'Open code evidence').click()
   await evidenceDialog(other).locator('#code-evidence-location').getByText('src/transport.js:24–25',{exact:false}).waitFor()
   await evidenceDialog(other).getByText('Source activity',{exact:true}).click()
   await evidenceDialog(other).getByText('No automatic updates recorded for this source in version 2.').waitFor()
@@ -4756,7 +5005,7 @@ test('legacy localStorage sessions, drafts, references and review selections mig
   await page.getByRole('button',{name:'Edit unsent comment: Check migration.',exact:true}).waitFor()
   assert.equal(await page.locator('#sidebar').isHidden(),true)
   assert.deepEqual(await page.evaluate(()=>Object.fromEntries(Object.entries(localStorage))),
-    {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable'})
+    {'workspace.theme':'manuscript','workspace.docFont':'theme','workspace.uiDensity':'comfortable','workspace.sidebarCollapsed.cache':'true'})
   assert.equal(state.sessions.some(s=>s.id===legacyId && s.harness==='claude'),true)
   assert.deepEqual(state.docReviews.get(legacyId+':default').reviewAccepted,['4:0'])
   assert.equal(state.prefs.sidebarCollapsed,'true')
@@ -4882,6 +5131,128 @@ test('timeline and chart components stay reviewable through chat, comments and G
   assert.match(exported.text,/Traffic at 25%: 135 ms/)
   assert.match(exported.text,/Latency SLA: 180 ms/)
   assert.equal([...exported.html.matchAll(/data:image\/png;base64,iVBORw0KGgo/g)].length,3)
+})
+
+test('chat push promotes the pending card and preserves selected Markdown and open tools during deltas',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:1080,height:740}})
+  state.pushEnabled=true
+  await page.reload()
+  const prompt=page.locator('#prompt')
+  const pending=page.locator('#messages [data-pending]')
+  let release
+  state.beforePendingSubmission=()=>new Promise(resolve=>{release=resolve})
+  t.after(()=>release?.())
+  await prompt.fill('Stream while reading')
+  await prompt.press('Enter')
+  await pending.getByText('Preparing…').waitFor()
+  await pending.evaluate(card=>{window.originalPending=card})
+  release()
+  let releaseReceipt
+  state.afterSubmit=()=>new Promise(resolve=>{releaseReceipt=resolve})
+  t.after(()=>releaseReceipt?.())
+  const {sessionId,runId,userItem}=await state.waitForTurn(0)
+  const activity=index=>({id:runId+':tool'+index,kind:'activity',title:'Read file '+index,state:'Working',detail:'Read fixture text'})
+  const checkpoint=(seq,baseRevision,durableRevision,turn,ops=[])=>state.push({
+    sessionId,runId,kind:'checkpoint',seq,throughSeq:seq,baseRevision,durableRevision,turn,ops,
+  })
+  const turn={runId,state:'starting',accepted:false,userItem,requests:[]}
+  await checkpoint(1,0,1,turn)
+  await pending.getByText('Sending…').waitFor()
+  releaseReceipt()
+  await checkpoint(2,1,2,turn,[{type:'upsertItem',item:activity(0)}])
+  const tool=page.locator('#messages > .tool-history')
+  await tool.locator('summary').first().click()
+  await tool.locator('.tool-history-row summary').click()
+  const heading=tool.locator('.tool-history-heading')
+  await heading.locator('svg').evaluate(mark=>{window.originalToolIcon=mark})
+  await tool.evaluate(node=>{window.originalTool=node})
+  const reply={id:runId+':reply',kind:'assistant',text:'Select these words.\n\n```text\n'+ 'long-column '.repeat(120)}
+  await checkpoint(3,2,3,{...turn,state:'running',accepted:true},[
+    {type:'upsertItem',item:userItem,beforeId:activity(0).id},
+    {type:'upsertItem',item:reply},
+  ])
+  const message=page.locator('#messages .assistant .message-body')
+  await message.locator('pre').waitFor()
+  const position=await message.evaluate(body=>{
+    const paragraph=body.querySelector('p')
+    const range=document.createRange()
+    range.selectNodeContents(paragraph)
+    const selection=document.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    const pre=body.querySelector('pre')
+    pre.scrollLeft=150
+    window.chatBlock={paragraph,pre}
+    return pre.scrollLeft
+  })
+  assert.equal(position,150)
+  const ops=[{type:'appendText',itemId:reply.id,text:'\nnew streamed code\n```\n\nA later block.'}]
+  for (let index=1;index<=4;index++) ops.push({type:'upsertItem',item:activity(index),beforeId:reply.id})
+  await state.push({sessionId,runId,kind:'delta',seq:4,durableRevision:3,ops})
+  await state.push({sessionId,runId,kind:'delta',seq:4,durableRevision:3,ops})
+  await message.getByText('A later block.',{exact:true}).waitFor()
+  assert.deepEqual(await message.evaluate(body=>({
+    selection:document.getSelection().toString(),
+    identity:body.querySelector('p')===window.chatBlock.paragraph && body.querySelector('pre')===window.chatBlock.pre,
+    scrollLeft:body.querySelector('pre').scrollLeft,
+  })),{selection:'Select these words.',identity:true,scrollLeft:150})
+  assert.equal(await message.getByText('A later block.',{exact:true}).count(),1)
+  assert.ok(await page.locator('#messages .user').evaluate(card=>card===window.originalPending))
+  assert.ok(await tool.evaluate(node=>node===window.originalTool && node.open && node.querySelector('details').open))
+  assert.equal(await heading.getAttribute('aria-label'),'5 tool calls, 5 running')
+  assert.equal(await heading.innerText(),'')
+  assert.ok(await heading.locator('svg').evaluate(mark=>mark===window.originalToolIcon))
+  await checkpoint(5,3,4,{...turn,state:'completed',accepted:true})
+  await page.getByText('Response complete',{exact:true}).waitFor()
+  assert.equal(await message.getAttribute('data-chat-streaming'),null)
+})
+
+test('draft image add and remove retains sibling thumbnail elements and reads',async t=>{
+  const {page,state}=await workspace(t,false)
+  const file=page.locator('#image-file')
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2QAAAAASUVORK5CYII=','base64')
+  const attach=name=>file.setInputFiles({name,mimeType:'image/png',buffer:png})
+  await attach('first.png')
+  const first=page.getByRole('img',{name:'first.png'})
+  await first.waitFor()
+  await first.evaluate(image=>{window.firstThumbnail=image})
+  await attach('second.png')
+  await page.getByRole('img',{name:'second.png'}).waitFor()
+  await page.getByRole('button',{name:'Remove second.png',exact:true}).click()
+  await page.getByRole('img',{name:'second.png'}).waitFor({state:'detached'})
+  assert.ok(await first.evaluate(image=>image===window.firstThumbnail && image.complete))
+  assert.equal(state.imageReads.length,2)
+  assert.equal(new Set(state.imageReads).size,2)
+})
+
+test('switching sessions restores the visible transcript anchor and jump-to-latest repins',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:1100,height:700}})
+  await page.locator('#prompt').fill('A long transcript')
+  await page.locator('#prompt').press('Enter')
+  const paragraph='Inspect this sample entry while reading through the chat history. '.repeat(12)
+  await state.accept(0)
+  state.complete(0,Array.from({length:32},(_,index)=>({id:'message'+index,kind:'assistant',text:index+' '+paragraph})))
+  const list=page.locator('#messages'), jump=page.getByRole('button',{name:'Jump to latest'})
+  await list.locator('.assistant').last().waitFor()
+  await list.evaluate(node=>{node.dispatchEvent(new WheelEvent('wheel'));node.scrollTop=540})
+  await jump.waitFor()
+  const anchor=()=>list.evaluate(node=>{
+    const top=node.getBoundingClientRect().top
+    const item=[...node.children].find(item=>item.getBoundingClientRect().bottom>top)
+    return [item.dataset.chatItem,item.getBoundingClientRect().top-top]
+  })
+  const before=await anchor()
+  await page.locator('#new-session').click()
+  await page.locator('#messages').waitFor({state:'hidden'})
+  await page.getByRole('button',{name:'A long transcript',exact:true}).click()
+  await jump.waitFor()
+  assert.deepEqual(await anchor(),before)
+  await jump.click()
+  await page.waitForFunction(()=>{
+    const list=document.querySelector('#messages')
+    return list.scrollHeight-list.scrollTop-list.clientHeight<3
+  })
+  assert.equal(await jump.isVisible(),false)
 })
 
 test('a shared selection follows its occurrence and detaches when an identical passage takes its offset',async t=>{

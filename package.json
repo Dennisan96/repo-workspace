@@ -13,7 +13,7 @@
     "test:ui": "npm run build && cargo build --manifest-path src-tauri/Cargo.toml --example test_host && node --test tests/workspace.test.mjs",
     "web": "vite --config vite.web.config.js",
     "dev": "npm run web",
-    "test:web": "node --test --test-concurrency=1 tests/chat-output.test.mjs tests/web.test.mjs tests/diagram-preview.test.mjs tests/code-evidence.test.mjs tests/repo-markdown.test.mjs tests/review-import.test.mjs tests/session-management.test.mjs tests/subagents.test.mjs"
+    "test:web": "node --test --test-concurrency=1 tests/chat-output.test.mjs tests/web.test.mjs tests/diagram-preview.test.mjs tests/code-evidence.test.mjs tests/repo-markdown.test.mjs tests/review-import.test.mjs tests/session-management.test.mjs tests/subagents.test.mjs tests/doc-review-fluency.test.mjs tests/document-fluency.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",

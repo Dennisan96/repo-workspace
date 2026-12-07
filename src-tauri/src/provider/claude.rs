@@ -50,7 +50,7 @@ fn discover_settings(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
 
 #[derive(Default)]
 pub(super) struct Claude {
-    root_stream: Option<String>,
+    root_stream: MessageStream,
     early_events: Vec<Value>,
     task_tools: HashMap<String, String>,
     root_tools: HashSet<String>,
@@ -62,8 +62,14 @@ pub(super) struct Claude {
 
 struct ClaudeChild {
     view: Child,
-    stream: Option<String>,
+    stream: MessageStream,
     active_tools: HashSet<String>,
+}
+
+#[derive(Default)]
+struct MessageStream {
+    message: Option<String>,
+    tool_blocks: HashMap<u64, String>,
 }
 
 impl Adapter for Claude {
@@ -370,6 +376,7 @@ impl Claude {
                     }
                 }
             }
+            Some("tool_use_summary") if cx.phase == Phase::Accepted => tool_summary(m, out),
             Some("system") => match m["subtype"].as_str() {
                 Some("task_started" | "task_progress" | "task_notification" | "task_updated") => {
                     self.task(cx, m, out)
@@ -424,7 +431,7 @@ impl Claude {
             .entry(tool.into())
             .or_insert_with(|| ClaudeChild {
                 view: Child::new(tool),
-                stream: None,
+                stream: MessageStream::default(),
                 active_tools: HashSet::new(),
             });
         let name = string(&input["name"])
@@ -578,27 +585,56 @@ impl ClaudeChild {
     }
 }
 
-fn stream(items: &mut Items, current: &mut Option<String>, event: &Value, out: &mut Vec<Action>) {
+fn stream(items: &mut Items, current: &mut MessageStream, event: &Value, out: &mut Vec<Action>) {
     match event["type"].as_str() {
         Some("message_start") if event["message"]["model"] != "<synthetic>" => {
-            *current = string(&event["message"]["id"]).map(str::to_owned);
+            current.message = string(&event["message"]["id"]).map(str::to_owned);
+            current.tool_blocks.clear();
         }
         Some("content_block_start" | "content_block_delta") => {
+            let (Some(message), Some(index)) =
+                (current.message.as_deref(), event["index"].as_u64())
+            else {
+                return;
+            };
+            let block = &event["content_block"];
             let delta = event["type"] == "content_block_delta";
+            if !delta && block["type"] == "tool_use" {
+                if let (Some(id), Some(name)) = (string(&block["id"]), string(&block["name"])) {
+                    if !items.ended_activities.contains_key(id) {
+                        items.claude_tools.insert(id.into());
+                        current.tool_blocks.insert(index, id.into());
+                        items.activity(id, Some(name), "", "Working", out);
+                    }
+                }
+                return;
+            }
+            if delta && event["delta"]["type"] == "input_json_delta" {
+                if let (Some(id), Some(text)) = (
+                    current.tool_blocks.get(&index),
+                    event["delta"]["partial_json"].as_str(),
+                ) {
+                    items.output_delta(id, "activity", text, out);
+                }
+                return;
+            }
             let text = if delta && event["delta"]["type"] == "text_delta" {
                 event["delta"]["text"].as_str()
-            } else if !delta && event["content_block"]["type"] == "text" {
-                event["content_block"]["text"].as_str()
+            } else if !delta && block["type"] == "text" {
+                block["text"].as_str()
             } else {
                 None
             };
-            if let (Some(message), Some(index), Some(text)) =
-                (current.as_deref(), event["index"].as_u64(), text)
-            {
+            if let Some(text) = text {
                 items.text(&format!("{message}:{index}"), text, delta, false, out);
             }
         }
-        Some("message_stop") => *current = None,
+        Some("content_block_stop") => {
+            if let Some(index) = event["index"].as_u64() {
+                current.tool_blocks.remove(&index);
+            }
+        }
+        Some("message_stop" | "message_start") => *current = MessageStream::default(),
         _ => {}
     }
 }
@@ -610,8 +646,8 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
         } else {
             "Done"
         };
-        items.activity(id, None, "", state, out);
-        if state == "Done" && items.preview_tools.contains(id) {
+        if items.preview_tools.contains(id) && state == "Done" {
+            items.activity(id, None, "", state, out);
             out.push(Action::Output {
                 item_id: id.into(),
                 output: crate::output_images::Output::Preview(
@@ -619,7 +655,25 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
                 ),
             });
         } else {
-            media::emit(id, media::blocks(&result["content"]), out);
+            let parts = media::blocks(&result["content"]);
+            // A short text result can replace streamed input in place. Keep larger
+            // results and mixed media as ordered parts so all content stays visible.
+            let text = parts
+                .iter()
+                .map(|part| match &part.content {
+                    crate::output_images::Content::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|lines| lines.join("\n"));
+            if let Some(text) =
+                text.filter(|text| text.encode_utf16().count() <= crate::chat_updates::OUTPUT_LIMIT)
+            {
+                items.activity_with_output(id, None, "", state, Some(&text), out);
+            } else {
+                items.activity_with_output(id, None, "", state, Some(""), out);
+                media::emit(id, parts, out);
+            }
         }
     }
 }
@@ -627,8 +681,14 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
 fn is_turn_message(m: &Value) -> bool {
     matches!(
         m["type"].as_str(),
-        Some("assistant" | "stream_event" | "user" | "system")
+        Some("assistant" | "stream_event" | "user" | "system" | "tool_use_summary")
     )
+}
+
+fn tool_summary(m: &Value, out: &mut Vec<Action>) {
+    if let (Some(id), Some(summary)) = (string(&m["uuid"]), string(&m["summary"])) {
+        progress_summary(format!("progress:{id}"), summary, out);
+    }
 }
 
 enum Failure {
@@ -726,7 +786,7 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
                     } else {
                         (name.to_owned(), pretty(input))
                     };
-                    items.activity(id, Some(&title), &detail, "Working", out);
+                    items.activity_with_output(id, Some(&title), &detail, "Working", Some(""), out);
                 }
             }
             _ => {}

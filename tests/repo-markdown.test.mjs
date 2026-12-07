@@ -409,7 +409,9 @@ else {
     fresh=await browser.newPage({viewport:{width:320,height:760}})
     fresh.setDefaultTimeout(30_000)
     await fresh.goto(url)
+    await getButton(fresh,'Show sessions').click()
     await fresh.getByRole('navigation',{name:'Sessions'}).getByRole('button',{name:'Retry worker design',exact:true}).first().waitFor()
+    await getButton(fresh,'Close sessions').click()
     await getButton(fresh,'Close document').click()
     await getButton(fresh,'New agent session').click()
     await choose(fresh,repo)
@@ -715,6 +717,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await getButton(page,'Version history').click()
 
     await page.getByRole('button',{name:/Source 1, src\/worker\.js/}).click()
+    await getButton(page,'Open code evidence').click()
     await evidenceModal.getByText('export const MAX_ATTEMPTS = 5',{exact:true}).waitFor()
     await getButton(page,'Close code evidence').click()
 

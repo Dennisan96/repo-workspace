@@ -99,10 +99,20 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
         await checkChildImage(row,'Image')
       }
       await dialog.getByText('Approve the retry profile?',{exact:true}).waitFor()
+      const childReply=dialog.locator('.assistant p').getByText('Retry coverage matches the policy.',{exact:true})
+      await childReply.evaluate(block=>{
+        window.chatChildBlock=block
+        const range=document.createRange()
+        range.selectNodeContents(block)
+        document.getSelection().removeAllRanges()
+        document.getSelection().addRange(range)
+      })
       if (shots) await page.screenshot({path:join(shots,provider+'-transcript.png')})
       await dialog.getByLabel('Use staged rollout').check()
       await exact(dialog,'Send answer').click()
       await dialog.getByText('The retry profile uses staged rollout.',{exact:true}).waitFor()
+      assert.ok(await childReply.evaluate(block=>block===window.chatChildBlock))
+      assert.ok(await dialog.locator('.tool-history').evaluate(group=>group.open))
       await dialog.locator('.existing-session-header .subagent-state').getByText('Done',{exact:true}).waitFor()
       assert.equal(await readFile(join(repo,'provider.log'),'utf8'),'Use staged rollout\n')
       await page.keyboard.press('Escape')

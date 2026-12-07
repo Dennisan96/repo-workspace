@@ -1,5 +1,7 @@
 import { part } from './dom.js'
-import { citationKey, parseGeneratedCitation } from './document-citations.js'
+import { citationId, citationKey, parseGeneratedCitation } from './document-citations.js'
+import { mountCitationSourceActivity } from './citation-source-activity.js'
+import { animateIn, skeletonRows } from './motion.js'
 import './citation-check.css'
 
 const statusLabels={
@@ -67,20 +69,48 @@ function summarize(citations,attention) {
   return (count===1 ? '1 source matches' : 'All '+count+' sources match')+movedNote+'.'
 }
 
+function previewExcerpt(text,start,end) {
+  const lines=text.split(/\r?\n/)
+  if (lines.at(-1)==='') lines.pop()
+  const from=Math.max(0,start-2), to=Math.min(lines.length,end+1,from+7)
+  const excerpt=lines.slice(from,to).map(line=>line.length>200 ? line.slice(0,200)+'…' : line)
+  if (to<end) excerpt.push('…')
+  return excerpt.join('\n')
+}
+
+function reserveContent(panel,count,status) {
+  const content=part('div','citation-popover-content','')
+  const loading=part('div','citation-popover-loading','')
+  loading.append(...skeletonRows(count))
+  const [, ...children]=panel.children
+  content.append(...children)
+  status.after(loading)
+  panel.append(content)
+  return {content,loading}
+}
+
 export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   const $=id=>root.querySelector('#'+id)
   const button=$('check-citations'), checkPanel=$('citation-check')
+  const preview=$('citation-preview')
   const readingPane=root.querySelector('.scroll')
   const checkHeading=$('citation-check-heading'), checkStatus=$('citation-check-status')
   const results=$('citation-check-results'), disclosure=$('citation-check-content')
   const retry=$('citation-check-retry')
-  let target, active
-  let expandedCluster=null, pinnedCluster=false, expandTimer=0, collapseTimer=0, cleanupTimer=0
+  const previewHeading=$('citation-preview-heading'), previewCode=$('citation-preview-code')
+  const previewStatus=$('citation-preview-status'), openEvidence=$('citation-preview-open')
+  const previewVersion=$('citation-preview-version')
+  const previewSummary=$('citation-preview-summary')
+  const checkSource=$('citation-preview-check')
+  const sourceActivity=mountCitationSourceActivity($('citation-source-activity'),invoke)
+  const checkSlot=reserveContent(checkPanel,5,checkStatus)
+  const previewSlot=reserveContent(preview,4,previewStatus)
+  let target, active, restoringFocus=false
+  let expandedCluster=null, pinnedCluster=false, expandTimer=0, collapseTimer=0
 
   function clearClusterTimers() {
     if (expandTimer) { clearTimeout(expandTimer); expandTimer=0 }
     if (collapseTimer) { clearTimeout(collapseTimer); collapseTimer=0 }
-    if (cleanupTimer) { clearTimeout(cleanupTimer); cleanupTimer=0 }
   }
 
   function clearClusterLayout(cluster) {
@@ -100,6 +130,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
       tray.style.overflowY=''
       tray.style.transformOrigin=''
     }
+    cluster.dispatchEvent(new CustomEvent('citation-layout',{bubbles:true}))
   }
 
   function clusterAnchorRect(cluster) {
@@ -162,8 +193,8 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   }
 
   function collapseCluster(immediate=false) {
-    if (!expandedCluster) return
     clearClusterTimers()
+    if (!expandedCluster) return
     const cluster=expandedCluster
     expandedCluster=null
     pinnedCluster=false
@@ -172,8 +203,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
       return
     }
     cluster.classList.remove('is-expanded')
-    cleanupTimer=setTimeout(()=>{
-      cleanupTimer=0
+    setTimeout(()=>{
       if (expandedCluster!==cluster) clearClusterLayout(cluster)
     },190)
   }
@@ -215,13 +245,14 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     // Commit folded state before expanding so CSS transitions animate cleanly.
     void tray.offsetWidth
     cluster.classList.add('is-expanded')
+    cluster.dispatchEvent(new CustomEvent('citation-layout',{bubbles:true}))
   }
 
   function position() {
     if (expandedCluster) positionCluster(expandedCluster)
     if (!active) return
     const {trigger,panel}=active
-    const anchor=trigger.getBoundingClientRect(), pane=readingPane.getBoundingClientRect()
+    const anchor=(active.anchor || trigger).getBoundingClientRect(), pane=readingPane.getBoundingClientRect()
     const left=Math.max(0,pane.left), right=Math.min(innerWidth,pane.right)
     const top=Math.max(0,pane.top), bottom=Math.min(innerHeight,pane.bottom)
     const gap=7
@@ -231,10 +262,15 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     }
     panel.style.maxWidth=Math.max(0,right-left-gap*2)+'px'
     const below=bottom-anchor.bottom-gap*2, above=anchor.top-top-gap*2
-    const limit=420
-    panel.style.maxHeight=Math.min(limit,Math.max(0,bottom-top-gap*2))+'px'
-    const placeBelow=panel.offsetHeight<=below || below>=above
-    panel.style.maxHeight=Math.min(limit,Math.max(0,placeBelow ? below : above))+'px'
+    const width=right-left, height=bottom-top
+    // Scrolling or changing the contents never changes the attachment side.
+    if (!active.viewport || Math.abs(width-active.viewport.width)>=16 || Math.abs(height-active.viewport.height)>=16) {
+      const reserved=parseFloat(getComputedStyle(panel).getPropertyValue('--citation-popover-height'))
+      active.placeBelow=reserved<=below || below>=above
+      active.viewport={width,height}
+    }
+    const {placeBelow}=active
+    panel.style.maxHeight=Math.max(0,placeBelow ? below : above)+'px'
     panel.style.left=Math.max(left+gap,Math.min(anchor.left,right-panel.offsetWidth-gap))+'px'
     panel.style.top=(placeBelow ? anchor.bottom+gap : anchor.top-gap-panel.offsetHeight)+'px'
   }
@@ -250,7 +286,10 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
       !trigger.isConnected || !trigger.getClientRects().length) return
     const cluster=trigger.closest('.citation-cluster')
     if (cluster && !cluster.classList.contains('citation-single')) expandCluster(cluster)
+    // Closing a single source should focus its inline marker without reopening the tray.
+    restoringFocus=true
     trigger.focus({preventScroll:true})
+    restoringFocus=false
     if (passage && root.contains(passage.commonAncestorContainer)) {
       const selection=document.getSelection()
       selection.removeAllRanges()
@@ -262,25 +301,30 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     if (!active) return
     const previous=active
     active=null
+    animateIn(previous.panel,null)
     previous.panel.hidden=true
     previous.trigger.setAttribute('aria-expanded','false')
+    if (previous.panel===preview) sourceActivity(null)
     results.replaceChildren()
     if (focus) restore(previous)
   }
 
-  function open(trigger,panel,heading) {
+  function open(trigger,panel,heading,anchor=trigger) {
     if (active?.trigger===trigger) {
       close(true)
       return null
     }
     close()
-    active={trigger,panel,passage:capturePassage(),pending:false,viewed:target}
+    active={trigger,panel,anchor,passage:capturePassage(),pending:false,viewed:target}
     trigger.setAttribute('aria-expanded','true')
     panel.hidden=false
-    panel.scrollTop=0
+    const slot=panel===checkPanel ? checkSlot : previewSlot
+    slot.content.scrollTop=0
+    slot.loading.hidden=false
     const opened=active
     position()
     if (active!==opened) return null
+    animateIn(panel)
     heading.focus({preventScroll:true})
     return opened
   }
@@ -292,6 +336,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     opened.pending=true
     retry.setAttribute('aria-disabled','true')
     disclosure.hidden=true
+    checkSlot.loading.hidden=false
     checkStatus.textContent='Checking sources…'
     position()
     try {
@@ -322,6 +367,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     } finally {
       if (active===opened) {
         opened.pending=false
+        checkSlot.loading.hidden=true
         retry.removeAttribute('aria-disabled')
         retry.hidden=false
         position()
@@ -353,6 +399,90 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     return message
   }
 
+  async function comparePreview(opened,href,label) {
+    if (active!==opened || checkSource.getAttribute('aria-disabled')==='true') return
+    checkSource.setAttribute('aria-disabled','true')
+    previewStatus.textContent='Checking source…'
+    const message=await checkSingleSource(opened.viewed,href,label)
+    if (active===opened) {
+      previewStatus.textContent=message
+      checkSource.removeAttribute('aria-disabled')
+      position()
+    }
+  }
+
+  async function showPreview(opened) {
+    if (active!==opened || opened.pending) return
+    opened.pending=true
+    const {viewed,source:entry,siblings}=opened
+    const {href,label}=entry
+    const id=citationId(href)
+    const docId=viewed?.docId
+    sourceActivity(viewed,href,label)
+    const permalink=/^https?:\/\//i.test(href)
+    function recover(message) {
+      previewStatus.textContent=message
+      openEvidence.textContent=permalink ? 'Open permalink' : 'Retry'
+      openEvidence.hidden=false
+      openEvidence.onclick=async()=>{
+        if (active!==opened || opened.pending) return
+        if (!permalink) return showPreview(opened)
+        try {
+          await invoke('open_link',{url:href})
+          if (active===opened) close(true)
+        } catch (error) {
+          if (active===opened) previewStatus.textContent=error.message || String(error)
+        }
+      }
+    }
+    previewStatus.hidden=false
+    previewStatus.textContent='Opening source…'
+    previewSlot.loading.hidden=false
+    openEvidence.setAttribute('aria-disabled','true')
+    checkSource.setAttribute('aria-disabled','true')
+    position()
+    try {
+      const result=id ? await invoke('open_code_evidence',{id})
+        : await invoke('open_code_citation',{href,label,docId})
+      if (active!==opened) return
+      if (!result.evidence) {
+        recover('This source is unavailable locally.')
+        return
+      }
+      const {source,startLine,endLine}=result.evidence
+      previewHeading.textContent=source.path+':'+(startLine===endLine ? startLine : startLine+'–'+endLine)
+      previewSummary.textContent=result.evidence.summary || entry.summary
+      previewSummary.hidden=!previewSummary.textContent
+      previewCode.textContent=previewExcerpt(source.text,startLine,endLine)
+      previewCode.hidden=false
+      previewStatus.textContent=result.notice || 'Showing captured code.'
+      previewStatus.hidden=false
+      openEvidence.textContent='Open code evidence'
+      openEvidence.onclick=()=>{
+        if (active!==opened || opened.pending) return
+        close()
+        collapseCluster(true)
+        void codeEvidence.openDocumentSource({
+          entry,viewed,siblings,result,
+          onCheck:checkSingleSource,
+          restore:trigger=>restore({...opened,trigger}),
+        })
+      }
+      openEvidence.hidden=false
+    } catch (error) {
+      if (active!==opened) return
+      recover(error.message || String(error))
+    } finally {
+      if (active===opened) {
+        opened.pending=false
+        previewSlot.loading.hidden=true
+        openEvidence.removeAttribute('aria-disabled')
+        checkSource.removeAttribute('aria-disabled')
+        position()
+      }
+    }
+  }
+
   button.onclick=()=>{
     if (!target?.allowCheck) return
     checkHeading.textContent='Sources · Version '+target.version
@@ -362,6 +492,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   }
   retry.onclick=check
   $('citation-check-close').onclick=()=>close(true)
+  $('citation-preview-close').onclick=()=>close(true)
 
   const sourceTrigger=event=>event.target instanceof Element && event.target.closest('#body [data-source-number]')
   const clusterAnchor=event=>event.target instanceof Element && event.target.closest('#body .citation-anchor')
@@ -370,7 +501,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   root.addEventListener('pointerover',event=>{
     if (event.pointerType==='touch') return
     const cluster=citationCluster(event)
-    if (!cluster) return
+    if (!cluster || active?.trigger.closest('.citation-cluster')===cluster) return
     if (event.relatedTarget instanceof Node && cluster.contains(event.relatedTarget)) return
     if (expandedCluster===cluster) {
       if (collapseTimer) { clearTimeout(collapseTimer); collapseTimer=0 }
@@ -393,6 +524,7 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   },{signal})
 
   root.addEventListener('focusin',event=>{
+    if (restoringFocus) return
     const trigger=sourceTrigger(event)
     const cluster=trigger?.closest('.citation-cluster')
     if (cluster) expandCluster(cluster)
@@ -420,21 +552,26 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
     if (!trigger) return
     event.preventDefault()
     event.stopPropagation()
-    const viewed=target
-    const passage=capturePassage()
+    if (active?.trigger===trigger) { close(true); return }
     const cluster=trigger.closest('.citation-cluster')
-    const siblings=cluster && !cluster.classList.contains('citation-single')
-      ? [...cluster.querySelectorAll('a[data-source-number]')]
-      : []
-    close()
+    const markers=cluster?.querySelectorAll('a[data-source-number]') || [trigger]
+    const entries=[...markers].map(link=>({
+      trigger:link,href:link.getAttribute('href'),label:link.textContent,
+      title:link.dataset.sourceTitle,meta:link.dataset.sourceMeta,
+      summary:link.dataset.sourceSummary,location:link.dataset.sourceLocation,
+    }))
+    const entry=entries.find(item=>item.trigger===trigger)
     collapseCluster(true)
-    void codeEvidence?.openDocumentSource?.({
-      trigger,
-      viewed,
-      siblings,
-      onCheck:checkSingleSource,
-      restore:currentTrigger=>restore({trigger:currentTrigger || trigger,passage,viewed}),
-    })
+    previewHeading.textContent=entry.location
+    previewSummary.textContent=entry.summary
+    previewSummary.hidden=!entry.summary
+    previewCode.hidden=previewStatus.hidden=openEvidence.hidden=previewVersion.hidden=true
+    const opened=open(trigger,preview,previewHeading,cluster?.querySelector('.citation-anchor') || trigger)
+    if (!opened) return
+    Object.assign(opened,{source:entry,siblings:entries})
+    checkSource.hidden=!opened.viewed?.allowCheck
+    checkSource.onclick=()=>void comparePreview(opened,entry.href,entry.label)
+    void showPreview(opened)
   },{capture:true,signal})
 
   const isControl=event=>event.target instanceof Element &&
@@ -474,10 +611,12 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
   readingPane.addEventListener('scroll',position,{signal})
   window.addEventListener('resize',position,{signal})
   const resize=new ResizeObserver(position)
-  for (const element of [readingPane,checkPanel]) resize.observe(element)
+  resize.observe(readingPane)
   signal.addEventListener('abort',()=>{
-    clearClusterTimers()
     resize.disconnect()
+    collapseCluster(true)
+    clearClusterTimers()
+    close()
   },{once:true})
 
   return {
@@ -488,6 +627,11 @@ export function mountCitationCheck(root,invoke,codeEvidence,signal) {
         (!viewed?.allowCheck && active.viewed?.allowCheck))) close()
       target=viewed
       codeEvidence?.syncDocument?.(viewed)
+      if (active?.panel===preview && active.viewed) {
+        previewVersion.hidden=active.viewed.version===viewed.version
+        previewVersion.textContent='Source from version '+active.viewed.version
+        position()
+      }
       button.hidden=!viewed?.allowCheck
       if (viewed?.allowCheck) {
         const count=viewed.citations.count

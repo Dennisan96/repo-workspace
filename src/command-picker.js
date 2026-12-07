@@ -1,3 +1,4 @@
+import { animateIn } from './motion.js'
 import { findHarness } from './harness-catalog.js'
 
 const skillWord=/^[\p{L}\p{M}\p{N}_:/-]*/u
@@ -143,7 +144,9 @@ export function mountCommandPicker(prompt,menu,record,call,reportSelection) {
         } else status(available.length ? 'No matching Codex skills.' : 'No enabled Codex skills in this folder.')
       }
     }
+    const opening=menu.hidden && menu.childElementCount>0
     menu.hidden=!menu.childElementCount
+    if (opening) animateIn(menu,'menu')
   }
   function dismiss() {
     dismissed=true
@@ -164,12 +167,14 @@ export function mountCommandPicker(prompt,menu,record,call,reportSelection) {
   prompt.addEventListener('compositionstart',()=>{composing=true;menu.hidden=true})
   prompt.addEventListener('compositionend',()=>{composing=false;refresh()})
   prompt.addEventListener('keydown',event=>{
-    if (event.defaultPrevented || event.isComposing || menu.hidden) return
-    if (event.key==='Escape') {
+    if (event.defaultPrevented || event.isComposing) return
+    if (event.key==='Escape' && !menu.hidden) {
       dismiss()
       event.preventDefault()
     }
     if (event.key==='ArrowDown' || event.key==='ArrowUp') {
+      // A caret move can precede the browser's queued selectionchange event.
+      refresh()
       const options=menu.querySelectorAll('button')
       const target=event.key==='ArrowDown' ? options[0] : options[options.length-1]
       if (target) {

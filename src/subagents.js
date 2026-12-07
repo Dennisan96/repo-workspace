@@ -1,4 +1,5 @@
 import { graphIcon } from './icons.js'
+import { mountChatScroll } from './chat-scroll.js'
 import { mountToolHistory } from './tool-history.js'
 
 const element=(tag,className,text='')=>Object.assign(document.createElement(tag),{className,textContent:text})
@@ -28,25 +29,29 @@ export function mountSubagents(root,openLink,output) {
   const scroll=$('subagent-transcript-content'), history=$('subagent-entries'), empty=$('subagent-empty')
   const approvals=$('subagent-requests'), error=$('subagent-error')
   const rows=new Map(), children=new Map(), messages=new Map(), pending=new Map(), errors=new Map()
+  const follow=mountChatScroll(scroll,$('subagent-jump'),history,()=>!output.open)
+  const anchors=new Map()
   let tools=mountToolHistory(history,output), selected, needsInput=0
 
   function select(id) {
+    if (selected && dialog.open && scroll.clientHeight) anchors.set(selected,follow.capture())
     selected=id
+    for (const view of messages.values()) view.renderer?.dispose()
     messages.clear()
     output.clear(history)
     history.replaceChildren()
     tools=mountToolHistory(history,output)
-    scroll.scrollTop=0
+    follow.pause()
     list.hidden=Boolean(id)
     transcript.hidden=!id
     back.hidden=!id
     nameState.hidden=!id
-    if (id) drawTranscript(children.get(id))
+    if (id) {drawTranscript(children.get(id),true);follow.restore(anchors.get(id))}
     else heading.textContent='Subagents'
     heading.focus({preventScroll:true})
   }
 
-  function drawTranscript(child) {
+  function drawTranscript(child,restoring=false) {
     heading.textContent=child.name
     task.textContent=taskFor(child)
     task.hidden=!task.textContent
@@ -55,29 +60,36 @@ export function mountSubagents(root,openLink,output) {
     empty.hidden=entries.length>0
     empty.textContent=child.status==='Running' || child.status==='Needs input'
       ? 'Waiting for transcript activity…' : 'The harness did not provide transcript activity.'
-    const follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<48
-    for (const entry of entries) {
-      const previous=messages.get(entry.id)
-      const value=JSON.stringify(entry)
-      if (previous?.value===value) continue
-      let card=previous?.card
-      if (entry.kind==='activity') {
-        tools.update(entry)
-      } else {
-        if (!card) {
-          card=element('div','chat-item '+entry.kind)
-          const speaker=entry.kind==='user' ? 'Assigned task' : entry.kind==='notice' ? 'Task summary' : child.name
-          card.append(element('span','byline',speaker),element('div','message-body'))
-          history.append(card)
-        }
-        if (entry.kind==='assistant') output.renderAssistant(card.lastChild,entry)
-        else if (entry.kind==='user' && entry.parts?.length) output.renderUser(card.lastChild,entry)
-        else card.lastChild.textContent=entry.text || ''
+    const live=!restoring && child.status==='Running' ? entries.findLast(entry=>entry.kind==='assistant')?.id : null
+    const ids=new Set(entries.map(entry=>entry.id))
+    for (const [id,view] of messages) {
+      if (!ids.has(id)) {
+        output.clear(view.card)
+        view.renderer?.dispose()
+        messages.delete(id)
       }
-      messages.set(entry.id,{value,card})
     }
-    tools.refresh()
-    if (follow && messages.size && !output.open) scroll.scrollTop=scroll.scrollHeight
+    tools.reconcile(entries,entry=>{
+      let view=messages.get(entry.id)
+      if (!view) {
+        const card=element('div','chat-item '+entry.kind)
+        card.dataset.chatItem=entry.id
+        const speaker=entry.kind==='user' ? 'Assigned task' : entry.kind==='notice' ? 'Task summary' : child.name
+        const body=element('div','message-body')
+        card.append(element('span','byline',speaker),body)
+        const renderer=entry.kind==='assistant' ? output.mountAssistant(body,follow.changed) : null
+        view={card,body,renderer,item:null}
+        messages.set(entry.id,view)
+      }
+      if (view.renderer) view.renderer.render(entry,entry.id===live)
+      else if (view.item!==entry) {
+        if (entry.kind==='user' && entry.parts?.length) output.renderMessage(view.body,entry)
+        else if (!view.item || view.item.text!==entry.text || view.item.parts?.length) view.body.textContent=entry.text || ''
+      }
+      view.item=entry
+      return view.card
+    })
+    follow.changed()
     const cards=(pending.get(selected) || []).map(view=>view.card)
     if (cards.length!==approvals.children.length || cards.some((card,index)=>card!==approvals.children[index])) {
       approvals.replaceChildren(...cards)
@@ -92,8 +104,9 @@ export function mountSubagents(root,openLink,output) {
     dialog.showModal()
     heading.focus({preventScroll:true})
   }
-  close.onclick=()=>dialog.close()
-  dialog.addEventListener('close',()=>button.focus({preventScroll:true}))
+  close.onclick=()=>{select(null);dialog.close()}
+  dialog.addEventListener('cancel',()=>{if (selected) anchors.set(selected,follow.capture())})
+  dialog.addEventListener('close',()=>{select(null);button.focus({preventScroll:true})})
   back.onclick=()=>{
     const row=rows.get(selected)
     select(null)
@@ -169,6 +182,8 @@ export function mountSubagents(root,openLink,output) {
 
   return {
     button,render,
+    close(){if (dialog.open) {select(null);dialog.close()}},
+    dispose(){for (const view of messages.values()) view.renderer?.dispose();follow.dispose()},
     get attention(){return needsInput>0},
     setError(id,message){
       if (!id) return

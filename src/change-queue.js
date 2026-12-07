@@ -1,3 +1,5 @@
+import {animateIn,prefersReducedMotion} from './motion.js'
+import {animateReviewExit,reconcileChildren} from './artifact-render.js'
 import {labelForHarness} from './harness-catalog.js'
 import { fitDocumentDiagrams } from './diagram.js'
 import { graphIcon } from './icons.js'
@@ -118,6 +120,7 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
   const note=panel.querySelector('#revision-note')
   const olderBodies=new Map()
   const parsed=new Map()
+  const groups=new Map(), cards=new Map()
   let state=null,stateDocId=null,accepted=new Set(),loading=0,busy=false,attempt=null,reviewProposals,scopedReview=false
   let showSource=false
   const currentDocId=()=>getDocument()?.doc_id || null
@@ -141,7 +144,10 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
     const complete=!initial || ['title','body'].every(target=>
       state.changes.some(item=>item.target===target && accepted.has(keyFor(item))))
     commit.disabled=busy || !accepted.size || !complete
-    note.parentElement.hidden=!accepted.size
+    const showNote=Boolean(accepted.size)
+    const revealNote=note.parentElement.hidden && showNote
+    note.parentElement.hidden=!showNote
+    if (revealNote) animateIn(note.parentElement)
     note.disabled=busy
     if (!complete && accepted.size) count.textContent='Select a title and body to save the first version'
     commit.textContent=busy?'Committing…':'Commit version'
@@ -173,115 +179,145 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
   }
 
   function render() {
-    const active=document.activeElement
-    const focused=active instanceof HTMLElement ? active.dataset.changeKey : undefined
     const doc=getDocument()
     const markdown=doc?.artifact_id==='document'
     const proposals=new Map(doc?.pending.map(proposal=>[proposal.id,proposal]) || [])
     sourceButton.hidden=!markdown || !state?.changes.some(item=>item.target==='body' && item.status!=='applied')
     sourceButton.setAttribute('aria-pressed',String(showSource))
-    list.replaceChildren()
     const changes=[...(state?.changes || [])].sort((a,b)=>
       Number(Boolean(b.draft_parent))-Number(Boolean(a.draft_parent)) || (a.draft_parent && b.draft_parent ? b.proposal-a.proposal : 0))
-    let group, groupId
+    const byProposal=new Map()
     for (const item of changes) {
-      if (groupId!==item.proposal) {
-        groupId=item.proposal
-        group=document.createElement('section')
-        group.className='change-group'
-        const groupHeader=document.createElement('div')
-        groupHeader.className='change-group-heading'
+      if (!byProposal.has(item.proposal)) byProposal.set(item.proposal,[])
+      byProposal.get(item.proposal).push(item)
+    }
+    const liveCards=new Set()
+    let newDiff=false
+    const sections=[]
+    for (const [id,items] of byProposal) {
+      let group=groups.get(id)
+      if (!group) {
+        const section=document.createElement('section')
+        section.className='change-group'
+        const header=document.createElement('div')
+        header.className='change-group-heading'
         const source=document.createElement('h3')
-        const author=item.author==='citation-upkeep' ? 'Citation upkeep' : labelForHarness(item.author)
-        source.textContent=author+' · Suggestion '+item.proposal+(item.draft_parent?' · Revised draft':'')
-        const discard=action('Discard suggestion')
-        discard.setAttribute('aria-label','Discard suggestion '+item.proposal)
-        discard.dataset.discardProposal=item.proposal
-        discard.disabled=busy
-        discard.onclick=()=>discardFromQueue(item.proposal)
         const actions=document.createElement('div')
         actions.className='change-group-actions'
-        const proposal=proposals.get(item.proposal)
-        if (proposal) actions.append(...proposalActions(proposal,busy))
-        actions.append(discard)
-        groupHeader.append(source,actions)
-        group.append(groupHeader)
-        list.append(group)
+        const discard=action('Discard suggestion')
+        discard.setAttribute('aria-label','Discard suggestion '+id)
+        discard.dataset.discardProposal=id
+        discard.onclick=()=>discardFromQueue(id)
+        header.append(source,actions)
+        section.append(header)
+        group={section,header,source,actions,discard,extras:[]}
+        groups.set(id,group)
       }
-      const card=document.createElement('div')
-      card.className='change-card'
-      card.setAttribute('role','article')
-      card.dataset.changeCard=keyFor(item)
-      const header=document.createElement('header')
-      const title=document.createElement('h4')
-      const label=item.label_target
-      const position=item.position_target
-      title.textContent=position ? 'Node position · '+position.element_id
-        : label ? (label.kind==='node'?'Node':'Edge')+' label · '+label.element_id
-        : (labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
-      header.append(title)
-      if (selectable(item)) {
-        const selected=accepted.has(keyFor(item))
-        const choose=action(selected?'Accepted':item.status==='replace'?'Use proposed change':'Accept','change-accept')
-        choose.dataset.changeKey=keyFor(item)
-        choose.setAttribute('aria-pressed',String(selected))
+      const [item]=items
+      const author=item.author==='citation-upkeep' ? 'Citation upkeep' : labelForHarness(item.author)
+      const description=author+' · Suggestion '+id+(item.draft_parent?' · Revised draft':'')
+      if (group.source.textContent!==description) group.source.textContent=description
+      const proposal=proposals.get(id)
+      group.discard.disabled=busy
+      group.extras=proposal ? proposalActions(proposal,busy,group.extras) : []
+      reconcileChildren(group.actions,[...group.extras,group.discard])
+      const nodes=items.map(item=>{
+        const key=keyFor(item)
+        liveCards.add(key)
+        let entry=cards.get(key)
+        if (!entry) {
+          const card=document.createElement('div')
+          card.className='change-card'
+          card.setAttribute('role','article')
+          card.dataset.changeCard=key
+          const header=document.createElement('header')
+          const title=document.createElement('h4')
+          const choose=action('Accept','change-accept')
+          choose.dataset.changeKey=key
+          const status=document.createElement('span')
+          status.className='change-state'
+          header.append(title,choose,status)
+          const conflict=document.createElement('p')
+          conflict.className='change-conflict'
+          const diff=document.createElement('div')
+          diff.className='change-diff-lines'
+          card.append(header,conflict,diff)
+          entry={card,title,choose,status,conflict,diff,inputs:[]}
+          cards.set(key,entry)
+        }
+        const {card,title,choose,status,conflict,diff}=entry
+        const label=item.label_target,position=item.position_target
+        const titleText=position ? 'Node position · '+position.element_id
+          : label ? (label.kind==='node'?'Node':'Edge')+' label · '+label.element_id
+          : (labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
+        if (title.textContent!==titleText) title.textContent=titleText
+        const selected=accepted.has(key)
+        choose.hidden=!selectable(item)
         choose.disabled=busy
+        choose.setAttribute('aria-pressed',String(selected))
+        const chooseText=selected?'Accepted':item.status==='replace'?'Use proposed change':'Accept'
+        if (choose.textContent!==chooseText) choose.textContent=chooseText
         choose.onclick=()=>select(item,!selected)
-        header.append(choose)
-      } else {
-        const status=document.createElement('span')
-        status.className='change-state'
-        status.textContent=item.status==='applied'?'Already in document':'Needs revision'
-        header.append(status)
-      }
-      card.append(header)
-      if (item.status==='conflict' || (selectable(item) && changes.some(other=>selectable(other) && overlap(item,other)))) {
-        const conflict=document.createElement('p')
-        conflict.className='change-conflict'
-        conflict.textContent=item.status==='conflict'
+        status.hidden=!choose.hidden
+        const statusText=item.status==='applied'?'Already in document':'Needs revision'
+        if (status.textContent!==statusText) status.textContent=statusText
+        const overlaps=selectable(item) && changes.some(other=>selectable(other) && overlap(item,other))
+        const conflictText=item.status==='conflict'
           ? label || position ? 'The diagram element changed or is missing. Revise this suggestion against the current version.'
             : 'The current version also changes nearby text. Ask the agent to update this suggestion against the latest version.'
-          : 'Overlaps another suggestion. Choose which edit to commit.'
-        card.append(conflict)
-      }
-      const diff=document.createElement('div')
-      diff.className='change-diff-lines'
-      let beforeHtml,afterHtml
-      if (markdown && !showSource && item.target==='body' && item.status!=='applied') {
-        const before=item.status==='conflict' && item.base_version!==doc.version
-          ? olderBodies.get(item.base_version) : doc.fields.body
-        const after=proposals.get(item.proposal)?.edits.find(edit=>edit.target==='body')?.value
-        beforeHtml=markdownExcerpt(item.before,before,item.line-1,parsed)
-        afterHtml=markdownExcerpt(item.after,after,item.proposed_start,parsed)
-      }
-      if (item.draft_diff) {
-        if (!item.draft_diff.length) {
-          const note=document.createElement('p')
-          note.className='change-carried-forward'
-          note.textContent='Carried forward from the preview'
-          diff.append(note)
-        }
+          : overlaps ? 'Overlaps another suggestion. Choose which edit to commit.' : ''
+        conflict.hidden=!conflictText
+        if (conflict.textContent!==conflictText) conflict.textContent=conflictText
+        const before=item.status==='conflict' && item.base_version!==doc?.version
+          ? olderBodies.get(item.base_version) : doc?.fields.body
         const after=proposals.get(item.proposal)?.edits.find(edit=>edit.target===item.target)?.value
-        for (const change of item.draft_diff) {
-          const renderBody=markdown && !showSource && item.target==='body'
-          if (change.before!=='') appendDiff(diff,change.before,'removed',null,
-            renderBody && markdownExcerpt(change.before,item.draft_before,change.start,parsed))
-          if (change.after!=='') appendDiff(diff,change.after,'added',null,
-            renderBody && markdownExcerpt(change.after,after,change.proposed_start,parsed))
+        const inputs=[markdown,showSource,before,after,item.before,item.after,item.status,item.line,item.proposed_start,
+          item.target,item.draft_before,JSON.stringify(item.draft_diff)]
+        if (inputs.some((value,index)=>value!==entry.inputs[index])) {
+          entry.inputs=inputs
+          newDiff=true
+          diff.replaceChildren()
+          renderDiff(diff,item,{markdown,before,after})
         }
-      } else if (item.status==='replace') {
-        appendDiff(diff,item.before,'removed','Current version',beforeHtml)
-        appendDiff(diff,item.after,'added','Proposed change',afterHtml)
-      } else if (item.status!=='applied') {
-        if(item.before!=='')appendDiff(diff,item.before,'removed',null,beforeHtml)
-        if(item.after!=='')appendDiff(diff,item.after,'added',null,afterHtml)
-      }
-      card.append(diff)
-      group.append(card)
+        return card
+      })
+      reconcileChildren(group.section,[group.header,...nodes])
+      sections.push(group.section)
     }
-    list.querySelector('[data-change-key="'+focused+'"]')?.focus({preventScroll:true})
-    fitDocumentDiagrams(list)
+    reconcileChildren(list,sections)
+    for (const id of groups.keys()) if (!byProposal.has(id)) groups.delete(id)
+    for (const key of cards.keys()) if (!liveCards.has(key)) cards.delete(key)
+    if (newDiff) fitDocumentDiagrams(list)
     controls()
+  }
+
+  function renderDiff(diff,item,{markdown,before,after}) {
+    let beforeHtml,afterHtml
+    if (markdown && !showSource && item.target==='body' && item.status!=='applied') {
+      beforeHtml=markdownExcerpt(item.before,before,item.line-1,parsed)
+      afterHtml=markdownExcerpt(item.after,after,item.proposed_start,parsed)
+    }
+    if (item.draft_diff) {
+      if (!item.draft_diff.length) {
+        const note=document.createElement('p')
+        note.className='change-carried-forward'
+        note.textContent='Carried forward from the preview'
+        diff.append(note)
+      }
+      for (const change of item.draft_diff) {
+        const renderBody=markdown && !showSource && item.target==='body'
+        if (change.before!=='') appendDiff(diff,change.before,'removed',null,
+          renderBody && markdownExcerpt(change.before,item.draft_before,change.start,parsed))
+        if (change.after!=='') appendDiff(diff,change.after,'added',null,
+          renderBody && markdownExcerpt(change.after,after,change.proposed_start,parsed))
+      }
+    } else if (item.status==='replace') {
+      appendDiff(diff,item.before,'removed','Current version',beforeHtml)
+      appendDiff(diff,item.after,'added','Proposed change',afterHtml)
+    } else if (item.status!=='applied') {
+      if(item.before!=='')appendDiff(diff,item.before,'removed',null,beforeHtml)
+      if(item.after!=='')appendDiff(diff,item.after,'added',null,afterHtml)
+    }
   }
 
   async function discardFromQueue(id) {
@@ -294,13 +330,21 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
     try {
       await discardProposal(id)
       if (!state) return
+      const group=groups.get(id)?.section
+      if (group) {
+        if (restoreFocus || group.contains(document.activeElement)) heading.focus({preventScroll:true})
+        if (!prefersReducedMotion()) await animateReviewExit(group).finished.catch(()=>{})
+      }
       attempt=null
       if (!getDocument()?.pending.length) {
+        state=null
+        accepted.clear()
         if (!panel.hidden) onClose(true)
         return
       }
       state.changes=state.changes.filter(item=>item.proposal!==id)
       accepted=new Set([...accepted].filter(key=>!key.startsWith(id+':')))
+      render()
       await load()
       remember()
       feedback.textContent ||= 'Suggestion '+id+' discarded.'
@@ -319,6 +363,7 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
 
   async function load() {
     const sequence=++loading
+    list.setAttribute('aria-busy','true')
     try {
       const doc=getDocument()
       const docId=doc?.doc_id || null
@@ -364,6 +409,8 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
       }
     } catch(error) {
       if (sequence===loading && !panel.hidden) feedback.textContent=error.message || String(error)
+    } finally {
+      if (sequence===loading) list.removeAttribute('aria-busy')
     }
   }
 
@@ -445,20 +492,21 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
     show(proposals){
       if (panel.hidden) feedback.textContent='Loading changes…'
       reviewProposals=proposals?.length ? new Set(proposals) : null
-      if (panel.hidden || scopedReview || reviewProposals) {
+      if (scopedReview || reviewProposals || stateDocId!==currentDocId() || state?.head!==getDocument()?.version) {
         state=null
         accepted.clear()
         attempt=null
       }
       scopedReview=Boolean(reviewProposals)
       panel.hidden=false
-      if (!state) render()
+      render()
       heading.focus({preventScroll:true})
       void load()
     },
     hide(){
       panel.hidden=true
       loading++
+      list.removeAttribute('aria-busy')
       reviewProposals=null
       if (scopedReview) {
         state=null
@@ -480,6 +528,9 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
       showSource=false
       olderBodies.clear()
       parsed.clear()
+      groups.clear()
+      cards.clear()
+      list.removeAttribute('aria-busy')
       list.replaceChildren()
       feedback.textContent=''
       controls()
