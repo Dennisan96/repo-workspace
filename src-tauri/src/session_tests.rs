@@ -2169,6 +2169,117 @@ fn existing_v7_workspace_can_finish_a_turn_after_the_output_image_upgrade() -> R
 }
 
 #[test]
+fn unread_completions_survive_upgrade_restart_and_stale_acknowledgements() -> Result<()> {
+    use session_store::Status;
+    const OTHER: &str = "00000000-0000-4000-8000-000000000004";
+    const OTHER_RUN: &str = "00000000-0000-4000-8000-000000000005";
+    const FAILED_RUN: &str = "00000000-0000-4000-8000-000000000006";
+    const AGAIN: &str = "00000000-0000-4000-8000-000000000007";
+
+    let fixture = WorkspaceFixture::new()?;
+    let finish = |db: &mut rusqlite::Connection, session, start: &session_store::Snapshot| {
+        let mut finished = start.clone();
+        finished.accept("codex", false);
+        finished.finish(Status::Completed, None);
+        session_store::update(db, session, start, &mut finished)?;
+        Ok::<_, anyhow::Error>(finished.revision)
+    };
+    let (mut db, claim, start) = fixture.claim(&submission(&fixture, RUN, 0))?;
+    let revision = finish(&mut db, CHAT, &start)?;
+    db.execute_batch("DROP TABLE unread_completions; PRAGMA user_version=8;")?;
+    drop((claim, db));
+
+    let catalog = || fixture.call("list_sessions", json!({}));
+    let unread = |id: &str| -> Result<Option<i64>> {
+        Ok(catalog()?["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["id"] == id)
+            .and_then(|record| record["unreadCompletion"].as_i64()))
+    };
+    assert_eq!(fixture.snapshot()?["turn"]["state"], "completed");
+    assert_eq!(unread(CHAT)?, None);
+
+    dispatch(
+        &fixture.data,
+        &fixture.host,
+        OTHER,
+        Command::UseFolder {
+            source_id: CHAT.into(),
+            expected_folder: None,
+        },
+    )
+    .map_err(|error| anyhow!(error))?;
+    let other_submission = submission(&fixture, OTHER_RUN, 0);
+    let mut other_db = folders(&fixture.data)?;
+    let session = fixture.host.session(OTHER).unwrap();
+    let workspace = session.workspace.lock().unwrap();
+    let other = session_store::claim(
+        &mut other_db,
+        OTHER,
+        &Intent {
+            submission: &other_submission,
+            folder: &fixture.repo,
+            folder_identity: workspace.folder_identity.as_deref().unwrap(),
+            artifact_db: workspace.db.as_deref().unwrap(),
+            resume: None,
+            external: false,
+        },
+        None,
+    )?;
+    drop(workspace);
+    let (mut db, claim, start) = fixture.claim(&submission(&fixture, NEXT_RUN, revision))?;
+    let revision = finish(&mut db, CHAT, &start)?;
+    finish(&mut other_db, OTHER, &other)?;
+    drop((db, other_db, claim));
+
+    let oldest = unread(CHAT)?.unwrap();
+    let newest = unread(OTHER)?.unwrap();
+    assert!(newest > oldest);
+    let fresh_host = Shared::default();
+    let retained = fixture.call_from(&fresh_host, "turn_snapshot", json!({}))?;
+    assert_eq!(
+        retained["unreadCompletion"],
+        json!({"id": oldest, "runId": NEXT_RUN})
+    );
+
+    let (mut db, claim, start) = fixture.claim(&submission(&fixture, FAILED_RUN, revision))?;
+    let mut failed = start.clone();
+    failed.finish(Status::Failed, Some("Fixture failure".into()));
+    session_store::update(&mut db, CHAT, &start, &mut failed)?;
+    drop((claim, db));
+    assert_eq!(unread(CHAT)?, Some(oldest));
+    assert_eq!(fixture.snapshot()?["unreadCompletion"]["runId"], NEXT_RUN);
+
+    let (mut db, _claim, start) = fixture.claim(&submission(&fixture, AGAIN, failed.revision))?;
+    let barrier = std::sync::Barrier::new(2);
+    let ack_db = folders(&fixture.data)?;
+    thread::scope(|scope| {
+        let ack_barrier = &barrier;
+        let race = scope.spawn(move || {
+            ack_barrier.wait();
+            session_store::acknowledge_completion(&ack_db, CHAT, oldest)
+        });
+        barrier.wait();
+        finish(&mut db, CHAT, &start)?;
+        race.join().unwrap()?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let latest = unread(CHAT)?.unwrap();
+    assert!(latest > newest);
+    let acknowledge = |id| fixture.call("acknowledge_completion", json!({"id":id}));
+    assert_eq!(acknowledge(oldest)?, false);
+    assert_eq!(acknowledge(newest)?, false);
+    assert_eq!(unread(CHAT)?, Some(latest));
+    assert_eq!(acknowledge(latest)?, true);
+    assert_eq!(acknowledge(latest)?, false);
+    assert_eq!(unread(CHAT)?, None);
+    assert_eq!(unread(OTHER)?, Some(newest));
+    Ok(())
+}
+
+#[test]
 fn output_image_slots_survive_rollback_replay_source_rename_and_restart() -> Result<()> {
     use crate::output_images::{Content, Output, Part, Source, Unavailable};
     use base64::{engine::general_purpose::STANDARD, Engine};

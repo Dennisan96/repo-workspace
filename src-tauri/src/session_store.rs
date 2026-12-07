@@ -220,10 +220,19 @@ struct ProvisionalIdentity {
 }
 
 #[derive(Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Completion {
+    id: i64,
+    run_id: String,
+}
+
+#[derive(Clone, Serialize, PartialEq)]
 pub struct Snapshot {
     pub revision: i64,
     pub chat: Value,
     pub turn: Option<Turn>,
+    #[serde(rename = "unreadCompletion", skip_serializing_if = "Option::is_none")]
+    unread_completion: Option<Completion>,
     #[serde(rename = "pendingSteer", skip_serializing_if = "Option::is_none")]
     pub pending_steer: Option<PendingSteer>,
     #[serde(rename = "nativeHandoff", skip_serializing_if = "std::ops::Not::not")]
@@ -460,7 +469,7 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
@@ -508,6 +517,11 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
                 height INTEGER NOT NULL,
                 PRIMARY KEY(run,receipt),
                 UNIQUE(run,call_id)
+             );
+             CREATE TABLE IF NOT EXISTS unread_completions(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session TEXT NOT NULL UNIQUE,
+                run TEXT NOT NULL
              );",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1580,13 +1594,14 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
                 sc.external, sc.started, sc.native_chat, sc.repo_document,
                 coalesce(sc.active_doc_id, (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = sc.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)),
                 coalesce(sd.text, ''), sm.title IS NOT NULL, sm.archived_at,
-                json_extract(tr.progress, '$.state')
+                json_extract(tr.progress, '$.state'), uc.id
          FROM session_catalog sc
          LEFT JOIN bindings b ON b.session = sc.session
          LEFT JOIN session_drafts sd ON sd.session_id = sc.session
          LEFT JOIN session_management sm ON sm.session = sc.session
          LEFT JOIN chat_heads ch ON ch.session = sc.session
          LEFT JOIN turn_runs tr ON tr.run = ch.run
+         LEFT JOIN unread_completions uc ON uc.session = sc.session
          WHERE sm.deleted_at IS NULL
          ORDER BY sc.sort_order ASC, sc.created_at DESC, sc.rowid DESC",
     )?;
@@ -1606,6 +1621,7 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
             "customTitle": row.get::<_, bool>(11)?,
             "archivedAt": row.get::<_, Option<i64>>(12)?,
             "turnState": row.get::<_, Option<String>>(13)?,
+            "unreadCompletion": row.get::<_, Option<i64>>(14)?,
         }))
     })?;
     let mut sessions: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
@@ -2399,24 +2415,40 @@ impl Drop for ToolLease {
     }
 }
 
+pub fn acknowledge_completion(db: &Connection, session: &str, id: i64) -> Result<bool> {
+    Ok(db.execute(
+        "DELETE FROM unread_completions WHERE session=? AND id=?",
+        (session, id),
+    )? == 1)
+}
+
 pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
-    type Row = (i64, Option<String>, Option<String>, bool, bool);
-    let (revision, data, progress, delivery, native_handoff): Row = db.query_row(
+    let (revision, data, progress, delivery, native_handoff, unread_completion) = db.query_row(
         "SELECT coalesce(h.revision, CASE WHEN c.data IS NULL THEN 0 ELSE 1 END),
-                c.data, r.progress, coalesce(r.delivery, 0), n.session IS NOT NULL
+                c.data, r.progress, coalesce(r.delivery, 0), n.session IS NOT NULL,
+                u.id, u.run
          FROM (SELECT ? AS session) s
          LEFT JOIN chats c USING (session)
          LEFT JOIN chat_heads h USING (session)
          LEFT JOIN native_handoffs n USING (session)
+         LEFT JOIN unread_completions u USING (session)
          LEFT JOIN turn_runs r ON r.run = h.run",
         [session],
         |row| {
             Ok((
                 row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get::<_, Option<i64>>(5)?
+                    .map(|id| -> rusqlite::Result<_> {
+                        Ok(Completion {
+                            id,
+                            run_id: row.get(6)?,
+                        })
+                    })
+                    .transpose()?,
             ))
         },
     )?;
@@ -2435,6 +2467,7 @@ pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
         revision,
         chat,
         turn,
+        unread_completion,
         pending_steer,
         native_handoff,
         delivery,
@@ -2897,15 +2930,23 @@ fn update_turn(
             }
         }
     }
-    if turn.state == Status::Completed
-        && previous
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.state.active())
-    {
+    if completed {
         for (_, item) in turn.user_items() {
             link_chat_comment_reply(tx, session, &turn.run_id, item, &snapshot.chat)?;
         }
+        // The database assigns the order at commit time, including across workspaces
+        // and hosts. Replacing the ID makes a delayed acknowledgement harmless.
+        let id = tx.query_row(
+            "INSERT INTO unread_completions(session, run) VALUES (?, ?)
+             ON CONFLICT(session) DO UPDATE SET id=excluded.id, run=excluded.run
+             RETURNING id",
+            (session, &turn.run_id),
+            |row| row.get(0),
+        )?;
+        snapshot.unread_completion = Some(Completion {
+            id,
+            run_id: turn.run_id.clone(),
+        });
     }
     snapshot.revision = previous.revision + 1;
     Ok(())
