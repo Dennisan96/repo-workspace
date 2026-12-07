@@ -263,12 +263,21 @@ test('unread replies rank across workspaces until their completed chat is visibl
     const page=await context.newPage()
     page.setDefaultTimeout(12000)
     let polls=0, acknowledgements=0
-    page.on('websocket',socket=>{
-      if (!socket.url().endsWith('/api/workspace')) return
-      socket.on('framesent',({payload})=>{
+    let delayCompletion=false
+    const resumeChat=Promise.withResolvers()
+    await page.routeWebSocket('**/api/workspace',socket=>{
+      const host=socket.connectToServer()
+      socket.onMessage(payload=>{
         const {request}=JSON.parse(payload)
         if (request.command==='turn_snapshot') polls++
         if (request.command==='acknowledge_completion') acknowledgements++
+        host.send(payload)
+      })
+      host.onMessage(payload=>{
+        const {result}=JSON.parse(payload)
+        if (delayCompletion && result?.turn?.state==='completed' && result.chat?.harness==='claude') {
+          void resumeChat.promise.then(()=>socket.send(payload))
+        } else socket.send(payload)
       })
     })
     const foreground=async tab=>{
@@ -313,10 +322,14 @@ test('unread replies rank across workspaces until their completed chat is visibl
     await release('codex')
     await order(codex)
     await button(codex,sidebar).focus()
+    // Let the catalog report completion while the mounted chat still shows a running turn.
+    delayCompletion=true
     await release('claude')
     await order(claude,codex)
     assert.equal(await button(codex,sidebar).evaluate(row=>row===document.activeElement),true)
     assert.equal(await sidebar.locator('.session-row').first().getAttribute('aria-description'),'Unread reply. planning-studio')
+    delayCompletion=false
+    resumeChat.resolve()
     assert.equal(await prompt.inputValue(),'Keep this draft while replies come in')
     assert.equal(await button(codex,sidebar).count(),1)
     assert.equal(await button(claude,sidebar).count(),1)

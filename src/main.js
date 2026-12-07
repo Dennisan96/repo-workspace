@@ -368,9 +368,10 @@ function drawSidebar() {
         descriptions.push('Unread reply',workspace.textContent)
       } else row.append(label)
       const view=views.get(record.id)
-      if (view?.running || liveTurn(record.turnState)) {
+      const state=view ? view.sidebarState : record.turnState
+      if (liveTurn(state)) {
         const dot=document.createElement('i')
-        const attention=view?.attention || record.turnState==='awaiting_input'
+        const attention=state==='awaiting_input'
         dot.className=attention?'running-dot needs-input':'running-dot'
         dot.title=attention?'Needs your input':'Working'
         dot.setAttribute('aria-hidden','true')
@@ -559,7 +560,8 @@ async function refreshCatalog() {
         const wasArchived=Boolean(existing.archivedAt)
         Object.assign(existing,{
           title:remote.title,customTitle:remote.customTitle,archivedAt:remote.archivedAt,
-          activeDocId:remote.activeDocId,turnState:remote.turnState,unreadCompletion:remote.unreadCompletion,
+          activeDocId:remote.activeDocId,turnState:remote.turnState,turnRevision:remote.turnRevision,
+          unreadCompletion:remote.unreadCompletion,
         })
         views.get(existing.id).updateControls()
         if (existing===current && !wasArchived && remote.archivedAt) activateAvailable()
@@ -1169,9 +1171,8 @@ function makeView(record) {
     pollChat() {
       if (!initializing && !disposed) void chat.poll().then(()=>chat.acknowledgeVisibleCompletion())
     },
-    get running() {return chat.busy},
+    get sidebarState() {return chat.sidebarState},
     get needsPoll() {return chat.busy || liveTurn(record.turnState)},
-    get attention() {return chat.attention},
     pollGit() {
       if (initializing || folderStale) return
       repository.pollGit()

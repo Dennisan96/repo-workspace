@@ -837,7 +837,6 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     unreadCompletion=snapshot.unreadCompletion
     turn=nextTurn
     documentOnly=chat.documentOnly===true && !chat.remote && !turn?.accepted
-    record.turnState=turn?.state
     if (previous?.state!==turn?.state) syncChannel?.postMessage({type:'sessions'})
     if (stopping && (stopping!==turn?.runId || !activeTurn(turn))) stopping=null
     remote=chat.remote
@@ -1222,7 +1221,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     get steerBlock(){return composerSteerBlock()},
     promoteOldest,
     get canSubmit(){return !queueMutation && !imagePending && revision!==undefined && !nativeHandoff && !connectionProblem && !requiresDeliveryReview(turn)},
-    get attention(){return requests.size>0 || subagents.attention},
+    get sidebarState(){
+      // The catalog and chat arrive independently, including for background threads.
+      if (revision===undefined || revision<(record.turnRevision ?? 0)) return record.turnState
+      if (activeTurn(turn) && (requests.size || subagents.attention)) return 'awaiting_input'
+      if (submission && !activeTurn(turn)) return 'starting'
+      return turn?.state
+    },
     get parentAttention(){return [...requests.values()].some(view=>!view.request.childId)},
     subagentButton:subagents.button,
     get runId(){return activeTurn(turn) ? turn.runId : undefined},

@@ -214,7 +214,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     if(cmd==='list_sessions') {
       return {
         sessions:state.sessions.map(s=>({...s,draft:state.drafts.get(s.id)?.text ?? s.draft ?? '',
-          turnState:snapshot(s.id).turn?.state})),
+          turnState:snapshot(s.id).turn?.state,turnRevision:snapshot(s.id).revision})),
         activeSession:state.prefs.activeSession || null,
         sidebarCollapsed:state.prefs.sidebarCollapsed==='true',
         theme:resolveTheme(state.prefs.theme).id,

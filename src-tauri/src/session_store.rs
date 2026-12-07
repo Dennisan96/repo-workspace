@@ -1594,7 +1594,7 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
                 sc.external, sc.started, sc.native_chat, sc.repo_document,
                 coalesce(sc.active_doc_id, (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = sc.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)),
                 coalesce(sd.text, ''), sm.title IS NOT NULL, sm.archived_at,
-                json_extract(tr.progress, '$.state'), uc.id
+                json_extract(tr.progress, '$.state'), uc.id, coalesce(ch.revision, 0)
          FROM session_catalog sc
          LEFT JOIN bindings b ON b.session = sc.session
          LEFT JOIN session_drafts sd ON sd.session_id = sc.session
@@ -1622,6 +1622,7 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
             "archivedAt": row.get::<_, Option<i64>>(12)?,
             "turnState": row.get::<_, Option<String>>(13)?,
             "unreadCompletion": row.get::<_, Option<i64>>(14)?,
+            "turnRevision": row.get::<_, i64>(15)?,
         }))
     })?;
     let mut sessions: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
