@@ -2235,7 +2235,7 @@ test('native history previews scoped pictures and atomically attaches paged Code
       await picker.waitFor({state:'hidden'})
       assert.equal(await prompt.inputValue(),'Keep this '+provider+' draft')
       assert.equal(db('SELECT count(*) FROM session_images'),before)
-      assert.equal(db("SELECT count(*) FROM chats WHERE json_extract(data,'$.external')"),provider==='codex' ? '0' : '1')
+      assert.equal(db("SELECT count(*) FROM chat_records WHERE json_extract(data,'$.external')"),provider==='codex' ? '0' : '1')
 
       await open.click()
       await picker.getByRole('button',{name:new RegExp(label)}).click()
@@ -2267,7 +2267,7 @@ test('native history previews scoped pictures and atomically attaches paged Code
         await exact(picker,'Continue session').click()
         await picker.getByRole('status').getByText(/session history changed/i).waitFor()
         assert.equal(db('SELECT count(*) FROM session_images'),before)
-        assert.equal(db("SELECT count(*) FROM chats WHERE json_extract(data,'$.external')"),'0')
+        assert.equal(db("SELECT count(*) FROM chat_records WHERE json_extract(data,'$.external')"),'0')
         await writeLines(codex,codexTurns)
       }
       await exact(picker,'Continue session').click()
@@ -2277,7 +2277,8 @@ test('native history previews scoped pictures and atomically attaches paged Code
       const attachedId=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
       assert.ok(catalogUpdates.has(attachedId),'The host published the newly attached session to the other browser.')
       assert.ok(Number(db('SELECT count(*) FROM session_images'))>Number(before))
-      assert.equal(db("SELECT count(*) FROM chats WHERE instr(data,'data:image')>0"),'0')
+      assert.equal(db("SELECT count(*) FROM chat_records WHERE instr(data,'data:image')>0"),'0')
+      assert.equal(db("SELECT count(*) FROM chat_items WHERE instr(data,'data:image')>0"),'0')
       const workspaceImage=await view(page.locator('#messages'),'Workspace overview',420)
       await page.keyboard.press('Escape')
       await workspaceImage.imageDialog.waitFor({state:'hidden'})

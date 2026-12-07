@@ -233,8 +233,12 @@ pub fn delete_if_unused(db: &Connection, session: &str, item: &Value) -> Result<
                   AND json_extract(t.progress,'$.state') IN ('starting','running','awaiting_input')
              )
              AND NOT EXISTS(
-                SELECT 1 FROM chats c, json_each(c.data,'$.items') item, json_each(item.value,'$.images') i
+                SELECT 1 FROM chat_records c, json_each(c.data,'$.items') item, json_each(item.value,'$.images') i
                 WHERE c.session=image.session AND json_extract(i.value,'$.id')=image.id
+             )
+             AND NOT EXISTS(
+                SELECT 1 FROM chat_items item, json_each(item.data,'$.images') i
+                WHERE item.session=image.session AND json_extract(i.value,'$.id')=image.id
              )",
             params![session, image["id"].as_str()],
         )?;

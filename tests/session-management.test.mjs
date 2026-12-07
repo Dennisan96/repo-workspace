@@ -234,8 +234,10 @@ test('the session sidebar manages chat lifecycles and queued images survive turn
     const query=sql=>execFileSync('sqlite3',[join(data,'workspace.sqlite'),sql],{encoding:'utf8'}).trim()
     assert.equal(query(`SELECT count(*) FROM session_images WHERE session='${claudeId}'`),'0')
     assert.equal(query(`SELECT count(*) FROM session_images WHERE session='${codexId}'`),'2')
-    assert.equal(query(`SELECT count(*) FROM chats WHERE session='${claudeId}'`),'0')
-    assert.equal(query(`SELECT count(*) FROM chats WHERE session='${codexId}' AND instr(data, '${png}')=0`),'1')
+    assert.equal(query(`SELECT count(*) FROM chat_records WHERE session='${claudeId}'`),'0')
+    assert.equal(query(`SELECT count(*) FROM chat_items WHERE session='${claudeId}'`),'0')
+    assert.equal(query(`SELECT count(*) FROM chat_records WHERE session='${codexId}' AND instr(data, '${png}')=0`),'1')
+    assert.equal(query(`SELECT count(*) FROM chat_items WHERE session='${codexId}' AND instr(data, '${png}')>0`),'0')
   } finally {
     await browser?.close()
     await server?.close()

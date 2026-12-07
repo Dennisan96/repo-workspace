@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{File, OpenOptions, TryLockError},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -541,17 +541,18 @@ fn close_activity(item: &mut Value, state: &str) -> bool {
     true
 }
 
-const SCHEMA_VERSION: i64 = 9;
+const LEGACY_SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 
 pub fn ensure_schema(db: &Connection) -> Result<()> {
-    store::ensure_schema(db)?;
-    if store::schema_version(db)? >= SCHEMA_VERSION {
+    if check_schema_version(db)? == SCHEMA_VERSION {
         return Ok(());
     }
+    store::ensure_schema(db)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    let version = store::schema_version(&tx)?;
-    if version < SCHEMA_VERSION {
+    let version = check_schema_version(&tx)?;
+    if version < LEGACY_SCHEMA_VERSION {
         store::ensure_comment_reply_schema(&tx)?;
         if version < 3 {
             initialize_schema(&tx)?;
@@ -596,10 +597,79 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
                 run TEXT NOT NULL
              );",
         )?;
+    }
+    if version < SCHEMA_VERSION {
+        migrate_transcript_schema(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
     Ok(())
+}
+
+fn check_schema_version(db: &Connection) -> Result<i64> {
+    let version = store::schema_version(db)?;
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "This workspace was saved by a newer version of Repo Workspace."
+    );
+    Ok(version)
+}
+
+fn migrate_transcript_schema(tx: &Transaction<'_>) -> Result<()> {
+    // The prior app checks migrated_sources on open even with a higher
+    // user_version. Renaming it fails that check before it can serve commands.
+    // Renaming chats also blocks its full-blob reads and upserts directly.
+    tx.execute_batch(
+        "ALTER TABLE migrated_sources RENAME TO workspace_migrations;
+         ALTER TABLE chats RENAME TO chat_records;
+         CREATE TABLE chat_item_layouts(
+            session TEXT PRIMARY KEY REFERENCES chat_records(session) ON DELETE CASCADE
+         ) WITHOUT ROWID;
+         CREATE TABLE chat_items(
+            session TEXT NOT NULL REFERENCES chat_item_layouts(session) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY(session, position)
+         ) WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+
+pub fn downgrade(root: &Path) -> Result<bool> {
+    let path = db_path(root);
+    ensure!(
+        path.is_file(),
+        "No workspace database at {}",
+        path.display()
+    );
+    let mut db = store::connect(&path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if check_schema_version(&tx)? < SCHEMA_VERSION {
+        return Ok(false);
+    }
+    // Rebuild each transcript inside the same transaction as the schema
+    // change. Legacy records that never converted are already in this format.
+    {
+        let mut select = tx.prepare("SELECT session FROM chat_item_layouts")?;
+        let mut metadata = tx.prepare("SELECT data FROM chat_records WHERE session=?")?;
+        let mut update = tx.prepare("UPDATE chat_records SET data=? WHERE session=?")?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let session = row.get_ref(0)?.as_str()?;
+            let data: String = metadata.query_row([session], |row| row.get(0))?;
+            let chat = load_chat(&tx, session, &data, true)?;
+            update.execute(params![serde_json::to_string(&chat)?, session])?;
+        }
+    }
+    tx.execute_batch(
+        "DROP TABLE chat_items;
+         DROP TABLE chat_item_layouts;
+         ALTER TABLE chat_records RENAME TO chats;
+         ALTER TABLE workspace_migrations RENAME TO migrated_sources;",
+    )?;
+    tx.pragma_update(None, "user_version", LEGACY_SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 fn initialize_schema(db: &Connection) -> Result<()> {
@@ -822,7 +892,7 @@ pub fn open(root: &Path) -> Result<Connection> {
 
 fn source_migrated(db: &Connection, source: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM migrated_sources WHERE source = ?)",
+        "SELECT EXISTS(SELECT 1 FROM workspace_migrations WHERE source = ?)",
         [source],
         |row| row.get(0),
     )?)
@@ -830,7 +900,7 @@ fn source_migrated(db: &Connection, source: &str) -> Result<bool> {
 
 fn mark_migrated(tx: &Transaction, source: &str) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO migrated_sources(source, migrated_at) VALUES (?, ?)",
+        "INSERT OR IGNORE INTO workspace_migrations(source, migrated_at) VALUES (?, ?)",
         params![source, store::now_ms()],
     )?;
     Ok(())
@@ -876,7 +946,7 @@ fn migrate_legacy_files(root: &Path, db: &mut Connection) -> Result<()> {
                 {
                     let (session, data) = row?;
                     tx.execute(
-                        "INSERT OR IGNORE INTO chats(session, data) VALUES (?, ?)",
+                        "INSERT OR IGNORE INTO chat_records(session, data) VALUES (?, ?)",
                         params![session, data],
                     )?;
                 }
@@ -1097,16 +1167,12 @@ fn migrate_legacy_chat_references(
     session: &str,
     artifact: &store::LegacyArtifact,
 ) -> Result<()> {
-    let chat_json = tx
-        .query_row(
-            "SELECT data FROM chats WHERE session = ?",
-            [&session],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?;
-    let Some(mut chat) = chat_json.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+    let Some(previous) =
+        read_chat_data(tx, session)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
         return Ok(());
     };
+    let mut chat = previous.clone();
     if let Some(items) = chat.get_mut("items").and_then(Value::as_array_mut) {
         for item in items {
             if let Some(references) = item.get_mut("references") {
@@ -1114,10 +1180,9 @@ fn migrate_legacy_chat_references(
             }
         }
     }
-    tx.execute(
-        "UPDATE chats SET data = ? WHERE session = ?",
-        params![chat.to_string(), session],
-    )?;
+    if chat != previous {
+        save_chat(tx, session, &previous, &chat)?;
+    }
     sync_chat_comments(tx, session, &chat)?;
     Ok(())
 }
@@ -1354,7 +1419,7 @@ pub fn attached_sessions(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
          FROM session_documents sd
          LEFT JOIN session_catalog sc ON sc.session = sd.session_id
          LEFT JOIN session_management sm ON sm.session = sd.session_id
-         LEFT JOIN chats c ON c.session = sd.session_id
+         LEFT JOIN chat_records c ON c.session = sd.session_id
          WHERE sd.doc_id = ?
          ORDER BY sd.last_opened_at DESC, sd.rowid DESC",
     )?;
@@ -1573,10 +1638,13 @@ fn backfill_catalog_from_chats(db: &Connection, root: &Path) -> Result<()> {
                 coalesce(nullif(json_extract(c.data, '$.title'), ''),
                     (SELECT coalesce(json_extract(item.value, '$.displayText'), json_extract(item.value, '$.text'))
                      FROM json_each(c.data, '$.items') AS item
-                     WHERE json_extract(item.value, '$.kind') = 'user' ORDER BY item.key LIMIT 1)),
+                     WHERE json_extract(item.value, '$.kind') = 'user' ORDER BY item.key LIMIT 1),
+                    (SELECT coalesce(json_extract(item.data, '$.displayText'), json_extract(item.data, '$.text'))
+                     FROM chat_items AS item WHERE item.session=c.session
+                     AND json_extract(item.data, '$.kind') = 'user' ORDER BY item.position LIMIT 1)),
                 json_extract(c.data, '$.documentOnly'), json_extract(c.data, '$.repositoryDocument'),
                 (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = c.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)
-         FROM chats AS c
+         FROM chat_records AS c
          JOIN bindings AS b ON c.session = b.session
          WHERE json_valid(c.data)
            AND NOT EXISTS (SELECT 1 FROM session_catalog sc WHERE sc.session = c.session)
@@ -2498,68 +2566,163 @@ pub fn acknowledge_completion(db: &Connection, session: &str, id: i64) -> Result
 pub fn chat_revision(db: &Connection, session: &str) -> Result<i64> {
     Ok(db.query_row(
         "SELECT coalesce(h.revision, CASE WHEN c.session IS NULL THEN 0 ELSE 1 END)
-         FROM (SELECT ? AS session) LEFT JOIN chats c USING (session)
+         FROM (SELECT ? AS session) LEFT JOIN chat_records c USING (session)
          LEFT JOIN chat_heads h USING (session)",
         [session],
         |row| row.get(0),
     )?)
 }
 
+fn load_chat(db: &Connection, session: &str, data: &str, per_item: bool) -> Result<Value> {
+    let mut chat: Value = serde_json::from_str(data)?;
+    if per_item {
+        ensure!(chat.is_object(), "The saved chat is invalid.");
+        let mut stmt =
+            db.prepare_cached("SELECT data FROM chat_items WHERE session=? ORDER BY position")?;
+        let mut rows = stmt.query([session])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
+        }
+        chat["items"] = Value::Array(items);
+    }
+    Ok(chat)
+}
+
+pub fn read_chat_data(db: &Connection, session: &str) -> Result<Option<String>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT c.data, l.session IS NOT NULL
+         FROM chat_records c LEFT JOIN chat_item_layouts l USING (session)
+         WHERE c.session=?",
+    )?;
+    let mut rows = stmt.query([session])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let data = row.get_ref(0)?.as_str()?;
+    Ok(Some(if row.get(1)? {
+        serde_json::to_string(&load_chat(db, session, data, true)?)?
+    } else {
+        data.to_owned()
+    }))
+}
+
+pub fn save_chat(
+    tx: &Transaction<'_>,
+    session: &str,
+    previous: &Value,
+    chat: &Value,
+) -> Result<()> {
+    let per_item: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_item_layouts WHERE session=?)",
+        [session],
+        |row| row.get(0),
+    )?;
+    let fields = chat.as_object().context("The chat is invalid.")?;
+    let prior_fields = previous.as_object();
+    if !per_item
+        || prior_fields.is_none_or(|prior_fields| {
+            fields.len() != prior_fields.len()
+                || fields
+                    .iter()
+                    .any(|(key, value)| key != "items" && prior_fields.get(key) != Some(value))
+        })
+    {
+        let metadata: BTreeMap<_, _> = fields.iter().filter(|(key, _)| *key != "items").collect();
+        tx.execute(
+            "INSERT INTO chat_records VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
+            params![session, serde_json::to_string(&metadata)?],
+        )?;
+    }
+    if !per_item {
+        tx.execute("INSERT INTO chat_item_layouts VALUES (?)", [session])?;
+    }
+
+    // The existing input is a generic full snapshot. Compare its positions
+    // here so imports with duplicate or missing item IDs still round-trip.
+    let prior_items = previous["items"]
+        .as_array()
+        .filter(|_| per_item)
+        .map_or(&[][..], Vec::as_slice);
+    let items = chat["items"]
+        .as_array()
+        .context("The chat items are invalid.")?;
+    let mut upsert = tx.prepare_cached(
+        "INSERT INTO chat_items(session, position, data) VALUES (?,?,?)
+         ON CONFLICT(session, position) DO UPDATE SET data=excluded.data",
+    )?;
+    for (position, item) in items.iter().enumerate() {
+        if prior_items.get(position) != Some(item) {
+            upsert.execute(params![
+                session,
+                position as i64,
+                serde_json::to_string(item)?
+            ])?;
+        }
+    }
+    if items.len() < prior_items.len() {
+        tx.execute(
+            "DELETE FROM chat_items WHERE session=? AND position>=?",
+            params![session, items.len() as i64],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn read(db: &Connection, session: &str) -> Result<Snapshot> {
-    let (revision, data, progress, delivery, native_handoff, unread_completion) = db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT coalesce(h.revision, CASE WHEN c.data IS NULL THEN 0 ELSE 1 END),
                 c.data, r.progress, coalesce(r.delivery, 0), n.session IS NOT NULL,
-                u.id, u.run
+                u.id, u.run, l.session IS NOT NULL
          FROM (SELECT ? AS session) s
-         LEFT JOIN chats c USING (session)
+         LEFT JOIN chat_records c USING (session)
+         LEFT JOIN chat_item_layouts l USING (session)
          LEFT JOIN chat_heads h USING (session)
          LEFT JOIN native_handoffs n USING (session)
          LEFT JOIN unread_completions u USING (session)
          LEFT JOIN turn_runs r ON r.run = h.run",
-        [session],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get::<_, Option<i64>>(5)?
-                    .map(|id| -> rusqlite::Result<_> {
-                        Ok(Completion {
-                            id,
-                            run_id: row.get(6)?,
-                        })
-                    })
-                    .transpose()?,
-            ))
-        },
     )?;
-    let mut chat: Value = data
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_else(|| json!({"remote":null,"commands":[],"items":[]}));
+    // Keep the head query active while reading the item rows so both queries
+    // see the same SQLite snapshot, including in autocommit mode.
+    let mut rows = stmt.query([session])?;
+    let row = rows
+        .next()?
+        .context("The chat head query returned no row.")?;
+    let mut chat = match row.get_ref(1)? {
+        rusqlite::types::ValueRef::Null => json!({"remote":null,"commands":[],"items":[]}),
+        data => load_chat(db, session, data.as_str()?, row.get(7)?)?,
+    };
     ensure!(chat.is_object(), "The saved chat is invalid.");
     if !chat["items"].is_array() {
         chat["items"] = empty_list();
     }
-    let progress: Option<Progress<Turn>> =
-        progress.as_deref().map(serde_json::from_str).transpose()?;
+    let progress: Option<Progress<Turn>> = match row.get_ref(2)? {
+        rusqlite::types::ValueRef::Null => None,
+        progress => Some(serde_json::from_str(progress.as_str()?)?),
+    };
     let (turn, stream_cursor) = match progress {
         Some(progress) => (Some(progress.turn), progress.stream_cursor),
         None => (None, None),
     };
     let pending_steer = turn.as_ref().and_then(|turn| turn.pending_steer.clone());
+    let unread_completion = row
+        .get::<_, Option<i64>>(5)?
+        .map(|id| -> rusqlite::Result<_> {
+            Ok(Completion {
+                id,
+                run_id: row.get(6)?,
+            })
+        })
+        .transpose()?;
     Ok(Snapshot {
-        revision,
+        revision: row.get(0)?,
         chat,
         turn,
         unread_completion,
         stream_cursor,
         pending_steer,
-        native_handoff,
-        delivery,
+        native_handoff: row.get(4)?,
+        delivery: row.get(3)?,
     })
 }
 
@@ -2568,7 +2731,7 @@ pub fn chat_head(db: &Connection, session: &str) -> Result<(i64, Option<String>)
         "SELECT coalesce(h.revision, CASE WHEN c.session IS NULL THEN 0 ELSE 1 END),
                     json_extract(r.progress, '$.state')
              FROM (SELECT ? AS session) s
-             LEFT JOIN chats c USING (session)
+             LEFT JOIN chat_records c USING (session)
              LEFT JOIN chat_heads h USING (session)
              LEFT JOIN turn_runs r ON r.run = h.run",
         [session],
@@ -2676,7 +2839,7 @@ pub fn import(
         expected_revision.is_none_or(|revision| revision == current.revision),
         "The chat changed. Refresh it before importing."
     );
-    tx.execute("INSERT INTO chats VALUES (?,?)", (session, data))?;
+    save_chat(&tx, session, &current.chat, &chat)?;
     sync_chat_comments(&tx, session, &chat)?;
     tx.commit()?;
     read(db, session)
@@ -2704,7 +2867,7 @@ pub fn set_document_harness(
         "This document already has an agent conversation."
     );
     tx.execute(
-        "UPDATE chats SET data=json_remove(json_set(data, '$.harness', ?), '$.settings') WHERE session=?",
+        "UPDATE chat_records SET data=json_remove(json_set(data, '$.harness', ?), '$.settings') WHERE session=?",
         (harness, session),
     )?;
     tx.execute(
@@ -2781,16 +2944,14 @@ pub fn claim(
     let mut ops = Vec::new();
     if current.turn.is_none() {
         // Earlier app versions could save live activity without a durable turn to recover.
+        let previous = current.chat.clone();
         for item in current.chat["items"].as_array_mut().expect("chat items") {
             if close_activity(item, "Interrupted") {
                 ops.push(Op::upsert(item.clone()));
             }
         }
         if !ops.is_empty() {
-            tx.execute(
-                "UPDATE chats SET data=? WHERE session=?",
-                params![serde_json::to_string(&current.chat)?, session],
-            )?;
+            save_chat(&tx, session, &previous, &current.chat)?;
         }
     }
     crate::session_images::require_available(&tx, session, &intent.submission.user_item)?;
@@ -2975,10 +3136,7 @@ fn update_turn(
             }
             crate::session_images::set_draft(tx, session, item, false)?;
         }
-        tx.execute(
-            "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
-            params![session, serde_json::to_string(&snapshot.chat)?],
-        )?;
+        save_chat(tx, session, &previous.chat, &snapshot.chat)?;
         sync_turn_comments(tx, session, turn, &snapshot.chat)?;
         let title = snapshot.chat["title"].as_str();
         let harness = snapshot.chat["harness"].as_str();

@@ -303,10 +303,7 @@ fn open_repository_document(
             "title": title,
             "items": []
         });
-        tx.execute(
-            "INSERT OR IGNORE INTO chats VALUES (?,?)",
-            [session_id, &chat.to_string()],
-        )?;
+        session_store::save_chat(&tx, session_id, &existing_chat.chat, &chat)?;
         session_store::upsert_session(
             &tx,
             session_id,
@@ -321,7 +318,7 @@ fn open_repository_document(
         )?;
     } else if existing_chat.chat["documentOnly"] == true && existing_chat.chat["remote"].is_null() {
         tx.execute(
-            "UPDATE chats SET data = json_set(data, '$.title', ?, '$.repositoryDocument', json('true')) WHERE session = ?",
+            "UPDATE chat_records SET data = json_set(data, '$.title', ?, '$.repositoryDocument', json('true')) WHERE session = ?",
             rusqlite::params![title, session_id],
         )?;
         session_store::upsert_session(
@@ -387,10 +384,7 @@ fn open_workspace_document(
                 "title": title,
                 "items": []
             });
-            tx.execute(
-                "INSERT OR IGNORE INTO chats VALUES (?,?)",
-                [session_id, &chat.to_string()],
-            )?;
+            session_store::save_chat(&tx, session_id, &existing_chat.chat, &chat)?;
             session_store::upsert_session(
                 &tx,
                 session_id,
@@ -406,7 +400,7 @@ fn open_workspace_document(
         }
     } else if existing_chat.chat["documentOnly"] == true && existing_chat.chat["remote"].is_null() {
         tx.execute(
-            "UPDATE chats SET data = json_set(data, '$.title', ?) WHERE session = ?",
+            "UPDATE chat_records SET data = json_set(data, '$.title', ?) WHERE session = ?",
             rusqlite::params![&title, session_id],
         )?;
         session_store::upsert_session(
@@ -2343,14 +2337,17 @@ fn dispatch_workspace(
                 .unwrap_or_else(|| store::DEFAULT_DOC.to_owned());
             session_store::save_doc_review_state(&mut db, session_id, &id, &patch)
         }
-        Command::ReadChat {} | Command::ReadScreen {} => {
-            let query = if matches!(request, Command::ReadChat {}) {
-                "SELECT data FROM chats WHERE session=?"
-            } else {
-                "SELECT screen FROM transcripts WHERE session=?"
-            };
+        Command::ReadChat {} => Ok(json!(session_store::read_chat_data(
+            &folders(root)?,
+            session_id
+        )?)),
+        Command::ReadScreen {} => {
             let data: Option<String> = folders(root)?
-                .query_row(query, [session_id], |r| r.get(0))
+                .query_row(
+                    "SELECT screen FROM transcripts WHERE session=?",
+                    [session_id],
+                    |r| r.get(0),
+                )
                 .optional()?;
             Ok(json!(data))
         }

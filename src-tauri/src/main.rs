@@ -171,6 +171,18 @@ fn desktop_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "--downgrade-sessions") {
+        ensure!(
+            args.len() == 3,
+            "Usage: repo-workspace --downgrade-sessions <workspace-data-directory>"
+        );
+        if session_store::downgrade(Path::new(&args[2]))? {
+            println!("Workspace restored to the previous app's format.");
+        } else {
+            println!("Workspace is already in the previous app's format.");
+        }
+        return Ok(());
+    }
     if args.get(1).is_some_and(|a| a == "--citation-upkeep-worker") {
         ensure!(args.len() == 2, "Expected a citation upkeep job on stdin.");
         return code_evidence::upkeep::worker();

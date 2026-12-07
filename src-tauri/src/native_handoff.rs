@@ -280,10 +280,9 @@ pub fn request(
                 params![kind.as_str(), id, session, active.token, active.anchor],
             )?;
             if current.chat["harness"].is_null() {
-                current.chat["harness"] = json!(kind.as_str());
                 tx.execute(
-                    "UPDATE chats SET data=? WHERE session=?",
-                    (current.chat.to_string(), session),
+                    "UPDATE chat_records SET data=json_set(data, '$.harness', ?) WHERE session=?",
+                    (kind.as_str(), session),
                 )?;
             }
             bump(&tx, session, &current)?;
@@ -311,6 +310,7 @@ pub fn request(
                 Err(error) if matches!(action, Action::Return) => return Err(error),
                 Err(_) => Vec::new(),
             };
+            let previous = current.chat.clone();
             let items = current.chat["items"].as_array_mut().expect("chat items");
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             session_store::require_binding(&tx, session, binding)?;
@@ -326,10 +326,7 @@ pub fn request(
             )?;
             require_folder(folder, &binding.identity)?;
             if added != 0 {
-                tx.execute(
-                    "UPDATE chats SET data=? WHERE session=?",
-                    (current.chat.to_string(), session),
-                )?;
+                session_store::save_chat(&tx, session, &previous, &current.chat)?;
             }
             tx.execute("DELETE FROM native_handoffs WHERE session=?", [session])?;
             bump(&tx, session, &current)?;
