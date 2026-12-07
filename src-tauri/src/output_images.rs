@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{io::Cursor, path::Path};
 
+mod markdown;
+pub use markdown::capture as capture_markdown;
+
 pub const MAX_ENCODED: usize = 6 * 1024 * 1024;
 pub const MAX_BYTES: usize = MAX_ENCODED / 4 * 3;
 pub const MAX_TURN_BYTES: usize = 18 * 1024 * 1024;
@@ -155,6 +158,14 @@ pub fn inline(mime: &str, base64: &str) -> Result<Validated, Unavailable> {
     }
     let bytes = STANDARD.decode(base64).map_err(|_| Unavailable::Invalid)?;
     validate(bytes, Some(mime))
+}
+
+fn image_id(session: &str, bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(session.as_bytes());
+    hash.update([0]);
+    hash.update(bytes);
+    format!("out-{:x}", hash.finalize())
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -339,11 +350,7 @@ impl Budget {
             {
                 self.count += 1;
                 self.bytes += image.bytes.len();
-                let mut hash = Sha256::new();
-                hash.update(session.as_bytes());
-                hash.update([0]);
-                hash.update(&image.bytes);
-                let id = format!("out-{:x}", hash.finalize());
+                let id = image_id(session, &image.bytes);
                 db.execute(
                     "INSERT INTO session_images(session,id,name,mime,bytes,draft,added_at)
                      VALUES (?,?,?,?,?,0,?) ON CONFLICT(session,id) DO NOTHING",
