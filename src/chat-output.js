@@ -88,7 +88,7 @@ export function mountChatOutput(root,read) {
         if (active!==view || !dialog.open) return
         stage.replaceChildren(img)
         const frame=view.trigger.querySelector('.chat-image-thumb-frame')
-        if (frame) revealThumbnail(frame,url)
+        if (frame) revealThumbnail(frame,url,view.label)
       }).catch(error=>{
         if (cache.get(view.id)===url) {
           cache.delete(view.id)
@@ -148,11 +148,11 @@ export function mountChatOutput(root,read) {
     return button
   }
 
-  function revealThumbnail(frame,url) {
+  function revealThumbnail(frame,url,label) {
     frame.querySelector('.chat-image-thumb-error')?.remove()
     if (frame.querySelector('img')) return
     const img=el('img')
-    img.alt=''
+    img.alt=label
     img.src=url
     frame.prepend(img)
   }
@@ -171,7 +171,7 @@ export function mountChatOutput(root,read) {
     button.append(frame,el('span','chat-image-caption',label))
     observed.set(button,()=>{
       imageUrl(part.imageId).then(url=>{
-        if (button.isConnected) revealThumbnail(frame,url)
+        if (button.isConnected) revealThumbnail(frame,url,label)
       }).catch(()=>{
         if (button.isConnected) frame.append(el('span','chat-image-thumb-error','Load image'))
       })
