@@ -128,7 +128,16 @@ pub fn persist(
                 } else if let Some(saved_report) = saved_part(0) {
                     parts.push(saved_report.clone());
                 }
-                let part = budget.image_part(db, session, 1, Some("Diagram preview"), image)?;
+                let metadata = parts
+                    .first()
+                    .and_then(|part| serde_json::from_str::<Value>(part["text"].as_str()?).ok());
+                let caption = metadata
+                    .as_ref()
+                    .and_then(|report| report["title"].as_str())
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or("Diagram preview");
+                let part = budget.image_part(db, session, 1, Some(caption), image)?;
                 let previous_failure = saved_image.filter(|saved| saved["reason"].is_string());
                 parts.push(if part["reason"].is_string() {
                     previous_failure.cloned().unwrap_or(part)
