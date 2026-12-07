@@ -339,12 +339,16 @@ h1,h2,h3,p,figure {margin:0}
 .tool-history {width:min(100%,520px);margin:0 0 calc(var(--space-message) - 4px);color:var(--ink-soft);font-size:12px}
 .tool-history summary {list-style:none}
 .tool-history summary::-webkit-details-marker {display:none}
-.tool-history-heading {display:flex;align-items:center;min-height:32px;padding:4px 9px;border-radius:16px;background:var(--fill-subtle);cursor:pointer}
+.tool-history-heading {display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 9px;border-radius:16px;background:var(--fill-subtle);cursor:pointer}
 .tool-history-heading:hover {background:var(--fill-hover)}
-.tool-history-heading > svg {width:14px;height:14px}
-.tool-history[data-state=done] > .tool-history-heading,.tool-history-row[data-state=done] .tool-history-row-status {color:var(--status-ok)}
-.tool-history[data-state=running] > .tool-history-heading,.tool-history-row[data-state=running] .tool-history-row-status {color:var(--ref-ink)}
-.tool-history[data-state=attention] > .tool-history-heading,.tool-history-row[data-state=attention] .tool-history-row-status {color:var(--status-err)}
+.tool-history-count {font-weight:560;font-variant-numeric:tabular-nums;color:var(--ink)}
+.tool-history-status {display:flex;margin-inline-start:auto}
+.tool-history-status svg {width:14px;height:14px}
+.tool-history-heading > .lucide-chevron-down {width:12px;height:12px;color:var(--muted);transition:transform var(--dur-fast) var(--ease-standard)}
+.tool-history[open] > .tool-history-heading > .lucide-chevron-down {transform:rotate(180deg)}
+.tool-history[data-state=done] .tool-history-status,.tool-history-row[data-state=done] .tool-history-row-status {color:var(--status-ok)}
+.tool-history[data-state=running] .tool-history-status,.tool-history-row[data-state=running] .tool-history-row-status {color:var(--ref-ink)}
+.tool-history[data-state=attention] .tool-history-status,.tool-history-row[data-state=attention] .tool-history-row-status {color:var(--status-err)}
 .tool-history-items {margin:4px 0 0 15px;padding:2px 0 2px 11px;border-left:1.5px solid var(--rim-strong)}
 .tool-history-row-heading {position:relative;display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:4px 8px;border-radius:7px}
 .tool-history-row-heading::before {content:"";position:absolute;left:-14px;top:11px;width:5px;height:5px;border-radius:50%;background:var(--muted);box-shadow:0 0 0 2px var(--surface-canvas)}

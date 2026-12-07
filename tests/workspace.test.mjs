@@ -1324,7 +1324,11 @@ test('tool history reports a failed source search among 36 calls and follows tra
   const heading=first.locator('.tool-history-heading')
   await first.getByLabel('2 tool calls, 2 running',{exact:true}).waitFor()
   await heading.locator('.lucide-loader-circle').waitFor()
-  assert.equal(await heading.innerText(),'')
+  assert.equal(await heading.innerText(),'2 tool calls')
+  await heading.locator('.lucide-chevron-down').waitFor()
+  if (process.env.HARNESS_SCREENSHOT_DIR) {
+    await heading.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'tool-history-running.png')})
+  }
   assert.equal(await groups.count(),1)
   assert.equal(await first.locator('.tool-history-row').first().isVisible(),false)
   await first.locator('.tool-history-heading').press('Enter')
@@ -1335,7 +1339,7 @@ test('tool history reports a failed source search among 36 calls and follows tra
   const failed=activity('b','Run command','rg -n obsoleteTheme src\nProcess exited with code 1','Failed')
   state.update(0,{items:[failed]})
   await first.getByLabel('2 tool calls, 1 running · 1 failed',{exact:true}).waitFor()
-  await heading.locator('.lucide-circle-alert').waitFor()
+  await heading.locator('.lucide-loader-circle').waitFor()
 
   state.complete(0,[
     activity('a','Run command','git status --short\n M src/theme.js','Done'),
@@ -1346,11 +1350,18 @@ test('tool history reports a failed source search among 36 calls and follows tra
   ])
 
   await first.getByLabel('36 tool calls, 1 failed',{exact:true}).waitFor()
+  await heading.locator('.lucide-circle-alert').waitFor()
+  assert.equal(await heading.innerText(),'36 tool calls')
   await command.getByText('M src/theme.js',{exact:false}).waitFor()
   assert.equal(await first.locator('.tool-history-row').count(),36)
   assert.equal(await page.locator('.approval').count(),0)
   assert.equal(await groups.count(),2)
-  await groups.last().getByLabel('1 tool call, Done',{exact:true}).locator('.lucide-check').waitFor()
+  const completed=groups.last().getByLabel('1 tool call, Done',{exact:true})
+  await completed.locator('.lucide-check').waitFor()
+  assert.equal(await completed.innerText(),'1 tool call')
+  if (process.env.HARNESS_SCREENSHOT_DIR) {
+    await completed.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'tool-history-done.png')})
+  }
   assert.equal(await groups.last().locator('.tool-history-row').first().isVisible(),false)
   const order=await page.locator('#messages > *').evaluateAll(elements=>elements.map(el=>
     el.querySelector('.tool-history-heading')?.getAttribute('aria-label') || el.querySelector('.message-body').textContent.trim()))
@@ -1380,13 +1391,15 @@ test('tool history keeps mixed terminal outcomes readable while calls are runnin
   await state.accept(0,{items:states.map((state,i)=>({id:'tool-'+i,kind:'activity',title:'Tool '+(i+1),state}))})
   const group=page.locator('#messages > .tool-history')
   const heading=group.getByLabel('12 tool calls, 2 running · 1 failed · 1 declined · 1 interrupted · 1 stopped · 2 cancelled · 1 unsupported · 2 errors',{exact:true})
-  await heading.locator('.lucide-circle-alert').waitFor()
+  const groupSpinner=heading.locator('.lucide-loader-circle')
+  await groupSpinner.waitFor()
+  assert.equal(await groupSpinner.evaluate(el=>getComputedStyle(el).animationName),'tool-spin')
   for (const width of [1280,900,390,320]) {
     await page.setViewportSize({width,height:740})
     const bounds=await heading.boundingBox()
     assert.ok(bounds.x>=0 && bounds.x+bounds.width<=width)
-    assert.equal(await heading.locator('svg').count(),1)
-    assert.equal(await heading.innerText(),'')
+    await heading.locator('.lucide-chevron-down').waitFor()
+    assert.equal(await heading.innerText(),'12 tool calls')
   }
   if (process.env.HARNESS_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.HARNESS_SCREENSHOT_DIR,'tool-history-mixed-320.png')})
@@ -1400,6 +1413,7 @@ test('tool history keeps mixed terminal outcomes readable while calls are runnin
   const spinner=statuses.first().getByRole('img',{name:'Working',exact:true})
   await spinner.waitFor()
   await page.emulateMedia({reducedMotion:'reduce'})
+  assert.equal(await groupSpinner.evaluate(el=>getComputedStyle(el).animationName),'none')
   assert.equal(await spinner.evaluate(el=>getComputedStyle(el).animationName),'none')
 })
 
@@ -5168,7 +5182,7 @@ test('chat push promotes the pending card and preserves selected Markdown and op
   await tool.locator('summary').first().click()
   await tool.locator('.tool-history-row summary').click()
   const heading=tool.locator('.tool-history-heading')
-  await heading.locator('svg').evaluate(mark=>{window.originalToolIcon=mark})
+  await heading.locator('.lucide-loader-circle').evaluate(mark=>{window.originalToolIcon=mark})
   await tool.evaluate(node=>{window.originalTool=node})
   const reply={id:runId+':reply',kind:'assistant',text:'Select these words.\n\n```text\n'+ 'long-column '.repeat(120)}
   await checkpoint(3,2,3,{...turn,state:'running',accepted:true},[
@@ -5204,8 +5218,8 @@ test('chat push promotes the pending card and preserves selected Markdown and op
   assert.ok(await page.locator('#messages .user').evaluate(card=>card===window.originalPending))
   assert.ok(await tool.evaluate(node=>node===window.originalTool && node.open && node.querySelector('details').open))
   assert.equal(await heading.getAttribute('aria-label'),'5 tool calls, 5 running')
-  assert.equal(await heading.innerText(),'')
-  assert.ok(await heading.locator('svg').evaluate(mark=>mark===window.originalToolIcon))
+  assert.equal(await heading.innerText(),'5 tool calls')
+  assert.ok(await heading.locator('.lucide-loader-circle').evaluate(mark=>mark===window.originalToolIcon))
   await checkpoint(5,3,4,{...turn,state:'completed',accepted:true})
   await page.getByText('Response complete',{exact:true}).waitFor()
   assert.equal(await message.getAttribute('data-chat-streaming'),null)

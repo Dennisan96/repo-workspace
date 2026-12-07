@@ -89,7 +89,10 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       await dialog.getByText('Retry coverage matches the policy.',{exact:true}).waitFor()
       assert.equal(await dialog.getByText('Queue age is sampled once per minute.').count(),0)
       assert.equal(await dialog.getByText('Unrelated child transcript.').count(),0)
-      await dialog.locator('.tool-history-heading').click()
+      const toolHistory=dialog.locator('.tool-history-heading')
+      await toolHistory.click()
+      const calls=await dialog.locator('.tool-history-row').count()
+      assert.equal(await toolHistory.innerText(),calls+(calls===1?' tool call':' tool calls'))
       await dialog.locator('.tool-history-row-title').getByText(provider==='codex'?'Run command':'Read',{exact:true}).waitFor()
       if (provider==='claude') {
         const row=dialog.locator('.tool-history-row').filter({hasText:'Retry section found'})
