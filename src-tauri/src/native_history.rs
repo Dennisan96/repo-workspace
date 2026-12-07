@@ -1,5 +1,5 @@
 use crate::{
-    output_images::{self, Budget, Content, Part, Source, Unavailable},
+    output_images::{self, Budget, Content, Part, Source},
     provider::ProviderKind,
     session_store::{self, FolderBinding},
     workspace::{binary, require_folder},
@@ -14,8 +14,6 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
-
-const MAX_PAGES: usize = 10;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +78,28 @@ impl Page {
     }
 
     fn image_key(&self, entry: &Entry, field: &str, slot: u32, source: &Source) -> String {
+        // A Markdown reference to the native saved artifact can reuse its
+        // preview without reading either file merely to enumerate the page.
+        if let ("markdownImages", Source::Workspace { path, .. }) = (field, source) {
+            let requested =
+                Path::new(self.session["folder"].as_str().unwrap_or_default()).join(path);
+            for part in &entry.parts {
+                if let Content::Image {
+                    source:
+                        generated @ Source::Generated {
+                            base64: None,
+                            artifact: Some(artifact),
+                            ..
+                        },
+                    ..
+                } = &part.content
+                {
+                    if artifact.path == requested {
+                        return self.image_key(entry, "parts", part.slot, generated);
+                    }
+                }
+            }
+        }
         let version = match source {
             Source::Inline { mime, base64 } => json!(["inline", mime, hash_bytes(base64)]),
             Source::Workspace { path, sha256 } => json!(["workspace", path, sha256]),
@@ -232,7 +252,7 @@ pub fn stored_items(
     upstream: &str,
     folder: (&Path, &str),
     existing: &mut Vec<Value>,
-    entries: Vec<Entry>,
+    pages: impl IntoIterator<Item = Result<Vec<Entry>>>,
 ) -> Result<usize> {
     let prefix = format!("native:{}:", kind.as_str());
     let mut known = existing
@@ -241,54 +261,41 @@ pub fn stored_items(
         .collect::<HashSet<_>>();
     let mut budgets = HashMap::<String, Budget>::new();
     let before = existing.len();
-    for entry in entries {
-        let id = format!("{prefix}{}", entry.id());
-        if known.contains(&format!("external:{}", entry.id())) || !known.insert(id.clone()) {
-            continue;
-        }
-        let markdown = entry.markdown();
-        let mut item = entry.item;
-        item["id"] = json!(id);
-        for key in ["childId", "parentId"] {
-            if let Some(owner) = item[key].as_str() {
-                let legacy = format!("external:{owner}");
-                item[key] = json!(if known.contains(&legacy) {
-                    legacy
-                } else {
-                    format!("{prefix}{owner}")
-                });
-            }
-        }
-        redact_inline_markdown(&mut item);
-        let run = format!(
-            "native:{}",
-            hash(&json!([kind.as_str(), upstream, entry.turn]))
-        );
-        let budget = budgets
-            .entry(run.clone())
-            .or_insert_with(|| Budget::for_items(existing, &run, &["parts", "markdownImages"]));
-        budget.save_parts(db, session, Some(folder), &mut item, &entry.parts)?;
-        let mut bindings = Vec::new();
-        for (destination, part) in markdown {
-            let Content::Image { source, .. } = part.content else {
+    for page in pages {
+        for entry in page? {
+            let id = format!("{prefix}{}", entry.id());
+            if known.contains(&format!("external:{}", entry.id())) || !known.insert(id.clone()) {
                 continue;
-            };
-            let image = if budget.count < output_images::MAX_IMAGES {
-                output_images::load(&source, Some(folder))
-            } else {
-                Err(Unavailable::TurnLimit)
-            };
-            let mut binding = budget.image_part(db, session, part.slot, None, image)?;
-            binding["destination"] = json!(destination);
-            bindings.push(binding);
+            }
+            let mut item = entry.item;
+            item["id"] = json!(id);
+            for key in ["childId", "parentId"] {
+                if let Some(owner) = item[key].as_str() {
+                    let legacy = format!("external:{owner}");
+                    item[key] = json!(if known.contains(&legacy) {
+                        legacy
+                    } else {
+                        format!("{prefix}{owner}")
+                    });
+                }
+            }
+            redact_inline_markdown(&mut item);
+            let run = format!(
+                "native:{}",
+                hash(&json!([kind.as_str(), upstream, entry.turn]))
+            );
+            let budget = budgets
+                .entry(run.clone())
+                .or_insert_with(|| Budget::for_items(existing, &run, &["parts", "markdownImages"]));
+            budget.save_parts(db, session, Some(folder), &mut item, &entry.parts)?;
+            if item["kind"] == "assistant" {
+                output_images::capture_item_markdown(db, session, folder, budget, &mut item)?;
+            }
+            if item["parts"].is_array() || item["markdownImages"].is_array() {
+                item["outputRunId"] = json!(run);
+            }
+            existing.push(item);
         }
-        if !bindings.is_empty() {
-            item["markdownImages"] = json!(bindings);
-        }
-        if item["parts"].is_array() || item["markdownImages"].is_array() {
-            item["outputRunId"] = json!(run);
-        }
-        existing.push(item);
     }
     Ok(existing.len() - before)
 }
@@ -334,17 +341,31 @@ pub fn attach(
         return session_store::upsert_session(&db, &id, &json!({}));
     }
     ensure!(
-        !pages.is_empty() && pages.len() <= MAX_PAGES,
-        "Select up to {MAX_PAGES} pages of session history to attach."
+        pages.first().is_some_and(|page| page.cursor.is_none()),
+        "Select the session history to attach."
     );
-    let mut expected_cursor = None;
-    let mut history = Vec::new();
+    let mut cursors = HashSet::new();
+    ensure!(
+        pages.iter().skip(1).all(|page| page
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursors.insert(cursor))),
+        "The provider repeated a history page. Reopen the session picker."
+    );
+
+    // The shared image store writes to session_images. Stage those writes in a
+    // connection-local SQLite temp table while provider pages are being read.
+    // Other sessions can write to main throughout. Only the final transaction
+    // publishes the imported blobs together with the binding and chat.
+    db.execute_batch(
+        "PRAGMA temp_store=FILE;
+        CREATE TEMP TABLE session_images AS SELECT * FROM main.session_images LIMIT 0;
+        CREATE UNIQUE INDEX temp.stage_image_id ON session_images(session,id);",
+    )?;
+    let id = session_store::new_id(&db)?;
+    let mut items = Vec::new();
     let mut title = None;
-    for reference in pages {
-        ensure!(
-            reference.cursor == expected_cursor,
-            "The history pages changed. Reopen the session picker."
-        );
+    let history = pages.iter().enumerate().rev().map(|(index, reference)| {
         let page = kind.read_session(folder, upstream, reference.cursor.as_deref(), binary)?;
         ensure!(
             page.session["active"] != true,
@@ -352,23 +373,36 @@ pub fn attach(
             kind.label()
         );
         ensure!(
-            page.id() == reference.page_id,
+            page.id() == reference.page_id
+                && pages
+                    .get(index + 1)
+                    .is_none_or(|older| page.next == older.cursor),
             "The session history changed. Reopen the session picker to refresh it."
         );
-        title = title.or_else(|| page.session["title"].as_str().map(str::to_owned));
-        ensure!(
-            page.next.is_none() || page.next != reference.cursor,
-            "The provider repeated a history page."
-        );
-        expected_cursor = page.next;
-        history.push(page.entries);
-    }
+        if index == 0 {
+            title = page.session["title"].as_str().map(str::to_owned);
+        }
+        Ok(page.entries)
+    });
+    stored_items(
+        &db,
+        &id,
+        kind,
+        upstream,
+        (folder, &binding.identity),
+        &mut items,
+        history,
+    )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     check(&tx)?;
     if let Some(id) = attached(&tx, kind, upstream, binding)? {
         return session_store::upsert_session(&tx, &id, &json!({}));
     }
-    let id = session_store::new_id(&tx)?;
+    tx.execute(
+        "INSERT INTO main.session_images(session,id,name,mime,bytes,draft,added_at)
+        SELECT session,id,name,mime,bytes,draft,added_at FROM temp.session_images",
+        [],
+    )?;
     tx.execute("INSERT INTO bindings VALUES (?,?)", (&id, &binding.folder))?;
     tx.execute(
         "INSERT INTO folder_identities VALUES (?,?)",
@@ -379,16 +413,6 @@ pub fn attach(
         (&id, &binding.folder, session_store::UNIFIED_DB_NAME),
     )?;
     let title = title.context("The provider did not return a session title.")?;
-    let mut items = Vec::new();
-    stored_items(
-        &tx,
-        &id,
-        kind,
-        upstream,
-        (folder, &binding.identity),
-        &mut items,
-        history.into_iter().rev().flatten().collect(),
-    )?;
     let chat = json!({"remote":upstream,"commands":[],"items":items,"title":title,"harness":kind.as_str(),"external":true});
     tx.execute("INSERT INTO chats VALUES (?,?)", (&id, chat.to_string()))?;
     let record = session_store::upsert_session(

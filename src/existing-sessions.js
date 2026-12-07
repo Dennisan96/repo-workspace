@@ -4,7 +4,6 @@ function element(tag,cls,text='') {
   return Object.assign(document.createElement(tag),{className:cls,textContent:text})
 }
 
-const MAX_HISTORY_PAGES=10
 const sessionDate=new Intl.DateTimeFormat(undefined,{dateStyle:'medium'})
 const sources={cli:'CLI',vscode:'VS Code',appServer:'Local'}
 
@@ -36,7 +35,7 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
     listView.setAttribute('aria-busy',String(busy && !listView.hidden))
     preview.setAttribute('aria-busy',String(busy && !preview.hidden))
     more.hidden=!listCursor
-    older.hidden=!olderCursor || pages.length>=MAX_HISTORY_PAGES
+    older.hidden=!olderCursor
     more.disabled=older.disabled=busy
     retry.hidden=!retryAction
     continueSession.hidden=preview.hidden || !(review || session)
@@ -169,13 +168,12 @@ export function mountExistingSessions(root,{call,attach,scope,deliveryReview}) {
       const anchor=messages.firstElementChild
       const before=anchor?.getBoundingClientRect().top
       messages.prepend(incoming)
-      older.hidden=!olderCursor || pages.length>=MAX_HISTORY_PAGES
+      older.hidden=!olderCursor
       if (cursor && anchor) preview.scrollTop+=anchor.getBoundingClientRect().top-before
       else preview.scrollTop=preview.scrollHeight
       if (session.active) status.textContent=readOnlyReview ? 'This conversation is currently in use in '+agent+'.' :
         'This session is in use. Close it in '+agent+' before continuing here.'
       else if (!history.size && !olderCursor) status.textContent='This session has no messages to preview.'
-      else if (olderCursor && pages.length>=MAX_HISTORY_PAGES) status.textContent='The latest '+MAX_HISTORY_PAGES+' pages are ready to attach.'
     },cursor?'Loading earlier messages…':'Loading transcript…',()=>readHistory(cursor))
   }
 

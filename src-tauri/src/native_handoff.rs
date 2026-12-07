@@ -322,7 +322,7 @@ pub fn request(
                 id,
                 (folder, &binding.identity),
                 items,
-                after,
+                [Ok(after)],
             )?;
             require_folder(folder, &binding.identity)?;
             if added != 0 {

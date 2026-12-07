@@ -1,7 +1,9 @@
 use crate::{
     native_history::{Entry, Page},
     output_images::{Source, Unavailable},
-    provider::{codex_child_parent, codex_history_parts, media, ProviderKind},
+    provider::{
+        codex_child_parent, codex_history_generation, codex_history_parts, media, ProviderKind,
+    },
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -219,8 +221,15 @@ fn message(thread: &str, folder: &Path, turn: &str, item: &Value) -> Option<Entr
                 .take(crate::output_images::MAX_PARTS_PER_ITEM)
             {
                 match part["type"].as_str() {
-                    Some("text") => text.extend(part["text"].as_str()),
-                    Some("audio" | "localAudio") => text.push("[Audio]"),
+                    Some("text" | "audio" | "localAudio") => {
+                        let value = if part["type"] == "text" {
+                            part["text"].as_str().unwrap_or_default()
+                        } else {
+                            "[Audio]"
+                        };
+                        text.push(value);
+                        parts.push(media::part(slot, media::message_text(value)));
+                    }
                     Some("localImage" | "image") => {
                         let source = if part["type"] == "localImage" {
                             part["path"].as_str().map_or(
@@ -242,6 +251,12 @@ fn message(thread: &str, folder: &Path, turn: &str, item: &Value) -> Option<Entr
                 }
             }
             let text = text.join("\n");
+            if !parts
+                .iter()
+                .any(|part| matches!(part.content, crate::output_images::Content::Image { .. }))
+            {
+                parts.clear();
+            }
             (!text.trim().is_empty() || !parts.is_empty())
                 .then(|| Entry::new(json!({"id":id,"kind":"user","text":text}), turn, parts))
         }
@@ -255,26 +270,41 @@ fn message(thread: &str, folder: &Path, turn: &str, item: &Value) -> Option<Entr
                 )
             })
         }
+        "imageGeneration" => None, // Published on the turn's final answer.
         _ => {
             let parts = codex_history_parts(thread, turn, folder, item);
             if parts.is_empty() {
                 return None;
             }
-            let entry = if kind == "imageGeneration" {
-                json!({"id":id,"kind":"assistant"})
-            } else {
-                let title = item["tool"]
-                    .as_str()
-                    .or_else(|| item["name"].as_str())
-                    .unwrap_or(if kind == "imageView" {
-                        "View image"
-                    } else {
-                        "Tool result"
-                    });
-                json!({"id":id,"kind":"activity","title":title,"state":if item["status"] == "failed" || !item["error"].is_null() { "Failed" } else { "Done" }})
-            };
+            let title = item["tool"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .unwrap_or(if kind == "imageView" {
+                    "View image"
+                } else {
+                    "Tool result"
+                });
+            let entry = json!({"id":id,"kind":"activity","title":title,"state":if item["status"] == "failed" || !item["error"].is_null() { "Failed" } else { "Done" }});
             Some(Entry::new(entry, turn, parts))
         }
+    }
+}
+
+fn attach_generation(
+    entries: &mut Vec<Entry>,
+    thread: &str,
+    folder: &Path,
+    turn: &str,
+    items: &[Value],
+) {
+    let Some((answer, parts)) = codex_history_generation(thread, turn, folder, items) else {
+        return;
+    };
+    let id = format!("{turn}:{answer}");
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.id() == id) {
+        entry.parts = parts;
+    } else {
+        entries.push(Entry::new(json!({"id":id,"kind":"assistant"}), turn, parts));
     }
 }
 
@@ -365,13 +395,20 @@ fn child_history(
         {
             continue;
         }
-        for item in child_turn["items"].as_array().into_iter().flatten() {
-            if let Some(mut entry) = message(child, folder, child_turn_id, item) {
-                entry.item["id"] = json!(format!("{owner}:{}", entry.id()));
-                entry.item["childId"] = json!(owner);
-                entry.turn = format!("{child}:{child_turn_id}");
-                entries.push(entry);
-            }
+        let items = child_turn["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut messages: Vec<_> = items
+            .iter()
+            .filter_map(|item| message(child, folder, child_turn_id, item))
+            .collect();
+        attach_generation(&mut messages, child, folder, child_turn_id, items);
+        for mut entry in messages {
+            entry.item["id"] = json!(format!("{owner}:{}", entry.id()));
+            entry.item["childId"] = json!(owner);
+            entry.turn = format!("{child}:{child_turn_id}");
+            entries.push(entry);
         }
     }
     Ok(entries)
@@ -416,8 +453,13 @@ pub fn read(exe: &Path, folder: &Path, id: &str, cursor: Option<&str>) -> Result
         let Some(turn_id) = turn["id"].as_str() else {
             continue;
         };
-        for item in turn["items"].as_array().into_iter().flatten() {
-            entries.extend(message(id, &folder, turn_id, item));
+        let items = turn["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut messages = Vec::new();
+        for item in items {
+            messages.extend(message(id, &folder, turn_id, item));
             for child in spawned(item) {
                 if child != id
                     && seen.len() < 16
@@ -426,11 +468,13 @@ pub fn read(exe: &Path, folder: &Path, id: &str, cursor: Option<&str>) -> Result
                 {
                     // An expired/deleted child should not hide its parent's transcript.
                     if let Ok(child) = child_history(&mut server, &folder, id, turn, child, item) {
-                        entries.extend(child);
+                        messages.extend(child);
                     }
                 }
             }
         }
+        attach_generation(&mut messages, id, &folder, turn_id, items);
+        entries.extend(messages);
     }
     Ok(Page {
         session: info,

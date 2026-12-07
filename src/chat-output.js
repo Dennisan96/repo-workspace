@@ -226,14 +226,22 @@ export function mountChatOutput(root,read,{autoLoad=true}={}) {
         const index=images.push({...part,caption})-1
         return '<span data-chat-image="'+index+'"></span>'
       }}
-      const template=el('template')
-      template.innerHTML=assistantMarkdown.render(item.text || '',env)
-      for (const placeholder of template.content.querySelectorAll('[data-chat-image]')) {
-        const index=Number(placeholder.dataset.chatImage)
-        placeholder.replaceWith(thumb(images[index],item.id+':markdown:'+index))
+      const markdownFragment=text=>{
+        const template=el('template')
+        template.innerHTML=assistantMarkdown.render(text,env)
+        for (const placeholder of template.content.querySelectorAll('[data-chat-image]')) {
+          const index=Number(placeholder.dataset.chatImage)
+          placeholder.replaceWith(thumb(images[index],item.id+':markdown:'+index))
+        }
+        return template.content
       }
-      content.append(template.content)
-      appendParts(content,(item.parts || []).filter(part=>!part.imageId || !shown.has(part.imageId)),item,thumb)
+      const parts=item.parts || []
+      if (!parts.some(part=>part.type==='text')) content.append(markdownFragment(item.text || ''))
+      const fragments=parts.map(part=>part.type==='text' ? markdownFragment(part.text) : null)
+      parts.forEach((part,index)=>{
+        if (fragments[index]) content.append(fragments[index])
+        else if (part.type==='image' && !shown.has(part.imageId)) content.append(thumb(part,item.id+':part:'+part.slot))
+      })
       return content
     })
   }
@@ -247,8 +255,11 @@ export function mountChatOutput(root,read,{autoLoad=true}={}) {
     }),
     renderUser:(scope,item)=>render(scope,thumb=>{
       const content=document.createDocumentFragment()
-      content.append(item.text || '')
-      appendParts(content,item.parts,item,thumb)
+      if (!item.parts.some(part=>part.type==='text')) content.append(item.text || '')
+      for (const part of item.parts) {
+        if (part.type==='text') content.append(el('div','',part.text))
+        else if (part.type==='image') content.append(thumb(part,item.id+':part:'+part.slot))
+      }
       return content
     }),
     renderSent:(scope,item)=>render(scope,thumb=>{

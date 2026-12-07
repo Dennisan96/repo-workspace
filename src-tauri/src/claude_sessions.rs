@@ -357,10 +357,18 @@ impl Transcript {
             let kind = entry["type"].as_str().unwrap_or_default();
             let content = &entry["message"]["content"];
             let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
-            let parts = media::blocks(content)
-                .into_iter()
-                .filter(|part| matches!(part.content, Content::Image { .. }))
-                .collect::<Vec<_>>();
+            let mut parts = media::message_blocks(content);
+            if parts
+                .iter()
+                .any(|part| matches!(part.content, Content::Image { .. }))
+            {
+                parts.retain(|part| match &part.content {
+                    Content::Text(text) => visible_text(text),
+                    Content::Image { .. } => true,
+                });
+            } else {
+                parts.clear();
+            }
             let text = text_content(&entry, 12_000);
             if kind == "user" && (text.is_some() || !parts.is_empty()) || turn.is_empty() {
                 turn = id.into();
@@ -652,6 +660,14 @@ fn short_text(text: &str, limit: usize) -> String {
         .collect()
 }
 
+fn visible_text(block: &str) -> bool {
+    let trimmed = block.trim();
+    !trimmed.is_empty()
+        && !["<local-command-", "<command-name>", "<system-reminder>"]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+}
+
 fn text_content(entry: &Value, limit: usize) -> Option<String> {
     if entry["isMeta"] == true || entry["isCompactSummary"] == true {
         return None;
@@ -668,17 +684,14 @@ fn text_content(entry: &Value, limit: usize) -> Option<String> {
     };
     let mut output = String::new();
     for block in blocks {
-        let trimmed = block.trim();
-        if trimmed.is_empty()
-            || ["<local-command-", "<command-name>", "<system-reminder>"]
-                .iter()
-                .any(|prefix| trimmed.starts_with(prefix))
-        {
+        if !visible_text(block) {
             continue;
         }
         if !output.is_empty() {
             output.push('\n');
         }
+        let clean = crate::output_images::redact_inline_markdown(block);
+        let block = clean.as_deref().unwrap_or(block);
         let mut end = block.len().min(limit.saturating_sub(output.len()));
         while !block.is_char_boundary(end) {
             end -= 1;

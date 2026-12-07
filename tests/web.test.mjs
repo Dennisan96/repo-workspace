@@ -2093,12 +2093,20 @@ test('native history previews scoped pictures and atomically attaches paged Code
     const childPicture=await png(320,'Child analysis')
     const source=join(repo,'delivery-overview.png')
     await writeFile(source,Buffer.from(mainPicture,'base64'))
+    const savedDir=join(repo,'generated_images',ids.codex)
+    const savedCover=join(savedDir,'cover.png')
+    await mkdir(savedDir,{recursive:true})
+    await writeFile(savedCover,Buffer.from(mainPicture,'base64'))
     const codex=join(dir,'codex-transcript')
     const codexTurns=[
-      {id:'older',items:[{type:'userMessage',id:'start',content:[{type:'text',text:'Original Codex question'}]}]},
+      {id:'older',items:[{type:'userMessage',id:'start',content:[
+        {type:'text',text:'Original Codex question'},
+        {type:'image',url:'data:image/png;base64,'+mainPicture},
+        {type:'text',text:'End of original question'},
+      ]}]},
       {id:'recent',items:[
         {type:'userMessage',id:'user',content:[{type:'text',text:'Recover the delivery overview'}]},
-        {type:'agentMessage',id:'answer',text:'The **delivery overview** is ready.\n\n![Workspace overview](delivery-overview.png)\n\n![Deleted chart](not-there.png)'},
+        {type:'agentMessage',id:'answer',phase:'final_answer',text:'The **delivery overview** is ready.\n\n![Workspace overview](delivery-overview.png)\n\n![Deleted chart](not-there.png)\n\n![Cover chart]('+savedCover+')'},
         {type:'mcpToolCall',id:'mixed',server:'example',tool:'inspect_batch',status:'completed',result:{content:[
           {type:'text',text:'Report before image'},
           {type:'image',mimeType:'image/png',data:childPicture,annotations:{title:'Batch image'}},
@@ -2108,6 +2116,7 @@ test('native history previews scoped pictures and atomically attaches paged Code
           {type:'text',text:'{"content":[{"type":"image","data":"[30 chars truncated…]'},
         ]}},
         {type:'imageGeneration',id:'unavailable',status:'completed',fileId:'provider-reference-only'},
+        {type:'imageGeneration',id:'cover',status:'completed',savedPath:savedCover},
         {type:'collabAgentToolCall',id:'spawn',tool:'spawnAgent',status:'completed',senderThreadId:ids.codex,receiverThreadIds:[ids.child]},
       ]},
     ]
@@ -2126,7 +2135,9 @@ test('native history previews scoped pictures and atomically attaches paged Code
       cl.push({uuid:randomUUID(),parentUuid:cl.at(-1)?.uuid || null,type:kind,sessionId:ids.claude,cwd:repo,message:{content},...extra})
     }
     add('user','Original Claude question')
-    for (let i=1;i<=24;i++) add(i%2 ? 'assistant' : 'user','History entry '+i)
+    for (let i=1;i<=240;i++) add(i%2 ? 'assistant' : 'user','History entry '+i)
+    const inlineExample='Embedded chart ![inline chart](data:image/png;base64,'+'A'.repeat(75*1024)+') end.'
+    add('assistant',inlineExample)
     add('assistant',[{type:'text',text:'The **delivery overview** is ready.\n\n![Workspace overview](delivery-overview.png)'},
       {type:'tool_use',id:'agent-call',name:'Agent',input:{prompt:'Check child details'}}])
     add('user',[{type:'tool_result',tool_use_id:'agent-call',content:'Child result ready'}],{toolUseResult:{agentId:'native-child'}})
@@ -2137,6 +2148,8 @@ test('native history previews scoped pictures and atomically attaches paged Code
       message:{content:[
         {type:'text',text:'The child checked the delivery stages.'},
         {type:'image',annotations:{title:'Claude child picture'},source:{type:'base64',media_type:'image/png',data:childPicture}},
+        {type:'text',text:'After the **child chart**.'},
+        {type:'text',text:inlineExample},
       ]},
     }])
     await chooseWorkspacePath(page,repo)
@@ -2163,6 +2176,18 @@ test('native history previews scoped pictures and atomically attaches paged Code
       const picture=provider==='codex' ? 'Generated image' : 'Claude child picture'
       const child=picker.locator('.existing-session-message.child').filter({hasText:'The child checked the delivery stages.'})
       await child.waitFor()
+      if (provider==='claude') {
+        const ordered=(await child.locator('.message-body > *').allTextContents()).map(text=>text.trim())
+        assert.deepEqual(ordered.slice(0,3),['The child checked the delivery stages.','Claude child picture','After the child chart.'])
+        assert.match(ordered[3],/^Embedded chart .* end\.$/)
+        assert.ok(!ordered[3].includes('data:image'))
+        assert.equal(await child.locator('strong').getByText('child chart',{exact:true}).count(),1)
+      } else {
+        assert.equal(await child.getByRole('button',{name:'View Generated image',exact:true}).count(),1)
+        const answer=picker.locator('.existing-session-message.assistant:not(.child)').filter({hasText:'The delivery overview is ready.'})
+        assert.equal(await answer.getByRole('button',{name:'View Cover chart',exact:true}).count(),1)
+        assert.equal(await picker.locator('.existing-session-message.assistant:not(.child)').getByRole('button',{name:'View Generated image',exact:true}).count(),0)
+      }
       const {trigger,imageDialog}=await view(picker.locator('.existing-session-message.child'),picture,320)
       const bounds=await imageDialog.boundingBox()
       assert.ok(bounds.x>=0 && bounds.x+bounds.width<=page.viewportSize().width+1)
@@ -2180,7 +2205,6 @@ test('native history previews scoped pictures and atomically attaches paged Code
         await missing.getByText('Image content is unavailable.',{exact:true}).waitFor()
         await page.keyboard.press('Escape')
         await missing.waitFor({state:'hidden'})
-
       }
       await exact(picker,'Saved sessions').click()
       assert.equal(await picker.locator('.chat-image-viewer').count(),0)
@@ -2192,25 +2216,37 @@ test('native history previews scoped pictures and atomically attaches paged Code
 
       await open.click()
       await picker.getByRole('button',{name:new RegExp(label)}).click()
-      if (provider==='codex') {
-        const changed=structuredClone(codexTurns)
-        changed[1].items[2].result.content[1].data=mainPicture
-        await exact(picker,'Continue session').waitFor()
-        await writeLines(codex,changed)
-        await exact(picker,'Continue session').click()
-        await picker.getByRole('status').getByText(/session history changed/i).waitFor()
-        assert.equal(db('SELECT count(*) FROM session_images'),before)
-        await writeLines(codex,codexTurns)
-      }
       const first=picker.locator('.existing-session-message').first()
       const anchor=await first.elementHandle()
       const older=exact(picker,'Load earlier messages')
       await older.waitFor()
+      await first.scrollIntoViewIfNeeded()
       const viewBefore=await anchor.evaluate(el=>el.getBoundingClientRect().top)
+      assert.ok(viewBefore>=0 && viewBefore<page.viewportSize().height)
       await older.click()
-      await picker.locator('#external-session-messages .message-body').getByText(provider==='codex' ? 'Original Codex question' : 'Original Claude question',{exact:true}).waitFor()
+      const oldest=picker.locator('#external-session-messages .message-body').getByText(provider==='codex' ? 'Original Codex question' : 'Original Claude question',{exact:true})
+      if (provider==='claude') {
+        for (let i=0;i<9;i++) {
+          await page.waitForFunction(()=>!document.getElementById('older-external-messages').disabled)
+          await older.click()
+        }
+      }
+      await oldest.waitFor()
       const viewAfter=await anchor.evaluate(el=>el.getBoundingClientRect().top)
-      assert.ok(Math.abs(viewAfter-viewBefore)<4)
+      assert.ok(Math.abs(viewAfter-viewBefore)<4,provider+' reading position moved from '+viewBefore+' to '+viewAfter)
+      if (provider==='codex') {
+        const original=picker.locator('.existing-session-message.user').filter({hasText:'Original Codex question'})
+        assert.deepEqual((await original.locator('.message-body > *').allTextContents()).map(text=>text.trim()),
+          ['Original Codex question','Attached image','End of original question'])
+        const changed=structuredClone(codexTurns)
+        changed[1].items[2].result.content[1].data=mainPicture
+        await writeLines(codex,changed)
+        await exact(picker,'Continue session').click()
+        await picker.getByRole('status').getByText(/session history changed/i).waitFor()
+        assert.equal(db('SELECT count(*) FROM session_images'),before)
+        assert.equal(db("SELECT count(*) FROM chats WHERE json_extract(data,'$.external')"),'0')
+        await writeLines(codex,codexTurns)
+      }
       await exact(picker,'Continue session').click()
       await picker.waitFor({state:'hidden'})
       await page.locator('#messages').getByText(provider==='codex' ? 'Original Codex question' : 'Original Claude question',{exact:true}).waitFor()
@@ -2220,6 +2256,10 @@ test('native history previews scoped pictures and atomically attaches paged Code
       await page.keyboard.press('Escape')
       await workspaceImage.imageDialog.waitFor({state:'hidden'})
       if (provider==='codex') {
+        assert.equal(await page.locator('#messages').getByRole('button',{name:'View Generated image',exact:true}).count(),0)
+        const original=page.locator('#messages .message-body').filter({hasText:'Original Codex question'})
+        assert.deepEqual((await original.locator(':scope > *').allTextContents()).map(text=>text.trim()),
+          ['Original Codex question','Attached image','End of original question'])
         await page.getByRole('button',{name:'New agent session',exact:true}).click()
         await chooseWorkspacePath(page,repo)
       }

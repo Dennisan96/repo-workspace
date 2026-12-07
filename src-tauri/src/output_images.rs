@@ -10,6 +10,7 @@ use std::{
 };
 
 mod markdown;
+pub(crate) use markdown::capture_item as capture_item_markdown;
 pub use markdown::{
     capture as capture_markdown, native_sources as native_markdown,
     redact_inline as redact_inline_markdown,

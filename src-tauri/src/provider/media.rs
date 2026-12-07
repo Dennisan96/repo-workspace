@@ -50,7 +50,21 @@ pub(crate) fn text(text: &str) -> Content {
     })
 }
 
+pub(crate) fn message_text(raw: &str) -> Content {
+    // Redact whole destinations before clipping can remove their closing delimiter.
+    let clean = crate::output_images::redact_inline_markdown(raw);
+    text(clean.as_deref().unwrap_or(raw))
+}
+
+pub(crate) fn message_blocks(content: &Value) -> Vec<Part> {
+    blocks_with(content, message_text)
+}
+
 pub(crate) fn blocks(content: &Value) -> Vec<Part> {
+    blocks_with(content, text)
+}
+
+fn blocks_with(content: &Value, text: fn(&str) -> Content) -> Vec<Part> {
     if let Some(raw) = content.as_str().filter(|text| !text.is_empty()) {
         return vec![part(0, text(raw))];
     }
