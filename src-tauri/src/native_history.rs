@@ -308,7 +308,7 @@ fn attached(
 ) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT sc.session FROM session_catalog sc JOIN chats c USING(session)
+            "SELECT sc.session FROM session_catalog sc JOIN chat_records c USING(session)
          JOIN bindings b USING(session) LEFT JOIN folder_identities f USING(session)
          LEFT JOIN session_management m USING(session)
          WHERE sc.started AND m.deleted_at IS NULL AND b.folder=?1 AND (f.identity=?2 OR f.identity IS NULL)
@@ -414,7 +414,7 @@ pub fn attach(
     )?;
     let title = title.context("The provider did not return a session title.")?;
     let chat = json!({"remote":upstream,"commands":[],"items":items,"title":title,"harness":kind.as_str(),"external":true});
-    tx.execute("INSERT INTO chats VALUES (?,?)", (&id, chat.to_string()))?;
+    session_store::save_chat(&tx, &id, &Value::Null, &chat)?;
     let record = session_store::upsert_session(
         &tx,
         &id,

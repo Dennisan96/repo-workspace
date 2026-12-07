@@ -324,6 +324,24 @@ mod tests {
         let mut reloaded = session_store::read(&db, "chat")?;
         assert!(attach(&db, "chat", &mut reloaded)?.is_empty());
         assert!(publish(&mut db, "chat", "turn", request("<figure>29 ms</figure>")).is_err());
+        drop(db);
+
+        assert!(session_store::downgrade(root.path())?);
+        let legacy = crate::store::connect(&session_store::db_path(root.path()))?;
+        let raw: String =
+            legacy.query_row("SELECT data FROM chats WHERE session='chat'", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(serde_json::from_str::<Value>(&raw)?, reloaded.chat);
+        assert_eq!(
+            read(&legacy, "chat", &id)?["html"],
+            "<figure>29 ms</figure>"
+        );
+        drop(legacy);
+
+        let db = session_store::open(root.path())?;
+        assert_eq!(session_store::read(&db, "chat")?.chat, reloaded.chat);
+        assert_eq!(read(&db, "chat", &id)?["html"], "<figure>29 ms</figure>");
         db.execute("DELETE FROM session_visuals WHERE id=?", [&id])?;
         assert!(read(&db, "chat", &id).is_err());
         let reloaded = session_store::read(&db, "chat")?;

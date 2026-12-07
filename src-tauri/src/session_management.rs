@@ -100,7 +100,7 @@ pub fn manage(root: &Path, session: &str, operation: Operation) -> Result<Value>
                 ("chat_heads", "session"),
                 ("turn_runs", "session"),
                 ("unread_completions", "session"),
-                ("chats", "session"),
+                ("chat_records", "session"),
                 ("transcripts", "session"),
                 ("bindings", "session"),
                 ("artifact_paths", "session"),

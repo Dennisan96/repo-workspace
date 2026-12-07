@@ -443,7 +443,7 @@ fn concurrent_store_open_upgrades_legacy_schema_and_reopens_during_a_write() -> 
         let writer = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let reopened = folders(root.path())?;
         let saved: bool = reopened.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chats WHERE session='old-chat')",
+            "SELECT EXISTS(SELECT 1 FROM chat_records WHERE session='old-chat')",
             [],
             |row| row.get(0),
         )?;
@@ -469,6 +469,7 @@ fn desktop_quit_waits_for_a_busy_workspace_to_check_for_live_turns() -> Result<(
 fn upgrade_keeps_existing_comment_replies_and_adds_agent_settings() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = folders(root.path())?;
+    assert!(session_store::downgrade(root.path())?);
     db.execute_batch("DROP TABLE session_agent_settings; PRAGMA user_version=2;")?;
     for (run, state) in [("a", "completed"), ("b", "interrupted")] {
         let reference = json!({"id":run,"comment":"Why?","docId":"draft"});
@@ -503,6 +504,7 @@ fn durable_comment_upgrade_preserves_agent_reply_and_legacy_fallback_versions() 
 fn check_durable_comment_upgrade(version: i64) -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = folders(root.path())?;
+    assert!(session_store::downgrade(root.path())?);
     db.execute_batch(
         "DROP TRIGGER record_comment_resolution;
          DROP TRIGGER record_comment_reopen;
@@ -1577,7 +1579,10 @@ fn multi_chat_cross_harness_attachment_and_multi_doc_switching_preserve_shared_s
         codex_snap["addressed_comments"][0]["comment_id"],
         "shared-comment-1"
     );
-    assert_eq!(codex_snap["addressed_comments"][1]["reply_id"], reply["reply_id"]);
+    assert_eq!(
+        codex_snap["addressed_comments"][1]["reply_id"],
+        reply["reply_id"]
+    );
     assert_eq!(codex_snap["addressed_comments"][1]["reply"], reply["reply"]);
 
     // Chat 1 opens a SECOND document docs/rollout.md in the SAME chat (no error!).
@@ -1798,7 +1803,9 @@ fn queue_test_message(
 #[test]
 fn queue_migration_preserves_the_legacy_item_and_pause() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
+    let item = submission(&fixture, NEXT_RUN, 0);
     let mut db = folders(&fixture.data)?;
+    assert!(session_store::downgrade(&fixture.data)?);
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "DROP TABLE session_followups;
@@ -1809,7 +1816,6 @@ fn queue_migration_preserves_the_legacy_item_and_pause() -> Result<()> {
             submission TEXT NOT NULL, draft TEXT NOT NULL, attempt_run TEXT, blocked TEXT
          );",
     )?;
-    let item = submission(&fixture, NEXT_RUN, 0);
     tx.execute(
         "INSERT INTO session_followups VALUES (?,?,?,?,?,?,?)",
         rusqlite::params![
@@ -1834,6 +1840,7 @@ fn queue_migration_preserves_the_legacy_item_and_pause() -> Result<()> {
     let saved = session_followup::queued(&reopened, CHAT, None)?.context("missing migrated row")?;
     assert_eq!(saved.attempt_run.as_deref(), Some(NEXT_RUN));
     assert_eq!(saved.submission.user_item, item.user_item);
+    assert!(session_store::downgrade(&fixture.data)?);
     reopened.execute_batch(
         "ALTER TABLE session_followups DROP COLUMN steer_for_run; PRAGMA user_version=6;",
     )?;
@@ -2271,6 +2278,7 @@ fn claude_steer_preserves_partial_text_and_prioritizes_the_followup_unless_stopp
 fn existing_v7_workspace_can_finish_a_turn_after_the_output_image_upgrade() -> Result<()> {
     let fixture = WorkspaceFixture::new()?;
     let db = folders(&fixture.data)?;
+    assert!(session_store::downgrade(&fixture.data)?);
     db.execute_batch("DROP TABLE preview_receipts; PRAGMA user_version=7;")?;
     drop(db);
 
@@ -2301,6 +2309,7 @@ fn unread_completions_survive_upgrade_restart_and_stale_acknowledgements() -> Re
     };
     let (mut db, claim, start) = fixture.claim(&submission(&fixture, RUN, 0))?;
     let revision = finish(&mut db, CHAT, &start)?;
+    assert!(session_store::downgrade(&fixture.data)?);
     db.execute_batch("DROP TABLE unread_completions; PRAGMA user_version=8;")?;
     drop((claim, db));
 
@@ -2396,6 +2405,246 @@ fn unread_completions_survive_upgrade_restart_and_stale_acknowledgements() -> Re
 }
 
 #[test]
+fn turn_saves_convert_a_legacy_chat_and_write_only_changed_item_positions() -> Result<()> {
+    let fixture = WorkspaceFixture::new()?;
+    let mut db = folders(&fixture.data)?;
+    let legacy = json!({
+        "title": "Saved conversation", "harness": "codex",
+        "items": [
+            {"id": "duplicate", "kind": "user", "text": "Question", "images": [{"id": "attachment", "name": "chart.png"}]},
+            {"id": "duplicate", "kind": "assistant", "text": "Answer"},
+            {"kind": "activity", "state": "Done"},
+        ]
+    });
+    let imported = session_store::import(&mut db, CHAT, &legacy.to_string(), Some(0))?;
+    assert_eq!(imported.chat, legacy);
+    assert!(session_store::downgrade(&fixture.data)?);
+    drop(db);
+
+    let (mut db, _claim, initial) = fixture.claim(&submission(&fixture, RUN, imported.revision))?;
+    assert_eq!(initial.chat, legacy);
+    db.execute_batch(
+        "CREATE TEMP TABLE item_writes(operation TEXT, position INTEGER);
+         CREATE TEMP TRIGGER item_insert AFTER INSERT ON main.chat_items
+         BEGIN INSERT INTO item_writes VALUES ('insert', new.position); END;
+         CREATE TEMP TRIGGER item_update AFTER UPDATE ON main.chat_items
+         BEGIN INSERT INTO item_writes VALUES ('update', new.position); END;
+         CREATE TEMP TRIGGER item_delete AFTER DELETE ON main.chat_items
+         BEGIN INSERT INTO item_writes VALUES ('delete', old.position); END;",
+    )?;
+    let writes = |db: &rusqlite::Connection| -> Result<Vec<(String, i64)>> {
+        let mut stmt = db.prepare("SELECT operation, position FROM item_writes ORDER BY rowid")?;
+        let written = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        db.execute("DELETE FROM item_writes", [])?;
+        Ok(written)
+    };
+    let mut accepted = initial.clone();
+    accepted.accept("codex", false);
+    db.execute_batch(
+        "CREATE TEMP TRIGGER fail_conversion BEFORE INSERT ON main.chat_items
+         WHEN new.position=2 BEGIN SELECT RAISE(ABORT, 'conversion interrupted'); END;",
+    )?;
+    assert!(
+        session_store::update(&mut db, CHAT, &initial, &mut accepted)
+            .unwrap_err()
+            .to_string()
+            .contains("conversion interrupted")
+    );
+    assert!(writes(&db)?.is_empty());
+    let reopened = folders(&fixture.data)?;
+    assert!(session_store::read(&reopened, CHAT)? == initial);
+    assert_eq!(
+        reopened.query_row(
+            "SELECT count(*) FROM chat_item_layouts WHERE session=?",
+            [CHAT],
+            |row| row.get::<_, usize>(0),
+        )?,
+        0
+    );
+    drop(reopened);
+    db.execute_batch("DROP TRIGGER fail_conversion")?;
+    session_store::update(&mut db, CHAT, &initial, &mut accepted)?;
+    assert_eq!(
+        writes(&db)?,
+        (0..4)
+            .map(|position| ("insert".into(), position))
+            .collect::<Vec<_>>()
+    );
+    let stored_metadata: String = db.query_row(
+        "SELECT data FROM chat_records WHERE session=?",
+        [CHAT],
+        |row| row.get(0),
+    )?;
+    assert!(serde_json::from_str::<Value>(&stored_metadata)?
+        .get("items")
+        .is_none());
+    assert!(session_store::read(&db, CHAT)? == accepted);
+
+    db.execute(
+        "INSERT INTO session_images VALUES (?, 'attachment', 'chart.png', 'image/png', x'00', 0, 0)",
+        [CHAT],
+    )?;
+    crate::session_images::delete_if_unused(&db, CHAT, &accepted.chat["items"][0])?;
+    assert!(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_images WHERE session=? AND id='attachment')",
+        [CHAT],
+        |row| row.get::<_, bool>(0)
+    )?);
+
+    let reply = json!({"id":format!("{RUN}:reply"),"kind":"assistant","text":"Latest"});
+    let mut appended = accepted.clone();
+    assert!(appended.publish(reply.clone(), false).is_some());
+    session_store::update(&mut db, CHAT, &accepted, &mut appended)?;
+    assert_eq!(writes(&db)?, [("insert".into(), 4)]);
+    let mut streamed = appended.clone();
+    assert!(streamed.publish(reply, true).is_some());
+    session_store::update(&mut db, CHAT, &appended, &mut streamed)?;
+    assert_eq!(writes(&db)?, [("update".into(), 4)]);
+
+    let mut stale = appended.clone();
+    stale.chat["items"][0]["text"] = json!("Stale change");
+    assert!(session_store::update(&mut db, CHAT, &appended, &mut stale).is_err());
+    assert!(writes(&db)?.is_empty());
+    assert!(session_store::read(&db, CHAT)? == streamed);
+
+    let mut edited = streamed.clone();
+    let items = edited.chat["items"].as_array_mut().unwrap();
+    items.swap(0, 1);
+    items[1]["text"] = json!("Updated question");
+    items.pop();
+    session_store::update(&mut db, CHAT, &streamed, &mut edited)?;
+    assert_eq!(
+        writes(&db)?,
+        [
+            ("update".into(), 0),
+            ("update".into(), 1),
+            ("delete".into(), 4)
+        ]
+    );
+    drop(db);
+    assert!(session_store::read(&folders(&fixture.data)?, CHAT)? == edited);
+    let raw = fixture.call("read_chat", json!({}))?;
+    assert_eq!(
+        serde_json::from_str::<Value>(raw.as_str().unwrap())?,
+        edited.chat
+    );
+    Ok(())
+}
+
+#[test]
+fn transcript_schema_migration_rolls_back_and_retries_on_reopen() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = folders(root.path())?;
+    assert!(session_store::downgrade(root.path())?);
+    let saved = r#"{"title":"Before upgrade","items":[{"text":"Original"}]}"#;
+    db.execute("INSERT INTO chats VALUES ('legacy',?)", [saved])?;
+    // Fail after the compatibility tables have been renamed.
+    db.execute_batch("CREATE TABLE chat_items (fixture INTEGER);")?;
+    assert!(folders(root.path()).is_err());
+    let reopened = store::connect(&session_store::db_path(root.path()))?;
+    assert_eq!(store::schema_version(&reopened)?, 9);
+    let legacy: String =
+        reopened.query_row("SELECT data FROM chats WHERE session='legacy'", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(legacy, saved);
+    reopened.prepare("SELECT source FROM migrated_sources")?;
+    assert!(reopened
+        .prepare("SELECT session FROM chat_item_layouts")
+        .is_err());
+    reopened.execute_batch("DROP TABLE chat_items")?;
+    let upgraded = folders(root.path())?;
+    assert_eq!(store::schema_version(&upgraded)?, 10);
+    assert_eq!(
+        session_store::read_chat_data(&upgraded, "legacy")?.as_deref(),
+        Some(saved)
+    );
+    Ok(())
+}
+
+#[test]
+fn downgrade_restores_current_transcripts_and_allows_prior_writes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = folders(root.path())?;
+    let first = json!({"items":[{"id":"image","images":[{"id":"blob"}]},null],"title":"first"});
+    let second = json!({"items":[{"text":"second"}],"metadata":{"unknown":37}});
+    for (session, chat) in [("a", &first), ("b", &second)] {
+        session_store::import(&mut db, session, &chat.to_string(), Some(0))?;
+    }
+    db.execute_batch(
+        "INSERT INTO chat_records VALUES ('untouched', '{\"items\":[{}]}');
+         INSERT INTO session_images VALUES ('a','blob','chart.png','image/png',x'000102',0,0);
+         INSERT INTO chat_heads VALUES ('a', 12, NULL);
+         CREATE TRIGGER abort_downgrade BEFORE UPDATE ON chat_records WHEN new.session='b'
+         BEGIN SELECT RAISE(ABORT, 'downgrade interrupted'); END;",
+    )?;
+    // The previous binary checks migrated_sources even with user_version=10.
+    let prior_open = |db: &rusqlite::Connection| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM migrated_sources WHERE source = 'legacy:workspace-files-v1')",
+            [], |row| row.get::<_, bool>(0),
+        )
+    };
+    let prior_write = |db: &rusqlite::Connection, chat: &Value| {
+        db.execute(
+            "INSERT INTO chats VALUES (?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data",
+            ["a", &chat.to_string()],
+        )
+    };
+    assert!(prior_open(&db).is_err());
+    assert!(prior_write(&db, &json!({"items":[]})).is_err());
+    assert!(session_store::downgrade(root.path())
+        .unwrap_err()
+        .to_string()
+        .contains("downgrade interrupted"));
+    let reopened = folders(root.path())?;
+    assert_eq!(store::schema_version(&reopened)?, 10);
+    assert_eq!(session_store::read(&reopened, "a")?.chat, first);
+    assert!(prior_open(&reopened).is_err());
+    let split_metadata: String = reopened.query_row(
+        "SELECT data FROM chat_records WHERE session='a'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(serde_json::from_str::<Value>(&split_metadata)?
+        .get("items")
+        .is_none());
+    reopened.execute_batch("DROP TRIGGER abort_downgrade")?;
+
+    assert!(session_store::downgrade(root.path())?);
+    assert!(!session_store::downgrade(root.path())?);
+    let legacy = store::connect(&session_store::db_path(root.path()))?;
+    assert!(prior_open(&legacy)?);
+    assert_eq!(store::schema_version(&legacy)?, 9);
+    for (session, expected) in [
+        ("a", first),
+        ("b", second),
+        ("untouched", json!({"items":[{}]})),
+    ] {
+        let data: String =
+            legacy.query_row("SELECT data FROM chats WHERE session=?", [session], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(serde_json::from_str::<Value>(&data)?, expected);
+    }
+    let bytes: Vec<u8> = legacy.query_row(
+        "SELECT bytes FROM session_images WHERE session='a' AND id='blob'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(bytes, [0, 1, 2]);
+    let newer = json!({"items":[{"text":"Saved by the older app"}]});
+    prior_write(&legacy, &newer)?;
+    let upgraded_again = folders(root.path())?;
+    let snapshot = session_store::read(&upgraded_again, "a")?;
+    assert_eq!(snapshot.chat, newer);
+    assert_eq!(snapshot.revision, 12);
+    Ok(())
+}
+
+#[test]
 fn output_image_slots_survive_rollback_replay_source_rename_and_restart() -> Result<()> {
     use crate::output_images::{Content, Output, Part, Source, Unavailable};
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -2483,7 +2732,7 @@ fn output_image_slots_survive_rollback_replay_source_rename_and_restart() -> Res
                  next: &mut session_store::Snapshot| {
         session_store::update_with_output(db, CHAT, previous, next, folder, &outputs)
     };
-    db.execute_batch("CREATE TRIGGER force_output_rollback BEFORE INSERT ON chats BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;")?;
+    db.execute_batch("CREATE TRIGGER force_output_rollback BEFORE INSERT ON chat_items BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;")?;
     assert!(write(&mut db, &original, &mut snapshot)
         .unwrap_err()
         .to_string()
@@ -2686,7 +2935,10 @@ fn completed_markdown_images_reuse_only_authorized_native_images() -> Result<()>
     assert!(active.chat["items"][1]["markdownImages"].is_null());
     let mut complete = active.clone();
     complete.chat["items"][1]["parts"][0]["sourcePath"] = json!(outside);
-    fs::write(&outside, "The provider replaced the file after saving its output.")?;
+    fs::write(
+        &outside,
+        "The provider replaced the file after saving its output.",
+    )?;
     complete.finish(session_store::Status::Completed, None);
     session_store::update_with_output(&mut db, CHAT, &active, &mut complete, folder, &[])?;
     let item = &complete.chat["items"][1];

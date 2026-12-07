@@ -60,6 +60,19 @@ To pick up a saved local conversation, select its original folder and coding age
 
 To take a saved chat to Codex or Claude Code, choose **Continue in terminal** in the composer. Save the committed document to Markdown from this dialog when needed, then give the agent the displayed repository path. Prepare and copy the command into a local terminal to open the saved conversation in its original folder. Exit the terminal session and choose **Return to chat** to bring new messages into the same chat. Repo Workspace pauses chat sends during the handoff and keeps your draft and attachments. Close independently opened copies of the provider conversation before switching clients. If the provider transcript is missing or has changed, **End handoff** releases the handoff and keeps the saved conversation ID.
 
+## Return to the previous app version
+
+The previous version reports `no such table: migrated_sources` if it opens a workspace after the transcript storage upgrade. Quit Repo Workspace and stop any web server using the same data folder. Before replacing the app, run the following command with the **new** app still installed.
+
+```sh
+"/Applications/Repo Workspace.app/Contents/MacOS/repo-workspace" --downgrade-sessions \
+  "$HOME/Library/Application Support/org.repo-workspace.desktop"
+```
+
+For a web workspace, pass the web data folder instead. The default is `~/Library/Application Support/org.repo-workspace.web`. From the newer source checkout, use `cargo run --manifest-path src-tauri/Cargo.toml -- --downgrade-sessions <data-folder>` after building the frontend.
+
+The command restores the latest saved chats for the previous version, including attachment references, in the existing database. Once it reports success, open the previous app. Opening the newer app again upgrades the database again.
+
 ## How coding harnesses connect
 
 The macOS app and browser display the same conversation, tool activity, and approval controls through a shared Rust implementation. Codex runs through its app-server protocol and Claude Code runs through its JSON message interface. Both use the installed harness and its account.

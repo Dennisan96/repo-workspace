@@ -179,12 +179,12 @@ fn list<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn comments_use_the_pinned_document_and_upgrade_existing_workspaces() -> Result<()> {
-        let mut db = store::open(Path::new(":memory:"))?;
-        session_store::ensure_schema(&db)?;
+        let root = tempfile::tempdir()?;
+        let mut db = session_store::open(root.path())?;
+        assert!(session_store::downgrade(root.path())?);
         db.execute_batch("DROP TABLE doc_comment_replies; PRAGMA user_version = 3;")?;
         store::create_document_in(
             &mut db, "original", "/project", "codex", "draft", "Original", "Text",
