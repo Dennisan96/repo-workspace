@@ -28,7 +28,7 @@ function visualFrame(title) {
   return frame
 }
 
-export function mountChatVisuals(root,read,scroll) {
+export function mountChatVisuals(read,scroll) {
   const views=new Map()
   let active
   const observer=new IntersectionObserver(entries=>{
@@ -42,19 +42,18 @@ export function mountChatVisuals(root,read,scroll) {
   const theme=new MutationObserver(()=>{
     for (const view of views.values()) {
       if (!view.content) continue
-      const source=documentFor(view.content)
-      view.frame.srcdoc=source
-      if (active?.view===view) active.frame.srcdoc=source
+      view.frame.srcdoc=documentFor(view.content)
     }
   })
   theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']})
 
   function close(restore=true) {
     if (!active) return
-    const {dialog,view,anchor}=active
+    const {view,anchor}=active
     active=null
-    dialog.close()
-    dialog.remove()
+    view.dialog.close()
+    view.dialog.setAttribute('role','group')
+    view.dialog.open=true
     if (restore && view.card.isConnected) {
       view.expand.focus({preventScroll:true})
       scroll.restore({...anchor,pinned:false})
@@ -63,25 +62,32 @@ export function mountChatVisuals(root,read,scroll) {
 
   function open(view) {
     if (active || !view.content) return
+    active={view,anchor:scroll.capture()}
+    scroll.pause()
+    // Promote the existing frame so local controls retain their state.
+    view.dialog.open=false
+    view.dialog.removeAttribute('role')
+    view.dialog.showModal()
+    view.dismiss.focus({preventScroll:true})
+  }
+
+  function viewer(view,frame) {
     const dialog=element('dialog','chat-image-viewer chat-visual-viewer')
     dialog.setAttribute('aria-label',view.title)
+    dialog.setAttribute('role','group')
+    dialog.open=true
     const header=element('header','chat-image-viewer-header')
     const dismiss=button('Close',()=>close())
-    dismiss.autofocus=true
     header.append(element('h2','',view.title),dismiss)
-    const frame=visualFrame(view.title)
-    frame.srcdoc=documentFor(view.content)
-    dialog.style.setProperty('--visual-height',view.card.style.getPropertyValue('--visual-height'))
     dialog.append(header,frame)
     dialog.addEventListener('cancel',event=>{
       event.preventDefault()
       close()
     })
     dialog.onclick=event=>{if (event.target===dialog) close()}
-    active={dialog,frame,view,anchor:scroll.capture()}
-    scroll.pause()
-    root.append(dialog)
-    dialog.showModal()
+    view.dismiss=dismiss
+    view.dialog=dialog
+    return dialog
   }
 
   async function load(view) {
@@ -98,7 +104,7 @@ export function mountChatVisuals(root,read,scroll) {
       view.frame=frame
       const retryFocused=document.activeElement===view.retry
       view.stage.classList.remove('chat-visual-placeholder')
-      view.stage.replaceChildren(frame)
+      view.stage.replaceChildren(viewer(view,frame))
       view.expand.hidden=false
       if (retryFocused) view.expand.focus({preventScroll:true})
     } catch {

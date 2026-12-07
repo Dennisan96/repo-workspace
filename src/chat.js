@@ -46,7 +46,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   const output=mountChatOutput(root,readImage)
   const toolHistory=mountToolHistory(list,output)
   const scroll=mountChatScroll(list,$('jump-to-latest'),list,()=>!output.open)
-  const visuals=mountChatVisuals(root,id=>call('read_session_visual',{id}),scroll)
+  const visuals=mountChatVisuals(id=>call('read_session_visual',{id}),scroll)
   const layout=mountChatComposer(root,prompt,scroll.changed)
   const markdown=new Map(), referenceChips=new Map(), userContent=new WeakMap()
   const entries=new Map(), cards=new Map(), requests=new Map()
@@ -988,7 +988,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const completion=unreadCompletion
     if (!completion || completion.id<=acknowledgedCompletion || acknowledgingCompletion ||
         !root.isConnected || root.closest('[inert]') || document.visibilityState!=='visible' || !document.hasFocus() ||
-        document.querySelector('dialog[open]') || !list.getClientRects().length) return false
+        document.querySelector('dialog:modal') || !list.getClientRects().length) return false
     const {runId}=completion
     let reply
     for (const [id,item] of entries) {

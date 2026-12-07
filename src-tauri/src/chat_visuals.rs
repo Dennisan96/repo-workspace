@@ -263,7 +263,7 @@ pub fn attach(db: &Connection, session: &str, snapshot: &mut Snapshot) -> Result
     for row in rows {
         let (visual_id, title, height) = row?;
         let id = format!("visual:{visual_id}");
-        if items.iter().any(|item| item["id"] == id) {
+        if items.iter().rev().any(|item| item["id"] == id) {
             continue;
         }
         let item = json!({"id":id,"kind":"visual","runId":run,"visualId":visual_id,"title":title,"height":height});

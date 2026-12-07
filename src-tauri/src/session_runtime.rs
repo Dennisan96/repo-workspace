@@ -762,10 +762,12 @@ impl Worker {
             .as_array_mut()
             .expect("chat items");
         let stored = result.chat["items"].as_array().expect("chat items");
-        for (item, stored) in items.iter_mut().zip(stored) {
-            if item != stored {
-                item.clone_from(stored);
-                self.pending.push(Op::upsert(stored.clone()));
+        if !outputs.is_empty() || completed {
+            for (item, stored) in items.iter_mut().zip(stored) {
+                if item != stored {
+                    item.clone_from(stored);
+                    self.pending.push(Op::upsert(stored.clone()));
+                }
             }
         }
         for item in stored.iter().skip(items.len()) {
