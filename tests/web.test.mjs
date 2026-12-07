@@ -498,6 +498,7 @@ test('Codex skills are discovered before the first turn and submitted by exact p
     await prompt.fill('Use $release-no')
     await menu.getByRole('button',{name:/tools\/skills\/release-notes/}).click()
     await prompt.fill('Budget $20 for ordinary text.')
+    await send.waitFor()
     await prompt.press('Enter')
     await page.getByText('Received an ordinary message.',{exact:true}).waitFor()
     const entries=await audit()
@@ -1980,7 +1981,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#repo').getByText('repo', {exact:true}).waitFor()
 
     await firstPage.locator('#prompt').fill('Draft the doc.')
-    await firstPage.locator('#start').click()
+    await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
     await firstPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
     await firstPage.locator('#document-changes').click()
     await firstPage.getByRole('button', {name:'Accept all', exact:true}).click()
@@ -1988,7 +1989,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#version').getByText('Version 2', {exact:true}).waitFor()
 
     await firstPage.locator('#prompt').fill('Stage two hunks.')
-    await firstPage.locator('#start').click()
+    await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
     await firstPage.locator('#stop').waitFor({state:'hidden'})
     await firstPage.locator('#document-changes').waitFor()
 
