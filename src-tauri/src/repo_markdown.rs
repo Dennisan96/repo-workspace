@@ -916,6 +916,7 @@ mod tests {
                 Some(2),
                 Some(4),
                 Some("retry".into()),
+                None,
             )?;
             fs::write(&file, original.replace("LIMIT = 3", "LIMIT = 5"))?;
             let dirty = crate::code_evidence::capture_for_agent(
@@ -924,6 +925,7 @@ mod tests {
                 "src/retry.js",
                 Some(1),
                 Some(4),
+                None,
                 None,
             )?;
             let body = format!(

@@ -19,7 +19,7 @@ import { mountArtifactRenderer } from './artifact-render.js'
 import { legacyArtifactKind, mountLegacyDiagram } from './legacy-artifact.js'
 import { anchorRect, diagramStage, highlightKey, mountArtifactTargetLookup, readProseSelection, scrollDiagramTargetIntoView, targetRect, targetRects } from './artifact-selection.js'
 
-/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showCodeEvidence?:Function}} callbacks */
+/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showCodeEvidence?:{openDocumentSource?:Function,syncDocument?:Function}}} callbacks */
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,callbacks={}) {
   const {onNewChatForDocument,onSwitchChat}=callbacks
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})

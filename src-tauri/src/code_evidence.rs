@@ -35,6 +35,8 @@ pub struct Source {
     text: String,
 }
 
+const MAX_SUMMARY_CHARS: usize = 64;
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Evidence {
@@ -42,6 +44,8 @@ struct Evidence {
     start_line: usize,
     end_line: usize,
     symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
 }
 
 fn valid_path(path: &str) -> bool {
@@ -253,6 +257,30 @@ fn has_symbol(line: &str, symbol: &str) -> bool {
     })
 }
 
+fn normalize_summary(summary: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = summary else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        !trimmed.chars().any(char::is_control),
+        "Citation summary must be a single line of plain text."
+    );
+    ensure!(
+        !trimmed.contains('·'),
+        "Citation summary cannot contain the '·' separator."
+    );
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    ensure!(
+        collapsed.chars().count() <= MAX_SUMMARY_CHARS,
+        "Citation summary must be at most {MAX_SUMMARY_CHARS} characters."
+    );
+    Ok(Some(collapsed))
+}
+
 impl Evidence {
     fn location(&self) -> String {
         let range = if self.start_line == self.end_line {
@@ -274,7 +302,14 @@ impl Evidence {
         } else {
             &revision.digest
         };
-        format!("{kind} · {} ({})", self.location(), &identity[..12])
+        match self.summary.as_deref() {
+            Some(summary) => format!(
+                "{kind} · {summary} · {} ({})",
+                self.location(),
+                &identity[..12]
+            ),
+            None => format!("{kind} · {} ({})", self.location(), &identity[..12]),
+        }
     }
 
     fn escaped_citation_label(&self, kind: &str) -> String {
@@ -371,6 +406,7 @@ fn validate_and_store(
     start_line: Option<usize>,
     end_line: Option<usize>,
     symbol: Option<String>,
+    summary: Option<String>,
 ) -> Result<(String, Evidence)> {
     let total = source.text.lines().count();
     let start_line = start_line.unwrap_or(1);
@@ -394,11 +430,13 @@ fn validate_and_store(
             "The chosen line range does not contain that symbol."
         );
     }
+    let summary = normalize_summary(summary)?;
     let evidence = Evidence {
         source,
         start_line,
         end_line,
         symbol,
+        summary,
     };
     let tx = db.unchecked_transaction()?;
     let id = store_evidence(&tx, folder, &evidence)?;
@@ -423,6 +461,7 @@ fn store_evidence(db: &Connection, folder: &Path, evidence: &Evidence) -> Result
     Ok(id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn capture(
     db: &Connection,
     repo: EvidenceRepo<'_>,
@@ -431,6 +470,7 @@ pub fn capture(
     start_line: Option<usize>,
     end_line: Option<usize>,
     symbol: Option<String>,
+    summary: Option<String>,
 ) -> Result<Value> {
     let source = inspect(repo, path)?;
     let folder = repo.path;
@@ -438,14 +478,15 @@ pub fn capture(
         source.revision == *revision,
         "The file or Git revision changed. Inspect the file again before attaching it."
     );
-    let (id, evidence) = validate_and_store(db, folder, source, start_line, end_line, symbol)?;
+    let (id, evidence) =
+        validate_and_store(db, folder, source, start_line, end_line, symbol, summary)?;
     let kind = if evidence.source.revision.committed {
         "Verified current behavior"
     } else {
         "Working copy"
     };
     let excerpt = evidence.excerpt(6, 1800);
-    Ok(json!({"id":id,"label":format!("{} · {kind}", evidence.location()), "excerpt":excerpt}))
+    Ok(json!({"id":id,"label":format!("{} · {kind}", evidence.location()), "summary":evidence.summary, "excerpt":excerpt}))
 }
 
 pub fn capture_for_agent(
@@ -455,10 +496,12 @@ pub fn capture_for_agent(
     start_line: Option<usize>,
     end_line: Option<usize>,
     symbol: Option<String>,
+    summary: Option<String>,
 ) -> Result<Value> {
     let source = inspect(repo, path)?;
     let folder = repo.path;
-    let (id, evidence) = validate_and_store(db, folder, source, start_line, end_line, symbol)?;
+    let (id, evidence) =
+        validate_and_store(db, folder, source, start_line, end_line, symbol, summary)?;
     let mut payload = agent_payload(&evidence, &id, evidence.start_line)?;
     payload["id"] = json!(id);
     if let Some(url) = remote_permalink_for_evidence(folder, &evidence) {
@@ -490,7 +533,7 @@ fn agent_payload(evidence: &Evidence, id: &str, from_line: usize) -> Result<Valu
     let (lines, next_line) = evidence.page(from_line)?;
     let verified = evidence.source.revision.committed;
     Ok(json!({
-        "path":evidence.source.path, "symbol":evidence.symbol,
+        "path":evidence.source.path, "symbol":evidence.symbol, "summary":evidence.summary,
         "startLine":evidence.start_line, "endLine":evidence.end_line,
         "fromLine":from_line, "lines":lines, "nextLine":next_line,
         "provenance":if verified { "verified_at_capture" } else { "working_copy" },
@@ -1257,6 +1300,7 @@ pub fn rewrite_markdown_for_repo(
 struct LabelHints {
     revision_prefix: Option<String>,
     symbol: Option<String>,
+    summary: Option<String>,
     working_copy: bool,
 }
 
@@ -1265,6 +1309,7 @@ fn parse_label_hints(label: Option<&str>) -> LabelHints {
         return LabelHints {
             revision_prefix: None,
             symbol: None,
+            summary: None,
             working_copy: false,
         };
     };
@@ -1283,11 +1328,22 @@ fn parse_label_hints(label: Option<&str>) -> LabelHints {
         let candidate = inner.1;
         if !candidate.is_empty() && candidate.len() <= 120 && candidate.chars().all(identifier) {
             symbol = Some(candidate.to_owned());
+            rest = inner.0;
         }
     }
+    let summary = [
+        "Verified current behavior · ",
+        "Working copy · ",
+        "Proposed change context · ",
+    ]
+    .into_iter()
+    .find_map(|prefix| rest.strip_prefix(prefix))
+    .and_then(|after_kind| after_kind.split_once(" · "))
+    .and_then(|(candidate, _)| normalize_summary(Some(candidate.to_owned())).ok().flatten());
     LabelHints {
         revision_prefix,
         symbol,
+        summary,
         working_copy,
     }
 }
@@ -1437,6 +1493,7 @@ fn resolve_relative_evidence(
                             start_line,
                             end_line,
                             hints.symbol.as_deref(),
+                            hints.summary.clone(),
                         ) {
                             let remote_url = remote_permalink_for_evidence(folder, &evidence);
                             return Ok(Some(ResolvedCitation {
@@ -1481,6 +1538,7 @@ fn resolve_relative_evidence(
         start_line: clamped_start,
         end_line: clamped_end,
         symbol,
+        summary: hints.summary,
     };
     let remote_url = if matched_revision {
         remote_permalink_for_evidence(folder, &evidence)
@@ -1506,6 +1564,7 @@ fn evidence_from_bytes(
     start_line: usize,
     end_line: usize,
     symbol_hint: Option<&str>,
+    summary_hint: Option<String>,
 ) -> Result<Evidence> {
     let text = source_text(bytes)?;
     let total = text.lines().count();
@@ -1526,6 +1585,7 @@ fn evidence_from_bytes(
                     .any(|line| has_symbol(line, sym))
         })
         .map(str::to_owned);
+    let summary = normalize_summary(summary_hint).ok().flatten();
     Ok(Evidence {
         source: Source {
             path: path.to_owned(),
@@ -1535,6 +1595,7 @@ fn evidence_from_bytes(
         start_line,
         end_line,
         symbol,
+        summary,
     })
 }
 
@@ -1579,6 +1640,7 @@ pub fn open_citation(
                     parsed.start_line,
                     parsed.end_line,
                     hints.symbol.as_deref(),
+                    hints.summary,
                 )?;
                 return Ok(json!({
                     "matched": true,
@@ -1665,6 +1727,7 @@ pub fn resolve_for_copy(
                 "startLine": evidence.start_line,
                 "endLine": evidence.end_line,
                 "symbol": evidence.symbol,
+                "summary": evidence.summary,
                 "committed": evidence.source.revision.committed,
                 "provenance": evidence.provenance_label(),
                 "remoteUrl": remote_url,
@@ -1695,6 +1758,7 @@ pub fn resolve_for_copy(
                     "startLine": evidence.start_line,
                     "endLine": evidence.end_line,
                     "symbol": evidence.symbol,
+                    "summary": evidence.summary,
                     "committed": evidence.source.revision.committed,
                     "provenance": evidence.provenance_label(),
                     "remoteUrl": remote_url,
@@ -1750,7 +1814,7 @@ mod tests {
         let source = "fn retry() {}\n";
         fs::write(folder.join("src/retry.rs"), source)?;
         let db = crate::store::open(Path::new(":memory:"))?;
-        let captured = capture_for_agent(&db, binding, "src/retry.rs", None, None, None)?;
+        let captured = capture_for_agent(&db, binding, "src/retry.rs", None, None, None, None)?;
         let id = captured["id"].as_str().unwrap();
         assert_eq!(open(&db, binding, id)?["sourceAvailable"], true);
 
@@ -1886,6 +1950,7 @@ mod tests {
                 Some(3),
                 Some(6),
                 Some("scheduleRetry".into()),
+                None,
             )?;
             assert_eq!(captured["provenance"], "verified_at_capture");
             assert_eq!(captured["symbol"], "scheduleRetry");
@@ -1900,24 +1965,28 @@ mod tests {
 
             // Reject traversal, symlinks, and missing symbol.
             assert!(
-                capture_for_agent(&db, evidence_repo, "../../outside.txt", None, None, None)
+                capture_for_agent(&db, evidence_repo, "../../outside.txt", None, None, None, None)
                     .is_err()
             );
             #[cfg(unix)]
-            assert!(capture_for_agent(&db, evidence_repo, "link.js", None, None, None).is_err());
+            assert!(
+                capture_for_agent(&db, evidence_repo, "link.js", None, None, None, None).is_err()
+            );
             assert!(capture_for_agent(
                 &db,
                 evidence_repo,
                 rel_file,
                 Some(1),
                 Some(2),
-                Some("scheduleRetry".into())
+                Some("scheduleRetry".into()),
+                None,
             )
             .is_err());
 
             // Modify file to capture a working-copy snippet.
             fs::write(&file_path, original.replace("LIMIT = 3", "LIMIT = 5"))?;
-            let dirty = capture_for_agent(&db, evidence_repo, rel_file, Some(1), Some(6), None)?;
+            let dirty =
+                capture_for_agent(&db, evidence_repo, rel_file, Some(1), Some(6), None, None)?;
             assert_eq!(dirty["provenance"], "working_copy");
             assert!(dirty.get("remoteUrl").is_none());
             let dirty_citation = dirty["citation"].as_str().unwrap().to_owned();
@@ -2035,6 +2104,90 @@ mod tests {
             assert_eq!(rel_opened["matched"], true);
             assert_eq!(rel_opened["sourceAvailable"], true);
             assert_eq!(rel_opened["evidence"]["symbol"], "scheduleRetry");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
+    fn capture_summary_formats_parses_and_validates() -> Result<()> {
+        let root = temp_dir("workspace-code-evidence-summary")?;
+        let result = (|| -> Result<()> {
+            let folder = root.join("repo");
+            fs::create_dir_all(folder.join("src"))?;
+            fs::write(
+                folder.join("src/workspace.rs"),
+                "pub fn submit_turn() {\n    let version = 1;\n}\n",
+            )?;
+            let db = crate::store::open(Path::new(":memory:"))?;
+            let identity = crate::workspace::folder_identity(&folder)?;
+            let repo = EvidenceRepo {
+                path: &folder,
+                identity: Some(&identity),
+            };
+            let captured = capture_for_agent(
+                &db,
+                repo,
+                "src/workspace.rs",
+                Some(1),
+                Some(3),
+                Some("submit_turn".into()),
+                Some("  Turn   submission  ".into()),
+            )?;
+            assert_eq!(captured["summary"], "Turn submission");
+            let citation = captured["citation"].as_str().unwrap();
+            assert!(citation.contains("Working copy · Turn submission · src/workspace.rs:1–3 (submit\\_turn) ("));
+            let proposal_citation = captured["proposalContextCitation"].as_str().unwrap();
+            assert!(proposal_citation.contains("Proposed change context · Turn submission · src/workspace.rs:1–3"));
+
+            // Label hints round-trip both summary, symbol, and revision prefix.
+            let hints = parse_label_hints(Some(
+                "Verified current behavior · Turn submission · src/workspace.rs:1–3 (submit_turn) (abcdef012345)",
+            ));
+            assert_eq!(hints.summary.as_deref(), Some("Turn submission"));
+            assert_eq!(hints.symbol.as_deref(), Some("submit_turn"));
+            assert_eq!(hints.revision_prefix.as_deref(), Some("abcdef012345"));
+            assert!(!hints.working_copy);
+
+            // Legacy label without summary leaves summary None.
+            let legacy = parse_label_hints(Some(
+                "Verified current behavior · src/workspace.rs:1–3 (submit_turn) (abcdef012345)",
+            ));
+            assert_eq!(legacy.summary, None);
+            assert_eq!(legacy.symbol.as_deref(), Some("submit_turn"));
+
+            // Reject invalid summaries.
+            assert!(capture_for_agent(
+                &db,
+                repo,
+                "src/workspace.rs",
+                Some(1),
+                Some(2),
+                None,
+                Some("Has · dot".into()),
+            )
+            .is_err());
+            assert!(capture_for_agent(
+                &db,
+                repo,
+                "src/workspace.rs",
+                Some(1),
+                Some(2),
+                None,
+                Some("Line\nbreak".into()),
+            )
+            .is_err());
+            assert!(capture_for_agent(
+                &db,
+                repo,
+                "src/workspace.rs",
+                Some(1),
+                Some(2),
+                None,
+                Some("x".repeat(MAX_SUMMARY_CHARS + 1)),
+            )
+            .is_err());
             Ok(())
         })();
         let _ = fs::remove_dir_all(&root);

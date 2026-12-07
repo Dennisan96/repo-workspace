@@ -33,8 +33,15 @@ impl Fixture {
             source_fingerprint: "fixture".into(),
             job_token: "test-job".into(),
         };
-        let capture =
-            code_evidence::capture_for_agent(&db, repo(&job), "limit.js", Some(2), Some(2), None)?;
+        let capture = code_evidence::capture_for_agent(
+            &db,
+            repo(&job),
+            "limit.js",
+            Some(2),
+            Some(2),
+            None,
+            None,
+        )?;
         let original = format!("repo-evidence:{}", capture["id"].as_str().unwrap());
         let body = format!("The default is 2 [implementation]({original}).\n\nIn v6 it was 2 [old behavior]({original}).\n");
         let tx = db.transaction()?;
@@ -234,7 +241,7 @@ fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Resu
             replacement: Some(Replacement {
                 destination: source_span(&fixture.body, citation)?.0,
                 label: None,
-                evidence: Capture::new(inspect(repo, "limit.js")?, 2, 2, None),
+                evidence: Capture::new(inspect(repo, "limit.js")?, 2, 2, None, None),
                 wording: Some((
                     correction_span(
                         &fixture.body,
