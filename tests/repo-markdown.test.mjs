@@ -1618,13 +1618,13 @@ createInterface({input:process.stdin}).on('line',line=>{
     } else {
       assert.ok(prompt.startsWith(data.message))
       assert.ok(prompt.includes(data.sibling))
+      assert.ok(comments.some(item=>item.reference.comment===data.sibling))
       assert.ok(!prompt.includes(data.attachedBeforeEdit))
       assert.ok(!prompt.includes(data.removed))
       for (const followUp of [data.attached,data.detached]) {
         const block=blocks.find(block=>block.includes(followUp))
         assert.ok(block,'The provider prompt contains '+followUp)
-        const ids=block.match(/[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/gi)
-        assert.ok(ids?.includes(root.comment_id),'The follow-up supplies the exact original thread ID')
+        assert.ok(block.includes(root.comment_id),'The follow-up supplies the exact original thread ID')
         assert.ok(!comments.some(item=>item.reference.comment===followUp),'No follow-up becomes a separate thread')
       }
       assert.ok(root.replies.some(entry=>entry.reply===data.originalAnswer))
@@ -1783,6 +1783,6 @@ createInterface({input:process.stdin}).on('line',line=>{
   if (!await thread.isVisible()) await button('Comments').click()
   await thread.getByText(finalAnswer,{exact:true}).waitFor()
   const posted=await thread.locator('.comment-reply-text').allTextContents()
-  assert.deepEqual(posted.map(value=>value.trim()).sort(),[originalAnswer,attached,detached,finalAnswer].sort())
+  assert.deepEqual(posted.map(value=>value.trim()),[originalAnswer,attached,detached,finalAnswer])
   await capture('04-reloaded-compact-thread')
 })
