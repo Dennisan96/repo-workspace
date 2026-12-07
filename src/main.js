@@ -1172,7 +1172,7 @@ function makeView(record) {
       if (!initializing && !disposed) void chat.poll().then(()=>chat.acknowledgeVisibleCompletion())
     },
     get sidebarState() {return chat.sidebarState},
-    get needsPoll() {return chat.busy || liveTurn(record.turnState)},
+    get needsPoll() {return chat.busy || liveTurn(chat.sidebarState)},
     pollGit() {
       if (initializing || folderStale) return
       repository.pollGit()

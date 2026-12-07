@@ -292,7 +292,6 @@ test('unread replies rank across workspaces until their completed chat is visibl
     const prompt=page.getByRole('textbox',{name:'Message',exact:true})
     const search=page.getByRole('searchbox',{name:'Search sessions'})
     const filter=page.getByRole('combobox',{name:'Filter sessions by repository'})
-    const unread=sidebar.locator('.session-unread')
     const codex='Hold the dispatch review', claude='Hold the planning review'
     const order=async (...titles)=>{
       await page.waitForFunction(titles=>JSON.stringify(
@@ -336,8 +335,10 @@ test('unread replies rank across workspaces until their completed chat is visibl
     await screenshot('unread-replies-desktop')
     await page.setViewportSize({width:390,height:844})
     await screenshot('unread-replies-narrow')
-    const bounds=await unread.first().boundingBox()
-    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390,JSON.stringify(bounds))
+    await page.waitForFunction(()=>{
+      const bounds=document.querySelector('#sessions .session-unread')?.getBoundingClientRect()
+      return innerWidth===390 && bounds?.width>0 && bounds.left>=0 && bounds.right<=innerWidth
+    })
     await page.setViewportSize({width:1280,height:820})
 
     await filter.selectOption(await realpath(ops))
