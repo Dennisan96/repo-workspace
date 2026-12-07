@@ -720,6 +720,8 @@ pub enum Command {
         start_line: Option<usize>,
         end_line: Option<usize>,
         symbol: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
     },
     OpenCodeEvidence {
         id: String,
@@ -2041,6 +2043,7 @@ fn dispatch_workspace(
             start_line,
             end_line,
             symbol,
+            summary,
         } => code_evidence::capture(
             &w.db()?,
             w.evidence_repo()?,
@@ -2049,6 +2052,7 @@ fn dispatch_workspace(
             start_line,
             end_line,
             symbol,
+            summary,
         ),
         Command::ReadCitationUpkeepHistory { doc_id, version } => {
             let db = w.db()?;

@@ -83,16 +83,25 @@ struct Capture {
     start_line: usize,
     end_line: usize,
     symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
 }
 
 impl Capture {
-    fn new(source: Source, start_line: usize, end_line: usize, symbol: Option<String>) -> Self {
+    fn new(
+        source: Source,
+        start_line: usize,
+        end_line: usize,
+        symbol: Option<String>,
+        summary: Option<String>,
+    ) -> Self {
         Self {
             path: source.path,
             revision: source.revision,
             start_line,
             end_line,
             symbol,
+            summary,
         }
     }
 
@@ -107,6 +116,7 @@ impl Capture {
             start_line: self.start_line,
             end_line: self.end_line,
             symbol: self.symbol.clone(),
+            summary: self.summary.clone(),
         })
     }
 }
@@ -427,6 +437,7 @@ fn exact_move(
                 passage.start_line,
                 passage.end_line,
                 citation.symbol.clone(),
+                citation.summary.clone(),
             ),
             wording: None,
         },
@@ -483,7 +494,13 @@ fn investigate(
         Replacement {
             destination,
             label,
-            evidence: Capture::new(source, candidate.start_line, candidate.end_line, symbol),
+            evidence: Capture::new(
+                source,
+                candidate.start_line,
+                candidate.end_line,
+                symbol,
+                citation.summary.clone(),
+            ),
             wording,
         },
         concise_reason(&reason),

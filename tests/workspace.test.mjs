@@ -2910,7 +2910,7 @@ test('Document sources preview captured lines, check committed versions on deman
   const button=name=>page.getByRole('button',{name,exact:true})
   const check=button('6 sources')
   const dialog=page.getByRole('dialog',{name:/Sources · Version/})
-  const preview=page.getByRole('dialog',{name:/index\.js:14–15/})
+  const evidence=page.getByRole('dialog',{name:'Code evidence',exact:true})
   const status=dialog.getByRole('status')
   const original={startLine:14,endLine:15,text:'activeCount++;\nconst result = (async () => function_(...arguments_))();'}
   const citations=[
@@ -2991,28 +2991,32 @@ test('Document sources preview captured lines, check committed versions on deman
     return {sourceAvailable:true,evidence:{startLine:14,endLine:15,source:{path:'index.js',text:capturedLines.join('\n'),revision:{committed:true,commit:'a'.repeat(40)}}}}
   }
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-reading-desktop.png')})
+  const preview=page.locator('#citation-preview')
+  const openEvidence=()=>preview.getByRole('button',{name:'Open code evidence',exact:true}).click()
   await sources.first().press('Space')
   await preview.getByText('Admit the next task',{exact:false}).waitFor()
-  await preview.getByRole('button',{name:'Check source',exact:true}).click()
-  await preview.getByText('The code at this location has changed.',{exact:true}).waitFor()
-  assert.equal(await preview.getAttribute('aria-modal'),null)
-  assert.equal(await preview.locator('pre').isVisible(),true)
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-preview-desktop.png')})
+  await openEvidence()
+  await evidence.getByText('Admit the next task',{exact:false}).waitFor()
+  await evidence.getByRole('button',{name:'Check source',exact:true}).click()
+  await evidence.getByText('The code at this location has changed.',{exact:true}).waitFor()
+  assert.equal(await evidence.locator('#code-evidence-preview').isVisible(),true)
+  if (screenshots) await page.screenshot({path:join(screenshots,'citation-evidence-desktop.png')})
   await page.keyboard.press('Escape')
-  assert.equal(await sources.first().evaluate(element=>element===document.activeElement),true)
+  await evidence.waitFor({state:'hidden'})
+  await page.waitForFunction(element=>element===document.activeElement,await sources.first().elementHandle())
   await sources.first().click()
-  await preview.waitFor()
-  await page.locator('#artifact-title').click()
-  await preview.waitFor({state:'hidden'})
-  const evidence=page.getByRole('dialog',{name:'Code evidence',exact:true})
+  await openEvidence()
+  await evidence.waitFor()
+  await evidence.getByRole('button',{name:'Close code evidence',exact:true}).click()
+  await evidence.waitFor({state:'hidden'})
   await page.getByRole('link',{name:'the original implementation'}).click()
   await evidence.getByText('Git commit '+ 'a'.repeat(40),{exact:false}).waitFor()
   await page.keyboard.press('Escape')
   await sources.first().press('Enter')
-  await preview.getByRole('button',{name:'Open code evidence'}).press('Enter')
-  await evidence.waitFor()
+  await preview.locator('pre').waitFor()
   await page.keyboard.press('Escape')
-  await evidence.waitFor({state:'hidden'})
+  await preview.waitFor({state:'hidden'})
   assert.equal(await sources.first().evaluate(element=>element===document.activeElement),true)
   assert.deepEqual(requests,[])
   await button('Find').click()
@@ -3156,6 +3160,190 @@ test('Document sources preview captured lines, check committed versions on deman
   assert.equal(store('snapshot').fields.body,markdown+'\n\n## Follow-up\n\nConfirm how a cancelled queue is drained.')
 })
 
+test('Co-anchored citations collapse compactly and flow open with distinguishing labels',async t=>{
+  const {page,state,store}=await workspace(t,false,{viewport:{width:1280,height:860},permissions:['clipboard-read','clipboard-write']})
+  const screenshots=process.env.CITATION_CLUSTER_SCREENSHOT_DIR
+  const refs=[
+    {id:'a'.repeat(64),summary:'Session binding',path:'src-tauri/src/workspace.rs',lines:'42–60',symbol:'submit_turn',
+      label:'Verified current behavior · Session binding · src-tauri/src/workspace.rs:42–60 (submit_turn) (aaaaaaaaaaaa)'},
+    {id:'b'.repeat(64),summary:'',path:'src-tauri/src/session_runtime.rs',lines:'18–35',symbol:'spawn_turn',
+      label:'Verified current behavior · src-tauri/src/session_runtime.rs:18–35 (spawn_turn) (bbbbbbbbbbbb)'},
+    {id:'c'.repeat(64),summary:'',path:'src-tauri/src/server/snapshot.rs',lines:'94–110',symbol:'',
+      label:'Verified current behavior · src-tauri/src/server/snapshot.rs:94–110 (cccccccccccc)'},
+    {id:'d'.repeat(64),summary:'',path:'src-tauri/src/client/snapshot.rs',lines:'12–28',symbol:'',
+      label:'Working copy · src-tauri/src/client/snapshot.rs:12–28 (dddddddddddd)'},
+    {id:'e'.repeat(64),summary:'Single source note',path:'src/main.js',lines:'10–14',symbol:'',
+      label:'Verified current behavior · Single source note · src/main.js:10–14 (eeeeeeeeeeee)'},
+  ]
+  const mdLink=ref=>'['+ref.label+'](repo-evidence:'+ref.id+')'
+  const markdown='**Workspace and session runtime.** `src-tauri/src/workspace.rs` associates each live chat with its selected folder, folder identity, database path, and running turn. '+
+    'The UI reads a versioned snapshot, so refreshing a browser tab can reattach to a running turn. '+
+    refs.slice(0,4).map(mdLink).join(' ')+'\n\n'+
+    'A single inline claim also stays light at rest. '+mdLink(refs[4])+'\n'
+  const created=store('create_document',{title:'Workspace architecture',markdown,op:'citation-cluster-create'})
+  store('apply',{head:1,ids:[created.proposal_id]})
+  await page.locator('#body').getByText('Workspace and session runtime.',{exact:true}).waitFor()
+
+  state.openCodeEvidence=({id})=>{
+    const ref=refs.find(item=>item.id===id)
+    assert.ok(ref,'Unexpected evidence id '+id)
+    return {
+      sourceAvailable:true,
+      evidence:{
+        startLine:1,endLine:3,symbol:ref.symbol || null,summary:ref.summary || null,
+        source:{path:ref.path,text:'// '+ref.path+'\nline two\nline three\n',revision:{committed:true,commit:'1'.repeat(40),digest:'2'.repeat(64)}},
+      },
+    }
+  }
+
+  const multiCluster=page.locator('#body .citation-cluster[data-citation-count="4"]')
+  const anchor=multiCluster.locator('.citation-anchor')
+  await anchor.waitFor()
+  const restBox=await anchor.boundingBox()
+  assert.ok(restBox.width<52,'Collapsed 4-citation cluster should be compact, got '+restBox.width)
+  const paragraph=multiCluster.locator('xpath=ancestor::p[1]')
+  const beforeParaHeight=(await paragraph.boundingBox()).height
+
+  // Verify distinguishing chip labels (summary -> symbol -> disambiguated paths).
+  const chipData=await multiCluster.locator('a[data-source-number]').evaluateAll(links=>links.map(link=>({
+    title:link.dataset.sourceTitle,
+    meta:link.dataset.sourceMeta,
+  })))
+  assert.deepEqual(chipData,[
+    {title:'Session binding',meta:'workspace.rs:42–60'},
+    {title:'spawn_turn',meta:'session_runtime.rs:18–35'},
+    {title:'server/snapshot.rs',meta:'L94–110'},
+    {title:'client/snapshot.rs',meta:'L12–28'},
+  ])
+
+  // Hovering the compact anchor expands the flowing tray with zero prose reflow.
+  if (screenshots) await page.locator('.document article').screenshot({path:join(screenshots,'cluster-manuscript-collapsed.png')})
+  await page.mouse.move(restBox.x+restBox.width/2,restBox.y+restBox.height/2)
+  await page.locator('#body .citation-cluster[data-citation-count="4"].is-expanded').waitFor()
+  if (screenshots) {
+    await page.waitForTimeout(380)
+    await page.locator('.document article').screenshot({path:join(screenshots,'cluster-manuscript-expanded.png')})
+  }
+  const expandedParaHeight=(await paragraph.boundingBox()).height
+  assert.equal(expandedParaHeight,beforeParaHeight,'Expanding citation cluster should not reflow prose')
+  const rowBoxes=await multiCluster.locator('a[data-source-number]').evaluateAll(links=>
+    links.map(link=>{const r=link.getBoundingClientRect();return {top:r.top,bottom:r.bottom}}))
+  for (let i=1;i<rowBoxes.length;i++) {
+    assert.ok(rowBoxes[i].top>=rowBoxes[i-1].bottom-1,'Expected one citation per vertical row')
+  }
+
+  // A tray row previews the source before opening code evidence with sibling controls.
+  const evidence=page.getByRole('dialog',{name:'Code evidence',exact:true})
+  await multiCluster.locator('a[data-source-title="Session binding"]').click()
+  const preview=page.locator('#citation-preview')
+  await preview.getByText('Session binding',{exact:true}).waitFor()
+  await preview.getByRole('button',{name:'Open code evidence',exact:true}).click()
+  await evidence.waitFor()
+  if (screenshots) {
+    await page.waitForTimeout(150)
+    await page.screenshot({path:join(screenshots,'cluster-manuscript-dialog.png')})
+  }
+  assert.equal(await multiCluster.evaluate(el=>el.classList.contains('is-expanded')),false)
+  assert.equal(await evidence.locator('#code-evidence-summary').textContent(),'Session binding')
+  assert.equal(await evidence.locator('.code-evidence-sibling').count(),4)
+  assert.equal(await evidence.locator('.code-evidence-sibling[aria-current="true"] .code-evidence-sibling-title').textContent(),'Session binding')
+  assert.equal(await evidence.getByRole('button',{name:'Check source',exact:true}).isVisible(),true)
+  assert.equal(await evidence.getByRole('button',{name:'Open code evidence',exact:true}).count(),0)
+  await evidence.locator('.code-evidence-sibling').filter({hasText:'spawn_turn'}).click()
+  await evidence.getByText('src-tauri/src/session_runtime.rs:1–3',{exact:false}).waitFor()
+  assert.equal(await evidence.locator('.code-evidence-sibling[aria-current="true"] .code-evidence-sibling-title').textContent(),'spawn_turn')
+  assert.equal(await evidence.locator('#code-evidence-summary').isVisible(),false)
+  await page.keyboard.press('Escape')
+  await evidence.waitFor({state:'hidden'})
+  await page.locator('#artifact-title').click()
+  await page.waitForFunction(()=>!document.querySelector('.citation-cluster.is-expanded'))
+  if (screenshots) {
+    await page.evaluate(()=>document.documentElement.setAttribute('data-theme','studio'))
+    await page.waitForTimeout(100)
+    await page.locator('.document article').screenshot({path:join(screenshots,'cluster-studio-collapsed.png')})
+    const darkBox=await anchor.boundingBox()
+    await page.mouse.move(darkBox.x+darkBox.width/2,darkBox.y+darkBox.height/2)
+    await page.locator('#body .citation-cluster[data-citation-count="4"].is-expanded').waitFor()
+    await page.waitForTimeout(380)
+    await page.locator('.document article').screenshot({path:join(screenshots,'cluster-studio-expanded.png')})
+    await page.evaluate(()=>document.documentElement.setAttribute('data-theme','manuscript'))
+    await page.locator('#artifact-title').hover()
+    await page.waitForFunction(()=>!document.querySelector('.citation-cluster.is-expanded'))
+  }
+
+  // Copy preserves original Markdown links without cluster chrome.
+  const copiedText=await paragraph.evaluate(element=>{
+    const range=document.createRange()
+    range.selectNodeContents(element)
+    const selection=document.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    return selection.toString()
+  })
+  assert.match(copiedText,/Session binding · src-tauri\/src\/workspace\.rs:42–60/)
+  await page.keyboard.press(process.platform==='darwin'?'Meta+c':'Control+c')
+  const copiedHtml=await page.evaluate(async()=>{
+    const [item]=await navigator.clipboard.read()
+    return await (await item.getType('text/html')).text()
+  })
+  const parsedLinks=await page.evaluate(html=>{
+    const doc=new DOMParser().parseFromString(html,'text/html')
+    return {
+      anchors:doc.querySelectorAll('.citation-anchor,.citation-cluster,.citation-tray').length,
+      links:[...doc.querySelectorAll('a')].map(a=>a.getAttribute('href')),
+    }
+  },copiedHtml)
+  assert.equal(parsedLinks.anchors,0)
+  assert.equal(parsedLinks.links.length,4)
+  await page.evaluate(()=>document.getSelection().removeAllRanges())
+
+  // Single citation also expands smoothly on hover without reflow.
+  const singleCluster=page.locator('#body .citation-cluster.citation-single')
+  const singleBox=await singleCluster.locator('a[data-source-number]').boundingBox()
+  await page.mouse.move(singleBox.x+singleBox.width/2,singleBox.y+singleBox.height/2)
+  await page.locator('#body .citation-cluster.citation-single.is-expanded').waitFor()
+  assert.equal(await singleCluster.locator('a[data-source-number]').getAttribute('data-source-title'),'Single source note')
+  await page.locator('#artifact-title').hover()
+  await page.waitForFunction(()=>!document.querySelector('.citation-cluster.is-expanded'))
+
+  // Narrow viewport clamps the flowing tray inside the reading pane.
+  await page.setViewportSize({width:390,height:740})
+  await anchor.click()
+  await page.locator('#body .citation-cluster[data-citation-count="4"].is-expanded').waitFor()
+  const trayBounds=await multiCluster.locator('.citation-tray').evaluate(el=>{
+    const rect=el.getBoundingClientRect()
+    return {left:rect.left,right:rect.right,viewport:innerWidth}
+  })
+  assert.ok(trayBounds.left>=0 && trayBounds.right<=trayBounds.viewport+1,'Tray should clamp within 390px viewport')
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(()=>!document.querySelector('.citation-cluster.is-expanded'))
+
+  // Moving a capture and updating its summary keeps the cluster and selection in place.
+  const previousMarker=multiCluster.locator('a[data-source-title="Session binding"]')
+  const previousAnchor=await anchor.elementHandle()
+  const markerHandle=await previousMarker.elementHandle()
+  const offsets=await previousMarker.evaluate(marker=>{
+    const label=marker.firstElementChild.firstChild
+    document.getSelection().setBaseAndExtent(label,1,label,8)
+    return document.getSelection().toString()
+  })
+  const renewed={...refs[0],id:'f'.repeat(64),
+    label:'Verified current behavior · Active session binding · src-tauri/src/workspace.rs:44–62 (submit_turn) (ffffffffffff)'}
+  const repair=store('suggest',{base:2,op:'citation-cluster-renewed',edits:[{
+    target:'body',value:'## Architecture\n\n'+markdown.replace(mdLink(refs[0]),mdLink(renewed)),
+  }]})
+  store('apply',{head:2,ids:[repair.proposal_id]})
+  const updatedMarker=multiCluster.locator('a[data-source-title="Active session binding"]')
+  await updatedMarker.waitFor({state:'attached'})
+  assert.equal(await anchor.evaluate((node,previous)=>node===previous,previousAnchor),true)
+  assert.match(await anchor.getAttribute('title'),/^Active session binding · spawn_turn/)
+  assert.equal(await updatedMarker.getAttribute('href'),'repo-evidence:'+renewed.id)
+  assert.deepEqual(await updatedMarker.evaluate((node,previous)=>{
+    const selection=document.getSelection()
+    return [node===previous,selection.anchorNode===node.firstElementChild.firstChild,selection.toString()]
+  },markerHandle),[true,true,offsets])
+})
+
 test('Citation upkeep stays quiet and keeps workspace settings and evidence version-scoped',async t=>{
   const {page,state,store}=await workspace(t,false,{viewport:{width:1440,height:900}})
   const other=await page.context().newPage()
@@ -3297,20 +3485,17 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await page.locator('#selection-cancel').click()
 
   const sourceOne=tab=>tab.getByRole('button',{name:/^Source 1, src\/transport\.js:/})
-  const popover=tab=>tab.locator('#citation-preview')
+  const evidenceDialog=tab=>tab.getByRole('dialog',{name:'Code evidence',exact:true})
   await sourceOne(page).click()
-  await popover(page).getByText(sourceText,{exact:false}).waitFor()
-  assert.deepEqual(checkNotes,[])
-  await button(page,'Check source').click()
-  await popover(page).getByText('Matches the working tree.').waitFor()
-  assert.deepEqual(checkNotes[0],{docId,version:3,sourceLabel:repaired.label})
-  await popover(page).getByText('Source activity',{exact:true}).click()
-  await popover(page).getByText('Source updated automatically',{exact:true}).waitFor()
-  await capture(page,'05-repaired-source-activity-desktop')
   await button(page,'Open code evidence').click()
-  const evidence=page.getByRole('dialog',{name:'Code evidence',exact:true})
-  await evidence.getByText('Source activity',{exact:true}).click()
-  await evidence.getByText('Source updated automatically',{exact:true}).waitFor()
+  await evidenceDialog(page).getByText(sourceText,{exact:false}).waitFor()
+  assert.deepEqual(checkNotes,[])
+  await evidenceDialog(page).getByRole('button',{name:'Check source',exact:true}).click()
+  await evidenceDialog(page).getByText('Matches the working tree.').waitFor()
+  assert.deepEqual(checkNotes[0],{docId,version:3,sourceLabel:repaired.label})
+  await evidenceDialog(page).getByText('Source activity',{exact:true}).click()
+  await evidenceDialog(page).getByText('Source updated automatically',{exact:true}).waitFor()
+  await capture(page,'05-repaired-source-activity-desktop')
   await button(page,'Close code evidence').click()
 
   await (await settings(page,'Automatic')).selectOption('manual')
@@ -3321,10 +3506,11 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await other.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   assert.equal(await sourceOne(other).getAttribute('href'),repaired.href)
   await other.getByRole('button',{name:/^Source 2,/}).click()
-  await popover(other).getByText('Source activity',{exact:true}).click()
-  await popover(other).getByText('Two passages match the original capture.').waitFor()
+  await button(other,'Open code evidence').click()
+  await evidenceDialog(other).getByText('Source activity',{exact:true}).click()
+  await evidenceDialog(other).getByText('Two passages match the original capture.').waitFor()
   await capture(other,'06-unresolved-source-390')
-  await button(other,'Close source preview').click()
+  await button(other,'Close code evidence').click()
   await button(other,'2 sources').click()
   await other.locator('#citation-check-status').getByText('All 2 sources match.').waitFor()
   assert.deepEqual(checkNotes[1],{docId,version:3})
@@ -3336,11 +3522,12 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await capture(other,'08-repair-in-history-390')
   await button(other,'Version 2').click()
   await sourceOne(other).click()
-  await popover(other).getByRole('heading',{name:'src/transport.js:24–25',exact:true}).waitFor()
-  await popover(other).getByText('Source activity',{exact:true}).click()
-  await popover(other).getByText('No automatic updates recorded for this source in version 2.').waitFor()
+  await button(other,'Open code evidence').click()
+  await evidenceDialog(other).locator('#code-evidence-location').getByText('src/transport.js:24–25',{exact:false}).waitFor()
+  await evidenceDialog(other).getByText('Source activity',{exact:true}).click()
+  await evidenceDialog(other).getByText('No automatic updates recorded for this source in version 2.').waitFor()
   await capture(other,'09-pinned-original-source-390')
-  await button(other,'Close source preview').click()
+  await button(other,'Close code evidence').click()
 
   const proposedSource={href:'repo-evidence:'+'5'.repeat(64),label:'Verified current behavior · src/transport.js:79–83 (555555555555)'}
   const proposal=store('suggest',{base:3,op:'meaning-change',author:'citation-upkeep',

@@ -717,7 +717,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await getButton(page,'Version history').click()
 
     await page.getByRole('button',{name:/Source 1, src\/worker\.js/}).click()
-    await page.locator('#citation-preview').getByRole('button',{name:'Open code evidence',exact:true}).click()
+    await getButton(page,'Open code evidence').click()
     await evidenceModal.getByText('export const MAX_ATTEMPTS = 5',{exact:true}).waitFor()
     await getButton(page,'Close code evidence').click()
 

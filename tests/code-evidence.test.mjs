@@ -10,9 +10,7 @@ import { chooseWorkspacePath } from './fixtures/workspace-picker.mjs'
 
 async function openFromPreview(page,source) {
   await source.click()
-  const preview=page.locator('#citation-preview')
-  await preview.locator('pre:visible').waitFor()
-  await preview.getByRole('button',{name:'Open code evidence',exact:true}).click()
+  await page.locator('#citation-preview').getByRole('button',{name:'Open code evidence',exact:true}).click()
 }
 
 const harness=String.raw`#!/usr/bin/env node

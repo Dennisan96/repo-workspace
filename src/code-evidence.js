@@ -1,4 +1,5 @@
 import './code-evidence.css'
+import { part } from './dom.js'
 import { browserMode } from './transport.js'
 import { citationId, isPortableCodeLink } from './document-citations.js'
 import { mountCitationSourceActivity } from './citation-source-activity.js'
@@ -19,7 +20,9 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
   const el=id=>root.querySelector('#'+id)
   const dialog=el('code-evidence-dialog'), trigger=el('attach-code')
   const heading=el('code-evidence-heading'), location=el('code-evidence-location'), status=el('code-evidence-status')
-  const remoteLink=el('code-evidence-remote')
+  const summaryEl=el('code-evidence-summary'), siblingsEl=el('code-evidence-siblings')
+  const footer=el('code-evidence-footer'), versionNote=el('code-evidence-version')
+  const checkButton=el('code-evidence-check'), remoteLink=el('code-evidence-remote')
   const sourceActivity=mountCitationSourceActivity(dialog.querySelector('.code-evidence-activity'),call)
   const inspectForm=el('inspect-code-form'), captureForm=el('capture-code-form'), preview=el('code-evidence-preview')
   const path=el('code-path'), first=el('code-start'), last=el('code-end'), symbol=el('code-symbol')
@@ -29,7 +32,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
   body.className='code-evidence-body'
   body.append(...[...dialog.children].slice(1))
   dialog.append(body)
-  let source, lines=[], rows=[], sequence=0, busy=false, afterClose, inspectionPath, clearLinkFeedback
+  let source, lines=[], rows=[], sequence=0, busy=false, afterClose, inspectionPath, clearLinkFeedback, activeViewed
 
   function nextRequest() {
     clearLinkFeedback?.()
@@ -50,9 +53,22 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     }
   }
 
+  function syncFooter() {
+    if (!footer) return
+    footer.hidden=status.hidden && (!versionNote || versionNote.hidden) &&
+      (!checkButton || checkButton.hidden) && (!remoteLink || remoteLink.hidden)
+  }
+
   function report(message='') {
     status.textContent=message
     status.hidden=!message
+    syncFooter()
+  }
+
+  function setSummary(text='') {
+    if (!summaryEl) return
+    summaryEl.textContent=text
+    summaryEl.hidden=!text
   }
 
   function renderPreview(start,end) {
@@ -79,16 +95,31 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     for (const row of rows) row.classList.toggle('selected',Number(row.dataset.line)>=start && Number(row.dataset.line)<=end)
   }
 
-  function reset(title,metadata,picking) {
+  function reset(title,metadata,picking,{keepSiblings=false}={}) {
     nextRequest()
     afterClose=undefined
+    activeViewed=null
     sourceActivity(null)
     source=undefined
     inspectionPath=undefined
     busy=false
     inspectButton.disabled=false
     heading.textContent=title
+    setSummary('')
     location.textContent=metadata
+    if (!keepSiblings && siblingsEl) {
+      siblingsEl.replaceChildren()
+      siblingsEl.hidden=true
+    }
+    if (versionNote) {
+      versionNote.textContent=''
+      versionNote.hidden=true
+    }
+    if (checkButton) {
+      checkButton.hidden=true
+      checkButton.removeAttribute('aria-disabled')
+      checkButton.onclick=null
+    }
     if (remoteLink) {
       remoteLink.hidden=true
       remoteLink.removeAttribute('href')
@@ -105,7 +136,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     report()
     if (!dialog.open) dialog.showModal()
     if (picking) path.focus()
-    else heading.focus()
+    else if (!keepSiblings) heading.focus()
   }
 
   function setInspectionStale(stale) {
@@ -128,6 +159,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
   el('close-code-evidence').onclick=()=>dialog.close()
   dialog.addEventListener('close',()=>{
     if (dialog.open) return
+    activeViewed=null
     sourceActivity(null)
     const restore=afterClose
     afterClose=undefined
@@ -260,6 +292,7 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
       remoteLink.hidden=true
       remoteLink.removeAttribute('href')
     }
+    syncFooter()
   }
 
   if (remoteLink) {
@@ -273,11 +306,12 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     }
   }
 
-  function displayEvidence({evidence,sourceAvailable,remoteUrl,notice}) {
+  function displayEvidence({evidence,sourceAvailable,remoteUrl,notice},fallbackSummary='') {
     const {startLine,endLine}=evidence
     const {path,revision,text}=evidence.source
     lines=sourceLines(text)
     const range=startLine===endLine ? startLine : startLine+'–'+endLine
+    setSummary(evidence.summary || fallbackSummary || '')
     location.textContent=path+':'+range+(evidence.symbol ? ' · '+evidence.symbol : '')+' · '+provenance(revision)
     showRemote(remoteUrl)
     renderPreview(Math.max(1,startLine-3),Math.min(lines.length,endLine+3))
@@ -354,6 +388,78 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     }
   }
 
+  async function openDocumentSource({entry,viewed,siblings,restore,onCheck,result=null,switching=false}) {
+    const {trigger:sourceEl,href,label,summary: fallbackSummary,location}=entry
+    const id=citationId(href)
+    reset('Code evidence',location || label,false,{keepSiblings:switching})
+    activeViewed=viewed
+    afterClose=()=>restore?.(sourceEl)
+    syncDocument(viewedCitation())
+    setSummary(fallbackSummary)
+    if (siblingsEl) {
+      if (siblings.length>=2) {
+        siblingsEl.replaceChildren(...siblings.map(link=>{
+          const tab=document.createElement('button')
+          tab.type='button'
+          tab.className='code-evidence-sibling'
+          if (link===entry) tab.setAttribute('aria-current','true')
+          tab.append(part('span','code-evidence-sibling-title',link.title || link.location),
+            part('span','code-evidence-sibling-meta',link.meta))
+          tab.onclick=()=>{
+            if (link===entry) return
+            void openDocumentSource({entry:link,viewed,siblings,restore,onCheck,switching:true})
+          }
+          return tab
+        }))
+        siblingsEl.hidden=false
+        if (switching) siblingsEl.querySelector('[aria-current="true"]')?.focus({preventScroll:true})
+      } else {
+        siblingsEl.replaceChildren()
+        siblingsEl.hidden=true
+      }
+    }
+    sourceActivity(viewed,href,label)
+    const current=sequence
+    if (checkButton && viewed?.allowCheck && onCheck) {
+      checkButton.hidden=false
+      checkButton.setAttribute('aria-disabled','true')
+      checkButton.onclick=async()=>{
+        if (checkButton.getAttribute('aria-disabled')==='true') return
+        checkButton.setAttribute('aria-disabled','true')
+        report('Checking source…')
+        const message=await onCheck(viewed,href,label)
+        if (dialog.open && current===sequence) {
+          report(message)
+          checkButton.removeAttribute('aria-disabled')
+        }
+      }
+    }
+    if (!result) {
+      report('Opening source…')
+      loadingPreview()
+    }
+    try {
+      result ??= id ? await call('open_code_evidence',{id})
+        : await call('open_code_citation',{href,label,docId:viewed?.docId || documentId()})
+      if (!dialog.open || current!==sequence) return
+      if (!result.evidence) {
+        if (/^https?:\/\//i.test(href)) showRemote(href)
+        report('This source is unavailable locally.')
+        return
+      }
+      displayEvidence(result,fallbackSummary)
+    } catch(error) {
+      if (!dialog.open || current!==sequence) return
+      if (/^https?:\/\//i.test(href)) showRemote(href)
+      report(error.message || String(error))
+    } finally {
+      if (dialog.open && current===sequence) {
+        finishLoadingPreview()
+        if (checkButton && !checkButton.hidden) checkButton.removeAttribute('aria-disabled')
+      }
+    }
+  }
+
   root.addEventListener('click',event=>{
     const link=event.target.closest('a[href]')
     if (!link || link===remoteLink || link.hasAttribute('data-source-number')) return
@@ -374,14 +480,21 @@ export function mountCodeEvidence(root,{call,attach,folder,documentId,viewedCita
     }
   },{capture:true})
 
+  function syncDocument(viewed) {
+    if (!dialog.open || !activeViewed || !versionNote) return
+    if (viewed?.docId!==activeViewed.docId) {
+      dialog.close()
+      return
+    }
+    versionNote.hidden=activeViewed.version===viewed.version
+    versionNote.textContent='Source from version '+activeViewed.version
+    syncFooter()
+  }
+
   return {
     open,
-    showCitation(result,label,restore,viewed,href) {
-      reset('Code evidence',label,false)
-      sourceActivity(viewed,href,label)
-      afterClose=restore
-      displayEvidence(result)
-    },
+    openDocumentSource,
+    syncDocument,
     setAvailability(bound,busy){trigger.hidden=!bound;trigger.disabled=busy},
   }
 }

@@ -81,7 +81,7 @@ async function fixture(t,compact) {
       call,attach:()=>{},folder:()=>'/fixture/delivery',documentId:()=>viewed.docId,viewedCitation:()=>viewed,
     })
     const controller=new AbortController()
-    const sources=mountCitationCheck(documentPane,call,evidence.showCitation,controller.signal)
+    const sources=mountCitationCheck(documentPane,call,evidence,controller.signal)
     sources.sync(viewed)
     evidence.setAvailability(true,false)
     const attach=document.querySelector('#attach-code')

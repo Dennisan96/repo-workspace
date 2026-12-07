@@ -260,13 +260,14 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             }));
             list.as_array_mut().unwrap().push(json!({
                 "name":"capture_code_evidence",
-                "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in the bound repository and returns its lines, provenance, and Markdown citations ready to embed in the document.",
+                "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in the bound repository and returns its lines, provenance, and Markdown citations ready to embed in the document. Pass a short distinguishing summary whenever citing code so co-anchored references are identifiable at a glance.",
                 "annotations":{"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false},
                 "inputSchema":{"type":"object","required":["path"],"additionalProperties":false,"properties":{
                     "path":{"type":"string","minLength":1,"maxLength":1024,"description":"File path relative to the bound session folder (no leading slash, '..', or symlinks)."},
                     "start_line":{"type":"integer","minimum":1,"description":"First 1-based line to capture. Defaults to 1."},
                     "end_line":{"type":"integer","minimum":1,"description":"Last 1-based line to capture. Defaults to the last line of the file."},
-                    "symbol":{"type":"string","minLength":1,"maxLength":120,"description":"Optional identifier verified to appear within the captured line range."}
+                    "symbol":{"type":"string","minLength":1,"maxLength":120,"description":"Optional identifier verified to appear within the captured line range."},
+                    "summary":{"type":"string","minLength":1,"maxLength":64,"description":"Concise 2–5 word label describing what this snippet shows (e.g. 'Turn submission', 'Versioned snapshot', 'Tab reattach'). Displayed when the reader expands inline citation clusters to distinguish co-anchored references."}
                 }}
             }));
         }
@@ -886,8 +887,14 @@ fn tool_result(
             .cloned()
             .map(serde_json::from_value)
             .transpose()?;
-        let evidence =
-            code_evidence::capture_for_agent(db, repo, path, start_line, end_line, symbol)?;
+        let summary = arguments
+            .get("summary")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let evidence = code_evidence::capture_for_agent(
+            db, repo, path, start_line, end_line, symbol, summary,
+        )?;
         return Ok(json!({"content":[{"type":"text","text":evidence.to_string()}]}));
     }
     if params["name"] == "inspect_code_evidence" {
@@ -1409,8 +1416,28 @@ mod tests {
                 serde_json::from_str(response["content"][0]["text"].as_str().unwrap())?;
             assert_eq!(captured["provenance"], "verified_at_capture");
             assert_eq!(captured["symbol"], "runJob");
+            assert_eq!(captured["summary"], Value::Null);
             assert_eq!(captured["startLine"], 2);
             assert_eq!(captured["endLine"], 4);
+
+            // Capture with semantic summary embeds it in citation and inspection payloads.
+            let summary_req = json!({"name":"capture_code_evidence","arguments":{
+                "path":"src/worker.js","start_line":2,"end_line":4,"symbol":"runJob","summary":"Job runner entry"
+            }});
+            let summary_resp = tool_result(
+                &mut db,
+                "codex",
+                &summary_req,
+                Some(("chat", "turn")),
+                Some(&guard),
+            )?;
+            let summarized: Value =
+                serde_json::from_str(summary_resp["content"][0]["text"].as_str().unwrap())?;
+            assert_eq!(summarized["summary"], "Job runner entry");
+            assert!(summarized["citation"]
+                .as_str()
+                .unwrap()
+                .contains("Verified current behavior · Job runner entry · src/worker.js:2–4"));
             let id = captured["id"].as_str().unwrap();
             let inspected = tool_result(
                 &mut db,

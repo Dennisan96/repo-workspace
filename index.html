@@ -291,11 +291,12 @@
         <header class="existing-session-header">
           <div class="existing-session-heading-group">
             <h2 id="code-evidence-heading" tabindex="-1">Attach code evidence</h2>
+            <p id="code-evidence-summary" hidden></p>
             <p id="code-evidence-location"></p>
-            <a id="code-evidence-remote" class="code-evidence-remote" target="_blank" rel="noopener noreferrer" hidden>Open permalink <span aria-hidden="true">↗</span></a>
           </div>
           <button id="close-code-evidence" type="button" class="icon-button" aria-label="Close code evidence"><span data-icon="close"></span></button>
         </header>
+        <div id="code-evidence-siblings" class="code-evidence-siblings" role="group" aria-label="Co-anchored sources" hidden></div>
         <form id="inspect-code-form" class="code-evidence-form">
           <label for="code-path">File relative to session folder</label>
           <div class="code-evidence-fields">
@@ -305,6 +306,16 @@
           </div>
         </form>
         <div id="code-evidence-preview" class="code-evidence-preview" role="region" aria-label="Source preview" tabindex="0" hidden></div>
+        <div id="code-evidence-footer" class="code-evidence-footer" hidden>
+          <div class="code-evidence-meta-status">
+            <p id="code-evidence-status" role="status" hidden></p>
+            <p id="code-evidence-version" hidden></p>
+          </div>
+          <div class="code-evidence-subtle-actions">
+            <button id="code-evidence-check" type="button" class="code-evidence-subtle-action" hidden>Check source</button>
+            <a id="code-evidence-remote" class="code-evidence-remote code-evidence-subtle-action" target="_blank" rel="noopener noreferrer" hidden>Open permalink <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
         <details class="code-evidence-activity" hidden>
           <summary>Source activity</summary>
           <div aria-live="polite"></div>
@@ -318,7 +329,6 @@
           </div>
           <footer class="code-evidence-actions"><button id="capture-code" class="secondary" type="submit">Add to question</button></footer>
         </form>
-        <p id="code-evidence-status" role="status" hidden></p>
       </dialog>
       <dialog id="existing-session-dialog" class="fixed-session-dialog existing-session-dialog" aria-labelledby="existing-session-heading">
         <header class="existing-session-header">
@@ -575,6 +585,7 @@
             <h2 id="citation-preview-heading" tabindex="-1"></h2>
             <button type="button" class="icon-button" id="citation-preview-close" aria-label="Close source preview"><span data-icon="close"></span></button>
           </header>
+          <p id="citation-preview-summary" hidden></p>
           <p id="citation-preview-status" role="status" hidden></p>
           <p id="citation-preview-version" hidden></p>
           <pre id="citation-preview-code" tabindex="0" aria-label="Captured code and surrounding lines" hidden></pre>

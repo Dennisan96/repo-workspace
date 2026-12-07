@@ -1070,7 +1070,7 @@ function makeView(record) {
       }
     },
     onSwitchChat:sessionId=>{ void switchToSession(sessionId) },
-    showCodeEvidence:codeEvidence.showCitation,
+    showCodeEvidence:codeEvidence,
   })
   const repository=mountRepoMarkdown(root,{
     call,folder:()=>record.folder,harness:()=>record.harness,getTitle:()=>artifact.markdownTitle,getDocumentId:()=>artifact.docId,
