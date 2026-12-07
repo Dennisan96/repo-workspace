@@ -1741,6 +1741,35 @@ test('Claude project commands appear before launching a chat',async t=>{
   assert.equal(state.submissions.length,0)
 })
 
+test('skill navigation uses the current caret even before selectionchange fires',async t=>{
+  const {page,state}=await workspace(t,false)
+  state.harnesses.find(harness=>harness.id==='codex').canDiscoverCommands=true
+  state.discoverCommands=()=>['release-notes','release-check','release-plan'].map(name=>({
+    name,path:state.folder+'/'+name+'/SKILL.md',
+  }))
+  await page.reload()
+  await setHarness(page,'codex')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const draft='Use $release-ch tomorrow.'
+  const chooseBeforeSelectionChange=(caret,key)=>prompt.evaluate((el,{caret,key})=>{
+    el.setSelectionRange(caret,caret)
+    // Navigate in the same task, before Chrome delivers selectionchange.
+    el.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}))
+  },{caret,key})
+
+  for (const key of ['ArrowDown','ArrowUp']) {
+    await prompt.fill(draft)
+    const broad='Use $release'.length
+    await prompt.evaluate((el,caret)=>el.setSelectionRange(caret,caret),broad)
+    await page.getByRole('button',{name:'$release-notes',exact:true}).waitFor()
+    const end='Use $release-ch'.length
+    await chooseBeforeSelectionChange(end,key)
+    assert.equal(await page.locator('#commands button:focus').textContent(),'$release-check')
+    await page.keyboard.press('Enter')
+    assert.equal(await prompt.inputValue(),'Use $release-check tomorrow.')
+  }
+})
+
 test('a registered provider works without UI changes and unavailable sessions keep their provider',async t=>{
   const {page,state}=await workspace(t,false)
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})

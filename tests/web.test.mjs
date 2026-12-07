@@ -493,6 +493,7 @@ test('Codex skills are discovered before the first turn and submitted by exact p
     await send.click()
     const checkSkill=join(south,'.agents/skills/release-check/SKILL.md')
     await page.getByText('Attached release-check at '+checkSkill,{exact:true}).waitFor()
+    await page.getByText('Response complete',{exact:true}).waitFor()
 
     await prompt.fill('Use $release-no')
     await menu.getByRole('button',{name:/tools\/skills\/release-notes/}).click()
@@ -2230,6 +2231,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       assert.equal(await prompt.inputValue(),draft)
       await prompt.press('Enter')
       await page.getByText('Resumed the workspace conversation.',{exact:true}).waitFor()
+      await page.getByText('Response complete',{exact:true}).waitFor()
       const audit=(await readFile(mark(provider,'audit'),'utf8')).trim().split('\n').map(JSON.parse)
       assert.deepEqual(audit.filter(entry=>entry.mode==='terminal'),[
         {mode:'terminal',args:provider==='codex' ? ['resume','--no-daemon','--',id] : ['--resume',id],cwd:repo},
