@@ -13,6 +13,7 @@ const MAX_REPORT: usize = 64 * 1024;
 #[derive(Debug, PartialEq)]
 pub struct Completion {
     pub call_id: Option<String>,
+    pub scoped_call: Option<String>,
     pub receipt: Option<String>,
     // Older providers may return a complete result without passing producer metadata.
     pub fallback_png: Option<String>,
@@ -23,6 +24,7 @@ impl Completion {
     pub fn from_content(call_id: Option<&str>, content: &Value) -> Self {
         let mut completion = Self {
             call_id: call_id.map(str::to_owned),
+            scoped_call: None,
             receipt: None,
             fallback_png: None,
             fallback_report: None,
@@ -82,6 +84,17 @@ impl Completion {
             }
         }
     }
+}
+
+pub fn scoped_call(thread: &str, turn: &str, call: &str) -> Option<String> {
+    let valid = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 160
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    (valid(thread) && valid(turn) && valid(call)).then(|| format!("{thread}:{turn}:{call}"))
 }
 
 fn valid_token(token: &str) -> bool {
@@ -163,9 +176,16 @@ pub fn claim(
         .query_row(
             "SELECT receipt,report,png,width,height FROM preview_receipts
          WHERE session=?1 AND run=?2 AND (owner IS NULL OR owner=?3)
-           AND (call_id=?4 OR (call_id IS NULL AND receipt=?5))
-         ORDER BY call_id IS NULL LIMIT 1",
-            params![session, run, item, completion.call_id, completion.receipt],
+           AND (call_id=?4 OR (call_id IS NULL AND receipt=?5) OR call_id=?6)
+         ORDER BY CASE WHEN call_id=?6 THEN 0 WHEN call_id=?4 THEN 1 ELSE 2 END LIMIT 1",
+            params![
+                session,
+                run,
+                item,
+                completion.call_id,
+                completion.receipt,
+                completion.scoped_call
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,

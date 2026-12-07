@@ -247,10 +247,9 @@ fn codex_replays_skill_selection_confirmed_settings_approvals_questions_and_comp
         .0["state"],
         "Done"
     );
-    assert_eq!(
-        provider.receive(replay[17].clone()),
-        vec![Action::Finished { error: None }]
-    );
+    assert!(provider.receive(replay[17].clone()).is_empty());
+    assert!(provider.settle_deadline().is_some());
+    assert_eq!(provider.settle(), vec![Action::Finished { error: None }]);
     assert!(provider.receive(replay[17].clone()).is_empty());
 }
 
@@ -1010,3 +1009,6 @@ fn claude_preview_fixture_routes_opaque_receipts_to_the_completed_tool() {
         }
     }
 }
+
+#[path = "image_outputs.rs"]
+mod image_outputs;

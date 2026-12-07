@@ -270,7 +270,18 @@ impl Worker {
             if self.text_flush.is_some_and(|deadline| now >= deadline) {
                 self.commit()?;
             }
-            let deadline = self.stopping.into_iter().chain(self.text_flush).min();
+            let settle = self.provider.settle_deadline();
+            if settle.is_some_and(|deadline| now >= deadline) {
+                let actions = self.provider.settle();
+                self.apply(actions)?;
+                continue;
+            }
+            let deadline = self
+                .stopping
+                .into_iter()
+                .chain(self.text_flush)
+                .chain(settle)
+                .min();
             let event = match deadline {
                 Some(deadline) => {
                     match receiver.recv_timeout(deadline.saturating_duration_since(now)) {
@@ -293,6 +304,10 @@ impl Worker {
                     self.apply(actions)?;
                 }
                 Event::Exited(error) => {
+                    if self.provider.settle_deadline().is_some() {
+                        let actions = self.provider.settle();
+                        return self.apply(actions);
+                    }
                     let error = match (self.stopping.is_some(), error.is_empty()) {
                         (true, _) => "Turn stopped.".into(),
                         (false, true) => "The agent disconnected before finishing.".into(),
@@ -570,8 +585,9 @@ impl Worker {
     }
 
     fn lost(&mut self, error: String) -> Result<()> {
-        self.snapshot.lost(error);
-        self.commit()
+        let mut actions = self.provider.flush_output();
+        actions.push(Action::Interrupted(error));
+        self.apply(actions)
     }
 
     fn commit(&mut self) -> Result<()> {
