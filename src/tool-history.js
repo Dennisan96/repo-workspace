@@ -1,18 +1,73 @@
 import { graphIcon } from './icons.js'
 import { reconcileChildren } from './chat-dom.js'
-import { animateIn } from './motion.js'
 
 const workingStates=new Set(['working','running','in_progress','started'])
-const runningStates=new Set([...workingStates,'pending','queued'])
+const queuedStates=new Set(['pending','queued'])
 const completedStates=new Set(['done','completed',''])
 const terminalOutcomes=new Set(['failed','declined','interrupted','stopped','cancelled','unsupported','error'])
 const groupIndicators={
-  running:{icon:'loader',label:'Working'},
-  attention:{icon:'alert',label:'Needs attention'},
-  done:{icon:'check',label:'Done'},
+  running:'loader',queued:'loader',attention:'alert',done:'check',
 }
 const statusKey=item=>String(item.state || '').toLowerCase()
-export const toolIsRunning=item=>item.kind==='activity' && runningStates.has(statusKey(item))
+export function settleToolActivity(item,state) {
+  const current=statusKey(item)
+  return state && item.kind==='activity' && (workingStates.has(current) || queuedStates.has(current))
+    ? {...item,state} : item
+}
+
+// Older Codex items carry a display detail. Claude uses JSON input for these known tools.
+const legacyTools=new Map([
+  ['run command',['Running','command']],
+  ['edit files',['Editing','file_path']],
+  ['web search',['Searching','query']],
+  ['view image',['Viewing','path']],
+  ['generate image',['Generating','']],
+  ['bash',['Running','command']],
+  ['read',['Reading','file_path']],
+  ['edit',['Editing','file_path']],
+  ['write',['Writing','file_path']],
+  ['glob',['Finding','pattern']],
+  ['grep',['Searching','pattern']],
+  ['websearch',['Searching','query']],
+  ['webfetch',['Fetching','url']],
+  ['notebookedit',['Editing','notebook_path']],
+  ['ls',['Listing','path']],
+])
+
+function displayTarget(value) {
+  if (typeof value!=='string') return ''
+  const trimmed=value.trim()
+  if (/^(?:\{|\[\s*["\]{}])/.test(trimmed)) return ''
+  if (trimmed.startsWith('[')) {
+    try { if (Array.isArray(JSON.parse(trimmed))) return '' }
+    catch { /* A path or shell pattern can also start with a bracket. */ }
+  }
+  const line=trimmed.split(/\r?\n/,1)[0].trim()
+  return line.length>240 ? line.slice(0,239)+'…' : line
+}
+
+function activityLabel(item) {
+  const verb=item.activityLabel?.verb
+  if (typeof verb==='string' && /^[\p{L}][\p{L} -]{0,31}$/u.test(verb.trim())) {
+    return {verb:verb.trim(),target:displayTarget(item.activityLabel.target)}
+  }
+  const title=typeof item.title==='string' ? item.title.trim() : ''
+  const key=title.toLowerCase()
+  if (key==='agent' || key==='task' || /^(?:subagent|task) ·/.test(key)) return {verb:'Delegating',target:''}
+  const action=legacyTools.get(key)
+  if (!action) {
+    const target=/^[\w.-]{1,80}$/.test(title) ? title : ''
+    return {verb:target ? 'Calling' : 'Working',target}
+  }
+  const [actionVerb,field]=action
+  const detail=typeof item.detail==='string' ? item.detail.trim() : ''
+  if (!field || !detail) return {verb:actionVerb,target:''}
+  if (detail.startsWith('{')) {
+    try { return {verb:actionVerb,target:displayTarget(JSON.parse(detail)?.[field])} }
+    catch { return {verb:actionVerb,target:''} }
+  }
+  return {verb:actionVerb,target:displayTarget(detail)}
+}
 
 function node(tag,className,text='') {
   return Object.assign(document.createElement(tag),{className,textContent:text})
@@ -34,15 +89,64 @@ function showRowStatus(slot,label,icon) {
 function makeGroup() {
   const root=node('details','tool-history')
   const heading=node('summary','tool-history-heading')
+  const line=node('span','tool-history-line')
+  const verb=node('span','tool-history-verb')
+  const target=node('code','tool-history-target')
+  const activity=node('span','tool-history-activity')
   const count=node('span','tool-history-count')
+  const result=node('span','tool-history-outcomes')
+  const content=node('span','tool-history-summary')
   const status=node('span','tool-history-status')
   const chevron=graphIcon('down')
   status.setAttribute('aria-hidden','true')
   chevron.setAttribute('aria-hidden','true')
-  heading.append(count,status,chevron)
+  line.append(verb,target,count)
+  content.append(line,activity,result)
+  heading.append(status,content,chevron)
   const body=node('div','tool-history-items')
   root.append(heading,body)
-  return {root,body,heading,count,status}
+  return {root,body,heading,verb,target,count,activity,result,status,label:null,active:null,shortcut:null,shortcutKey:null}
+}
+
+function updateText(slot,text) {
+  if (slot.textContent!==text) slot.textContent=text
+  slot.hidden=!text
+}
+
+function updateHeading(group,total,counts,active) {
+  const running=counts.get('running') || 0
+  const queued=counts.get('queued') || 0
+  const outcomes=[]
+  for (const outcome of terminalOutcomes) {
+    const count=counts.get(outcome)
+    if (count) outcomes.push(count+' '+(outcome==='error' && count>1 ? 'errors' : outcome))
+  }
+  const state=running ? 'running' : queued ? 'queued' : outcomes.length ? 'attention' : 'done'
+  if (!active) group.label=null
+  else if (active.title!==group.active?.title || active.detail!==group.active?.detail ||
+    active.activityLabel?.verb!==group.active?.activityLabel?.verb ||
+    active.activityLabel?.target!==group.active?.activityLabel?.target || !group.label) {
+    group.label=activityLabel(active)
+  }
+  group.active=active
+  const {verb='',target=''}=group.label || {}
+  const count=total+(total===1 ? ' tool call' : ' tool calls')
+  const concurrency=[running>1 ? '+'+(running-1)+' running' : '',queued ? queued+' queued' : ''].filter(Boolean).join(' · ')
+  const result=outcomes.join(' · ')
+  updateText(group.verb,verb)
+  updateText(group.target,target)
+  if (group.target.title!==target) group.target.title=target
+  updateText(group.count,count)
+  updateText(group.activity,concurrency)
+  updateText(group.result,result)
+  const label=[verb && [verb,target].filter(Boolean).join(' '),count,
+    running ? running+' running' : '',queued ? queued+' queued' : '',result,state==='done' ? 'Done' : '']
+    .filter(Boolean).join(', ')
+  if (group.heading.getAttribute('aria-label')!==label) group.heading.setAttribute('aria-label',label)
+  if (group.root.dataset.state!==state) {
+    group.root.dataset.state=state
+    group.status.replaceChildren(graphIcon(groupIndicators[state]))
+  }
 }
 
 function makeRow() {
@@ -112,6 +216,7 @@ export function mountToolHistory(list,output) {
       groups.add(group)
       group.root.dataset.chatItem=run[0].id
       const counts=new Map(), pictures=[]
+      let active=null
       const members=run.map(item=>{
         used.add(item.id)
         let row=rows.get(item.id)
@@ -123,8 +228,9 @@ export function mountToolHistory(list,output) {
         row.group=group
         const state=statusKey(item)
         const outcome=state==='canceled' ? 'cancelled' : state
-        const live=toolIsRunning(item), terminal=terminalOutcomes.has(outcome)
-        const bucket=live ? 'running' : terminal ? outcome : 'done'
+        const working=workingStates.has(state), queued=queuedStates.has(state), terminal=terminalOutcomes.has(outcome)
+        const bucket=working ? 'running' : queued ? 'queued' : terminal ? outcome : 'done'
+        if (working && !active) active=item
         counts.set(bucket,(counts.get(bucket) || 0)+1)
         for (const part of item.parts || []) {
           if (part.type==='image') pictures.push({id:item.id,part})
@@ -138,32 +244,12 @@ export function mountToolHistory(list,output) {
           output.renderParts(row.result,item.id,item.parts || [])
           row.item=item
           row.root.dataset.output=String(!row.output.hidden || Boolean(item.parts?.length))
-          row.root.dataset.state=live ? 'running' : terminal ? 'attention' : 'done'
+          row.root.dataset.state=working ? 'running' : queued ? 'queued' : terminal ? 'attention' : 'done'
         }
         return row.root
       })
       reconcileChildren(group.body,members)
-      const running=counts.get('running')
-      const outcomes=[]
-      for (const outcome of terminalOutcomes) {
-        const count=counts.get(outcome)
-        if (count) outcomes.push(count+' '+(outcome==='error' && count>1 ? 'errors' : outcome))
-      }
-      const state=running ? 'running' : outcomes.length ? 'attention' : 'done'
-      if (running) outcomes.unshift(running+' running')
-      const summary=outcomes.join(' · ') || 'Done'
-      const countLabel=run.length+(run.length===1 ? ' tool call' : ' tool calls')
-      if (group.count.textContent!==countLabel) {
-        group.count.textContent=countLabel
-        animateIn(group.count)
-      }
-      group.heading.setAttribute('aria-label',countLabel+', '+summary)
-      if (group.root.dataset.state!==state) {
-        group.root.dataset.state=state
-        const {icon,label}=groupIndicators[state]
-        group.status.replaceChildren(graphIcon(icon))
-        group.heading.title='Tool history · '+label
-      }
+      updateHeading(group,run.length,counts,active)
       children.push(group.root)
       const picture=pictures.find(({part})=>part.imageId) || pictures[0]
       const key=picture ? JSON.stringify(picture) : null

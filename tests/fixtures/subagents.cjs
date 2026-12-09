@@ -65,7 +65,10 @@ function codex() {
         event('turn/started',child.id,{turn:{id:'turn-'+child.id,status:'inProgress',items:[]}})
         item(child.id,'turn-'+child.id,{type:'agentMessage',id:'response',text:child.reply})
       }
-      item(reviewer.id,'turn-'+reviewer.id,{type:'commandExecution',id:'scan',command:'read retry design',status:'completed',aggregatedOutput:'Retry section found'})
+      const scan={type:'commandExecution',id:'scan',command:'read retry design'}
+      event('item/started',reviewer.id,{turnId:'turn-'+reviewer.id,item:{...scan,status:'inProgress'}})
+      when('finish-scan',()=>item(reviewer.id,'turn-'+reviewer.id,
+        {...scan,status:'completed',aggregatedOutput:'Retry section found'}))
       item(metrics.id,'turn-'+metrics.id,{type:'imageGeneration',id:'metrics-chart',status:'completed',result:png})
       childDone(metrics)
       event('turn/completed','unrelated-thread',{turn:{id:'turn-'+reviewer.id,status:'failed'}})
@@ -115,11 +118,11 @@ function claude() {
         reply(child,child.reply,'response')
       }
       assistant(reviewer.tool,'read',[{type:'tool_use',id:'scan',name:'Read',input:{file_path:'docs/design.md'}}])
-      event({type:'user',parent_tool_use_id:reviewer.tool,message:{content:[{type:'tool_result',tool_use_id:'scan',content:[
+      when('finish-scan',()=>event({type:'user',parent_tool_use_id:reviewer.tool,message:{content:[{type:'tool_result',tool_use_id:'scan',content:[
         {type:'text',text:'Retry section found'},
         {type:'image',source:{type:'base64',media_type:'image/png',data:png}},
         {type:'text',text:'End of retry excerpt'},
-      ]}]}})
+      ]}]}}))
       done(metrics)
       event({type:'system',subtype:'task_updated',task_id:metrics.id,patch:{status:'running'}})
       event({type:'assistant',session_id:'4f301230-f302-4eed-a038-cd951740ed93',parent_tool_use_id:reviewer.tool,
