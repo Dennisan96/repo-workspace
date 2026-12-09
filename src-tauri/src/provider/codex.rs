@@ -1417,6 +1417,43 @@ fn item_delta(
     }
 }
 
+fn command_activity_label(item: &Value) -> ActivityLabel {
+    if let Some([action]) = item["commandActions"].as_array().map(Vec::as_slice) {
+        let path = string(&action["path"]);
+        match action["type"].as_str() {
+            Some("read") => {
+                return ActivityLabel::structured(
+                    "Reading",
+                    path.or_else(|| string(&action["name"])),
+                );
+            }
+            Some("search") => {
+                return ActivityLabel::structured("Searching", string(&action["query"]).or(path));
+            }
+            Some("listFiles") => return ActivityLabel::structured("Listing", path),
+            _ => {}
+        }
+    }
+    ActivityLabel::new("Running", string(&item["command"]))
+}
+
+fn web_activity_label(item: &Value) -> ActivityLabel {
+    let action = &item["action"];
+    match action["type"].as_str() {
+        Some("openPage") => ActivityLabel::structured("Opening", string(&action["url"])),
+        Some("findInPage") => ActivityLabel::structured(
+            "Searching",
+            string(&action["pattern"]).or_else(|| string(&action["url"])),
+        ),
+        _ => ActivityLabel::new(
+            "Searching",
+            string(&action["query"])
+                .or_else(|| elements(&action["queries"]).find_map(string))
+                .or_else(|| string(&item["query"])),
+        ),
+    }
+}
+
 fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
     let Some(id) = string(&i["id"]) else { return };
     let state = match i["status"].as_str() {
@@ -1429,7 +1466,8 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
         _ if completed => "Done",
         _ => "Working",
     };
-    let (title, detail) = match i["type"].as_str() {
+    let first_frame = !items.activity_labels.contains_key(id);
+    let (title, detail, label) = match i["type"].as_str() {
         Some("agentMessage" | "plan") => {
             items.text(id, str_or_empty(&i["text"]), false, completed, out);
             return;
@@ -1445,15 +1483,25 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
             return;
         }
         Some("commandExecution" | "fileChange") => {
+            let command = i["type"] == "commandExecution";
+            let label = if command {
+                command_activity_label(i)
+            } else {
+                ActivityLabel::new(
+                    "Editing",
+                    elements(&i["changes"]).find_map(|change| string(&change["path"])),
+                )
+            };
             // An attachment snapshot can repeat a start after the live stream
             // has already advanced. Only completion can replace existing output.
             if !is_terminal(state)
                 && !items.ended_activities.contains_key(id)
                 && !items.streaming_activity.insert(id.into())
             {
+                items.refine_activity_label(id, label, out);
                 return;
             }
-            let (title, detail) = if i["type"] == "commandExecution" {
+            let (title, detail) = if command {
                 ("Run command", str_or_empty(&i["command"]).to_owned())
             } else {
                 (
@@ -1463,32 +1511,46 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
                     ),
                 )
             };
-            items.activity_with_output(
+            items.update_activity(
                 id,
-                Some(title),
-                &detail,
                 state,
-                i["aggregatedOutput"].as_str(),
+                ActivityDetails {
+                    title: Some(title),
+                    detail: &detail,
+                    output: i["aggregatedOutput"].as_str(),
+                    label: Some(label),
+                },
                 out,
             );
             return;
         }
         Some("imageGeneration") => (
-            "Generate image".into(),
+            Some("Generate image".into()),
             if i["failure"]["type"] == "usageLimitExceeded" {
                 "The provider's image generation limit was reached.".into()
             } else {
                 String::new()
             },
+            ActivityLabel::new("Generating", Some("image")),
         ),
-        Some("imageView") => ("View image".into(), str_or_empty(&i["path"]).into()),
+        Some("imageView") => (
+            Some("View image".into()),
+            str_or_empty(&i["path"]).into(),
+            ActivityLabel::new("Viewing", string(&i["path"])),
+        ),
         Some("functionCallOutput") => (
-            string(&i["name"]).unwrap_or("Function result").into(),
+            string(&i["name"])
+                .or(first_frame.then_some("Function result"))
+                .map(str::to_owned),
             str_or_empty(&i["namespace"]).into(),
+            ActivityLabel::new("Calling", string(&i["name"])),
         ),
         Some("mcpToolCall" | "dynamicToolCall") => (
-            string(&i["tool"]).unwrap_or("Call tool").to_owned(),
+            string(&i["tool"])
+                .or(first_frame.then_some("Call tool"))
+                .map(str::to_owned),
             str_or_empty(&i["server"]).into(),
+            ActivityLabel::new("Calling", string(&i["tool"])),
         ),
         Some("collabAgentToolCall") => {
             let agents = i["agentsStates"]
@@ -1501,12 +1563,35 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
                 }),
             ));
             (
-                format!("Subagent · {}", string(&i["tool"]).unwrap_or("Delegate")),
+                string(&i["tool"])
+                    .or(first_frame.then_some("Delegate"))
+                    .map(|tool| format!("Subagent · {tool}")),
                 detail,
+                match i["tool"].as_str() {
+                    Some("spawnAgent") => ActivityLabel::new("Starting", Some("subagent")),
+                    Some("wait") => ActivityLabel::new("Awaiting", Some("subagents")),
+                    Some("closeAgent") => ActivityLabel::new("Closing", Some("subagent")),
+                    Some("resumeAgent") => ActivityLabel::new("Resuming", Some("subagent")),
+                    _ => ActivityLabel::new("Delegating", string(&i["tool"])),
+                },
             )
         }
-        Some("webSearch") => ("Web search".into(), str_or_empty(&i["query"]).into()),
+        Some("webSearch") => (
+            Some("Web search".into()),
+            str_or_empty(&i["query"]).into(),
+            web_activity_label(i),
+        ),
         _ => return,
     };
-    items.activity(id, Some(&title), &detail, state, out);
+    items.update_activity(
+        id,
+        state,
+        ActivityDetails {
+            title: title.as_deref(),
+            detail: &detail,
+            label: Some(label),
+            ..Default::default()
+        },
+        out,
+    );
 }

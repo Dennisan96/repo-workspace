@@ -55,6 +55,20 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       const before=await docScroll.evaluate(node=>node.scrollTop)
       assert.equal(before,1150)
       if (shots) await page.screenshot({path:join(shots,provider+'-reading.png')})
+
+      await subagents.click()
+      const dialog=page.locator('.subagent-dialog')
+      await dialog.getByRole('button',{name:/Marin.*Running/}).click()
+      const liveTool=dialog.getByLabel((provider==='codex' ? 'Running read retry design' : 'Reading docs/design.md')+
+        ', 1 tool call, 1 running',{exact:true})
+      const verb=liveTool.locator('.tool-history-verb')
+      await verb.waitFor()
+      assert.equal(await verb.evaluate(node=>getComputedStyle(node).animationName),'tool-verb-highlight')
+      if (shots) await page.screenshot({path:join(shots,provider+'-live-tool.png')})
+      await writeFile(join(repo,'finish-scan'),'go')
+      await dialog.getByLabel('1 tool call, Done',{exact:true}).waitFor()
+      await exact(dialog,'Close subagents').click()
+
       await writeFile(join(repo,'request-input'),'go')
       await page.getByRole('button',{name:'Subagents, 2 total, 1 needs input',exact:true}).waitFor()
       assert.equal(await page.locator('.workspace-view').evaluate(node=>node.classList.contains('review-focus')),true)
@@ -62,7 +76,6 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       if (shots) await page.screenshot({path:join(shots,provider+'-attention.png')})
 
       await subagents.click()
-      const dialog=page.locator('.subagent-dialog')
       const metrics=dialog.getByRole('button',{name:provider==='codex'
         ? /Sable.*Done.*Task path.*check-metrics-contract/ : /Sable.*Done.*Check the metrics contract/})
       const reviewer=dialog.getByRole('button',{name:/Marin.*Needs input.*Check the retry policy/})
@@ -92,7 +105,7 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       const toolHistory=dialog.locator('.tool-history-heading')
       await toolHistory.click()
       const calls=await dialog.locator('.tool-history-row').count()
-      assert.equal(await toolHistory.innerText(),calls+(calls===1?' tool call':' tool calls'))
+      assert.equal(await toolHistory.locator('.tool-history-count').innerText(),calls+(calls===1?' tool call':' tool calls'))
       await dialog.locator('.tool-history-row-title').getByText(provider==='codex'?'Run command':'Read',{exact:true}).waitFor()
       if (provider==='claude') {
         const row=dialog.locator('.tool-history-row').filter({hasText:'Retry section found'})

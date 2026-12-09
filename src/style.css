@@ -370,14 +370,32 @@ h1,h2,h3,p,figure {margin:0}
 .tool-history {width:min(100%,520px);margin:0 0 calc(var(--space-message) - 4px);color:var(--ink-soft);font-size:12px}
 .tool-history summary {list-style:none}
 .tool-history summary::-webkit-details-marker {display:none}
-.tool-history-heading {display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 9px;border-radius:16px;background:var(--fill-subtle);cursor:pointer}
-.tool-history-heading:hover {background:var(--fill-hover)}
-.tool-history-count {font-weight:560;font-variant-numeric:tabular-nums;color:var(--ink)}
-.tool-history-status {display:flex;margin-inline-start:auto}
+.tool-history-heading {display:flex;align-items:center;gap:8px;min-height:32px;padding:5px 9px;border-radius:var(--radius-sm);cursor:pointer}
+.tool-history > .tool-history-heading:hover {background:var(--fill-hover)}
+.tool-history-heading:focus-visible {outline:2px solid var(--ref-ink);outline-offset:2px}
+.tool-history-summary {display:flex;flex:1;flex-wrap:wrap;align-items:baseline;gap:2px 8px;min-width:0}
+.tool-history-line {display:flex;flex:1 1 136px;align-items:baseline;gap:6px;min-width:0}
+.tool-history-stage {flex:1;min-width:0;position:relative}
+.tool-history-headline,.tool-history-previous {display:flex;align-items:baseline;gap:6px;min-width:0}
+.tool-history-previous {position:absolute;inset:0;pointer-events:none;user-select:none}
+.tool-history-previous::before {content:attr(data-verb)}
+.tool-history-previous[data-target-only]::before {visibility:hidden}
+.tool-history-previous:not([data-target=""])::after {content:attr(data-target);opacity:var(--target-opacity,1);translate:var(--target-translate,none)}
+.tool-history-previous::before,.tool-history-previous::after,
+.tool-history-verb,.tool-history-target {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tool-history-verb,.tool-history-previous::before {flex:none;max-width:55%;color:var(--ink);font-weight:610}
+.tool-history-target,.tool-history-previous::after {min-width:0;color:var(--ink-soft);font:11px/1.4 var(--mono)}
+.tool-history-previous[data-count]::before {max-width:100%;color:var(--muted);font-size:11px;font-weight:inherit}
+.tool-history-count,.tool-history-activity {flex:none;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.tool-history[data-state=running] .tool-history-count {margin-inline-start:auto}
+.tool-history:not([data-state=running]) .tool-history-line {flex:none}
+.tool-history-outcomes {color:var(--status-err);font-size:11px;overflow-wrap:anywhere}
+.tool-history:is([data-state=running],[data-state=queued]) .tool-history-outcomes {flex-basis:100%}
+.tool-history-status {display:flex;flex:none;color:var(--muted)}
 .tool-history-status svg {width:14px;height:14px}
-.tool-history-heading > .lucide-chevron-down {width:12px;height:12px;color:var(--muted);transition:transform var(--dur-fast) var(--ease-standard)}
+.tool-history-heading > .lucide-chevron-down {flex:none;width:12px;height:12px;color:var(--muted);transition:transform var(--dur-fast) var(--ease-standard)}
 .tool-history[open] > .tool-history-heading > .lucide-chevron-down {transform:rotate(180deg)}
-.tool-history[data-state=done] .tool-history-status,.tool-history-row[data-state=done] .tool-history-row-status {color:var(--status-ok)}
+.tool-history-row[data-state=done] .tool-history-row-status {color:var(--status-ok)}
 .tool-history[data-state=running] .tool-history-status,.tool-history-row[data-state=running] .tool-history-row-status {color:var(--ref-ink)}
 .tool-history[data-state=attention] .tool-history-status,.tool-history-row[data-state=attention] .tool-history-row-status {color:var(--status-err)}
 .tool-history-items {margin:4px 0 0 15px;padding:2px 0 2px 11px;border-left:1.5px solid var(--rim-strong)}

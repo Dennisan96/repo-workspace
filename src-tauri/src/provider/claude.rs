@@ -91,7 +91,13 @@ struct ClaudeChild {
 #[derive(Default)]
 struct MessageStream {
     message: Option<String>,
-    tool_blocks: HashMap<u64, String>,
+    tool_blocks: HashMap<u64, ToolBlock>,
+}
+
+struct ToolBlock {
+    id: String,
+    name: String,
+    partial_input: Option<String>,
 }
 
 impl Adapter for Claude {
@@ -638,20 +644,54 @@ fn stream(items: &mut Items, current: &mut MessageStream, event: &Value, out: &m
             let delta = event["type"] == "content_block_delta";
             if !delta && block["type"] == "tool_use" {
                 if let (Some(id), Some(name)) = (string(&block["id"]), string(&block["name"])) {
-                    if !items.ended_activities.contains_key(id) {
+                    if !items.ended_activities.contains_key(id)
+                        && !items.claude_tool_inputs.contains(id)
+                    {
+                        let label = tool_activity_label(name, &block["input"]);
+                        current
+                            .tool_blocks
+                            .entry(index)
+                            .or_insert_with(|| ToolBlock {
+                                id: id.into(),
+                                name: name.into(),
+                                partial_input: Some(String::new()),
+                            });
                         items.claude_tools.insert(id.into());
-                        current.tool_blocks.insert(index, id.into());
-                        items.activity(id, Some(name), "", "Working", out);
+                        if items.activity_labels.contains_key(id) {
+                            items.refine_activity_label(id, label, out);
+                        } else {
+                            items.update_activity(
+                                id,
+                                "Working",
+                                ActivityDetails {
+                                    title: Some(name),
+                                    label: Some(label),
+                                    ..Default::default()
+                                },
+                                out,
+                            );
+                        }
                     }
                 }
                 return;
             }
             if delta && event["delta"]["type"] == "input_json_delta" {
-                if let (Some(id), Some(text)) = (
-                    current.tool_blocks.get(&index),
+                if let (Some(block), Some(text)) = (
+                    current.tool_blocks.get_mut(&index),
                     event["delta"]["partial_json"].as_str(),
                 ) {
-                    items.output_delta(id, "activity", text, out);
+                    if !items.claude_tool_inputs.contains(&block.id) {
+                        // The full assistant message can supply metadata for large
+                        // inputs. Keep the separate label buffer bounded.
+                        if let Some(input) = &mut block.partial_input {
+                            if text.len() <= 64 * 1024 - input.len() {
+                                input.push_str(text);
+                            } else {
+                                block.partial_input = None;
+                            }
+                        }
+                        items.output_delta(&block.id, "activity", text, out);
+                    }
                 }
                 return;
             }
@@ -667,8 +707,25 @@ fn stream(items: &mut Items, current: &mut MessageStream, event: &Value, out: &m
             }
         }
         Some("content_block_stop") => {
-            if let Some(index) = event["index"].as_u64() {
-                current.tool_blocks.remove(&index);
+            if let Some(block) = event["index"]
+                .as_u64()
+                .and_then(|index| current.tool_blocks.remove(&index))
+            {
+                if !items.ended_activities.contains_key(&block.id)
+                    && !items.claude_tool_inputs.contains(&block.id)
+                {
+                    if let Some(input) = block
+                        .partial_input
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    {
+                        items.refine_activity_label(
+                            &block.id,
+                            tool_activity_label(&block.name, &input),
+                            out,
+                        );
+                    }
+                }
             }
         }
         Some("message_stop" | "message_start") => *current = MessageStream::default(),
@@ -703,12 +760,18 @@ fn tool_result(items: &mut Items, result: &Value, out: &mut Vec<Action>) {
                 })
                 .collect::<Option<Vec<_>>>()
                 .map(|lines| lines.join("\n"));
-            if let Some(text) =
-                text.filter(|text| text.encode_utf16().count() <= crate::chat_updates::OUTPUT_LIMIT)
-            {
-                items.activity_with_output(id, None, "", state, Some(&text), out);
-            } else {
-                items.activity_with_output(id, None, "", state, Some(""), out);
+            let text = text
+                .filter(|text| text.encode_utf16().count() <= crate::chat_updates::OUTPUT_LIMIT);
+            items.update_activity(
+                id,
+                state,
+                ActivityDetails {
+                    output: Some(text.as_deref().unwrap_or_default()),
+                    ..Default::default()
+                },
+                out,
+            );
+            if text.is_none() {
                 media::emit(id, parts, out);
             }
         }
@@ -791,6 +854,29 @@ fn update_model(cx: &mut Context, raw: &Value, out: &mut Vec<Action>) {
     }
 }
 
+fn tool_activity_label(name: &str, input: &Value) -> ActivityLabel {
+    let field = |key: &str| string(&input[key]);
+    let (verb, target) = match name {
+        "Read" => ("Reading", field("file_path")),
+        "Grep" | "Glob" => ("Searching", field("pattern").or_else(|| field("path"))),
+        "Edit" | "MultiEdit" | "Write" => ("Editing", field("file_path")),
+        "NotebookEdit" => ("Editing", field("notebook_path")),
+        "Bash" => ("Running", field("command")),
+        "WebSearch" | "ToolSearch" => ("Searching", field("query")),
+        "WebFetch" => ("Fetching", field("url")),
+        "Agent" | "Task" => (
+            "Starting",
+            field("name")
+                .or_else(|| field("description"))
+                .or_else(|| field("subagent_type")),
+        ),
+        "Skill" => ("Loading", field("skill")),
+        "SendMessage" => ("Messaging", field("to")),
+        _ => ("Calling", Some(name)),
+    };
+    ActivityLabel::new(verb, target)
+}
+
 fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
     for (index, part) in elements(&message["content"]).enumerate() {
         match part["type"].as_str() {
@@ -812,6 +898,16 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
                         items.preview_tools.insert(id.into());
                     }
                     let input = &part["input"];
+                    if items.claude_tool_inputs.contains(id) {
+                        if !items.ended_activities.contains_key(id) {
+                            items.refine_activity_label(id, tool_activity_label(name, input), out);
+                        }
+                        continue;
+                    }
+                    let has_input = input.as_object().is_some_and(|input| !input.is_empty());
+                    if has_input {
+                        items.claude_tool_inputs.insert(id.into());
+                    }
                     let (title, detail) = if matches!(name, "Agent" | "Task") {
                         (
                             format!(
@@ -833,7 +929,17 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
                     } else {
                         (name.to_owned(), pretty(input))
                     };
-                    items.activity_with_output(id, Some(&title), &detail, "Working", Some(""), out);
+                    items.update_activity(
+                        id,
+                        "Working",
+                        ActivityDetails {
+                            title: Some(&title),
+                            detail: &detail,
+                            output: has_input.then_some(""),
+                            label: Some(tool_activity_label(name, input)),
+                        },
+                        out,
+                    );
                 }
             }
             _ => {}

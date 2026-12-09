@@ -598,10 +598,62 @@ struct Items {
     showed_text: bool,
     ended_activities: HashMap<String, String>,
     completed_activity_details: HashSet<String>,
+    activity_labels: HashMap<String, ActivityLabel>,
     streaming_activity: HashSet<String>,
     completed_summaries: HashSet<String>,
     preview_tools: HashSet<String>,
     claude_tools: HashSet<String>,
+    claude_tool_inputs: HashSet<String>,
+}
+
+#[derive(Serialize)]
+struct ActivityLabel {
+    verb: &'static str,
+    target: String,
+    #[serde(skip)]
+    structured: bool,
+}
+
+impl ActivityLabel {
+    fn new(verb: &'static str, target: Option<&str>) -> Self {
+        let mut lines = target
+            .unwrap_or_default()
+            .trim()
+            .split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']);
+        let mut chars = lines.next().unwrap_or_default().trim().chars();
+        let mut target: String = chars
+            .by_ref()
+            .take(80)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        if chars.next().is_some() || lines.next().is_some() {
+            target.push('…');
+        }
+        Self {
+            verb,
+            target,
+            structured: false,
+        }
+    }
+
+    fn structured(verb: &'static str, target: Option<&str>) -> Self {
+        Self {
+            structured: true,
+            ..Self::new(verb, target)
+        }
+    }
+
+    fn specificity(&self) -> (bool, bool) {
+        (self.structured, !self.target.is_empty())
+    }
+}
+
+#[derive(Default)]
+struct ActivityDetails<'a> {
+    title: Option<&'a str>,
+    detail: &'a str,
+    output: Option<&'a str>,
+    label: Option<ActivityLabel>,
 }
 
 impl Items {
@@ -630,16 +682,28 @@ impl Items {
         state: &str,
         out: &mut Vec<Action>,
     ) {
-        self.activity_with_output(id, title, detail, state, None, out);
+        self.update_activity(
+            id,
+            state,
+            ActivityDetails {
+                title,
+                detail,
+                ..Default::default()
+            },
+            out,
+        );
     }
 
-    fn activity_with_output(
+    fn update_activity(
         &mut self,
         id: &str,
-        title: Option<&str>,
-        detail: &str,
         state: &str,
-        output: Option<&str>,
+        ActivityDetails {
+            title,
+            detail,
+            output,
+            label,
+        }: ActivityDetails<'_>,
         out: &mut Vec<Action>,
     ) {
         let late_start = self.ended_activities.contains_key(id) && !is_terminal(state);
@@ -666,10 +730,36 @@ impl Items {
         if let Some(output) = output.filter(|_| !late_start) {
             replace_output(&mut item, output);
         }
+        if let Some(update) = label.and_then(|label| self.activity_label_update(id, label)) {
+            item["activityLabel"] = update;
+        }
         out.push(Action::Item {
             item,
             append: false,
         });
+    }
+
+    fn refine_activity_label(&mut self, id: &str, label: ActivityLabel, out: &mut Vec<Action>) {
+        if let Some(label) = self.activity_label_update(id, label) {
+            out.push(Action::Item {
+                item: json!({"id":id,"kind":"activity","activityLabel":label}),
+                append: false,
+            });
+        }
+    }
+
+    fn activity_label_update(&mut self, id: &str, label: ActivityLabel) -> Option<Value> {
+        // Sparse or replayed frames can carry less context than an earlier one.
+        if self
+            .activity_labels
+            .get(id)
+            .is_some_and(|previous| label.specificity() <= previous.specificity())
+        {
+            return None;
+        }
+        let value = json!(label);
+        self.activity_labels.insert(id.into(), label);
+        Some(value)
     }
 
     fn output_delta(&self, id: &str, kind: &str, delta: &str, out: &mut Vec<Action>) {
