@@ -139,7 +139,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   const importNotes=$('import-review-notes')
   function reviewTarget() {
     const snapshot=historical || doc
-    if (!doc?.doc_id || !snapshot || (snapshot.version<2 && !snapshot.fields.repo_markdown)) return null
+    if (!doc?.doc_id || !snapshot || !(historical || doc.is_committed)) return null
     return {docId:doc.doc_id,version:snapshot.version,artifact:snapshot.artifact_id,body:snapshot.fields.body,
       title:snapshot.fields.title,path:doc.file_path}
   }
@@ -248,7 +248,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   function updateControls() {
     $('suggest').disabled=savingText || !!historical
     historyButton.disabled=editingRequests>0 || changeQueue.busy
-    documentCopy.button.hidden=!(historical || doc?.version>1 || doc?.fields.repo_markdown)
+    documentCopy.button.hidden=!(historical || doc?.is_committed)
     documentCopy.button.disabled=changeQueue.busy
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
@@ -1649,7 +1649,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const citations=documentRenderer.citations
     citationCheck.sync({docId:doc.doc_id,version:snapshot.version,citations,
       allowCheck:Boolean(doc.doc_id && citations?.canCheck && (historical || !previews.size) &&
-        (snapshot.version>1 || snapshot.fields.repo_markdown))})
+        (historical || doc.is_committed))})
     navigation.render({visible:general,editable:general && !historical,contentChanged})
     comments.render()
     comments.renderPeek()
@@ -1726,7 +1726,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     get documentComments() {return doc?.comments || []},
     get importedTitle() {return doc?.fields.repo_markdown && doc.fields.title},
     get markdownTitle() {
-      return !historical && doc?.artifact_id==='document' && (doc.version>1 || doc.fields.repo_markdown)
+      return !historical && doc?.artifact_id==='document' && doc.is_committed
         ? doc.fields.title : null
     },
     refresh,

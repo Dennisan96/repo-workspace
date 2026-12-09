@@ -980,14 +980,12 @@ mod tests {
     #[test]
     fn revision_notes_are_optional_scoped_and_idempotent_and_versions_compare() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
-        let creation = store::create_document(&mut db, "You", "new", "Delivery", "Keep.\nOld.\n")?;
-        let original = creation["proposal_id"].as_i64().unwrap();
-        store::apply(&mut db, 1, &[original])?;
+        store::create_document(&mut db, "You", "new", "Delivery", "Keep.\nOld.\n")?;
         let receipt = store::propose(
             &mut db,
             "You",
             "revise",
-            2,
+            1,
             vec![edit("body", "Keep.\nNew.\n")],
         )?;
         let pick = Pick {
@@ -997,17 +995,17 @@ mod tests {
         };
         let note = Some("  Set the rollout window.  ");
         assert_eq!(
-            commit_doc(&mut db, store::DEFAULT_DOC, 2, "note", vec![pick], note)?,
-            3
+            commit_doc(&mut db, store::DEFAULT_DOC, 1, "note", vec![pick], note)?,
+            2
         );
         assert_eq!(
-            commit_doc(&mut db, store::DEFAULT_DOC, 2, "note", vec![pick], note)?,
-            3
+            commit_doc(&mut db, store::DEFAULT_DOC, 1, "note", vec![pick], note)?,
+            2
         );
         assert!(commit_doc(
             &mut db,
             store::DEFAULT_DOC,
-            2,
+            1,
             "note",
             vec![pick],
             Some("Different")
@@ -1015,16 +1013,16 @@ mod tests {
         .is_err());
         assert_eq!(
             store::version_history_in(&db, store::DEFAULT_DOC)?,
-            json!([{"version":3,"note":"Set the rollout window."},{"version":2,"note":null}])
+            json!([{"version":2,"note":"Set the rollout window."},{"version":1,"note":null}])
         );
         assert_eq!(store::version_history_in(&db, "unrelated")?, json!([]));
-        assert!(compare_versions(&db, "unrelated", 2, 3).is_err());
+        assert!(compare_versions(&db, "unrelated", 1, 2).is_err());
         assert_eq!(
-            compare_versions(&db, store::DEFAULT_DOC, 2, 3)?["changes"],
+            compare_versions(&db, store::DEFAULT_DOC, 1, 2)?["changes"],
             json!([{"target":"body","line":2,"before":"Old.\n","after":"New.\n"}])
         );
         assert_eq!(
-            compare_versions(&db, store::DEFAULT_DOC, 3, 2)?["changes"],
+            compare_versions(&db, store::DEFAULT_DOC, 2, 1)?["changes"],
             json!([{"target":"body","line":2,"before":"New.\n","after":"Old.\n"}])
         );
         Ok(())
@@ -1033,15 +1031,12 @@ mod tests {
     #[test]
     fn partial_review_leaves_other_hunks_pending_and_commit_is_idempotent() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
-        let receipt =
-            store::create_document(&mut db, "codex", "create", "Delivery", "one\nkeep\nthree\n")?;
-        let id = receipt["proposal_id"].as_i64().unwrap();
-        assert_eq!(store::apply(&mut db, 1, &[id])?, 2);
+        store::create_document(&mut db, "codex", "create", "Delivery", "one\nkeep\nthree\n")?;
         let receipt = store::propose(
             &mut db,
             "codex",
             "two-edits",
-            2,
+            1,
             vec![edit("body", "first\nkeep\nthird\n")],
         )?;
         let id = receipt["proposal_id"].as_i64().unwrap();
@@ -1051,10 +1046,10 @@ mod tests {
             index: 0,
             replace: false,
         }];
-        assert_eq!(commit(&mut db, 2, "commit-first", picks.clone())?, 3);
-        assert_eq!(commit(&mut db, 2, "commit-first", picks)?, 3);
+        assert_eq!(commit(&mut db, 1, "commit-first", picks.clone())?, 2);
+        assert_eq!(commit(&mut db, 1, "commit-first", picks)?, 2);
         assert_eq!(
-            snapshot(&db, store::DEFAULT_DOC, 3)?["body"],
+            snapshot(&db, store::DEFAULT_DOC, 2)?["body"],
             "first\nkeep\nthree\n"
         );
         let pending = list(&db)?;
@@ -1062,7 +1057,7 @@ mod tests {
         assert_eq!(remainder.len(), 1);
         assert_eq!(remainder[0]["after"], "third\n");
         let after_partial = store::snapshot(&db)?;
-        assert_eq!(after_partial["pending"][0]["base"], 3);
+        assert_eq!(after_partial["pending"][0]["base"], 2);
         assert_eq!(
             after_partial["pending"][0]["edits"][0]["value"],
             "first\nkeep\nthird\n"
@@ -1071,7 +1066,7 @@ mod tests {
         assert_eq!(
             commit(
                 &mut db,
-                3,
+                2,
                 "commit-rest",
                 vec![Pick {
                     proposal,
@@ -1079,13 +1074,13 @@ mod tests {
                     replace: false
                 }]
             )?,
-            4
+            3
         );
         assert_eq!(
-            snapshot(&db, store::DEFAULT_DOC, 4)?["body"],
+            snapshot(&db, store::DEFAULT_DOC, 3)?["body"],
             "first\nkeep\nthird\n"
         );
-        assert_eq!(store::committed_versions(&db)?, vec![4, 3, 2]);
+        assert_eq!(store::committed_versions(&db)?, vec![3, 2, 1]);
         Ok(())
     }
 
@@ -1097,7 +1092,7 @@ mod tests {
 
     fn stage_body(db: &mut Connection, statements: (&str, &str, &str)) -> Result<Pick> {
         let (author, name, body) = statements;
-        let proposal = store::propose(db, author, name, 2, vec![edit("body", body)])?;
+        let proposal = store::propose(db, author, name, 1, vec![edit("body", body)])?;
         Ok(Pick {
             proposal: proposal["proposal_id"].as_i64().unwrap(),
             index: 0,
@@ -1124,9 +1119,7 @@ mod tests {
                     let prose = format!("{original}{join}{section}");
                     let expected = format!("{moved}{join}{section}");
                     let mut db = store::open(Path::new(":memory:"))?;
-                    let draft =
-                        store::create_document(&mut db, "codex", "new", "Delivery", &original)?;
-                    store::apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+                    store::create_document(&mut db, "codex", "new", "Delivery", &original)?;
                     let variants = [
                         ("You", "move", moved.as_str()),
                         ("codex", "prose", prose.as_str()),
@@ -1156,11 +1149,11 @@ mod tests {
                     assert_eq!(node["position_target"]["element_id"], "a");
                     assert_eq!(node["diagram"], true);
                     let version = if individually {
-                        assert_eq!(commit(&mut db, 2, "one", vec![first])?, 3);
+                        assert_eq!(commit(&mut db, 1, "one", vec![first])?, 2);
                         assert_eq!(list(&db)?["changes"][0]["status"], "ready");
-                        commit(&mut db, 3, "other", vec![second])?
+                        commit(&mut db, 2, "other", vec![second])?
                     } else {
-                        commit(&mut db, 2, "together", vec![first, second])?
+                        commit(&mut db, 1, "together", vec![first, second])?
                     };
                     assert_eq!(
                         snapshot(&db, store::DEFAULT_DOC, version)?["body"],
@@ -1184,8 +1177,7 @@ mod tests {
         let intro = "## New introduction\n\n";
         for prose_first in [false, true] {
             let mut db = store::open(Path::new(":memory:"))?;
-            let draft = store::create_document(&mut db, "codex", "new", "Delivery", &original)?;
-            store::apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+            store::create_document(&mut db, "codex", "new", "Delivery", &original)?;
             let with_intro = format!("{intro}{original}");
             let variants = [
                 ("You", "graph", graph.as_str()),
@@ -1198,9 +1190,9 @@ mod tests {
             };
             let first = stage_body(&mut db, first)?;
             let second = stage_body(&mut db, second)?;
-            assert_eq!(commit(&mut db, 2, "together", vec![first, second])?, 3);
+            assert_eq!(commit(&mut db, 1, "together", vec![first, second])?, 2);
             assert_eq!(
-                snapshot(&db, store::DEFAULT_DOC, 3)?["body"],
+                snapshot(&db, store::DEFAULT_DOC, 2)?["body"],
                 format!("{intro}{graph}")
             );
         }
@@ -1211,8 +1203,7 @@ mod tests {
     fn competing_positions_and_same_boundary_prose_still_require_a_choice() -> Result<()> {
         let original = REVIEW_FENCE;
         let mut db = store::open(Path::new(":memory:"))?;
-        let draft = store::create_document(&mut db, "codex", "new", "Delivery", original)?;
-        store::apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+        store::create_document(&mut db, "codex", "new", "Delivery", original)?;
         let first_move = original.replace(
             r#""label":"Start""#,
             r#""label":"Start","position":[120,35]"#,
@@ -1223,10 +1214,10 @@ mod tests {
         );
         let first = stage_body(&mut db, ("You", "first-move", first_move.as_str()))?;
         let second = stage_body(&mut db, ("codex", "second-move", second_move.as_str()))?;
-        assert!(commit(&mut db, 2, "overlapping-moves", vec![first, second]).is_err());
+        assert!(commit(&mut db, 1, "overlapping-moves", vec![first, second]).is_err());
         let wrapped = format!("````md\n{original}\n````");
         let wraps_graph = stage_body(&mut db, ("codex", "wraps", wrapped.as_str()))?;
-        assert!(commit(&mut db, 2, "wraps-graph", vec![first, wraps_graph]).is_err());
+        assert!(commit(&mut db, 1, "wraps-graph", vec![first, wraps_graph]).is_err());
         store::dismiss(&db, wraps_graph.proposal)?;
         let first_prose = format!("{original}\n\nFirst section.\n");
         let second_prose = format!("{original}\n\nSecond section.\n");
@@ -1235,14 +1226,14 @@ mod tests {
             stage_body(&mut db, ("codex", "second-prose", second_prose.as_str()))?;
         assert!(commit(
             &mut db,
-            2,
+            1,
             "overlapping-prose",
             vec![first_prose_pick, second_prose_pick]
         )
         .is_err());
         assert_eq!(
-            commit(&mut db, 2, "first-prose", vec![first_prose_pick])?,
-            3
+            commit(&mut db, 1, "first-prose", vec![first_prose_pick])?,
+            2
         );
         let listed = list(&db)?;
         assert_eq!(
@@ -1258,8 +1249,8 @@ mod tests {
             replace: true,
             ..second_prose_pick
         };
-        assert_eq!(commit(&mut db, 3, "replace-prose", vec![replacement])?, 4);
-        assert_eq!(snapshot(&db, store::DEFAULT_DOC, 4)?["body"], second_prose);
+        assert_eq!(commit(&mut db, 2, "replace-prose", vec![replacement])?, 3);
+        assert_eq!(snapshot(&db, store::DEFAULT_DOC, 3)?["body"], second_prose);
         assert_eq!(list(&db)?["changes"].as_array().unwrap().len(), 2);
         Ok(())
     }
@@ -1269,13 +1260,12 @@ mod tests {
         let mut db = store::open(Path::new(":memory:"))?;
         let body = "Intro.\n\nMiddle.\n\nEnd.\n";
         let graph = "```workspace-diagram\n{\"id\":\"flow\",\"nodes\":[{\"id\":\"a\",\"label\":\"Start\"}],\"edges\":[]}\n```\n";
-        let created = store::create_document(&mut db, "codex", "create", "Delivery", body)?;
-        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        store::create_document(&mut db, "codex", "create", "Delivery", body)?;
         let first = store::propose(
             &mut db,
             "codex",
             "first",
-            2,
+            1,
             vec![edit(
                 "body",
                 &format!("Intro.\n\n{graph}\nMiddle.\n\nFinish.\n"),
@@ -1285,7 +1275,7 @@ mod tests {
             &mut db,
             "claude",
             "second",
-            2,
+            1,
             vec![edit("body", &format!("{body}\n{graph}"))],
         )?;
         let pick_first = Pick {
@@ -1302,14 +1292,14 @@ mod tests {
         assert_eq!(queued["changes"].as_array().unwrap().len(), 3);
         assert_eq!(queued["changes"][0]["after"], format!("{graph}\n"));
         assert_eq!(queued["changes"][1]["proposed_start"], 8);
-        let error = commit(&mut db, 2, "both", vec![pick_first, pick_second]).unwrap_err();
+        let error = commit(&mut db, 1, "both", vec![pick_first, pick_second]).unwrap_err();
         assert!(error.to_string().contains("Duplicate workspace-diagram ID"));
         assert_eq!(list(&db)?, queued);
-        assert_eq!(store::committed_versions(&db)?, vec![2]);
+        assert_eq!(store::committed_versions(&db)?, vec![1]);
 
-        assert_eq!(commit(&mut db, 2, "first-only", vec![pick_first])?, 3);
+        assert_eq!(commit(&mut db, 1, "first-only", vec![pick_first])?, 2);
         assert_eq!(
-            snapshot(&db, store::DEFAULT_DOC, 3)?["body"],
+            snapshot(&db, store::DEFAULT_DOC, 2)?["body"],
             format!("Intro.\n\n{graph}\nMiddle.\n\nEnd.\n")
         );
         assert!(list(&db)?["changes"]
@@ -1323,8 +1313,14 @@ mod tests {
     #[test]
     fn legacy_first_draft_accepts_original_title_and_revised_body_together() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
-        let created =
-            store::create_document(&mut db, "codex", "start", "Delivery", "Original body.")?;
+        let created = store::create_legacy_document_draft(
+            &mut db,
+            store::DEFAULT_DOC,
+            "codex",
+            "start",
+            "Delivery",
+            "Original body.",
+        )?;
         let updated = store::propose_with_replies(
             &mut db,
             "codex",
@@ -1358,21 +1354,19 @@ mod tests {
     #[test]
     fn overlapping_proposals_do_not_overwrite_or_advance_history() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
-        let receipt =
-            store::create_document(&mut db, "codex", "create", "Delivery", "one\nkeep\nthree\n")?;
-        store::apply(&mut db, 1, &[receipt["proposal_id"].as_i64().unwrap()])?;
+        store::create_document(&mut db, "codex", "create", "Delivery", "one\nkeep\nthree\n")?;
         let left = store::propose(
             &mut db,
             "codex",
             "left",
-            2,
+            1,
             vec![edit("body", "first\nkeep\nthree\n")],
         )?;
         let right = store::propose(
             &mut db,
             "claude",
             "right",
-            2,
+            1,
             vec![edit("body", "initial\nkeep\nthree\n")],
         )?;
         let picks = [left, right]
@@ -1383,8 +1377,8 @@ mod tests {
                 replace: false,
             })
             .collect();
-        assert!(commit(&mut db, 2, "overlap", picks).is_err());
-        assert_eq!(store::committed_versions(&db)?, vec![2]);
+        assert!(commit(&mut db, 1, "overlap", picks).is_err());
+        assert_eq!(store::committed_versions(&db)?, vec![1]);
         assert_eq!(list(&db)?["changes"].as_array().unwrap().len(), 2);
         Ok(())
     }
@@ -1393,36 +1387,35 @@ mod tests {
     fn stale_replacement_requires_an_explicit_choice_and_cannot_replace_nearby_text() -> Result<()>
     {
         let mut db = store::open(Path::new(":memory:"))?;
-        let receipt = store::create_document(
+        store::create_document(
             &mut db,
             "codex",
             "create",
             "Delivery",
             "one\ntwo\nkeep\nthree\n",
         )?;
-        store::apply(&mut db, 1, &[receipt["proposal_id"].as_i64().unwrap()])?;
         let older = store::propose(
             &mut db,
             "codex",
             "older",
-            2,
+            1,
             vec![edit("body", "first\ntwo\nkeep\nthird\n")],
         )?;
         let newer = store::propose(
             &mut db,
             "claude",
             "newer",
-            2,
+            1,
             vec![edit("body", "combined\nkeep\ncurrent\n")],
         )?;
-        store::apply(&mut db, 2, &[newer["proposal_id"].as_i64().unwrap()])?;
+        store::apply(&mut db, 1, &[newer["proposal_id"].as_i64().unwrap()])?;
         let proposal = older["proposal_id"].as_i64().unwrap();
         let queue = list(&db)?;
         assert_eq!(queue["changes"][0]["status"], "conflict");
         assert_eq!(queue["changes"][1]["status"], "replace");
         assert!(commit(
             &mut db,
-            3,
+            2,
             "no-explicit-choice",
             vec![Pick {
                 proposal,
@@ -1433,7 +1426,7 @@ mod tests {
         .is_err());
         assert!(commit(
             &mut db,
-            3,
+            2,
             "would-replace-nearby",
             vec![Pick {
                 proposal,
@@ -1442,7 +1435,7 @@ mod tests {
             }]
         )
         .is_err());
-        assert_eq!(store::committed_versions(&db)?, vec![3, 2]);
+        assert_eq!(store::committed_versions(&db)?, vec![2, 1]);
         Ok(())
     }
 
@@ -1460,16 +1453,12 @@ mod tests {
         let patched_body = updated_lines.concat();
 
         let mut db = store::open(Path::new(":memory:"))?;
-        let created = store::create_document(&mut db, "codex", "create", "Large", &base_body)?;
-        assert_eq!(
-            store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?,
-            2
-        );
+        store::create_document(&mut db, "codex", "create", "Large", &base_body)?;
         let proposal = store::propose(
             &mut db,
             "codex",
             "large-patch",
-            2,
+            1,
             vec![edit("body", &patched_body)],
         )?["proposal_id"]
             .as_i64()
@@ -1489,7 +1478,7 @@ mod tests {
         assert_eq!(
             commit(
                 &mut db,
-                2,
+                1,
                 "commit-first-large-hunk",
                 vec![Pick {
                     proposal,
@@ -1497,14 +1486,14 @@ mod tests {
                     replace: false,
                 }]
             )?,
-            3
+            2
         );
-        let v3 = snapshot(&db, crate::store::DEFAULT_DOC, 3)?;
-        assert!(v3["body"]
+        let revised = snapshot(&db, crate::store::DEFAULT_DOC, 2)?;
+        assert!(revised["body"]
             .as_str()
             .unwrap()
             .contains("Line 5 revised by patch.\n"));
-        assert!(v3["body"]
+        assert!(revised["body"]
             .as_str()
             .unwrap()
             .contains("Line 1395 original content.\n"));

@@ -935,8 +935,7 @@ mod tests {
             );
             let created =
                 crate::store::create_document(&mut db, "codex", "create", "Retry design", &body)?;
-            let version =
-                crate::store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+            let version = created["version"].as_i64().unwrap();
 
             let repo = Repository::open(&root, &identity)?;
             let repo_path = root.to_str().unwrap();

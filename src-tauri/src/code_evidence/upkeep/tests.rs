@@ -29,7 +29,7 @@ impl Fixture {
                 identity: crate::workspace::folder_identity(&folder)?,
             },
             doc_id: "note".into(),
-            base_version: 2,
+            base_version: 1,
             source_fingerprint: "fixture".into(),
             job_token: "test-job".into(),
         };
@@ -45,7 +45,7 @@ impl Fixture {
         let original = format!("repo-evidence:{}", capture["id"].as_str().unwrap());
         let body = format!("The default is 2 [implementation]({original}).\n\nIn v6 it was 2 [old behavior]({original}).\n");
         let tx = db.transaction()?;
-        let draft = store::create_document_tx(
+        let receipt = store::create_document_tx(
             &tx,
             &job.doc_id,
             &job.binding.folder,
@@ -54,12 +54,7 @@ impl Fixture {
             "Concurrency",
             &body,
         )?;
-        store::apply_tx(
-            &tx,
-            &job.doc_id,
-            1,
-            &[draft["proposal_id"].as_i64().unwrap()],
-        )?;
+        assert_eq!(receipt["version"], job.base_version);
         tx.commit()?;
         Ok(Self {
             _root: root,
@@ -124,9 +119,9 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
     store::proposal_transaction(&mut fixture.db, |tx| {
         publish(tx, &fixture.job, &fixture.body, vec![repaired, pinned])
     })?;
-    let old = store::read_committed_revision(&fixture.db, "note", Some(2))?.1;
-    let new = store::read_committed_revision(&fixture.db, "note", Some(3))?.1;
-    let entries = history(&fixture.db, "note", 3)?;
+    let old = store::read_committed_revision(&fixture.db, "note", Some(1))?.1;
+    let new = store::read_committed_revision(&fixture.db, "note", Some(2))?.1;
+    let entries = history(&fixture.db, "note", 2)?;
     let refreshed = entries["entries"]
         .as_array()
         .unwrap()
@@ -143,7 +138,7 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
         fixture.body
     );
     assert_eq!(old["body"], fixture.body);
-    assert_eq!(history(&fixture.db, "note", 2)?, json!({"entries":[]}));
+    assert_eq!(history(&fixture.db, "note", 1)?, json!({"entries":[]}));
     assert_eq!(
         code_evidence::open_citation(&fixture.db, repo, None, href, None)?["evidence"]["startLine"],
         3
@@ -155,7 +150,7 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
     );
     assert_eq!(
         fixture.db.query_row(
-            "SELECT author FROM doc_proposals WHERE doc_id='note' AND committed=3",
+            "SELECT author FROM doc_proposals WHERE doc_id='note' AND committed=2",
             [],
             |row| row.get::<_, String>(0)
         )?,
@@ -172,7 +167,7 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
         &fixture.job.binding.folder,
         "You",
         "restore",
-        3,
+        2,
         vec![store::Edit {
             target: "body".into(),
             value: old["body"].clone(),
@@ -181,20 +176,20 @@ fn unique_move_keeps_label_and_prose_and_creates_an_attributed_reversible_versio
     let changes = review_queue::list_doc(&fixture.db, "note")?;
     let picks = serde_json::from_value(json!([{"proposal":reverse["proposal_id"],"index":0}]))?;
     assert_eq!(
-        review_queue::commit_doc(&mut fixture.db, "note", 3, "restore-reviewed", picks, None)?,
-        4
+        review_queue::commit_doc(&mut fixture.db, "note", 2, "restore-reviewed", picks, None)?,
+        3
     );
     assert_eq!(
-        store::read_committed_revision(&fixture.db, "note", Some(4))?.1["body"],
+        store::read_committed_revision(&fixture.db, "note", Some(3))?.1["body"],
         fixture.body
     );
     assert!(changes.to_string().contains("implementation"));
-    fixture.job.base_version = 4;
+    fixture.job.base_version = 3;
     assert!(restored_sources(&fixture.db, &fixture.job)?
         .contains(&(fixture.original.clone(), "implementation".into())));
     // Returning to the same source through automatic revisions must release
     // the earlier user restore once that evidence has left the document.
-    for (head, fields) in [(4, &new), (5, &old)] {
+    for (head, fields) in [(3, &new), (4, &old)] {
         let change = store::propose_in(
             &mut fixture.db,
             "note",
@@ -264,7 +259,7 @@ fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Resu
         vec![stale]
     ))
     .is_err());
-    assert_eq!(history(&fixture.db, "note", 2)?, json!({"entries":[]}));
+    assert_eq!(history(&fixture.db, "note", 1)?, json!({"entries":[]}));
     fs::write(&fixture.file, updated)?;
     let stale_context = outcome()?;
     fs::write(&caller, "export const defaultLimit = 4;\n")?;
@@ -275,7 +270,7 @@ fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Resu
         vec![stale_context]
     ))
     .is_err());
-    assert_eq!(history(&fixture.db, "note", 2)?, json!({"entries":[]}));
+    assert_eq!(history(&fixture.db, "note", 1)?, json!({"entries":[]}));
     fs::write(&caller, caller_text)?;
     let verified = outcome()?;
     store::proposal_transaction(&mut fixture.db, |tx| {
@@ -296,7 +291,7 @@ fn correction_is_one_review_hunk_and_a_racing_source_change_rolls_back() -> Resu
         .starts_with("The default is 3 [implementation](repo-evidence:"));
     assert_eq!(hunks[0]["author"], ACTOR);
     assert_eq!(
-        history(&fixture.db, "note", 2)?["entries"][0]["proposalId"],
+        history(&fixture.db, "note", 1)?["entries"][0]["proposalId"],
         hunks[0]["proposal"]
     );
     Ok(())

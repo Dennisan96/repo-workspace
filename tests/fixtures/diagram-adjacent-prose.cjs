@@ -42,13 +42,13 @@ createInterface({input:process.stdin}).on('line',line=>{
       reply='Staged the rollout document.'
     } else if (prompt.includes('Add the rollout validation section')) {
       const snapshot=call('read_artifact')
-      assert.ok([2,3].includes(snapshot.version))
+      assert.ok([1,2].includes(snapshot.version))
       const updated=JSON.parse(snapshot.fields.body.split('\n')[3])
       const position=updated.nodes[0].position
-      assert.equal(Boolean(position),snapshot.version===3)
+      assert.equal(Boolean(position),snapshot.version===2)
       const expected={...graph,nodes:[{...graph.nodes[0],position},graph.nodes[1]]}
       assert.equal(snapshot.fields.body,before(expected)+ending)
-      assert.match(prompt,/diagram rollout, node router, version 2/)
+      assert.match(prompt,/diagram rollout, node router, version 1/)
       const commentId=prompt.match(/Comment ID: (\S+)/)?.[1]
       assert.ok(commentId)
       call('suggest_changes',{base_version_id:snapshot.version,operation_id:'add-validation',
@@ -57,13 +57,13 @@ createInterface({input:process.stdin}).on('line',line=>{
       reply='Staged the adjacent validation section.'
     } else {
       const snapshot=call('read_artifact')
-      assert.equal(snapshot.version,4)
+      assert.equal(snapshot.version,3)
       const updated=JSON.parse(snapshot.fields.body.split('\n')[3])
       const position=updated.nodes[0].position
       assert.ok(position?.length===2)
       const expected={...graph,nodes:[{...graph.nodes[0],position},graph.nodes[1]]}
       assert.equal(snapshot.fields.body,before(expected)+'\n\n'+prose)
-      assert.equal(snapshot.addressed_comments[0].version,4)
+      assert.equal(snapshot.addressed_comments[0].version,3)
       reply='Verified the exact committed rollout source and diagram IDs.'
     }
     send({id,result:{turn:{id:'turn'}}})

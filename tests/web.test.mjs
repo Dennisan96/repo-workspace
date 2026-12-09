@@ -783,14 +783,12 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#start').click()
     await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     const copyTrigger=page.getByRole('button',{name:'Export to Google Docs',exact:true})
-    assert.equal(await copyTrigger.isVisible(),false)
+    assert.equal(await copyTrigger.isVisible(),true)
+    assert.equal(await page.locator('#document-changes').isVisible(),false)
     const body=page.locator('#body')
     const draftWidth=await body.evaluate(element=>element.clientWidth)
     await page.getByText('Previewed the draft at '+draftWidth+' px.',{exact:true}).waitFor()
-    await page.locator('#document-changes').click()
-    await page.getByRole('button',{name:'Accept all',exact:true}).click()
-    await page.getByRole('button',{name:'Commit version',exact:true}).click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     await page.setViewportSize({width:1000,height:800})
     const narrowWidth=await body.evaluate(element=>element.clientWidth)
     assert.ok(narrowWidth<draftWidth)
@@ -820,7 +818,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       })
     })
     await peer.goto(page.url())
-    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await peer.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const peerReads=peerSnapshots
     await new Promise(resolve=>setTimeout(resolve,1100))
     assert.equal(peerSnapshots,peerReads,'The second tab should not poll the document')
@@ -837,7 +835,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     for (const [width,height,size] of [[1280,830,'normal'],[900,650,'narrow'],[390,740,'compact-browser']]) {
       await page.setViewportSize({width,height})
       await versionHistory.click()
-      await page.getByRole('button',{name:/^Version 2/}).waitFor()
+      await page.getByRole('button',{name:/^Version 1/}).waitFor()
       assert.ok(await page.getByRole('button',{name:'Save to repository',exact:true}).isVisible())
       const layout=await page.locator('.doc-toolbar').evaluate(toolbar=>{
         const measure=node=>{const {left,right,top,bottom}=node.getBoundingClientRect();return {left,right,top,bottom}}
@@ -886,7 +884,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       await copy.getByText('Version '+version+' copied.',{exact:true}).waitFor()
       assert.equal(await copy.getByRole('link',{name:'Open a new Google Doc'}).getAttribute('href'),
         'https://docs.google.com/document/create')
-      if (process.env.DOC01_SCREENSHOT_DIR && version===2) {
+      if (process.env.DOC01_SCREENSHOT_DIR && version===1) {
         await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'copy-committed-version.png')})
       }
       await receiver.bringToFront()
@@ -919,15 +917,15 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.match(text,/Timeout \| Retry after 30 seconds/)
       assert.match(text,/Delivery record \(local evidence\)/)
       assert.match(html,/data:image\/png;base64,iVBORw0KGgo/)
-      assert.equal(text.includes('Queue webhook delivery'),version===3)
-      if (process.env.DOC01_SCREENSHOT_DIR && version===2) {
+      assert.equal(text.includes('Queue webhook delivery'),expectedLabel==='Queue webhook delivery')
+      if (process.env.DOC01_SCREENSHOT_DIR && version===1) {
         await review.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'ordinary-chrome-paste.png')})
       }
       await page.bringToFront()
       return revision
     }
 
-    await openCopy(2)
+    await openCopy(1)
     await page.evaluate(()=>{
       const write=navigator.clipboard.write.bind(navigator.clipboard)
       navigator.clipboard.write=items=>{
@@ -940,7 +938,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (process.env.DOC01_SCREENSHOT_DIR) {
       await copy.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'copy-clipboard-denied.png')})
     }
-    const firstRevision=await pasteRevision(2,'Queue delivery')
+    const firstRevision=await pasteRevision(1,'Queue delivery')
     await copy.getByText('Copy a diagram image separately',{exact:true}).click()
     await copy.getByRole('button',{name:'Copy image: Delivery flow'}).click()
     await copy.getByText('Image copied.',{exact:false}).waitFor()
@@ -973,19 +971,19 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
-    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await peer.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     peerOffline=false
-    await peer.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
     await peer.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
     await peer.close()
-    await openCopy(3)
-    assert.notEqual(await pasteRevision(3,'Queue webhook delivery'),firstRevision)
+    await openCopy(2)
+    assert.notEqual(await pasteRevision(2,'Queue webhook delivery'),firstRevision)
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
     await page.getByRole('button',{name:'Version history'}).click()
-    await page.getByRole('button',{name:'Version 2',exact:true}).click()
-    await page.getByText('Viewing version 2',{exact:false}).waitFor()
-    await openCopy(2)
-    assert.equal(await pasteRevision(2,'Queue delivery'),firstRevision)
+    await page.getByRole('button',{name:'Version 1',exact:true}).click()
+    await page.getByText('Viewing version 1',{exact:false}).waitFor()
+    await openCopy(1)
+    assert.equal(await pasteRevision(1,'Queue delivery'),firstRevision)
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
     await receiver.close()
 
@@ -995,7 +993,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await fresh.locator('#sessions').getByRole('button',{name:'Review delivery retries.',exact:true}).waitFor()
     await fresh.getByText('Create a design document.',{exact:true}).waitFor()
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
-    await fresh.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await fresh.locator('#version').getByText('Version 2',{exact:true}).waitFor()
     await fresh.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
     // The renderer keeps using the captured panel width after every view closes.
     await fresh.close()
@@ -1020,7 +1018,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     const reopened = await browserContext.newPage()
     await reopened.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await reopened.getByText(outcome,{exact:true}).waitFor()
-    await reopened.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await reopened.locator('#version').getByText('Version 2',{exact:true}).waitFor()
     if (process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR) {
       await reopened.screenshot({path:join(process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR,'headless-preview-reopened.png')})
     }
@@ -1034,7 +1032,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
 })
 
-test('Claude approval expires on host restart and the resumed turn reuses the staged proposal', {timeout:120_000}, async () => {
+test('Claude approval expires on host restart and the resumed turn reuses the committed creation receipt', {timeout:120_000}, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-claude-restart-'))
   const repo = join(dir, 'delivery')
   const oldPath = process.env.PATH
@@ -1070,7 +1068,7 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     await server.close()
     server = await startServer(port)
     await page.goto('http://127.0.0.1:'+port)
-    await page.getByText('Staged the delivery decision.',{exact:true}).waitFor()
+    await page.getByText('Created the delivery decision.',{exact:true}).waitFor()
     await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
     await page.getByRole('button',{name:'Send message',exact:true}).waitFor()
     assert.equal(await decline.count(),0)
@@ -1092,12 +1090,11 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
 
     const receipts = (await readFile(join(dir,'staged'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
     assert.deepEqual(receipts.map(item=>item.resumed),[false,true])
-    assert.ok(Number.isInteger(receipts[0].proposal))
-    assert.equal(receipts[0].proposal,receipts[1].proposal)
-    await page.locator('#document-changes').click()
-    await page.getByRole('button',{name:'Accept all',exact:true}).click()
-    await page.getByRole('button',{name:'Commit version',exact:true}).click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    assert.deepEqual(receipts[0].creation,receipts[1].creation)
+    assert.equal(receipts[0].creation.status,'committed')
+    assert.equal(receipts[0].creation.version,1)
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
+    assert.equal(await page.locator('#document-changes').isVisible(),false)
   } finally {
     await browser?.close()
     await server?.close()
@@ -1188,9 +1185,15 @@ createInterface({input:process.stdin}).on('line',line=>{
           markdown:initialBody,
           operation_id:'spec-create',
         })
+        assert.equal(created.status,'committed')
+        assert.equal(created.version,1)
+        assert.equal(created.review_location,undefined)
+        assert.deepEqual(call('create_document',{
+          title:'Delivery Spec',markdown:initialBody,operation_id:'spec-create'
+        }),created)
         const draftPatchArgs={
           base_version_id:1,
-          base_proposal_id:created.proposal_id,
+
           operation_id:'spec-draft-patch',
           comment_replies:[{comment_id:'draft-note',reply:'Clarified router ownership in the draft.'}],
           patches:[
@@ -1298,7 +1301,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await chooseWorkspacePath(page, repo)
 
-    // Turn 1: draft creation + chained draft patch_document
+    // Turn 1: committed creation followed by a reviewable patch
     await page.locator('#prompt').fill('Draft and refine the delivery spec.')
     await page.locator('#start').click()
     await page.getByText('Draft spec refined with patch_document.',{exact:true}).waitFor()
@@ -1461,10 +1464,7 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     }
 
     await send('Draft Click’s shell completion flow.','Staged the Click completion diagram.')
-    await changes.click()
-    await acceptAll()
-    await commit()
-    await version(2)
+    await version(1)
     await box.waitFor()
     const original=await center()
     assert.equal(await node('resolve').count(),0)
@@ -1500,7 +1500,7 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     await changes.waitFor({state:'hidden'})
     await page.reload()
     await openDocument()
-    await version(2)
+    await version(1)
     await box.waitFor()
     assert.equal(await node('resolve').count(),0)
     assert.equal(await changes.isVisible(),false)
@@ -1523,7 +1523,7 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     assert.deepEqual(await center(),original)
     await editor.getByRole('button',{name:'Commit version',exact:true}).click()
     await editor.waitFor({state:'hidden'})
-    await version(3)
+    await version(2)
     assert.deepEqual(await center(),moved)
 
     await changes.click()
@@ -1536,10 +1536,10 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     await node('resolve',proposed).waitFor()
     await acceptAll()
     await commit()
-    await version(4)
+    await version(3)
     await page.reload()
     await openDocument()
-    await version(4)
+    await version(3)
     await node('resolve').waitFor()
     assert.deepEqual(await center(),moved)
     await capture('04-reopened')
@@ -1638,10 +1638,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     assert.deepEqual(await point('router'),draftMove)
     await cancelCanvas()
     assert.deepEqual(await point('router'),router)
-    await changes.click()
-    await queue.getByRole('button',{name:'Accept all',exact:true}).click()
-    await commit.click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
 
     await box('router').click()
     await actions.getByRole('button',{name:'Comment',exact:true}).click()
@@ -1658,7 +1655,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
       const {invoke}=await import('/src/transport.js')
       return invoke('suggest',{
         sessionId:sessionStorage.getItem('workspace.activeSession'),
-        base:2,op:'during-node-move',edits:[{target:'title',value:'Updated title'}],
+        base:1,op:'during-node-move',edits:[{target:'title',value:'Updated title'}],
       })
     })
     await pushed
@@ -1696,7 +1693,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     if (screenshots) await page.screenshot({path:join(screenshots,'02-desktop-drag-draft.png')})
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(3)
+    await version(2)
     assert.deepEqual(await point('router'),moved)
 
     // Apply the agent's separate label while leaving its competing move pending.
@@ -1707,7 +1704,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     assert.equal(await layout.count(),1)
     await label.getByRole('button',{name:'Accept',exact:true}).click()
     await commit.click()
-    await version(4)
+    await version(3)
     assert.deepEqual(await point('router'),moved)
     assert.equal(await part('router').getAttribute('data-diagram-label'),'Delivery router')
 
@@ -1766,7 +1763,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     if (screenshots) await page.screenshot({path:join(screenshots,'04-narrow-keyboard-draft.png')})
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(5)
+    await version(4)
     assert.deepEqual(await point('router'),moved)
     assert.deepEqual(await point('audit'),[audit[0],audit[1]+40])
     await part('audit').locator(':scope:focus').waitFor()
@@ -1802,7 +1799,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     assert.equal(await part('audit').getAttribute('data-diagram-label'),'Audit log')
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(6)
+    await version(5)
     assert.equal(await part('audit').getAttribute('data-diagram-label'),'Delivery audit')
 
     await box('send').dblclick()
@@ -1811,12 +1808,12 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     await edgeLabel.fill('Queue email')
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(7)
+    await version(6)
     assert.equal(await part('send').getAttribute('data-diagram-label'),'Queue email')
 
     await page.getByRole('button',{name:'Version history',exact:true}).click()
-    await page.getByRole('button',{name:'Version 2',exact:true}).click()
-    await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+    await page.getByRole('button',{name:'Version 1',exact:true}).click()
+    await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
     assert.deepEqual(await point('router'),router)
     assert.equal(await part('router').getAttribute('role'),null)
     await page.getByRole('button',{name:'Back to latest',exact:true}).click()
@@ -1827,14 +1824,14 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     // intact until the store rejects the stale version on commit.
     await part('send').press('F2')
     await edgeLabel.fill('Stale email label')
-    const current=page.locator('#version').getByText('Version 8',{exact:true})
+    const current=page.locator('#version').getByText('Version 7',{exact:true})
     await page.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const sessionId=sessionStorage.getItem('workspace.activeSession')
       const {proposal_id:id}=await invoke('suggest',{
-        sessionId,base:7,op:'concurrent-title',edits:[{target:'title',value:'Concurrent title'}],
+        sessionId,base:6,op:'concurrent-title',edits:[{target:'title',value:'Concurrent title'}],
       })
-      await invoke('apply',{sessionId,head:7,ids:[id]})
+      await invoke('apply',{sessionId,head:6,ids:[id]})
     })
     await current.waitFor()
     assert.equal(await edgeLabel.inputValue(),'Stale email label')
@@ -1994,10 +1991,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#prompt').fill('Draft the doc.')
     await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
     await firstPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
-    await firstPage.locator('#document-changes').click()
-    await firstPage.getByRole('button', {name:'Accept all', exact:true}).click()
-    await firstPage.getByRole('button', {name:'Commit version', exact:true}).click()
-    await firstPage.locator('#version').getByText('Version 2', {exact:true}).waitFor()
+    await firstPage.locator('#version').getByText('Version 1', {exact:true}).waitFor()
 
     await firstPage.locator('#prompt').fill('Stage two hunks.')
     await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
@@ -2384,11 +2378,6 @@ test('terminal handoff keeps the saved provider conversation, document and draft
         await page.keyboard.press('Escape')
         await button(page,'Decline').click()
       }
-      const queue=page.getByRole('region',{name:'Review changes'})
-      if (!await queue.isVisible()) await page.locator('#document-changes').click()
-      await button(queue,'Accept all').click()
-      await button(queue,'Commit version').click()
-      await queue.waitFor({state:'hidden'})
       await page.getByText('Response complete',{exact:true}).waitFor()
       if (provider==='codex') {
         const existing=page.getByRole('dialog',{name:'Open existing session',exact:true})
@@ -2417,7 +2406,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       const relative="docs/Owner's "+provider+".md"
       await save.getByLabel('New Markdown path').fill(relative)
       await button(save,'Save Markdown').click()
-      await save.getByText('Saved version 2 to '+relative+'.',{exact:true}).waitFor()
+      await save.getByText('Saved version 1 to '+relative+'.',{exact:true}).waitFor()
       await button(save,'Close repository save').press('Enter')
       await dialog.getByText(relative,{exact:true}).waitFor()
       await button(dialog,'Copy path').click()
@@ -2607,10 +2596,7 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
       await mkdir(repo)
       await chooseWorkspacePath(page,repo)
       await send('Draft the rollout document '+ending+'.','Staged the rollout document.')
-      await button(page,'Changes').click()
-      await button(queue,'Accept all').click()
-      await button(queue,'Commit version').click()
-      await commit(2)
+      await commit(1)
       const initial=await coordinate()
       await router.click()
       const actions=page.getByRole('group',{name:'Document review actions'})
@@ -2632,7 +2618,7 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
       assert.notDeepEqual(moved,initial)
       await page.mouse.up()
       await button(editor,'Commit version').click()
-      await commit(3)
+      await commit(2)
       assert.deepEqual(await coordinate(),moved)
       if (!proseFirst) await prose()
 
@@ -2644,7 +2630,7 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
       await button(cards,'Accept').click()
       if (shots && index===0) await page.screenshot({path:join(shots,'01-adjacent-edits-accepted.png')})
       await button(queue,'Commit version').click()
-      await commit(4)
+      await commit(3)
       await page.locator('#body').getByRole('heading',{name:'Rollout validation',exact:true}).waitFor()
       assert.deepEqual(await coordinate(),moved)
       await figure.locator('[data-diagram-element="deliver"]').waitFor()

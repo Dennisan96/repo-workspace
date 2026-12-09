@@ -52,14 +52,14 @@ createInterface({input:process.stdin}).on('line',line=>{
     let reply
     if (prompt==='Draft the review proposal.') {
       tool('create_document',{operation_id:'review-import-first',title:'Delivery review',markdown:documentBody})
-      reply='Staged the document for teammate review.'
+      reply='Created the document for teammate review.'
     } else if (prompt==='Answer the two follow-up questions in their threads.') {
       const {doc_id,comments}=tool('list_comments',{})
       const [resolved,reopened]=notes.slice(0,2).map(note=>comments.find(item=>item.reference.comment.startsWith(note)))
       assert.equal(resolved.state,'resolved')
-      assert.equal(resolved.resolved_version,3)
+      assert.equal(resolved.resolved_version,2)
       assert.equal(reopened.state,'reopened')
-      assert.equal(reopened.reopened_version,3)
+      assert.equal(reopened.reopened_version,2)
       assert.equal(resolved.session_id,reopened.session_id)
       assert.equal(resolved.turn_id,reopened.turn_id)
       assert.equal(resolved.replies[0].reply,'Teammate reply 1.')
@@ -82,7 +82,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(listed.find(item=>item.comment_id===resolved.comment_id).state,'resolved')
       assert.equal(listed.find(item=>item.comment_id===reopened.comment_id).state,'reopened')
       const document=tool('read_artifact',{})
-      assert.equal(document.version,3)
+      assert.equal(document.version,2)
       assert.deepEqual(document.pending,[])
       reply='Answered both questions on their threads.'
     } else {
@@ -94,7 +94,7 @@ createInterface({input:process.stdin}).on('line',line=>{
         assert.ok(prompt.includes(note))
       }
       assert.match(prompt,/> Before publishing, retry once\.\n>\s*\n> Record the outcome before notifying the owner\./)
-      tool('suggest_changes',{operation_id:'review-import-replies',base_version_id:2,
+      tool('suggest_changes',{operation_id:'review-import-replies',base_version_id:1,
         edits:[{target:'body',value:'## Review summary\n\nThe introduction is long enough to shift the original passages to new rendered text offsets.\n\n'+documentBody}],
         comment_replies:comments.map((comment_id,index)=>({comment_id,reply:'Teammate reply '+(index+1)+'.'})),
       })
