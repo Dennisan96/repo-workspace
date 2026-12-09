@@ -12,7 +12,7 @@ import { mountCommandPicker, remapDraftSkills } from './command-picker.js'
 import { graphIcon } from './icons.js'
 import { readImageFile, renderDraftImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
-import { mountToolHistory, toolIsRunning } from './tool-history.js'
+import { mountToolHistory, settleToolActivity } from './tool-history.js'
 import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
@@ -728,8 +728,10 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   }
   list.onclick=openLink
 
-  function restoreItem(item,legacy) {
-    if (legacy && toolIsRunning(item)) item.state='Interrupted'
+  function restoreItem(item) {
+    if (!turn || (!activeTurn(turn) && item.id.startsWith(turn.runId+':'))) {
+      item=settleToolActivity(item,turn?.state==='completed' ? 'Ended' : 'Interrupted')
+    }
     if(item.references?.some(reference=>!reference.id)) {
       const ids=new Map(item.references.map(reference=>[reference.number,reference.id || item.id+'-'+reference.number]))
       for (const reference of item.references) {
@@ -952,7 +954,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
         consumeSubmission(item.id)
       }
       const previous=entries.get(item.id)
-      const restored=restoreItem(item,!turn)
+      const restored=restoreItem(item)
       if (!sameValue(previous,restored)) dirty.add(item.id)
       nextEntries.set(item.id,dirty.has(item.id) ? restored : previous)
       if (optimistic?.id===item.id && item.kind==='user') optimistic=null
@@ -1086,6 +1088,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     turnStatus.hidden=restoring || !label
     turnStatus.toggleAttribute('data-chat-live',!stopping && !nativeHandoff && !connectionProblem && (state==='starting' || state==='running'))
     root.toggleAttribute('data-chat-live',activeTurn(turn) && state!=='awaiting_input' && !connectionProblem && !stopping)
+    root.toggleAttribute('data-tool-stopping',Boolean(stopping))
     turnStatus.dataset.state=nativeHandoff ? 'native_handoff' : sending ? 'starting' : state || ''
     const archivedError=entries.get(turn?.runId+':error')?.text
     const headline=label===archivedError ? label?.replace(/\.$/,'') : label

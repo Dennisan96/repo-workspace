@@ -40,13 +40,21 @@
   background:currentColor;
   animation:chat-breathe var(--dur-activity) infinite alternate;
 }
-.tool-history .lucide-loader-circle {color:var(--ref-ink)}
-.tool-history-status .lucide-loader-circle,
-[data-chat-live] .tool-history .lucide-loader-circle {animation:tool-spin var(--dur-activity) linear infinite}
-@keyframes tool-spin {to {transform:rotate(1turn)}}
+@supports (background-clip:text) {
+  @media (prefers-reduced-motion:no-preference) and (forced-colors:none) {
+    .tool-history[data-state=running] .tool-history-verb {
+      color:transparent;
+      background-image:linear-gradient(100deg,var(--ink) 35%,var(--ref-ink) 50%,var(--ink) 65%);
+      background-size:260% 100%;
+      background-clip:text;
+      animation:tool-verb-highlight 2.4s ease-in-out infinite;
+    }
+  }
+}
+@keyframes tool-verb-highlight {from {background-position:100% 0} to {background-position:0% 0}}
 [data-chat-hidden] .message-body[data-chat-streaming]::after,
 [data-chat-hidden] #turn-state[data-chat-live]::before {animation-play-state:paused}
-[data-chat-hidden] .tool-history .lucide-loader-circle {animation-play-state:paused}
+:is([data-chat-hidden],[data-tool-stopping]) .tool-history[data-state=running] .tool-history-verb {animation-play-state:paused}
 @keyframes chat-breathe {from {opacity:.4} to {opacity:1}}
 .tool-history-row-title::before,#agent-settings-trigger [data-icon="down"] svg {
   transition:transform var(--dur-fast) var(--ease-standard);
@@ -64,9 +72,7 @@
 .composer-message .chat-prompt-measure {inset:0 auto auto 0;visibility:hidden;block-size:auto}
 @media (prefers-reduced-motion:reduce) {
   .message-body[data-chat-streaming]::after {display:none}
-  #turn-state[data-chat-live]::before,
-  .tool-history-status .lucide-loader-circle,
-  [data-chat-live] .tool-history .lucide-loader-circle {animation:none}
+  #turn-state[data-chat-live]::before {animation:none}
   :is(.tool-history,.tool-history-row)::details-content {transition:none}
   #prompt {transition:none}
 }

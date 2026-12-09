@@ -1,11 +1,13 @@
 import { graphIcon } from './icons.js'
 import { mountChatScroll } from './chat-scroll.js'
-import { mountToolHistory } from './tool-history.js'
+import { mountToolHistory, settleToolActivity } from './tool-history.js'
 
 const element=(tag,className,text='')=>Object.assign(document.createElement(tag),{className,textContent:text})
 const statusFor=(child,pending)=>pending ? 'Needs input' : child.state || 'Status unavailable'
 const taskFor=child=>child.task && child.task!==child.name ? child.task : child.taskLabel ? 'Task path · '+child.taskLabel : child.task ? '' : 'Task description unavailable'
 const statusStyle=state=>state==='Needs input' ? 'attention' : state==='Running' ? 'running' : ''
+const terminalActivityStates=new Map([['Done','Ended'],['Failed','Interrupted'],['Interrupted','Interrupted'],
+  ['Tracking ended','Interrupted']])
 
 function displayStatus(node,state) {
   node.textContent=state
@@ -56,7 +58,8 @@ export function mountSubagents(root,openLink,output) {
     task.textContent=taskFor(child)
     task.hidden=!task.textContent
     displayStatus(nameState,child.status)
-    const entries=child.entries
+    const settled=terminalActivityStates.get(child.state)
+    const entries=settled ? child.entries.map(entry=>settleToolActivity(entry,settled)) : child.entries
     empty.hidden=entries.length>0
     empty.textContent=child.status==='Running' || child.status==='Needs input'
       ? 'Waiting for transcript activity…' : 'The harness did not provide transcript activity.'
