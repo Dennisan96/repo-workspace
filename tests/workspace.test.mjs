@@ -8,9 +8,10 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { chromium, webkit } from 'playwright-core'
 import { invoiceDiagram, scoreInvoiceDiagram } from './fixtures/invoice-diagram.mjs'
-import { setHarness } from './fixtures/agent-settings.mjs'
+import { agentTrigger, effortRow, modelPill, modelRow, setHarness } from './fixtures/agent-settings.mjs'
 import { resolveDocFont, resolveTheme, resolveUiDensity } from '../src/themes.js'
 
 let browser
@@ -52,8 +53,8 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   page.on('pageerror', error => errors.push(error.message))
   t.after(() => assert.deepEqual(errors, []))
   const state = {beforeSuggest:undefined,harnesses:[
-    {id:'codex',label:'Codex',canDiscoverCommands:false,canListSessions:true},
-    {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
+    {id:'codex',label:'Codex',available:true,canDiscoverCommands:false,canListSessions:true},
+    {id:'claude',label:'Claude Code',available:false,canDiscoverCommands:true,canListSessions:true},
   ], folder:dir, bindings:new Map(), screens:new Map(), nativeSelections:0,
     chats:new Map(), submissions:[], answers:[], events:[],
     sessions:[], prefs:{}, agentSettings:new Map(), drafts:new Map(), pendingSubmissions:new Map(), docReviews:new Map()}
@@ -114,6 +115,24 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }))
     if (mutations.has(cmd)) void state.emitArtifact()
     return result
+  }
+  const seedLegacyDocument=({title,markdown,op})=>{
+    store('snapshot')
+    const fixture=new DatabaseSync(db)
+    try {
+      fixture.exec('BEGIN')
+      fixture.prepare('INSERT INTO documents(id,title) VALUES (?,?)').run('default',title)
+      fixture.prepare('INSERT INTO doc_versions(doc_id,version,doc) VALUES (?,1,?)')
+        .run('default',JSON.stringify({title:'',body:''}))
+      const {lastInsertRowid:proposal_id}=fixture.prepare(
+        "INSERT INTO doc_proposals(doc_id,author,op,base,edits) VALUES (?,'codex',?,1,?)"
+      ).run('default',op,JSON.stringify([{target:'title',value:title},{target:'body',value:markdown}]))
+      fixture.exec('COMMIT')
+      void state.emitArtifact()
+      return {proposal_id:Number(proposal_id)}
+    } finally {
+      fixture.close()
+    }
   }
   if (withArtifact) {
     const creation=store('suggest',{base:0,op:'fixture',edits:[{target:'body',value:'The router dispatches delivery events.'}]})
@@ -227,6 +246,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
         docFont:resolveDocFont(state.prefs.docFont),
         uiDensity:resolveUiDensity(state.prefs.uiDensity),
         busySubmitBehavior:state.prefs.busySubmitBehavior ?? 'queue',
+        agentDefaults:{harness:state.prefs.defaultHarness || 'codex',
+          models:Object.fromEntries(['codex','claude'].map(h=>[h,state.prefs['lastModel:'+h] || null])),
+          efforts:Object.fromEntries(['codex','claude'].map(h=>[h,state.prefs['lastEffort:'+h] || null])),
+          autoThreadTitles:state.prefs.autoThreadTitles!=='false'},
       }
     }
     if(cmd==='upsert_session') {
@@ -248,17 +271,25 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return {title:record.title,customTitle:record.customTitle,archivedAt:record.archivedAt}
     }
     if(cmd==='read_agent_settings' || cmd==='set_agent_setting') {
-      assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
+      if (data.binding) assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
+      const unbound=JSON.stringify([sessionId,null,data.harness])
       const key=JSON.stringify([sessionId,data.binding,data.harness])
       const saved=state.agentSettings.get(key) || {}
-      if (cmd==='read_agent_settings') return saved
-      if (data.value) saved[data.field]=data.value
-      else delete saved[data.field]
+      if (cmd==='read_agent_settings') {
+        const result={...state.agentSettings.get(unbound),...saved}
+        await state.beforeSettingsRead?.(data)
+        return result
+      }
+      await state.beforeSettingsWrite?.(data)
+      saved[data.field]=data.value
       state.agentSettings.set(key,saved)
+      if (data.field!=='permissionMode') {
+        state.prefs[(data.field==='model' ? 'lastModel:' : 'lastEffort:')+data.harness]=data.value || ''
+      }
       return null
     }
     if(cmd==='set_workspace_pref') {
-      if (!['activeSession','sidebarCollapsed','theme','docFont','uiDensity','busySubmitBehavior'].includes(data.key)) throw new Error('Unsupported workspace preference')
+      if (!['activeSession','sidebarCollapsed','theme','docFont','uiDensity','busySubmitBehavior','defaultHarness','autoThreadTitles','lastModel:claude','lastModel:codex','lastEffort:claude','lastEffort:codex'].includes(data.key)) throw new Error('Unsupported workspace preference')
       if (data.key==='theme' && resolveTheme(data.value).id!==data.value) throw new Error('Unknown workspace theme')
       if (data.key==='docFont' && resolveDocFont(data.value)!==data.value) throw new Error('Unknown document heading font')
       if (data.key==='uiDensity' && resolveUiDensity(data.value)!==data.value) throw new Error('Unknown interface density')
@@ -459,7 +490,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
     }
   }
   await open()
-  return {page,open,state,store}
+  return {page,open,state,store,seedLegacyDocument}
 }
 
 for (const theme of ['manuscript','editorial']) {
@@ -612,9 +643,11 @@ test('Settings applies appearance choices and returns to the active session', as
 
   await panel.getByRole('button',{name:'Agents',exact:true}).click()
   const agents=panel.getByRole('region',{name:'Agents',exact:true})
-  await agents.getByText('Codex',{exact:true}).waitFor()
+  await agents.locator('#settings-agents-list').getByText('Codex',{exact:true}).waitFor()
   await agents.getByText('App Server',{exact:true}).waitFor()
-  await agents.getByText('Claude Code',{exact:true}).waitFor()
+  await agents.getByText('Available',{exact:true}).waitFor()
+  await agents.getByText('Not installed',{exact:true}).waitFor()
+  await agents.locator('#settings-agents-list').getByText('Claude Code',{exact:true}).waitFor()
   await panel.getByRole('button',{name:'Shortcuts',exact:true}).click()
   await panel.getByText('Toggle Settings',{exact:true}).waitFor()
   await panel.getByRole('button',{name:'Back to workspace'}).click()
@@ -745,9 +778,8 @@ test('the desktop document action copies the committed delivery board and its po
 test('a crowded document toolbar keeps all controls and review overlays reachable', async t=>{
   const {page,store,state}=await workspace(t,false,{hasTouch:true})
   const markdown='## Shared review anchor\n\nKeep the dispatch record.\n\n## Private review anchor\n\nRecord the fallback.'
-  const initial=store('create_document',{title:'Delivery retry design',markdown,op:'toolbar-design'})
-  store('apply',{head:1,ids:[initial.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  store('create_document',{title:'Delivery retry design',markdown,op:'toolbar-design'})
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
 
   const addComment=async (heading,text)=>{
     await page.getByRole('heading',{name:heading,exact:true}).click()
@@ -766,13 +798,13 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   state.complete(0,[{id:'compact-chat-answer',kind:'assistant',
     text:'Delivery retries keep one dispatch record per delivery. Timeouts use the fallback queue.'}])
   await page.locator('#stop').waitFor({state:'hidden'})
-  const next=store('suggest',{base:2,op:'toolbar-design-revised',author:'codex',
+  const next=store('suggest',{base:1,op:'toolbar-design-revised',author:'codex',
     edits:[{target:'body',value:markdown+'\n\nReview on Fridays.'}],
     comment_replies:[{comment_id:sharedId,reply:'The dispatch record is part of the delivery review.'}]})
-  store('apply',{head:2,ids:[next.proposal_id]})
-  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  store('apply',{head:1,ids:[next.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   await addComment('Private review anchor','Private review note about fallback.')
-  const pending=store('suggest',{base:3,op:'pending-toolbar-proposal',author:'codex',
+  const pending=store('suggest',{base:2,op:'pending-toolbar-proposal',author:'codex',
     edits:[{target:'body',value:markdown.replace('the fallback','the fallback and its result')+'\n\nReview on Fridays.'}]})
   const button=(name)=>page.getByRole('button',{name,exact:true})
   const history=button('Version history'), exportButton=button('Export to Google Docs')
@@ -813,20 +845,20 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await page.setViewportSize({width:900,height:740})
   await exportButton.click()
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
-  await copy.getByText('Delivery retry design · Version 3',{exact:true}).waitFor()
+  await copy.getByText('Delivery retry design · Version 2',{exact:true}).waitFor()
   await page.keyboard.press('Escape')
   await copy.waitFor({state:'hidden'})
   assert.equal(await exportButton.evaluate(button=>button===document.activeElement),true)
   await page.keyboard.press('Tab')
   assert.equal(await history.evaluate(button=>button===document.activeElement),true)
   await history.press('Enter')
-  const older=button('Version 2')
+  const older=button('Version 1')
   await older.waitFor()
   const historyBounds=await page.locator('#history-menu').boundingBox()
   const toolbarBounds=await toolbar.boundingBox()
   assert.ok(historyBounds.x>=toolbarBounds.x && historyBounds.x+historyBounds.width<=toolbarBounds.x+toolbarBounds.width)
   await older.click()
-  await page.getByText('Viewing version 2',{exact:false}).waitFor()
+  await page.getByText('Viewing version 1',{exact:false}).waitFor()
   await button('Back to latest').click()
   await button('Expand review').click()
   await button('Show chat').click()
@@ -878,7 +910,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     })
     assert.equal(layout.scrollX,0)
     assert.ok(layout.nav.every(([,fits])=>fits),JSON.stringify(layout.nav))
-    assert.deepEqual(layout.tools.map(([id])=>id),['open','agent-settings-trigger','open-existing-session','attach-code','attach-image','start'])
+    assert.deepEqual(layout.tools.map(([id])=>id),['open','agent-settings-trigger','open-existing-session','attach-image','start'])
     assert.ok(layout.tools.every(([,fits])=>fits),JSON.stringify(layout.tools))
     assert.ok(layout.prompt>=160 && layout.reading>=180 && layout.toolRows<=2,JSON.stringify(layout))
     assert.match(await documentToggle.innerText(),/Document\s*Changes/)
@@ -940,7 +972,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await button('Comments').waitFor()
   await button('Show 1 unsent feedback item in chat').waitFor()
   await exportButton.tap()
-  await copy.getByText('Delivery retry design · Version 3',{exact:true}).waitFor()
+  await copy.getByText('Delivery retry design · Version 2',{exact:true}).waitFor()
   if (process.env.DOC01_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'compact-reopened-export.png')})
   }
@@ -1551,8 +1583,7 @@ test('empty chats stay chat-only until a proposal exists, and discarding it rest
 
 test('discard agent suggestions from the preview and Changes, preserving drafts and history across reload',async t=>{
   const {page,state,store}=await workspace(t,false)
-  const initial=store('create_document',{title:'Routing notes',markdown:'The router dispatches delivery events.',op:'discard-base'})
-  store('apply',{head:1,ids:[initial.proposal_id]})
+  store('create_document',{title:'Routing notes',markdown:'The router dispatches delivery events.',op:'discard-base'})
   const body=page.locator('#body')
   await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
   const storedDraft='My unsaved routing notes.'
@@ -1562,11 +1593,11 @@ test('discard agent suggestions from the preview and Changes, preserving drafts 
   await editor.fill(storedDraft)
   await editor.press('Escape')
   await editor.waitFor({state:'hidden'})
-  const stage=(op,value)=>store('suggest',{author:'codex',base:2,op,edits:[{target:'body',value}]}).proposal_id
+  const stage=(op,value)=>store('suggest',{author:'codex',base:1,op,edits:[{target:'body',value}]}).proposal_id
   const previewId=stage('discard-preview','Dispatch the urgent delivery events first.')
   const remainingId=stage('discard-queue','Dispatch delivery events in batches.')
   const discard=id=>page.getByRole('button',{name:'Discard suggestion '+id,exact:true})
-  const documentBefore=store('read_version',{version:2})
+  const documentBefore=store('read_version',{version:1})
   await previewSuggestion(page,previewId)
   await body.getByText('Dispatch the urgent delivery events first.',{exact:true}).waitFor()
   const docId=store('snapshot').doc_id
@@ -1604,24 +1635,28 @@ test('discard agent suggestions from the preview and Changes, preserving drafts 
   assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).count(),0)
   await editMarkdown.click()
   assert.equal(await editor.inputValue(),storedDraft)
-  assert.deepEqual(store('read_version',{version:2}),documentBefore)
+  assert.deepEqual(store('read_version',{version:1}),documentBefore)
   assert.deepEqual(store('snapshot').pending,[])
 })
 
-test('the first agent-authored document becomes ready for review after the turn',async t=>{
+test('the first agent-authored document opens as committed version 1 during the turn',async t=>{
   const {page,state,store}=await workspace(t,false)
   await page.getByRole('textbox',{name:'Message',exact:true}).fill('Draft the delivery plan')
   await page.getByRole('button',{name:'Send message'}).click()
   await state.accept(0)
-  store('create_document',{title:'Delivery plan',markdown:'Record failed deliveries before retrying.',op:'first-agent-document'})
+  const receipt=store('create_document',{title:'Delivery plan',markdown:'Record failed deliveries before retrying.',op:'first-agent-document'})
   await page.getByRole('heading',{name:'Delivery plan',exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
+  await page.locator('#body').getByText('Record failed deliveries before retrying.').waitFor()
   await page.getByText('Working…',{exact:true}).waitFor()
-  assert.equal(await page.getByText('Ready for document review',{exact:true}).isVisible(),false)
   state.complete(0)
-  await page.getByText('Ready for document review',{exact:true}).waitFor()
-  await acceptAllChanges(page)
   await page.getByText('Response complete',{exact:true}).waitFor()
-  assert.equal(store('snapshot').pending.length,0)
+  assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).isVisible(),false)
+  assert.equal(receipt.status,'committed')
+  assert.equal(receipt.version,1)
+  assert.equal(store('snapshot').initial_proposal_id,null)
+  assert.deepEqual(store('snapshot').pending,[])
+  assert.deepEqual(store('list_versions'),[1])
 })
 
 test('the document takes most of the shared workspace while chat stays usable',async t=>{
@@ -1699,10 +1734,10 @@ test('the composer shows confirmed settings and reloads pending approval with th
   const trigger=page.getByRole('button',{name:/Agent settings/})
   const panel=page.getByRole('dialog',{name:'Agent settings'})
   const permission=page.getByRole('combobox',{name:'Permission mode for next turn'})
-  const model=page.getByRole('combobox',{name:'Model for next turn'})
   state.discoverSettings=()=>({permissionOptions:options,modelOptions:[{value:'fixture-next',label:'Next model'}]})
   assert.equal(await permission.isVisible(),false)
-  assert.equal(await trigger.innerText(),'Codex')
+  await page.reload()
+  await modelPill(page).getByText('Default',{exact:true}).waitFor()
   assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
   await prompt.fill('Review the route')
   await send.click()
@@ -1712,11 +1747,10 @@ test('the composer shows confirmed settings and reloads pending approval with th
   await page.getByText('Response complete',{exact:true}).waitFor()
   assert.equal(await trigger.innerText(),'fixture-codex')
   await trigger.press('Enter')
-  await panel.getByText('Effective · fixture-codex',{exact:true}).waitFor()
+  await panel.getByText('Current turn · fixture-codex',{exact:true}).waitFor()
   await permission.selectOption('on-request')
-  await model.selectOption('fixture-next')
-  await panel.getByText('Effective · Ask for untrusted actions',{exact:true}).waitFor()
-  await page.keyboard.press('Escape')
+  await panel.getByText('Current turn · Ask for untrusted actions',{exact:true}).waitFor()
+  await modelRow(page,'fixture-next').click()
   assert.equal(await trigger.evaluate(button=>button===document.activeElement),true)
 
   await page.getByRole('button',{name:'Email events',exact:true}).click()
@@ -1742,10 +1776,10 @@ test('the composer shows confirmed settings and reloads pending approval with th
   })
   await page.getByText('Waiting for your input',{exact:true}).waitFor()
   await trigger.click()
-  await panel.getByText('Effective · Ask when requested',{exact:true}).waitFor()
-  await panel.getByText('Effective · fixture-rerouted',{exact:true}).waitFor()
-  await model.locator('option[value="fixture-next"]').waitFor({state:'attached'})
-  assert.equal(await model.inputValue(),'fixture-next')
+  await panel.getByText('Current turn · Ask when requested',{exact:true}).waitFor()
+  await panel.getByText('Current turn · fixture-rerouted',{exact:true}).waitFor()
+  assert.equal(await modelRow(page,'fixture-next').getAttribute('aria-selected'),'true')
+  assert.equal(await modelPill(page).innerText(),'Next model')
   await page.keyboard.press('Escape')
   assert.equal(await prompt.inputValue(),'')
   assert.equal(await page.locator('#chat-references').isVisible(),false)
@@ -1945,7 +1979,7 @@ test('skill navigation uses the current caret even before selectionchange fires'
 test('a registered provider works without UI changes and unavailable sessions keep their provider',async t=>{
   const {page,state}=await workspace(t,false)
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
-  const picker=page.getByRole('combobox',{name:'Coding agent'})
+  const picker=page.locator('#agent-harnesses [aria-pressed=true]')
   const settings=page.getByRole('button',{name:/Agent settings/})
   state.harnesses.unshift({id:'fixture-agent',label:'Fixture Agent',canDiscoverCommands:true,canListSessions:false})
   let unavailable=true
@@ -1979,7 +2013,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   await page.reload()
   await page.getByText('Lookup complete.',{exact:true}).waitFor()
   await settings.click()
-  assert.equal(await picker.inputValue(),'fixture-agent')
+  assert.equal(await picker.getAttribute('data-harness'),'fixture-agent')
   assert.equal(await page.getByRole('button',{name:'Send message'}).isDisabled(),true)
   await page.getByText('fixture-agent is unavailable in this workspace.',{exact:true}).waitFor()
 
@@ -1987,7 +2021,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   await page.reload()
   await page.getByRole('button',{name:'New agent session'}).click()
   await settings.click()
-  assert.equal(await picker.inputValue(),'fixture-agent')
+  assert.equal(await picker.getAttribute('data-harness'),'fixture-agent')
 })
 
 test('a signed-out Claude Code turn gives one sign-in message and retries the original draft',async t=>{
@@ -2064,8 +2098,7 @@ test('reload restores background activity and idle background chats stop polling
 
 test('Find follows focus and deleting a view releases its global listeners and observers',async t=>{
   const {page,store}=await workspace(t,false)
-  const document=store('create_document',{title:'Delivery contract',markdown:'## Retries\n\nRetry once.',op:'focus-fixture'})
-  store('apply',{head:1,ids:[document.proposal_id]})
+  store('create_document',{title:'Delivery contract',markdown:'## Retries\n\nRetry once.',op:'focus-fixture'})
   await page.getByRole('heading',{name:'Delivery contract'}).waitFor()
   const find=page.getByRole('searchbox',{name:'Find in document'})
   for (const target of ['#prompt','#messages','#body']) {
@@ -2156,8 +2189,7 @@ test('a generic design document opens once, renders Markdown and keeps a manual 
   await page.locator('.document-button').waitFor()
   assert.equal(await page.locator('.document').isVisible(),false)
   await page.locator('.document-button').click()
-  await acceptAllChanges(page)
-  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
   assert.equal(await page.locator('#editor').isVisible(),false)
   assert.equal(store('snapshot').fields.title,'Invoice scanner')
   const panels=state.events.filter(e=>e.event==='ui.artifact_panel').map(e=>e.detail)
@@ -2174,8 +2206,7 @@ test('the document ends at its content and reviews pending changes separately',a
   const footer=page.getByRole('region',{name:'Suggestions',exact:true})
   const title='Delivery retry plan'
   const original='## Rollout\n\nKeep the dispatch log for seven days.\n\nReview the alert after launch.'
-  const first=store('create_document',{title,markdown:original,op:'footer-review-create'})
-  store('apply',{head:1,ids:[first.proposal_id]})
+  store('create_document',{title,markdown:original,op:'footer-review-create'})
   await page.locator('#body').getByText('Review the alert after launch.',{exact:true}).waitFor()
   const assertReadingEnd=async()=>{
     assert.equal(await footer.count(),0)
@@ -2190,8 +2221,8 @@ test('the document ends at its content and reviews pending changes separately',a
   await assertReadingEnd()
   await screenshot('02-expanded-empty')
 
-  store('suggest',{base:2,op:'footer-review-body',edits:[{target:'body',value:original.replace('seven days','fourteen days')}]})
-  store('suggest',{base:2,op:'footer-review-title',edits:[{target:'title',value:'Delivery retries'}]})
+  store('suggest',{base:1,op:'footer-review-body',edits:[{target:'body',value:original.replace('seven days','fourteen days')}]})
+  store('suggest',{base:1,op:'footer-review-title',edits:[{target:'title',value:'Delivery retries'}]})
   await button('Changes').waitFor()
   await assertReadingEnd()
   await screenshot('03-expanded-pending')
@@ -2200,15 +2231,15 @@ test('the document ends at its content and reviews pending changes separately',a
   await bodyChange.getByRole('button',{name:'Accept',exact:true}).click()
   await screenshot('04-expanded-individual')
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
   await page.locator('#body').getByText('Keep the dispatch log for fourteen days.',{exact:true}).waitFor()
   assert.equal(store('snapshot').fields.title,title)
   assert.equal(store('snapshot').pending.length,1)
 
   await page.setViewportSize({width:390,height:780})
   await button('Version history').click()
-  await button('Version 2').click()
-  await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+  await button('Version 1').click()
+  await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
   await assertReadingEnd()
   assert.equal(await button('Changes').isVisible(),false)
   await screenshot('05-compact-history')
@@ -2216,7 +2247,7 @@ test('the document ends at its content and reviews pending changes separately',a
   await openChanges(page)
   await screenshot('06-compact-pending')
   await acceptAllChanges(page)
-  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
   await page.getByRole('heading',{name:'Delivery retries',exact:true}).waitFor()
   assert.equal(await button('Changes').isVisible(),false)
   await assertReadingEnd()
@@ -2341,10 +2372,9 @@ test('text selection offers comments, chat references and a reviewable Backspace
 
 test('saved feedback can be edited in place, survives a reload, and sends with the message',async t=>{
   const {page,store,state}=await workspace(t,false)
-  const created=store('create_document',{title:'Delivery',markdown:'## Intake\n\nValidate each image.\n\nKeep the source file.',op:'editable-feedback'})
+  store('create_document',{title:'Delivery',markdown:'## Intake\n\nValidate each image.\n\nKeep the source file.',op:'editable-feedback'})
   await page.getByRole('heading',{name:'Intake',exact:true}).waitFor()
-  store('apply',{head:1,ids:[created.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
 
   const heading=page.getByRole('heading',{name:'Intake',exact:true})
   const actions=page.getByRole('group',{name:'Document review actions'})
@@ -2439,8 +2469,7 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
 
 test('the composer reopens an unsent whole-document suggestion without a text anchor',async t=>{
   const {page,store}=await workspace(t,false)
-  const created=store('create_document',{title:'Delivery',markdown:'First draft.',op:'whole-document'})
-  store('apply',{head:1,ids:[created.proposal_id]})
+  store('create_document',{title:'Delivery',markdown:'First draft.',op:'whole-document'})
   await page.getByRole('heading',{name:'Delivery',exact:true}).waitFor()
   await page.locator('#body').getByText('First draft.',{exact:true}).click()
   await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Suggest edit'}).click()
@@ -2459,9 +2488,8 @@ test('the composer reopens an unsent whole-document suggestion without a text an
 test('the @ picker mentions unsent and shared comments at the cursor',async t=>{
   const {page,store,state}=await workspace(t,false)
   const body='## Intake limits\n\nValidate every upload.\n\n## Retry policy\n\nRetry transient failures.'
-  const created=store('create_document',{title:'Delivery',markdown:body,op:'mention-fixture'})
-  store('apply',{head:1,ids:[created.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  store('create_document',{title:'Delivery',markdown:body,op:'mention-fixture'})
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   const picker=page.getByRole('listbox',{name:'Document comments'})
   const send=page.getByRole('button',{name:'Send message'})
@@ -2591,12 +2619,11 @@ test('removing the first reference renumbers the draft and the matching document
 test('one changes queue collects agent edits and commits only accepted hunks',async t=>{
   const {page,store}=await workspace(t,false)
   const before='## Intake\n\nValidate invoices.\n\n## Extraction\n\nRead invoice text.'
-  const created=store('create_document',{title:'Delivery',markdown:before,op:'delivery'})
-  store('apply',{head:1,ids:[created.proposal_id]})
+  store('create_document',{title:'Delivery',markdown:before,op:'delivery'})
   const tab=page.getByRole('button',{name:'Document',exact:true})
   await page.getByRole('heading',{name:'Extraction',exact:true}).waitFor()
   await page.getByRole('button',{name:'Close document',exact:true}).click()
-  store('suggest',{base:2,op:'body-changes',author:'codex',edits:[
+  store('suggest',{base:1,op:'body-changes',author:'codex',edits:[
     {target:'body',value:before.replace('Validate invoices.','Validate each image.').replace('Read invoice text.','Run OCR.')}
   ]})
   await tab.getByText('Changes',{exact:true}).waitFor()
@@ -2608,15 +2635,15 @@ test('one changes queue collects agent edits and commits only accepted hunks',as
   await cards.filter({hasText:'Validate each image.'}).getByRole('button',{name:'Accept',exact:true}).click()
   const positions=await cards.evaluateAll(elements=>elements.map(element=>element.getBoundingClientRect().toJSON()))
   assert.ok(positions[0].bottom<=positions[1].top)
-  assert.equal(store('snapshot').version,2)
-  store('suggest',{base:2,op:'title-change',author:'claude',edits:[{target:'title',value:'Invoice delivery'}]})
+  assert.equal(store('snapshot').version,1)
+  store('suggest',{base:1,op:'title-change',author:'claude',edits:[{target:'title',value:'Invoice delivery'}]})
   await cards.filter({hasText:'Invoice delivery'}).waitFor()
   assert.equal(await tab.getByText('Changes',{exact:true}).count(),1)
   assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),1)
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.locator('#document-update-status').getByText('Version 3 saved.',{exact:true}).waitFor()
+  await page.locator('#document-update-status').getByText('Version 2 saved.',{exact:true}).waitFor()
   await queue.waitFor({state:'hidden'})
-  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   assert.equal(await page.locator('#doc-title').evaluate(el=>el===document.activeElement),true)
   await page.locator('#body').getByText('Validate each image.',{exact:true}).waitFor()
   assert.equal(await page.locator('#body').getByText('Run OCR.',{exact:true}).count(),0)
@@ -2628,12 +2655,12 @@ test('one changes queue collects agent edits and commits only accepted hunks',as
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),2)
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.locator('#document-update-status').getByText('Version 4 saved.',{exact:true}).waitFor()
+  await page.locator('#document-update-status').getByText('Version 3 saved.',{exact:true}).waitFor()
   await queue.waitFor({state:'hidden'})
-  await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   await page.locator('#body').getByText('Run OCR.',{exact:true}).waitFor()
   assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).count(),0)
-  assert.deepEqual(store('list_versions'),[4,3,2])
+  assert.deepEqual(store('list_versions'),[3,2,1])
 })
 
 test('changes render Markdown with table and code context and let reviewers inspect the source',async t=>{
@@ -2643,10 +2670,9 @@ test('changes render Markdown with table and code context and let reviewers insp
     '| Retry key | No |', '', '- Record **failures**.', '', '### Example', '',
     '```json', '{', '  "attempts": 1', '}', '```', '',
   ].join('\n')
-  const created=store('create_document',{title:'Delivery',markdown:before,op:'markdown-diff'})
-  store('apply',{head:1,ids:[created.proposal_id]})
+  store('create_document',{title:'Delivery',markdown:before,op:'markdown-diff'})
   const after=before.replace('| No |','| Yes |').replace('**failures**','**each attempt**').replace(': 1',': 3')
-  store('suggest',{base:2,author:'codex',op:'markdown-change',edits:[{target:'body',value:after}]})
+  store('suggest',{base:1,author:'codex',op:'markdown-change',edits:[{target:'body',value:after}]})
   await page.getByRole('button',{name:'Changes',exact:true}).click()
   const queue=page.getByRole('region',{name:'Review changes'})
   const table=queue.locator('.added table')
@@ -2666,25 +2692,24 @@ test('changes render Markdown with table and code context and let reviewers insp
   const tableChange=queue.getByRole('article').filter({has:page.locator('.added table')})
   await tableChange.getByRole('button',{name:'Accept',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
   assert.equal(store('snapshot').fields.body,before.replace('| No |','| Yes |'))
 })
 
 test('reviewing stale edits distinguishes existing text from an explicit replacement',async t=>{
   const {page,store}=await workspace(t,false)
   const body='Old intro\n\nOld delivery\n\nOld footer\n\nEnd\n'
-  const created=store('create_document',{title:'Delivery',markdown:body,op:'create'})
-  store('apply',{head:1,ids:[created.proposal_id]})
-  const older=store('suggest',{author:'codex',base:2,op:'older',edits:[
+  store('create_document',{title:'Delivery',markdown:body,op:'create'})
+  const older=store('suggest',{author:'codex',base:1,op:'older',edits:[
     {target:'body',value:'New intro\n\nProposed delivery\n\nOld footer\n\nEnd\n'}
   ]})
-  store('suggest',{author:'claude',base:2,op:'footer',edits:[
+  store('suggest',{author:'claude',base:1,op:'footer',edits:[
     {target:'body',value:body.replace('Old footer','New footer')}
   ]})
-  const newer=store('suggest',{base:2,op:'newer',edits:[
+  const newer=store('suggest',{base:1,op:'newer',edits:[
     {target:'body',value:'New intro\n\nCurrent delivery\n\nOld footer\n\nEnd\n'}
   ]})
-  store('apply',{head:2,ids:[newer.proposal_id]})
+  store('apply',{head:1,ids:[newer.proposal_id]})
 
   const tab=page.getByRole('button',{name:'Document',exact:true})
   await tab.getByText('Changes',{exact:true}).waitFor()
@@ -2699,7 +2724,7 @@ test('reviewing stale edits distinguishes existing text from an explicit replace
   assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),1)
   await accept().click()
   await replacement.getByRole('button',{name:'Accepted',exact:true}).waitFor()
-  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').version,2)
   await queue.getByRole('button',{name:'Clear clean edits',exact:true}).click()
   assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),1)
   await page.reload()
@@ -2708,7 +2733,7 @@ test('reviewing stale edits distinguishes existing text from an explicit replace
   if (await queue.isHidden()) await tab.click()
   await replacement.getByRole('button',{name:'Accepted',exact:true}).waitFor()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.locator('#document-update-status').getByText('Version 4 saved.',{exact:true}).waitFor()
+  await page.locator('#document-update-status').getByText('Version 3 saved.',{exact:true}).waitFor()
   await queue.waitFor({state:'hidden'})
   await page.locator('#body').getByText(/Proposed delivery/).waitFor()
   assert.equal(store('snapshot').fields.body,'New intro\n\nProposed delivery\n\nOld footer\n\nEnd\n')
@@ -2723,8 +2748,7 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   const filler=Array.from({length:18},(_,index)=>
     '## Delivery stage '+(index+1)+'\n\nRecord the delivery result, keep its identifier, and hand it to the next stage.')
   const body=[...filler.slice(0,4),docSection,'## Retention\n\nStore the delivery outcome.',...filler.slice(4)].join('\n\n')
-  const proposal=store('create_document',{title:'Delivery guide',markdown:body,op:'follow-up-document'})
-  store('apply',{head:1,ids:[proposal.proposal_id]})
+  store('create_document',{title:'Delivery guide',markdown:body,op:'follow-up-document'})
   const rootComment='Which header carries the retry key?', siblingComment='How long are delivery outcomes kept?'
   const button=name=>page.getByRole('button',{name,exact:true})
   const addComment=async(heading,comment)=>{
@@ -2814,10 +2838,10 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await input(sibling).fill('Can the retention policy be made explicit?')
   await input(sibling).evaluate(el=>el.setSelectionRange(4,11))
   const inputNode=await input(sibling).elementHandle()
-  const revision=store('suggest',{base:2,op:'follow-up-proposal',author:'codex',
+  const revision=store('suggest',{base:1,op:'follow-up-proposal',author:'codex',
     edits:[{target:'body',value:body+'\n\nKeep the key for at least 24 hours.'}],
     comment_replies:[{comment_id:id,reply:'The uniqueness window is 24 hours.'}]})
-  store('apply',{head:2,ids:[revision.proposal_id]})
+  store('apply',{head:1,ids:[revision.proposal_id]})
   await root.getByText('The uniqueness window is 24 hours.',{exact:true}).waitFor()
   assert.equal(await input(sibling).evaluate((el,previous)=>el===previous,inputNode),true)
   assert.deepEqual(await caret(sibling),[true,4,11])
@@ -2844,17 +2868,17 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   assert.equal(humanReplies().length,1)
 
   await button('Version history').click()
-  await page.locator('#history-versions').getByRole('button',{name:/Version 2/}).click()
+  await page.locator('#history-versions').getByRole('button',{name:/Version 1/}).click()
   await button('Comments').click()
   await root.getByText(oldReply,{exact:true}).waitFor()
   assert.equal(await root.locator('.comment-reply').count(),1)
   assert.equal(await action(root,'Reply').count(),0)
   await page.locator('#history-banner').getByRole('button',{name:'Back to latest',exact:true}).click()
 
-  const removed=store('suggest',{base:3,op:'follow-up-removed',author:'codex',
+  const removed=store('suggest',{base:2,op:'follow-up-removed',author:'codex',
     edits:[{target:'body',value:body.replace(docSection+'\n\n','')}]})
-  store('apply',{head:3,ids:[removed.proposal_id]})
-  await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+  store('apply',{head:2,ids:[removed.proposal_id]})
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   await page.setViewportSize({width:390,height:844})
   await page.reload()
   await page.locator('.document-button').waitFor()
@@ -2933,13 +2957,13 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await archive.locator('summary').waitFor()
   if (!await archive.evaluate(el=>el.open)) await archive.locator('summary').click()
   const resolved=card(archive,rootComment)
-  await resolved.getByText('Resolved in Version 4',{exact:true}).waitFor()
+  await resolved.getByText('Resolved in Version 3',{exact:true}).waitFor()
   assert.equal(await action(resolved,'Reply').count(),0)
-  assert.equal(store('snapshot').version,4)
-  const later=store('suggest',{base:4,op:'follow-up-reopen-version',author:'codex',
+  assert.equal(store('snapshot').version,3)
+  const later=store('suggest',{base:3,op:'follow-up-reopen-version',author:'codex',
     edits:[{target:'body',value:body.replace(docSection+'\n\n','')+'\n\nReview this guide quarterly.'}]})
-  store('apply',{head:4,ids:[later.proposal_id]})
-  await page.locator('#version').getByText('Version 5',{exact:true}).waitFor({state:'attached'})
+  store('apply',{head:3,ids:[later.proposal_id]})
+  await page.locator('#version').getByText('Version 4',{exact:true}).waitFor({state:'attached'})
   await action(resolved,'Reopen').click()
   await sidebar.getByText('Comment reopened.',{exact:true}).waitFor()
   await action(card(sidebar.locator('section.comment-group'),rootComment),'Reply').waitFor()
@@ -2948,17 +2972,17 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
 
   await button('View document').click()
   await button('Version history').click()
-  await page.locator('#history-versions').getByRole('button',{name:/Version 4/}).click()
+  await page.locator('#history-versions').getByRole('button',{name:/Version 3/}).click()
   await button('Comments').click()
   if (!await archive.evaluate(el=>el.open)) await archive.locator('summary').click()
-  await resolved.getByText('Resolved in Version 4',{exact:true}).waitFor()
+  await resolved.getByText('Resolved in Version 3',{exact:true}).waitFor()
   assert.equal(await action(resolved,'Reply').count(),0)
 })
 
 test('comments leave the document on resolution and remain in the collapsed archive',async t=>{
   const {page,store,state}=await workspace(t,false)
   const body='## Delivery contract\n\nSend a retry key.\n\n## Older policy\n\nRecord delivery outcomes.\n\n## Logs\n\nKeep delivery history.'
-  const created=store('create_document',{title:'Delivery',markdown:body,op:'comment-fixture'})
+  store('create_document',{title:'Delivery',markdown:body,op:'comment-fixture'})
   const comments=[['Delivery contract','Specify the retry header.'],['Older policy','Clarify the retry policy.'],['Logs','Confirm log retention.']]
   for (const [heading,comment] of comments) {
     await page.getByRole('heading',{name:heading,exact:true}).click()
@@ -3004,10 +3028,9 @@ test('comments leave the document on resolution and remain in the collapsed arch
   await resolved.getByText('Confirm log retention.',{exact:true}).waitFor()
   await panel.getByRole('button',{name:'View document',exact:true}).click()
   await page.waitForFunction(()=>[...document.querySelectorAll('.document-reference-badge')].map(el=>el.textContent).join(',')==='1,2')
-  store('apply',{head:1,ids:[created.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
   const after=body.replace('Send a retry key.','Send an Idempotency-Key header.').replace('Older policy','Retry policy')
-  const args={base:2,op:'comment-replies',author:'codex',edits:[{target:'body',value:after}],comment_replies:[
+  const args={base:1,op:'comment-replies',author:'codex',edits:[{target:'body',value:after}],comment_replies:[
     {comment_id:ids[0],reply:'Named the required request header.'},
     {comment_id:ids[1],reply:'Renamed the heading to Retry policy.'},
   ]}
@@ -3017,13 +3040,13 @@ test('comments leave the document on resolution and remain in the collapsed arch
   const queue=page.getByRole('region',{name:'Review changes'})
   await queue.getByRole('article').filter({hasText:'Idempotency-Key'}).getByRole('button',{name:'Accept',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
   assert.deepEqual(store('snapshot').addressed_comments.map(({comment_id})=>comment_id),[ids[2]])
   await page.waitForFunction(()=>document.querySelectorAll('.document-reference-badge').length===2)
   await changes.click()
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
   const marker=page.getByRole('button',{name:'Read addressed comment on Delivery contract',exact:true})
   await marker.waitFor()
   assert.equal(await page.locator('.document-reference-badge').count(),0)
@@ -3058,10 +3081,10 @@ test('comments leave the document on resolution and remain in the collapsed arch
   await panel.getByText('Original text changed',{exact:true}).waitFor()
   assert.equal(await panel.getByRole('button',{name:'Show in document',exact:true}).count(),2)
   await panel.locator('.comment-card').filter({hasText:'Specify the retry header.'}).getByRole('button',{name:'Resolve',exact:true}).click()
-  await panel.getByText('Resolved in Version 4',{exact:true}).waitFor()
+  await panel.getByText('Resolved in Version 3',{exact:true}).waitFor()
   await panel.getByRole('button',{name:'View document',exact:true}).click()
   await marker.waitFor({state:'detached'})
-  assert.equal(store('snapshot').version,4)
+  assert.equal(store('snapshot').version,3)
   assert.equal(store('snapshot').fields.body,after)
   await page.reload()
   await toolbar.click()
@@ -3069,9 +3092,9 @@ test('comments leave the document on resolution and remain in the collapsed arch
   assert.match(await summary.textContent(),/^Resolved/)
   assert.equal(await resolved.getAttribute('open'),null)
   await summary.click()
-  assert.equal(await resolved.getByText('Codex · Version 4',{exact:true}).count(),1)
+  assert.equal(await resolved.getByText('Codex · Version 3',{exact:true}).count(),1)
   const open=panel.locator('section.comment-group')
-  assert.equal(await open.getByText('Codex · Version 4',{exact:true}).count(),1)
+  assert.equal(await open.getByText('Codex · Version 3',{exact:true}).count(),1)
   assert.equal(await open.getByRole('button',{name:'Resolve',exact:true}).count(),1)
   assert.equal(await resolved.getByRole('button',{name:'Resolve',exact:true}).count(),0)
 
@@ -3093,14 +3116,13 @@ test('comments leave the document on resolution and remain in the collapsed arch
     .getByRole('button',{name:'Reopen',exact:true}).click()
   await movedComment.getByText('Original text changed',{exact:true}).waitFor()
   assert.equal(await movedComment.getByRole('button',{name:'Show in document',exact:true}).count(),0)
-  assert.equal(store('snapshot').version,4)
+  assert.equal(store('snapshot').version,3)
 })
 
 test('resolving a comment in an inline group leaves the other comment open',async t=>{
   const {page,store,state}=await workspace(t,false)
   const body='## Delivery contract\n\nSend a retry key with every delivery.'
-  const created=store('create_document',{title:'Webhook delivery',markdown:body,op:'shared-comment-anchor'})
-  store('apply',{head:1,ids:[created.proposal_id]})
+  store('create_document',{title:'Webhook delivery',markdown:body,op:'shared-comment-anchor'})
   const heading=page.getByRole('heading',{name:'Delivery contract',exact:true})
   const actions=page.getByRole('group',{name:'Document review actions'})
   const editor=page.locator('#selection-review')
@@ -3118,10 +3140,10 @@ test('resolving a comment in an inline group leaves the other comment open',asyn
     await page.locator('#stop').waitFor({state:'hidden'})
   }
   const replies=['Use the Idempotency-Key request header.','Keep the key for 24 hours after the first delivery attempt.']
-  const revision=store('suggest',{base:2,op:'same-anchor-replies',author:'codex',
+  const revision=store('suggest',{base:1,op:'same-anchor-replies',author:'codex',
     edits:[{target:'body',value:body+'\n\nTreat retries as the same delivery.'}],
     comment_replies:ids.map((id,index)=>({comment_id:id,reply:replies[index]}))})
-  store('apply',{head:2,ids:[revision.proposal_id]})
+  store('apply',{head:1,ids:[revision.proposal_id]})
   const marker=page.getByRole('button',{name:'Read 2 addressed comments on Delivery contract',exact:true})
   const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
   const comments=page.getByRole('region',{name:'Comments'})
@@ -3155,7 +3177,7 @@ test('resolving a comment in an inline group leaves the other comment open',asyn
   await page.locator('#document-update-status').getByText('Comment resolved.',{exact:true}).waitFor()
   const commentsButton=page.getByRole('button',{name:'Comments',exact:true})
   assert.equal(await commentsButton.evaluate(el=>el===document.activeElement),true)
-  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').version,2)
   assert.equal(store('snapshot').fields.body,body+'\n\nTreat retries as the same delivery.')
   await page.reload()
   await commentsButton.click()
@@ -3177,7 +3199,7 @@ test('resolving a comment in an inline group leaves the other comment open',asyn
   assert.equal(await peek.getByText(replies[1],{exact:true}).count(),0)
   await peek.getByRole('button',{name:'Resolve',exact:true}).click()
   await lastMarker.waitFor({state:'detached'})
-  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').version,2)
 })
 
 test('Document sources preview captured lines, check committed versions on demand, and preserve review',async t=>{
@@ -3224,14 +3246,13 @@ test('Document sources preview captured lines, check committed versions on deman
     responseReady=Promise.withResolvers()
     return reply
   }
-  const first=store('create_document',{title:'Concurrency limiter design review',markdown,op:'citation-create'})
+  store('create_document',{title:'Concurrency limiter design review',markdown,op:'citation-create'})
   await page.locator('#body').getByText('Admission and completion',{exact:true}).waitFor()
-  assert.equal(await check.isVisible(),false)
-  store('apply',{head:1,ids:[first.proposal_id]})
+  assert.equal(await check.isVisible(),true)
   const committed=store('snapshot')
-  const next=store('suggest',{base:2,op:'citation-new-version',edits:[{target:'body',value:markdown+'\n\n## Follow-up\n\nConfirm how a cancelled queue is drained.'}]})
-  store('apply',{head:2,ids:[next.proposal_id]})
-  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  const next=store('suggest',{base:1,op:'citation-new-version',edits:[{target:'body',value:markdown+'\n\n## Follow-up\n\nConfirm how a cancelled queue is drained.'}]})
+  store('apply',{head:1,ids:[next.proposal_id]})
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   const sources=page.getByRole('button',{name:'Source 1, index.js:14–15',exact:true})
   assert.equal(await sources.count(),2)
   assert.equal(await sources.first().getAttribute('title'),'index.js:14–15')
@@ -3326,7 +3347,7 @@ test('Document sources preview captured lines, check committed versions on deman
   await dialog.getByRole('button',{name:'Retry',exact:true,disabled:true}).waitFor()
   const retried=await request()
   assert.equal(requests.length,2)
-  assert.deepEqual(requests[1],{docId:committed.doc_id,version:3})
+  assert.deepEqual(requests[1],{docId:committed.doc_id,version:2})
   retried.resolve({...retried.data,citations:[...citations,citations[0]]})
   await status.getByText('4 need review · 2 matching (1 moved)',{exact:true}).waitFor()
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-check-summary-desktop.png')})
@@ -3386,8 +3407,8 @@ test('Document sources preview captured lines, check committed versions on deman
   assert.ok(highlightRight<=textBounds.x+textBounds.width+1,'Highlight ends at '+highlightRight+' for prose ending at '+(textBounds.x+textBounds.width))
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-reading-latest-390.png')})
   await button('Version history').click()
-  await button('Version 2').click()
-  await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+  await button('Version 1').click()
+  await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
   if (screenshots) await page.screenshot({path:join(screenshots,'citation-reading-390.png')})
   await sources.first().click()
   await preview.locator('pre').waitFor()
@@ -3396,14 +3417,14 @@ test('Document sources preview captured lines, check committed versions on deman
   await check.press('Enter')
   await status.getByText('Checking sources…',{exact:true}).waitFor()
   const historyRequest=await request()
-  assert.deepEqual(historyRequest.data,{docId:committed.doc_id,version:2})
+  assert.deepEqual(historyRequest.data,{docId:committed.doc_id,version:1})
   historyRequest.resolve({...historyRequest.data,citations:citations.map((citation,index)=>
     index===1 ? citation : {...citation,status:'current',reason:null,original,current:original})})
   await status.getByText('All 6 sources match (1 moved).',{exact:true}).waitFor()
-  lateLatest.resolve({docId:committed.doc_id,version:3,citations:[]})
+  lateLatest.resolve({docId:committed.doc_id,version:2,citations:[]})
   await dialog.locator('summary').getByText('View 6 results').click()
   await entry('1 · index.js').click()
-  assert.equal(await dialog.locator('h2').textContent(),'Sources · Version 2')
+  assert.equal(await dialog.locator('h2').textContent(),'Sources · Version 1')
   const layout=await dialog.evaluate(element=>({
     width:element.getBoundingClientRect().width,viewport:innerWidth,
     scrollWidth:element.scrollWidth,clientWidth:element.clientWidth,
@@ -3422,8 +3443,8 @@ test('Document sources preview captured lines, check committed versions on deman
   await button('Check sources').click()
   await status.getByText('Checking sources…',{exact:true}).waitFor()
   const newDocumentRequest=await request()
-  assert.deepEqual(newDocumentRequest.data,{docId:'another-document',version:2})
-  lateHistory.resolve({docId:committed.doc_id,version:2,citations})
+  assert.deepEqual(newDocumentRequest.data,{docId:'another-document',version:1})
+  lateHistory.resolve({docId:committed.doc_id,version:1,citations})
   newDocumentRequest.resolve({...newDocumentRequest.data,citations:[]})
   await status.getByText('No code citations in this version.',{exact:true}).waitFor()
   assert.equal(await dialog.locator('details:visible').count(),0)
@@ -3432,7 +3453,7 @@ test('Document sources preview captured lines, check committed versions on deman
   await state.emitArtifact()
   await page.getByRole('heading',{name:'No sources'}).waitFor()
   assert.equal(await button('Check sources').isVisible(),false)
-  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').version,2)
   assert.equal(store('snapshot').fields.body,markdown+'\n\n## Follow-up\n\nConfirm how a cancelled queue is drained.')
 })
 
@@ -3456,8 +3477,7 @@ test('Co-anchored citations collapse compactly and flow open with distinguishing
     'The UI reads a versioned snapshot, so refreshing a browser tab can reattach to a running turn. '+
     refs.slice(0,4).map(mdLink).join(' ')+'\n\n'+
     'A single inline claim also stays light at rest. '+mdLink(refs[4])+'\n'
-  const created=store('create_document',{title:'Workspace architecture',markdown,op:'citation-cluster-create'})
-  store('apply',{head:1,ids:[created.proposal_id]})
+  store('create_document',{title:'Workspace architecture',markdown,op:'citation-cluster-create'})
   await page.locator('#body').getByText('Workspace and session runtime.',{exact:true}).waitFor()
 
   state.openCodeEvidence=({id})=>{
@@ -3605,10 +3625,10 @@ test('Co-anchored citations collapse compactly and flow open with distinguishing
   })
   const renewed={...refs[0],id:'f'.repeat(64),
     label:'Verified current behavior · Active session binding · src-tauri/src/workspace.rs:44–62 (submit_turn) (ffffffffffff)'}
-  const repair=store('suggest',{base:2,op:'citation-cluster-renewed',edits:[{
+  const repair=store('suggest',{base:1,op:'citation-cluster-renewed',edits:[{
     target:'body',value:'## Architecture\n\n'+markdown.replace(mdLink(refs[0]),mdLink(renewed)),
   }]})
-  store('apply',{head:2,ids:[repair.proposal_id]})
+  store('apply',{head:1,ids:[repair.proposal_id]})
   const updatedMarker=multiCluster.locator('a[data-source-title="Active session binding"]')
   await updatedMarker.waitFor({state:'attached'})
   assert.equal(await anchor.evaluate((node,previous)=>node===previous,previousAnchor),true)
@@ -3695,8 +3715,7 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
     ...sections,
   ].join('\n\n')
   const note='Citation upkeep refreshed 1 source. Document wording is unchanged.'
-  const original=store('create_document',{title:'Workspace transport review',markdown:markdown(old),op:'upkeep-note'})
-  store('apply',{head:1,ids:[original.proposal_id]})
+  store('create_document',{title:'Workspace transport review',markdown:markdown(old),op:'upkeep-note'})
   const {doc_id:docId}=store('snapshot')
   function publishRepair(head,value) {
     const repair=store('suggest',{base:head,op:'upkeep-renew-link-'+head,author:'citation-upkeep',edits:[{target:'body',value}]})
@@ -3716,13 +3735,13 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   state.checkCitations=data=>{
     assert.equal(data.docId,docId)
     checkNotes.push(data)
-    const source=data.version===2 ? old : repaired
+    const source=data.version===1 ? old : repaired
     return {...data,citations:[source,unresolved].filter(item=>!data.sourceLabel || item.label===data.sourceLabel)
       .map(item=>({...item,path:'src/transport.js',status:'current'}))}
   }
   state.citationActivity=({docId:requested,version})=>{
     assert.equal(requested,docId)
-    return {entries:version===3 ? [
+    return {entries:version===2 ? [
       {...repaired,status:'repaired',checkedAt:when,previousHref:old.href,reason:'The same request passage moved to a new line range.'},
       {...unresolved,status:'unresolved',checkedAt:when,reason:'Two passages match the original capture.'},
     ] : []}
@@ -3746,9 +3765,9 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
     window.citationSelectionNode=range.startContainer
     return selection.toString()
   })
-  publishRepair(2,markdown(repaired))
-  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
-  await other.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  publishRepair(1,markdown(repaired))
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  await other.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   assert.deepEqual(await other.evaluate(()=>[document.getSelection().toString(),
     document.getSelection().anchorNode===window.citationSelectionNode]),[selected,true])
   await other.evaluate(()=>document.getSelection().removeAllRanges())
@@ -3768,7 +3787,7 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   assert.deepEqual(checkNotes,[])
   await evidenceDialog(page).getByRole('button',{name:'Check source',exact:true}).click()
   await evidenceDialog(page).getByText('Matches the working tree.').waitFor()
-  assert.deepEqual(checkNotes[0],{docId,version:3,sourceLabel:repaired.label})
+  assert.deepEqual(checkNotes[0],{docId,version:2,sourceLabel:repaired.label})
   await evidenceDialog(page).getByText('Source activity',{exact:true}).click()
   await evidenceDialog(page).getByText('Source updated automatically',{exact:true}).waitFor()
   await capture(page,'05-repaired-source-activity-desktop')
@@ -3779,7 +3798,7 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await button(page,'Close repository documents').click()
 
   await other.reload()
-  await other.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  await other.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   assert.equal(await sourceOne(other).getAttribute('href'),repaired.href)
   await other.getByRole('button',{name:/^Source 2,/}).click()
   await button(other,'Open code evidence').click()
@@ -3789,27 +3808,27 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await button(other,'Close code evidence').click()
   await button(other,'2 sources').click()
   await other.locator('#citation-check-status').getByText('All 2 sources match.').waitFor()
-  assert.deepEqual(checkNotes[1],{docId,version:3})
+  assert.deepEqual(checkNotes[1],{docId,version:2})
   await capture(other,'07-whole-document-check-390')
   await button(other,'Close citation check').click()
 
   await button(other,'Version history').click()
   await other.locator('#history-menu').getByText(note,{exact:true}).waitFor()
   await capture(other,'08-repair-in-history-390')
-  await button(other,'Version 2').click()
+  await button(other,'Version 1').click()
   await sourceOne(other).click()
   await button(other,'Open code evidence').click()
   await evidenceDialog(other).locator('#code-evidence-location').getByText('src/transport.js:24–25',{exact:false}).waitFor()
   await evidenceDialog(other).getByText('Source activity',{exact:true}).click()
-  await evidenceDialog(other).getByText('No automatic updates recorded for this source in version 2.').waitFor()
+  await evidenceDialog(other).getByText('No automatic updates recorded for this source in version 1.').waitFor()
   await capture(other,'09-pinned-original-source-390')
   await button(other,'Close code evidence').click()
 
   const proposedSource={href:'repo-evidence:'+'5'.repeat(64),label:'Verified current behavior · src/transport.js:79–83 (555555555555)'}
-  const proposal=store('suggest',{base:3,op:'meaning-change',author:'citation-upkeep',
+  const proposal=store('suggest',{base:2,op:'meaning-change',author:'citation-upkeep',
     edits:[{target:'body',value:markdown(proposedSource).replace('the same request shape','different request shapes')}]})
   await page.getByRole('button',{name:'Document'}).getByText('Changes').waitFor()
-  assert.equal(await other.locator('#version').textContent(),'Version 2')
+  assert.equal(await other.locator('#version').textContent(),'Version 1')
   assert.equal(await sourceOne(other).getAttribute('href'),old.href)
   const changes=await openChanges(page)
   await changes.getByText(/different request shapes/).waitFor()
@@ -3822,18 +3841,18 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   await page.getByText('Saved for this workspace.').waitFor()
   await button(page,'Close repository documents').click()
   const relocated={href:'repo-evidence:'+'4'.repeat(64),label:'Verified current behavior · src/transport.js:63–64 (444444444444)'}
-  publishRepair(3,markdown(repaired).replace(link(unresolved),link(relocated)))
-  await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
+  publishRepair(2,markdown(repaired).replace(link(unresolved),link(relocated)))
+  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   await button(other,'Version history').click()
-  await button(other,'Version 4 Latest').waitFor()
-  assert.equal(await other.locator('#version').textContent(),'Version 2')
+  await button(other,'Version 3 Latest').waitFor()
+  assert.equal(await other.locator('#version').textContent(),'Version 1')
   assert.equal(await sourceOne(other).getAttribute('href'),old.href)
   await button(other,'Version history').click()
   await button(other,'Restore as suggestion').click()
   await other.getByRole('region',{name:'Review changes'}).waitFor()
   await capture(other,'11-restore-in-changes-390')
   await acceptAllChanges(other)
-  await other.locator('#version').getByText('Version 5',{exact:true}).waitFor()
+  await other.locator('#version').getByText('Version 4',{exact:true}).waitFor()
   assert.equal(await sourceOne(other).getAttribute('href'),old.href)
   assert.equal(store('snapshot').fields.body,markdown(old))
   await capture(other,'12-original-restored-390')
@@ -3841,11 +3860,10 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
 
 test('version history keeps drafts and pending previews separate from committed document views',async t=>{
   const {page,store}=await workspace(t,false)
-  const first=store('create_document',{title:'Incident review',markdown:'## Initial findings\n\nThe queue recovered automatically.',op:'history-initial'})
-  store('apply',{head:1,ids:[first.proposal_id]})
-  const revision=store('suggest',{base:2,op:'history-revision',edits:[{target:'body',value:'## Verified findings\n\nThe queue required a restart.'}]})
-  store('apply',{head:2,ids:[revision.proposal_id]})
-  const pending=store('suggest',{base:3,op:'history-pending',edits:[{target:'body',value:'## Working findings\n\nAdd the restart timeline.'}]})
+  store('create_document',{title:'Incident review',markdown:'## Initial findings\n\nThe queue recovered automatically.',op:'history-initial'})
+  const revision=store('suggest',{base:1,op:'history-revision',edits:[{target:'body',value:'## Verified findings\n\nThe queue required a restart.'}]})
+  store('apply',{head:1,ids:[revision.proposal_id]})
+  const pending=store('suggest',{base:2,op:'history-pending',edits:[{target:'body',value:'## Working findings\n\nAdd the restart timeline.'}]})
   const preview=page.getByRole('checkbox',{name:'Preview suggestion '+pending.proposal_id})
   await previewSuggestion(page,pending.proposal_id)
   const working=page.locator('#body').getByRole('heading',{name:'Working findings'})
@@ -3861,12 +3879,12 @@ test('version history keeps drafts and pending previews separate from committed 
 
   const toggle=page.getByRole('button',{name:'Version history',exact:true})
   const menu=page.locator('#history-menu')
-  const previous=menu.getByRole('button',{name:'Version 2',exact:true})
+  const previous=menu.getByRole('button',{name:'Version 1',exact:true})
   await toggle.click()
-  await menu.getByRole('button',{name:'Version 3 Latest',exact:true}).waitFor()
-  assert.equal(await menu.getByRole('button',{name:'Version 1',exact:true}).count(),0)
+  await menu.getByRole('button',{name:'Version 2 Latest',exact:true}).waitFor()
+  assert.equal(await menu.locator('.history-version').count(),2)
   await previous.click()
-  await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+  await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
   await page.locator('#body').getByRole('heading',{name:'Initial findings'}).waitFor()
   assert.equal(await page.locator('#editor').isVisible(),false)
   assert.equal(await page.getByRole('region',{name:'Suggestions',exact:true}).count(),0)
@@ -3874,10 +3892,10 @@ test('version history keeps drafts and pending previews separate from committed 
   assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).isVisible(),false)
   await page.locator('#body').getByRole('heading',{name:'Initial findings'}).click()
   assert.equal(await page.getByRole('group',{name:'Document review actions'}).isVisible(),false)
-  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').version,2)
 
   await toggle.click()
-  await menu.getByRole('button',{name:'Version 3 Latest',exact:true}).click()
+  await menu.getByRole('button',{name:'Version 2 Latest',exact:true}).click()
   await openEditor()
   assert.equal(await editor.inputValue(),'Keep this unsaved draft')
   await cancelEditor()
@@ -3887,8 +3905,8 @@ test('version history keeps drafts and pending previews separate from committed 
 
   await toggle.click()
   await previous.click()
-  await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
-  const agentUpdate=store('suggest',{base:3,op:'history-agent',author:'codex',edits:[{target:'body',value:'## Agent findings\n\nCheck the retry policy.'}]})
+  await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
+  const agentUpdate=store('suggest',{base:2,op:'history-agent',author:'codex',edits:[{target:'body',value:'## Agent findings\n\nCheck the retry policy.'}]})
   const tab=page.getByRole('button',{name:'Document',exact:true})
   await tab.getByText('Changes',{exact:true}).waitFor()
   await page.locator('#body').getByRole('heading',{name:'Initial findings'}).waitFor()
@@ -3902,7 +3920,7 @@ test('version history keeps drafts and pending previews separate from committed 
   await openChanges(page)
   assert.equal(await preview.isChecked(),true)
   assert.equal(await page.getByRole('checkbox',{name:'Preview suggestion '+agentUpdate.proposal_id}).isChecked(),false)
-  assert.equal(store('snapshot').version,3)
+  assert.equal(store('snapshot').version,2)
   assert.equal(store('snapshot').fields.body,'## Verified findings\n\nThe queue required a restart.')
 })
 
@@ -3928,9 +3946,8 @@ const diagramFence=graph=>['```workspace-diagram',JSON.stringify(graph),'```'].j
 
 test('flowchart shapes and styles survive canvas edits and document export',async t=>{
   const {page,store,state}=await workspace(t,false,{viewport:{width:1440,height:900}})
-  const initial=store('create_document',{title:'Flow extensions',markdown:diagramFence(flowExtensions),op:'flow-extensions'})
-  store('apply',{head:1,ids:[initial.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  store('create_document',{title:'Flow extensions',markdown:diagramFence(flowExtensions),op:'flow-extensions'})
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
   const figure=page.locator('#body [data-diagram-id="flow-extensions"]')
   const part=(scope,id)=>scope.locator('[data-diagram-element="'+id+'"]')
   const anchor=(scope,id)=>part(scope,id).locator('[data-diagram-anchor]')
@@ -3969,7 +3986,7 @@ test('flowchart shapes and styles survive canvas edits and document export',asyn
   await edgeStyle.selectOption('bidirectional')
   assert.ok(await wire(editor,'accepted').getAttribute('marker-start'))
   await editor.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   const saved=JSON.parse(store('snapshot').fields.body.split('\n')[1])
   assert.equal(saved.nodes[1].kind,'decision')
   assert.notDeepEqual(saved.nodes[1].position,flowExtensions.nodes[1].position)
@@ -3981,7 +3998,7 @@ test('flowchart shapes and styles survive canvas edits and document export',asyn
   await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
-  await copy.getByText('Version 3 copied.',{exact:true}).waitFor()
+  await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
   assert.match(exported.text,/Valid request\? ↔ Process request \(Accepted\)/)
   assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
 })
@@ -3992,9 +4009,8 @@ for (const [diagram,edgeId,groupIds] of [
 ]) {
   test(diagram.type+' diagrams support chat references, comments, marquee and Google Docs export',async t=>{
     const {page,store,state}=await workspace(t,false,{viewport:{width:1700,height:1100}})
-    const initial=store('create_document',{title:'Diagram for review',markdown:diagramFence(diagram),op:diagram.id})
-    store('apply',{head:1,ids:[initial.proposal_id]})
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    store('create_document',{title:'Diagram for review',markdown:diagramFence(diagram),op:diagram.id})
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const figure=page.locator('#body [data-diagram-id="'+diagram.id+'"]')
     await figure.waitFor()
     assert.equal(await figure.getAttribute('data-diagram-editable'),'false')
@@ -4043,7 +4059,7 @@ for (const [diagram,edgeId,groupIds] of [
     await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
     const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copy.getByRole('button',{name:'Copy version',exact:true}).click()
-    await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
+    await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
     assert.ok(exported.text.includes(edgeLabel))
     assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
@@ -4066,9 +4082,8 @@ for (const [diagram,edgeId,groupIds] of [
 for (const [kind,graph] of Object.entries(recordDiagrams)) {
   test(kind+' diagram references, comments, and Google Docs export use the document workflow',{timeout:30000},async t=>{
     const {page,store,state}=await workspace(t,false,{viewport:{width:1600,height:980}})
-    const initial=store('create_document',{title:graph.title,markdown:diagramFence(graph),op:kind+'-review'})
-    store('apply',{head:1,ids:[initial.proposal_id]})
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    store('create_document',{title:graph.title,markdown:diagramFence(graph),op:kind+'-review'})
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const figure=page.locator('#body [data-diagram-id="'+graph.id+'"]')
     const actions=page.getByRole('group',{name:'Document review actions'})
     const editor=page.locator('#selection-review')
@@ -4119,7 +4134,7 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
     await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
     const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copy.getByRole('button',{name:'Copy version',exact:true}).click()
-    await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
+    await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
     assert.match(exported.text,kind==='er'?/Customer account.*Receives/s:/BillingService.*implements InvoiceStore/s)
     assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
     await page.keyboard.press('Escape')
@@ -4142,7 +4157,7 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
 for (const compact of [false,true]) {
   test('box-selects and reviews one diagram group in '+(compact?'compact':'desktop')+' Chrome',{timeout:20000},async t=>{
     const width=compact ? 420 : 1420
-    const {page,store,state}=await workspace(t,false,{viewport:{width,height:900}})
+    const {page,store,state,seedLegacyDocument}=await workspace(t,false,{viewport:{width,height:900}})
     const harness=compact ? 'claude' : 'codex'
     await setHarness(page,harness)
     const graph={id:'delivery',title:'Delivery routing',nodes:[
@@ -4151,7 +4166,7 @@ for (const compact of [false,true]) {
     ],edges:[{id:'router',from:'router',to:'processor',label:'Dispatch'}],layout:{main_path:['router']}}
     const sibling={...graph,id:'retry',title:'Retry routing'}
     const markdown=diagramFence(graph)+'\n\nReview delivery and retries separately.\n\n'+diagramFence(sibling)
-    const initial=store('create_document',{title:'Delivery design',markdown,op:'diagram-group'}).proposal_id
+    const initial=seedLegacyDocument({title:'Delivery design',markdown,op:'diagram-group'}).proposal_id
     if (!compact) store('apply',{head:1,ids:[initial]})
     const version=compact ? 1 : 2
     await page.locator('#version').getByText(new RegExp('^Version '+version+'\\b')).waitFor()
@@ -4425,8 +4440,7 @@ test('inline diagram references retain their exact node and edge across review, 
   const recovery={...delivery,id:'recovery',title:'Event recovery'}
   const example='~~~markdown\n'+diagramFence({...delivery,id:'example'})+'\n~~~'
   const before=['## Delivery routing','Router',diagramFence(delivery),'## Failure recovery',diagramFence(recovery),example].join('\n\n')
-  const creation=store('create_document',{title:'Delivery strategy',markdown:before,op:'structured-diagram'})
-  store('apply',{head:1,ids:[creation.proposal_id]})
+  store('create_document',{title:'Delivery strategy',markdown:before,op:'structured-diagram'})
   const body=page.locator('#body')
   const figure=id=>body.locator('.workspace-diagram[data-diagram-id="'+id+'"]')
   const node=id=>figure(id).locator('[data-diagram-kind="node"][data-diagram-element="router"]')
@@ -4489,9 +4503,9 @@ test('inline diagram references retain their exact node and edge across review, 
   await page.getByRole('button',{name:'Send message',exact:true}).click()
   const {prompt:sent}=await state.accept(0,{remote:'thread'})
   const outgoing=sent
-  assert.match(outgoing,/Comment on Document \(diagram delivery, node router, version 2\) · Comment ID:/)
-  assert.match(outgoing,/Reference to Document \(diagram recovery, edge route \(router → email\), version 2\)\n> Deliver/)
-  assert.match(outgoing,/Suggestion for Document \(diagram delivery, edge route, suggestion \d+, base version 2\)[\s\S]*Change the edge label to "Queue email"\./)
+  assert.match(outgoing,/Comment on Document \(diagram delivery, node router, version 1\) · Comment ID:/)
+  assert.match(outgoing,/Reference to Document \(diagram recovery, edge route \(router → email\), version 1\)\n> Deliver/)
+  assert.match(outgoing,/Suggestion for Document \(diagram delivery, edge route, suggestion \d+, base version 1\)[\s\S]*Change the edge label to "Queue email"\./)
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
 
@@ -4507,12 +4521,12 @@ test('inline diagram references retain their exact node and edge across review, 
   await source.click()
   await queue.getByRole('button',{name:'Accept',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
   assert.equal(store('snapshot').fields.body,staged.edits[0].value)
 
   const versionHistory=page.getByRole('button',{name:'Version history',exact:true})
   await versionHistory.click()
-  await page.getByRole('button',{name:'Version 2',exact:true}).click()
+  await page.getByRole('button',{name:'Version 1',exact:true}).click()
   await body.getByRole('img',{name:'Event delivery'}).waitFor()
   assert.equal(await node('delivery').getAttribute('role'),null)
   assert.equal(await edge('delivery').getAttribute('data-diagram-label'),'Deliver')
@@ -4523,13 +4537,13 @@ test('inline diagram references retain their exact node and edge across review, 
 
   const after={...updated,nodes:[{...updated.nodes[0],label:'Dispatch router'},...updated.nodes.slice(1)]}
   const commentId=outgoing.match(/Comment ID: ([a-f0-9-]{36})/)[1]
-  store('suggest',{base:3,op:'rename-graph-node',author:'codex',edits:[
+  store('suggest',{base:2,op:'rename-graph-node',author:'codex',edits:[
     {target:'body',value:staged.edits[0].value.replace(diagramFence(updated),diagramFence(after))}
   ],comment_replies:[{comment_id:commentId,reply:'Clarified dispatch ownership.'}]})
   await changes.click()
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
   await page.reload()
   const marker=page.getByRole('button',{name:'Read addressed comment on Router',exact:true})
   const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
@@ -4544,16 +4558,16 @@ test('inline diagram references retain their exact node and edge across review, 
   assert.equal(await node('delivery').evaluate(el=>el===document.activeElement),true)
   assert.equal(await node('recovery').getAttribute('data-diagram-label'),'Router')
 
-  const titleChange=store('suggest',{base:4,op:'update-title-after-reply',author:'codex',edits:[
+  const titleChange=store('suggest',{base:3,op:'update-title-after-reply',author:'codex',edits:[
     {target:'title',value:'Delivery strategy and recovery'}
   ]})
-  store('apply',{head:4,ids:[titleChange.proposal_id]})
-  await page.locator('#version').getByText('Version 5',{exact:true}).waitFor()
+  store('apply',{head:3,ids:[titleChange.proposal_id]})
+  await page.locator('#version').getByText('Version 4',{exact:true}).waitFor()
   await marker.click()
-  await peek.getByText('Codex · Version 4',{exact:true}).waitFor()
+  await peek.getByText('Codex · Version 3',{exact:true}).waitFor()
   await peek.getByRole('button',{name:'Close comment preview',exact:true}).click()
   await versionHistory.click()
-  await page.getByRole('button',{name:'Version 4',exact:true}).click()
+  await page.getByRole('button',{name:'Version 3',exact:true}).click()
   await marker.click()
   await peek.getByText('Clarified dispatch ownership.',{exact:true}).waitFor()
   assert.equal(await node('delivery').getAttribute('aria-pressed'),null)
@@ -4562,13 +4576,13 @@ test('inline diagram references retain their exact node and edge across review, 
   await peek.waitFor({state:'hidden'})
 
   const removed={...after,nodes:after.nodes.slice(1),edges:[]}
-  store('suggest',{base:5,op:'remove-graph-node',author:'codex',edits:[
+  store('suggest',{base:4,op:'remove-graph-node',author:'codex',edits:[
     {target:'body',value:store('snapshot').fields.body.replace(diagramFence(after),diagramFence(removed))}
   ]})
   await changes.click()
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 6 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 5 saved.',{exact:true}).waitFor()
   assert.equal(await marker.isVisible(),false)
   await page.getByRole('button',{name:'Comments',exact:true}).click()
   await comments.getByText('Diagram element removed',{exact:true}).waitFor()
@@ -4576,10 +4590,10 @@ test('inline diagram references retain their exact node and edge across review, 
 })
 
 test('an unnamed edge can be labeled in the first document preview',{timeout:10000},async t=>{
-  const {page,store}=await workspace(t,false)
+  const {page,store,seedLegacyDocument}=await workspace(t,false)
   const graph={id:'initial',nodes:[{id:'start',label:'Start'},{id:'end',label:'End'}],
     edges:[{id:'next',from:'start',to:'end'}]}
-  store('create_document',{title:'Untitled edge',markdown:diagramFence(graph).replaceAll('\n',' \t\r\n')+' \t',op:'initial-structured-diagram'})
+  seedLegacyDocument({title:'Untitled edge',markdown:diagramFence(graph).replaceAll('\n',' \t\r\n')+' \t',op:'initial-structured-diagram'})
   const edge=page.locator('#body [data-diagram-kind="edge"][data-diagram-element="next"]')
   await edge.press('Enter')
   await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Suggest edit',exact:true}).click()
@@ -4606,10 +4620,9 @@ test('an unnamed edge can be labeled in the first document preview',{timeout:100
 test('a committed suggestion linked in chat becomes a reference and leaves other feedback intact',async t=>{
   const {page,store}=await workspace(t,false)
   const markdown='## Delivery guardrails\n\nThe worker sends webhooks every minute.'
-  const create=store('create_document',{title:'Delivery',markdown,op:'retire-create'})
+  store('create_document',{title:'Delivery',markdown,op:'retire-create'})
   await page.locator('#artifact-title').getByText('Delivery',{exact:true}).waitFor()
-  store('apply',{head:1,ids:[create.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
   const actions=page.getByRole('group',{name:'Document review actions'})
   const editor=page.locator('#selection-review')
   const heading=page.getByRole('heading',{name:'Delivery guardrails',exact:true})
@@ -4628,7 +4641,7 @@ test('a committed suggestion linked in chat becomes a reference and leaves other
   await page.getByRole('button',{name:'Changes',exact:true}).click()
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
   const references=page.getByRole('list',{name:'Document references'})
   await references.getByRole('button',{name:/Insert \[@1\] for/}).waitFor()
   assert.equal(await page.getByRole('button',{name:/Edit unsent suggestion/}).count(),0)
@@ -4648,8 +4661,7 @@ for (const touch of [false,true]) {
     const graph={id:'delivery',title:'Delivery path',nodes:[{id:'api',label:'Delivery API',kind:'service'}],edges:[]}
     const slightOverflow={...graph,id:'minor-overflow',title:'Minor overflow',nodes:[{...graph.nodes[0],position:[295,58]}]}
     const markdown=touch ? diagramFence(graph)+'\n\n'+diagramFence(slightOverflow) : diagramFence(graph)
-    const initial=store('create_document',{title:'Delivery flow',markdown,op:'first-box-placement'})
-    store('apply',{head:1,ids:[initial.proposal_id]})
+    store('create_document',{title:'Delivery flow',markdown,op:'first-box-placement'})
     const figure=page.locator('#body [data-diagram-id="delivery"]')
     const editor=page.getByRole('dialog',{name:'Edit diagram · Delivery path'})
     const button=(label,scope=editor)=>scope.getByRole('button',{name:label,exact:true})
@@ -4836,11 +4848,11 @@ test('a webhook diagram exposes overflow, clear ports and full selected labels',
 })
 
 test('reviewing the revised first draft saves the target edit and agent reply together',async t=>{
-  const {page,store,state}=await workspace(t,false)
+  const {page,store,state,seedLegacyDocument}=await workspace(t,false)
   const graph={id:'preview',title:'Delivery flow',nodes:[{id:'start',label:'Intake'},{id:'end',label:'Worker'}],
     edges:[{id:'send',from:'start',to:'end',label:'Queue'}]}
   const text=diagramFence(graph)+'\n\nKeep delivery logs.'
-  const original=store('create_document',{title:'Delivery spec',markdown:text,op:'draft-reply-create'})
+  const original=seedLegacyDocument({title:'Delivery spec',markdown:text,op:'draft-reply-create'})
   const edge=page.locator('#body [data-diagram-element="send"]')
   await edge.getByText('Queue',{exact:true}).waitFor()
   const shaft=await edge.locator('.workspace-diagram-edge-hit').evaluate(path=>{
@@ -4898,8 +4910,7 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   const second='Read the guide and the [guide](https://example.com/receipts) again.'
   const before=[first,second,diagramFence(graph),'Evidence expires monthly.'].join('\n\n')
   // A separate committed version exercises regular editing rather than the first-draft flow.
-  const creation=store('create_document',{title:'Receipt policy',markdown:before,op:'inline-fixture'})
-  store('apply',{head:1,ids:[creation.proposal_id]})
+  store('create_document',{title:'Receipt policy',markdown:before,op:'inline-fixture'})
   const body=page.locator('#body')
   await body.getByText('seven',{exact:true}).waitFor()
   const selection=async(selector,start,end)=>{
@@ -4947,7 +4958,7 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   const changes=page.getByRole('button',{name:'Changes',exact:true})
   const queue=page.getByRole('region',{name:'Review changes'})
   const commit=()=>queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  const competingSentence=store('suggest',{author:'claude',base:2,op:'agent-prose',edits:[
+  const competingSentence=store('suggest',{author:'claude',base:1,op:'agent-prose',edits:[
     {target:'body',value:before.replace(first,'Keep receipts indefinitely. Keep the format.')}
   ]})
   await changes.click()
@@ -4958,7 +4969,7 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   await humanProse.getByRole('button',{name:'Accept',exact:true}).click()
   await commit()
-  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
   assert.equal(store('snapshot').pending[0].id,competingSentence.proposal_id)
   await changes.click()
   await alternate.getByRole('button',{name:'Discard suggestion '+competingSentence.proposal_id,exact:true}).click()
@@ -4996,10 +5007,10 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   await save()
   await body.getByRole('button',{name:'Queue receipt',exact:true}).waitFor()
 
-  const agent=store('suggest',{author:'codex',base:3,op:'agent-edge-and-prose',edits:[
+  const agent=store('suggest',{author:'codex',base:2,op:'agent-edge-and-prose',edits:[
     {target:'body',value:combined.replace('Send receipt','Send immediately').replace('Evidence expires monthly.','Evidence expires quarterly.')}
   ]})
-  const unrelated=store('suggest',{author:'claude',base:3,op:'unrelated-title',edits:[{target:'title',value:'Archival policy'}]})
+  const unrelated=store('suggest',{author:'claude',base:2,op:'unrelated-title',edits:[{target:'title',value:'Archival policy'}]})
   const unrelatedGroup=queue.locator('.change-group').filter({hasText:'Claude Code · Suggestion '+unrelated.proposal_id})
   const viewDocument=()=>queue.getByRole('button',{name:'View document',exact:true}).click()
   await changes.click()
@@ -5013,7 +5024,7 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   }
   await viewDocument()
   const reviewSelected=page.getByRole('button',{name:'Review selected',exact:true})
-  await page.locator('#version').getByText('Version 3 · Review selected changes',{exact:true}).waitFor()
+  await page.locator('#version').getByText('Version 2 · Review selected changes',{exact:true}).waitFor()
   assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Inbox')
   assert.equal(await part('send').getAttribute('data-diagram-label'),'Send receipt')
   await reviewSelected.click()
@@ -5031,7 +5042,7 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   await reviewSelected.click()
   await agentEdge.getByRole('button',{name:'Accept',exact:true}).click()
   for (const [key,rev] of state.docReviews) {
-    state.docReviews.set(key,{...rev,reviewFormat:1,reviewHead:3,reviewAccepted:[agent.proposal_id+':0']})
+    state.docReviews.set(key,{...rev,reviewFormat:1,reviewHead:2,reviewAccepted:[agent.proposal_id+':0']})
   }
   await page.reload()
   await changes.click()
@@ -5046,7 +5057,7 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   await humanEdge.getByRole('button',{name:'Accept',exact:true}).click()
   assert.equal(await agentEdge.getByRole('button',{name:'Accepted',exact:true}).count(),0)
   await commit()
-  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 3 saved.',{exact:true}).waitFor()
   assert.equal(store('snapshot').fields.body,combined.replace('Inbox','Receipt intake').replace('Send receipt','Queue receipt')
     .replace('Evidence expires monthly.','Evidence expires quarterly.'))
   const snapshot=store('snapshot')
@@ -5062,11 +5073,11 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   assert.equal(await queue.getByRole('button',{name:'Commit version',exact:true}).isDisabled(),true)
   await replacement.click()
   await commit()
-  await page.getByText('Version 5 saved.',{exact:true}).waitFor()
+  await page.getByText('Version 4 saved.',{exact:true}).waitFor()
   assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Receipt intake')
   assert.equal(await part('send').getAttribute('data-diagram-label'),'Send immediately')
   assert.match(store('snapshot').fields.body,/Evidence expires quarterly\.$/)
-  store('suggest',{author:'codex',base:5,op:'agent-structure',edits:[
+  store('suggest',{author:'codex',base:4,op:'agent-structure',edits:[
     {target:'body',value:store('snapshot').fields.body.replace('Receipt delivery','Receipt workflow')}
   ]})
   await openChanges(page)
@@ -5074,7 +5085,7 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   await queue.getByRole('button',{name:'View document',exact:true}).click()
 
   await page.getByRole('button',{name:'Version history',exact:true}).click()
-  await page.getByRole('button',{name:'Version 3',exact:true}).click()
+  await page.getByRole('button',{name:'Version 2',exact:true}).click()
   await part('send').locator('tspan').getByText('Send receipt',{exact:true}).waitFor()
   await part('send').locator('[data-diagram-anchor]').dblclick()
   assert.equal(await editor.isVisible(),false)
@@ -5250,9 +5261,8 @@ test('the desktop bridge renames, archives, and restores the selected chat and i
 test('timeline and chart components stay reviewable through chat, comments and Google Docs export',async t=>{
   const {page,store,state}=await workspace(t,false,{viewport:{width:1500,height:950}})
   const markdown=[ganttFixture,barFixture,lineFixture].map(diagramFence).join('\n\n')
-  const creation=store('create_document',{title:'Search rollout review',markdown,op:'timeline-charts'})
-  store('apply',{head:1,ids:[creation.proposal_id]})
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  store('create_document',{title:'Search rollout review',markdown,op:'timeline-charts'})
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
   const figure=id=>page.locator(`#body [data-diagram-id="${id}"]`)
   const part=(diagram,kind,id)=>figure(diagram).locator(`[data-diagram-kind="${kind}"][data-diagram-element="${id}"]`)
   const actions=page.getByRole('group',{name:'Document review actions'})
@@ -5309,7 +5319,7 @@ test('timeline and chart components stay reviewable through chat, comments and G
   await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
-  await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
+  await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
   assert.match(exported.text,/General availability.*milestone/)
   assert.match(exported.text,/Traffic at 25%: 135 ms/)
   assert.match(exported.text,/Latency SLA: 180 ms/)
@@ -5471,8 +5481,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   const survivingInlineCopy='Echo after the check.'
   const layout=diagramFence(invoiceDiagram)
   const combine=(...sections)=>sections.join('\n\n')
-  const created=store('create_document',{title:quote,markdown:combine(layout,first,second,closing,inlineCopies),op:'repeated-passage'})
-  store('apply',{head:1,ids:[created.proposal_id]})
+  store('create_document',{title:quote,markdown:combine(layout,first,second,closing,inlineCopies),op:'repeated-passage'})
   const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
   const paragraphs=page.locator('#body p').filter({hasText:quote+ending})
   const actions=page.getByRole('group',{name:'Document review actions'})
@@ -5532,7 +5541,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
 
   const advance=async(version,body)=>{
     const proposal=store('suggest',{base:version-1,op:'repeated-passage-'+version,author:'codex',edits:[{target:'body',value:body}],
-      comment_replies:version===3 ? [{comment_id:reference.id,reply:'The retry applies to the north delivery.'}] : []})
+      comment_replies:version===2 ? [{comment_id:reference.id,reply:'The retry applies to the north delivery.'}] : []})
     await acceptAllChanges(page)
     await page.locator('#version').getByText('Version '+version,{exact:true}).waitFor()
     assert.equal(store('snapshot').pending.some(item=>item.id===proposal.proposal_id),false)
@@ -5542,7 +5551,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   const jump=button(card,'Show in document')
   const marker=page.locator('.document-comment-marker[data-reference-id="'+reference.id+'"]')
 
-  const preview=store('suggest',{base:2,op:'preview-repeated-passage',edits:[{target:'body',value:combine(layout,second,closing,inlineCopies)}]})
+  const preview=store('suggest',{base:1,op:'preview-repeated-passage',edits:[{target:'body',value:combine(layout,second,closing,inlineCopies)}]})
   await previewSuggestion(page,preview.proposal_id)
   await page.locator('#body').getByRole('heading',{name:'North',exact:true}).waitFor({state:'detached'})
   await button(page,'Comments').click()
@@ -5553,13 +5562,13 @@ test('a shared selection follows its occurrence and detaches when an identical p
   store('dismiss',{id:preview.proposal_id})
   await page.locator('#body').getByRole('heading',{name:'North',exact:true}).waitFor()
 
-  await advance(3,combine(shiftedIntro,layout,first,second,closing,inlineCopies))
+  await advance(2,combine(shiftedIntro,layout,first,second,closing,inlineCopies))
   await button(page,'Comments').click()
   for (const ref of [legacyDuplicate,legacyUnique,legacyImport,titleReference,inlineReference]) {
     await button(cardFor(ref),'Show in document').waitFor()
   }
   assert.equal(await button(cardFor(unknownOrigin),'Show in document').count(),0)
-  assert.deepEqual(await page.evaluate(()=>window.anchorOriginReads),[2])
+  assert.deepEqual(await page.evaluate(()=>window.anchorOriginReads),[1])
   await jump.click()
   await marker.waitFor()
   const [badge,north,south]=await page.evaluate(id=>{
@@ -5572,7 +5581,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
     await page.screenshot({path:join(process.env.ANCHOR_REVIEW_SCREENSHOTS,'anchor-desktop-shifted.png')})
   }
 
-  await advance(4,combine(layout,second,closing,survivingInlineCopy))
+  await advance(3,combine(layout,second,closing,survivingInlineCopy))
   assert.equal(await paragraphs.first().evaluate(paragraph=>{
     const prefix=document.createRange()
     prefix.selectNodeContents(paragraph.closest('#body'))
@@ -5600,11 +5609,134 @@ test('a shared selection follows its occurrence and detaches when an identical p
   await page.setViewportSize({width:1280,height:840})
   await button(comments,'View document').click()
   await page.locator('#document-history').click()
-  await page.locator('.history-version').filter({hasText:'Version 2'}).click()
-  await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+  await page.locator('.history-version').filter({hasText:'Version 1'}).click()
+  await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
   await button(page,'Comments').click()
   for (const ref of [reference,legacyDuplicate,legacyUnique,legacyImport,titleReference,inlineReference]) {
     await button(cardFor(ref),'Show in document').waitFor()
   }
   assert.equal(await card.getByText('The retry applies to the north delivery.',{exact:true}).count(),0)
+})
+
+test('unified picker rejects stale reads, preloads searchable options, and retries a closed-picker write', async t=>{
+  const {page,state}=await workspace(t,false,undefined,false)
+  await page.locator('#agent-settings-trigger:enabled').waitFor()
+  const initialId=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+  const staleRead=Promise.withResolvers(), reading=Promise.withResolvers()
+  let hold=true
+  state.beforeSettingsRead=async data=>{
+    if (hold && data.harness==='codex') {
+      hold=false
+      reading.resolve()
+      await staleRead.promise
+    }
+  }
+  state.discoverSettings=harness=>harness==='codex' ? {
+    defaultModelLabel:'Fixture native model',
+    defaultModel:'old',
+    modelOptions:[
+      {value:'old',label:'Old Model'},
+      {value:'preferred',label:'Preferred Model',description:'Deep reasoning',supportedEffortLevels:['low','high'],defaultEffort:'low'},
+      ...Array.from({length:6},(_,index)=>({value:'extra-'+index,label:'Extra Model '+index})),
+    ],
+    permissionOptions:[{value:'untrusted',label:'Ask for untrusted'}],
+  } : {modelOptions:[{value:'haiku',label:'Haiku'}],permissionOptions:[{value:'plan',label:'Plan'}]}
+  const label=modelPill(page), trigger=agentTrigger(page)
+  const picker=page.locator('#agent-settings'), effort=page.locator('#effort-picker-trigger')
+  const checkModel=text=>label.getByText(text,{exact:true}).waitFor()
+  await page.reload()
+  await reading.promise
+  await trigger.click()
+  const search=picker.getByRole('searchbox',{name:'Search models'})
+  await search.fill('deep reasoning')
+  assert.equal(await picker.getByRole('listbox').getByRole('option').count(),1)
+  await search.press('ArrowDown')
+  assert.equal(await modelRow(page,'preferred').evaluate(row=>row===document.activeElement),true)
+  await page.keyboard.press('Space')
+  await checkModel('Preferred Model')
+  await effort.click()
+  await effortRow(page,'high').click()
+  assert.equal(await effort.innerText(),'High')
+  staleRead.resolve()
+  await page.waitForFunction(()=>document.querySelector('#open').disabled===false)
+
+  await trigger.click()
+  await picker.locator('[data-harness="claude"]').click()
+  await modelRow(page,'haiku').waitFor()
+  await modelRow(page,'haiku').click()
+  await effort.waitFor({state:'hidden'})
+  state.chats.set(initialId,{revision:1,chat:{harness:'codex',title:'Unstarted chat snapshot',items:[],commands:[],remote:null},turn:null})
+  await page.locator('#session-title').getByText('Unstarted chat snapshot',{exact:true}).waitFor()
+  await checkModel('Haiku')
+  await setHarness(page,'codex')
+  await checkModel('Preferred Model')
+  assert.equal(await effort.innerText(),'High')
+
+  await page.locator('#open').click()
+  await page.locator('#repo').getByText(state.folder.split('/').pop(),{exact:true}).waitFor()
+  await page.reload()
+  await checkModel('Preferred Model')
+  assert.equal(await effort.innerText(),'High')
+
+  let attempts=0
+  state.beforeSettingsWrite=({field})=>{
+    if (field==='effort' && ++attempts===1) throw new Error('Transient write failure')
+  }
+  await effort.click()
+  await effortRow(page,'low').click()
+  assert.equal(await effort.innerText(),'Low')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Use the saved preferences')
+  await prompt.press('Enter')
+  const first=await state.accept(0,{settings:{harness:'codex',model:'old',effort:'low'}})
+  assert.deepEqual(first.settings,{model:'preferred',effort:'low'})
+  assert.equal(attempts,2)
+  await trigger.click()
+  await picker.getByText('Current turn · Old Model',{exact:true}).waitFor()
+  assert.equal(await picker.locator('[data-harness="claude"]').isDisabled(),true)
+  assert.equal(await modelRow(page,'preferred').getAttribute('aria-selected'),'true')
+  await page.keyboard.press('Escape')
+  await checkModel('Preferred Model')
+  state.complete(0)
+})
+
+test('Agents settings configure defaults for new sessions and preserve an explicit model clear', async t=>{
+  const {page,state}=await workspace(t,false,undefined,false)
+  state.discoverSettings=harness=>harness==='claude' ? {
+    modelOptions:[
+      {value:'sonnet',label:'Sonnet',supportedEffortLevels:['low','high'],defaultEffort:'high'},
+      {value:'haiku',label:'Haiku'},
+    ],
+  } : {modelOptions:[{value:'gpt',label:'GPT'}]}
+  const settings=page.locator('#settings-page')
+  const agents=settings.getByRole('region',{name:'Agents',exact:true})
+  const open=async()=>{
+    await page.locator('#settings-trigger').click()
+    await settings.getByRole('button',{name:'Agents',exact:true}).click()
+  }
+  await open()
+  await agents.getByText('Available',{exact:true}).waitFor()
+  await agents.getByText('Not installed',{exact:true}).waitFor()
+  await agents.getByLabel('Default coding agent').selectOption('claude')
+  await agents.getByLabel('Claude Code default model',{exact:true}).selectOption('sonnet')
+  await agents.getByLabel('Claude Code default effort',{exact:true}).selectOption('low')
+  await agents.getByLabel('Automatic thread titles').uncheck()
+  await settings.getByRole('button',{name:'Back to workspace'}).click()
+  await page.getByRole('button',{name:'New agent session',exact:true}).click()
+  await modelPill(page).getByText('Sonnet',{exact:true}).waitFor()
+  assert.equal(await page.locator('#effort-picker-label').innerText(),'Low')
+  assert.equal(state.prefs.defaultHarness,'claude')
+  assert.equal(state.prefs.autoThreadTitles,'false')
+  await agentTrigger(page).click()
+  await modelRow(page,'').click()
+  await setHarness(page,'codex')
+  await open()
+  await agents.getByLabel('Claude Code default model',{exact:true}).selectOption('haiku')
+  await settings.getByRole('button',{name:'Back to workspace'}).click()
+  await page.reload()
+  await setHarness(page,'claude')
+  await modelPill(page).getByText('Default',{exact:true}).waitFor()
+  await agentTrigger(page).click()
+  assert.equal(await modelRow(page,'').getAttribute('aria-selected'),'true')
+  assert.equal(await modelRow(page,'haiku').getAttribute('aria-selected'),'false')
 })

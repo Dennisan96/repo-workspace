@@ -553,8 +553,25 @@ fn claude_waits_for_terminal_result_after_interrupt_and_resumes_the_same_identit
 
 #[test]
 fn provider_registry_preserves_native_session_identity_limits_and_lazy_discovery() {
+    let mut catalog = catalog();
+    for (kind, entry) in ProviderKind::all().zip(catalog.as_array_mut().unwrap()) {
+        assert_eq!(entry["available"], crate::workspace::binary(kind).is_ok());
+        let models = entry["fallbackModels"].as_array().unwrap();
+        if let Some(title_model) = kind.title_model() {
+            assert_eq!(entry["titleModel"], title_model);
+            assert!(models.iter().any(|model| model["value"] == title_model));
+            assert!(models.iter().any(|model| model["supportsEffort"] == true));
+        } else {
+            assert!(models.is_empty());
+            assert!(entry["titleModel"].is_null());
+        }
+        let object = entry.as_object_mut().unwrap();
+        for field in ["available", "fallbackModels", "titleModel"] {
+            object.remove(field);
+        }
+    }
     assert_eq!(
-        catalog(),
+        catalog,
         json!([
             {"id":"codex","label":"Codex","steerMode":"native_in_turn","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
             {"id":"claude","label":"Claude Code","steerMode":"interrupt_and_resume","canDiscoverCommands":true,"canListSessions":true,"canResumeInTerminal":true},
@@ -1318,3 +1335,6 @@ fn claude_preview_fixture_routes_opaque_receipts_to_the_completed_tool() {
 
 #[path = "image_outputs.rs"]
 mod image_outputs;
+
+#[path = "native_settings.rs"]
+mod native_settings;

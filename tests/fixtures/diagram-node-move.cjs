@@ -40,15 +40,15 @@ createInterface({input:process.stdin}).on('line',line=>{
       call('create_document',{title:'Delivery design',operation_id:'draft',markdown:'## Delivery architecture\n\n'+fence(graph)+'\n\nKeep delivery event metadata.'})
       reply='Staged the delivery diagram.'
     } else {
-      assert.ok(prompt.includes('diagram delivery, node router, version 2'))
+      assert.ok(prompt.includes('diagram delivery, node router, version 1'))
       assert.ok(prompt.includes('Which service owns routing?'))
       const comment=prompt.match(/Comment ID: (\S+)/)?.[1]
       assert.ok(comment)
-      assert.equal(call('read_artifact').version,2)
-      call('suggest_diagram',{base_version_id:2,operation_id:'label',
+      assert.equal(call('read_artifact').version,1)
+      call('suggest_diagram',{base_version_id:1,operation_id:'label',
         label_edit:{diagram_id:'delivery',element_kind:'node',element_id:'router',label:'Delivery router'},
         comment_replies:[{comment_id:comment,reply:'The delivery router owns routing.'}]})
-      call('suggest_diagram',{base_version_id:2,operation_id:'competing-move',diagram:{...graph,
+      call('suggest_diagram',{base_version_id:1,operation_id:'competing-move',diagram:{...graph,
         nodes:[{...graph.nodes[0],position:[270,95]},...graph.nodes.slice(1)]}})
       reply='Staged a label and a separate layout change.'
     }

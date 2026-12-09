@@ -1,5 +1,10 @@
 use crate::chat_updates::{output_tail, Cursor, Op, OUTPUT_LIMIT};
-use crate::{provider::ProviderKind, store};
+use crate::{
+    provider::{
+        is_native_default_effort, is_native_default_model, valid_effort, valid_model, ProviderKind,
+    },
+    store,
+};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
@@ -41,6 +46,19 @@ fn valid_ui_density(value: &str) -> bool {
 fn validate_workspace_pref(key: &str, value: &str) -> Result<()> {
     match key {
         "activeSession" | "sidebarCollapsed" => {}
+        "defaultHarness" => ensure!(ProviderKind::try_from(value).is_ok(), "Unknown harness."),
+        "autoThreadTitles" => ensure!(
+            matches!(value, "true" | "false"),
+            "Invalid automatic title preference."
+        ),
+        "lastModel:codex" | "lastModel:claude" => ensure!(
+            valid_model(value) || is_native_default_model(value),
+            "Invalid model."
+        ),
+        "lastEffort:codex" | "lastEffort:claude" => ensure!(
+            valid_effort(value) || is_native_default_effort(value),
+            "Invalid reasoning effort."
+        ),
         "theme" => ensure!(valid_theme(value), "Unknown workspace theme"),
         "docFont" => ensure!(valid_doc_font(value), "Unknown document heading font"),
         "uiDensity" => ensure!(valid_ui_density(value), "Unknown interface density"),
@@ -53,7 +71,7 @@ fn validate_workspace_pref(key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_appearance_pref(db: &Connection, key: &str, default: &str) -> Result<String> {
+fn read_workspace_pref(db: &Connection, key: &str, default: &str) -> Result<String> {
     let value = db
         .query_row(
             "SELECT value FROM workspace_prefs WHERE key = ?",
@@ -67,7 +85,7 @@ fn read_appearance_pref(db: &Connection, key: &str, default: &str) -> Result<Str
 
 pub fn workspace_uses_dark_theme(db: &Connection) -> Result<bool> {
     Ok(matches!(
-        read_appearance_pref(db, "theme", DEFAULT_THEME)?.as_str(),
+        read_workspace_pref(db, "theme", DEFAULT_THEME)?.as_str(),
         "espresso" | "obsidian"
     ))
 }
@@ -89,7 +107,7 @@ pub fn new_id(db: &Connection) -> Result<String> {
     ))
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub struct FolderBinding {
     pub folder: String,
     pub identity: String,
@@ -557,7 +575,7 @@ const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 pub fn ensure_schema(db: &Connection) -> Result<()> {
     let version = check_schema_version(db)?;
     store::ensure_schema(db)?;
-    if version == SCHEMA_VERSION {
+    if version == SCHEMA_VERSION && has_generated_title(db)? {
         return crate::chat_visuals::ensure_schema(db);
     }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
@@ -610,11 +628,24 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
     }
     if version < SCHEMA_VERSION {
         migrate_transcript_schema(&tx)?;
-        crate::chat_visuals::ensure_schema(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+    // This additive migration also works when downgrading and reopening
+    // the transcript schema. Older versions can ignore the extra column.
+    if !has_generated_title(&tx)? {
+        tx.execute_batch("ALTER TABLE session_catalog ADD COLUMN generated_title TEXT")?;
+    }
+    crate::chat_visuals::ensure_schema(&tx)?;
     tx.commit()?;
     Ok(())
+}
+
+fn has_generated_title(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_catalog') WHERE name='generated_title')",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn check_schema_version(db: &Connection) -> Result<i64> {
@@ -896,6 +927,20 @@ pub fn open(root: &Path) -> Result<Connection> {
         migrate_legacy_files(root, &mut db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         mark_migrated(&tx, LEGACY_MIGRATION)?;
+        tx.commit()?;
+    }
+    // Legacy clients sometimes stored native aliases as literal overrides.
+    // Retain a NULL row so an explicit clearing still masks an unbound value.
+    const CLEAN_NATIVE_SETTINGS: &str = "settings:native-aliases-v1";
+    if !source_migrated(&db, CLEAN_NATIVE_SETTINGS)? {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE session_agent_settings SET value=NULL
+             WHERE field IN ('model', 'effort')
+               AND lower(trim(value, char(9,10,11,12,13,32))) IN ('', 'auto', 'default')",
+            [],
+        )?;
+        mark_migrated(&tx, CLEAN_NATIVE_SETTINGS)?;
         tx.commit()?;
     }
     Ok(db)
@@ -1424,7 +1469,7 @@ fn set_active_doc_if_unset(db: &Connection, session: &str, doc_id: &str) -> Resu
 pub fn attached_sessions(db: &Connection, doc_id: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT sd.session_id,
-                coalesce(sm.title, nullif(sc.title, ''), nullif(json_extract(c.data, '$.title'), ''), 'New session'),
+                coalesce(sm.title, nullif(sc.generated_title, ''), nullif(sc.title, ''), nullif(json_extract(c.data, '$.title'), ''), 'New session'),
                 coalesce(nullif(sc.harness, ''), nullif(json_extract(c.data, '$.harness'), ''), 'codex'),
                 coalesce(sc.started, CASE WHEN json_extract(c.data, '$.documentOnly') = 1 THEN 0 WHEN c.data IS NOT NULL THEN 1 ELSE 0 END)
          FROM session_documents sd
@@ -1750,11 +1795,12 @@ fn backfill_catalog_from_chats(db: &Connection, root: &Path) -> Result<()> {
 pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
     backfill_catalog_from_chats(db, root)?;
     let mut stmt = db.prepare(
-        "SELECT sc.session, coalesce(sm.title, sc.title), coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
+        "SELECT sc.session, coalesce(sm.title, nullif(sc.generated_title, ''), sc.title), coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
                 sc.external, sc.started, sc.native_chat, sc.repo_document,
                 coalesce(sc.active_doc_id, (SELECT sd.doc_id FROM session_documents sd WHERE sd.session_id = sc.session ORDER BY sd.last_opened_at DESC, sd.rowid DESC LIMIT 1)),
                 coalesce(sd.text, ''), sm.title IS NOT NULL, sm.archived_at,
-                json_extract(tr.progress, '$.state'), uc.id, coalesce(ch.revision, 0)
+                json_extract(tr.progress, '$.state'), uc.id, coalesce(ch.revision, 0),
+                sm.title IS NULL AND nullif(sc.generated_title, '') IS NOT NULL
          FROM session_catalog sc
          LEFT JOIN bindings b ON b.session = sc.session
          LEFT JOIN session_drafts sd ON sd.session_id = sc.session
@@ -1783,6 +1829,7 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
             "turnState": row.get::<_, Option<String>>(13)?,
             "unreadCompletion": row.get::<_, Option<i64>>(14)?,
             "turnRevision": row.get::<_, i64>(15)?,
+            "generatedTitle": row.get::<_, bool>(16)?,
         }))
     })?;
     let mut sessions: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
@@ -1816,12 +1863,13 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
         .is_some_and(|v| v == "true");
     Ok(json!({
         "sessions": sessions,
+        "agentDefaults": agent_defaults(db)?,
         "activeSession": active_session,
         "sidebarCollapsed": sidebar_collapsed,
-        "theme": read_appearance_pref(db, "theme", DEFAULT_THEME)?,
-        "docFont": read_appearance_pref(db, "docFont", "theme")?,
-        "uiDensity": read_appearance_pref(db, "uiDensity", "comfortable")?,
-        "busySubmitBehavior": read_appearance_pref(db, "busySubmitBehavior", "queue")?,
+        "theme": read_workspace_pref(db, "theme", DEFAULT_THEME)?,
+        "docFont": read_workspace_pref(db, "docFont", "theme")?,
+        "uiDensity": read_workspace_pref(db, "uiDensity", "comfortable")?,
+        "busySubmitBehavior": read_workspace_pref(db, "busySubmitBehavior", "queue")?,
     }))
 }
 
@@ -1843,10 +1891,9 @@ pub fn upsert_session(db: &Connection, session_id: &str, fields: &Value) -> Resu
             .filter(|s| !s.is_empty())
             .unwrap_or("New session");
         let folder = fields["folder"].as_str();
-        let harness = fields["harness"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("codex");
+        let harness = fields["harness"].as_str().filter(|s| !s.is_empty());
+        let default_harness = read_workspace_pref(db, "defaultHarness", "codex")?;
+        let harness = harness.unwrap_or(&default_harness);
         let upstream = fields["upstreamId"].as_str();
         let external = fields["external"].as_bool().unwrap_or(false);
         let started = fields["started"].as_bool().unwrap_or(false);
@@ -1887,10 +1934,7 @@ pub fn upsert_session(db: &Connection, session_id: &str, fields: &Value) -> Resu
             )?;
         }
         if let Some(harness) = fields.get("harness").and_then(Value::as_str) {
-            db.execute(
-                "UPDATE session_catalog SET harness = ?, updated_at = ? WHERE session = ?",
-                params![harness, now, session_id],
-            )?;
+            update_catalog_harness(db, session_id, harness, now)?;
         }
         if let Some(upstream) = fields.get("upstreamId") {
             db.execute(
@@ -1930,12 +1974,14 @@ pub fn upsert_session(db: &Connection, session_id: &str, fields: &Value) -> Resu
         }
     }
     db.query_row(
-        "SELECT sc.session, sc.title, coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
+        "SELECT sc.session, coalesce(sm.title, nullif(sc.generated_title, ''), sc.title), coalesce(b.folder, sc.folder), sc.harness, sc.upstream_id,
                 sc.external, sc.started, sc.native_chat, sc.repo_document, sc.active_doc_id,
-                coalesce(sd.text, '')
+                coalesce(sd.text, ''), sm.title IS NOT NULL,
+                sm.title IS NULL AND nullif(sc.generated_title, '') IS NOT NULL
          FROM session_catalog sc
          LEFT JOIN bindings b ON b.session = sc.session
          LEFT JOIN session_drafts sd ON sd.session_id = sc.session
+         LEFT JOIN session_management sm ON sm.session = sc.session
          WHERE sc.session = ?",
         [session_id],
         |row| {
@@ -1951,10 +1997,96 @@ pub fn upsert_session(db: &Connection, session_id: &str, fields: &Value) -> Resu
                 "repoDocument": row.get::<_, i64>(8)? != 0,
                 "activeDocId": row.get::<_, Option<String>>(9)?,
                 "draft": row.get::<_, String>(10)?,
+                "customTitle": row.get::<_, bool>(11)?,
+                "generatedTitle": row.get::<_, bool>(12)?,
             }))
         },
     )
     .map_err(Into::into)
+}
+
+fn update_catalog_harness(db: &Connection, session: &str, harness: &str, now: i64) -> Result<()> {
+    // The durable chat also feeds turn snapshots. Update both sources before
+    // publishing the new catalog entry.
+    let changed = db.execute(
+        "UPDATE chat_records
+         SET data=json_remove(json_set(data, '$.harness', ?), '$.settings')
+         WHERE session=? AND json_extract(data, '$.remote') IS NULL
+           AND json_extract(data, '$.harness') IS NOT NULL
+           AND json_extract(data, '$.harness') != ?
+           AND EXISTS(SELECT 1 FROM session_catalog
+                      WHERE session=? AND started=0 AND upstream_id IS NULL AND harness != ?)
+           AND NOT EXISTS(SELECT 1 FROM chat_heads h JOIN turn_runs r ON r.run=h.run
+                          WHERE h.session=? AND json_extract(r.progress, '$.state')
+                              IN ('starting', 'running', 'awaiting_input'))",
+        (harness, session, harness, session, harness, session),
+    )?;
+    if changed > 0 {
+        db.execute(
+            "INSERT INTO chat_heads(session, revision) VALUES (?, 2)
+             ON CONFLICT(session) DO UPDATE SET revision=revision+1",
+            [session],
+        )?;
+    }
+    db.execute(
+        "UPDATE session_catalog SET harness=?, updated_at=? WHERE session=?",
+        (harness, now, session),
+    )?;
+    Ok(())
+}
+
+fn agent_defaults(db: &Connection) -> Result<Value> {
+    let mut models = serde_json::Map::new();
+    let mut efforts = serde_json::Map::new();
+    for harness in ["codex", "claude"] {
+        let model = read_workspace_pref(db, &format!("lastModel:{harness}"), "")?;
+        let effort = read_workspace_pref(db, &format!("lastEffort:{harness}"), "")?;
+        models.insert(
+            harness.into(),
+            json!((!is_native_default_model(&model)).then_some(model)),
+        );
+        efforts.insert(
+            harness.into(),
+            json!((!is_native_default_effort(&effort)).then_some(effort)),
+        );
+    }
+    Ok(json!({
+        "harness": read_workspace_pref(db, "defaultHarness", "codex")?,
+        "models": models,
+        "efforts": efforts,
+        "autoThreadTitles": auto_thread_titles(db)?,
+    }))
+}
+
+pub fn auto_thread_titles(db: &Connection) -> Result<bool> {
+    Ok(read_workspace_pref(db, "autoThreadTitles", "true")? == "true")
+}
+
+pub fn can_generate_title(db: &Connection, session: &str) -> Result<bool> {
+    Ok(auto_thread_titles(db)?
+        && db.query_row(
+            "SELECT EXISTS(
+            SELECT 1 FROM session_catalog sc LEFT JOIN session_management sm USING(session)
+            WHERE sc.session=? AND sc.external=0 AND sc.repo_document=0 AND sc.active_doc_id IS NULL
+              AND sm.deleted_at IS NULL AND sm.title IS NULL AND sc.generated_title IS NULL
+              AND NOT EXISTS(SELECT 1 FROM session_documents WHERE session_id=sc.session)
+        )",
+            [session],
+            |row| row.get(0),
+        )?)
+}
+
+pub fn set_generated_title(db: &Connection, session: &str, title: &str) -> Result<bool> {
+    if title.trim().is_empty() {
+        return Ok(false);
+    }
+    Ok(db.execute(
+        "UPDATE session_catalog SET generated_title=?
+         WHERE session=? AND generated_title IS NULL
+           AND NOT EXISTS(SELECT 1 FROM session_management
+                          WHERE session=? AND (deleted_at IS NOT NULL OR title IS NOT NULL))",
+        (title, session, session),
+    )? == 1)
 }
 
 pub fn set_workspace_pref(db: &Connection, key: &str, value: &str) -> Result<()> {
@@ -2232,26 +2364,65 @@ pub fn save_doc_review_state(
     Ok(current)
 }
 
-const AGENT_SETTING_FIELDS: [&str; 2] = ["model", "permissionMode"];
+const AGENT_SETTING_FIELDS: [&str; 3] = ["model", "effort", "permissionMode"];
 
-pub fn read_agent_settings(
+fn normalized_setting<'a>(field: &str, value: Option<&'a str>) -> Option<&'a str> {
+    value.filter(|value| match field {
+        "model" => !is_native_default_model(value),
+        "effort" => !is_native_default_effort(value),
+        _ => true,
+    })
+}
+
+fn settings_scope<'a>(
     db: &Connection,
     session: &str,
-    binding: &FolderBinding,
+    binding: Option<&'a FolderBinding>,
+) -> Result<(&'a str, &'a str)> {
+    match binding {
+        Some(binding) => {
+            require_binding(db, session, binding)?;
+            Ok((&binding.folder, &binding.identity))
+        }
+        None => Ok(("", "")),
+    }
+}
+
+pub fn read_agent_settings<'a>(
+    db: &Connection,
+    session: &str,
+    binding: impl Into<Option<&'a FolderBinding>>,
     harness: &str,
 ) -> Result<Value> {
-    require_binding(db, session, binding)?;
+    read_agent_setting_overrides(db, session, binding.into(), harness).map(|mut settings| {
+        if let Some(fields) = settings.as_object_mut() {
+            fields.retain(|_, value| !value.is_null());
+        }
+        settings
+    })
+}
+
+/// Keep explicit clears distinct from fields that have never been selected.
+pub fn read_agent_setting_overrides(
+    db: &Connection,
+    session: &str,
+    binding: Option<&FolderBinding>,
+    harness: &str,
+) -> Result<Value> {
+    let (folder, identity) = settings_scope(db, session, binding)?;
     let mut stmt = db.prepare(
         "SELECT field, value FROM session_agent_settings
-         WHERE session=? AND folder=? AND identity=? AND harness=? AND value IS NOT NULL",
+         WHERE session=?1 AND harness=?2
+           AND ((folder='' AND identity='') OR (folder=?3 AND identity=?4))
+         ORDER BY folder <> ''",
     )?;
-    let rows = stmt.query_map(
-        params![session, binding.folder, binding.identity, harness],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )?;
+    let rows = stmt.query_map(params![session, harness, folder, identity], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
     let mut settings = serde_json::Map::new();
     for row in rows {
         let (field, value) = row?;
+        let value = normalized_setting(&field, value.as_deref());
         settings.insert(field, json!(value));
     }
     Ok(Value::Object(settings))
@@ -2260,7 +2431,7 @@ pub fn read_agent_settings(
 pub fn set_agent_setting(
     db: &mut Connection,
     session: &str,
-    binding: &FolderBinding,
+    binding: Option<&FolderBinding>,
     harness: &str,
     field: &str,
     value: Option<&str>,
@@ -2269,21 +2440,28 @@ pub fn set_agent_setting(
         AGENT_SETTING_FIELDS.contains(&field),
         "Invalid agent setting."
     );
+    let kind = ProviderKind::try_from(harness).map_err(anyhow::Error::msg)?;
+    let value = normalized_setting(field, value);
+    crate::provider::Provider::new(kind, PathBuf::new(), None, json!({(field):value}))
+        .map_err(anyhow::Error::msg)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_binding(&tx, session, binding)?;
+    let (folder, identity) = settings_scope(&tx, session, binding)?;
     tx.execute(
         "INSERT INTO session_agent_settings(session, folder, identity, harness, field, value)
          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session, folder, identity, harness, field)
          DO UPDATE SET value=excluded.value",
-        params![
-            session,
-            binding.folder,
-            binding.identity,
-            harness,
-            field,
-            value
-        ],
+        params![session, folder, identity, harness, field, value],
     )?;
+    if matches!(kind, ProviderKind::Codex | ProviderKind::Claude) {
+        let key = match field {
+            "model" => Some(format!("lastModel:{harness}")),
+            "effort" => Some(format!("lastEffort:{harness}")),
+            _ => None,
+        };
+        if let Some(key) = key {
+            set_workspace_pref(&tx, &key, value.unwrap_or_default())?;
+        }
+    }
     tx.commit()?;
     Ok(())
 }
@@ -2375,7 +2553,9 @@ pub fn migrate_client_state(db: &mut Connection, payload: &Value) -> Result<Valu
                 continue;
             }
             for field in AGENT_SETTING_FIELDS {
-                if let Some(value) = entry["settings"][field].as_str().filter(|s| !s.is_empty()) {
+                if let Some(value) = normalized_setting(field, entry["settings"][field].as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     tx.execute(
                         "INSERT OR IGNORE INTO session_agent_settings(session, folder, identity, harness, field, value)
                          SELECT ?, ?, ?, ?, ?, ?
@@ -3279,6 +3459,9 @@ fn update_turn(
                     params![now, session],
                 )?;
             }
+        } else if started {
+            fields["folder"] = json!(session_folder(tx, session)?);
+            upsert_session(tx, session, &fields)?;
         }
     }
     if completed {

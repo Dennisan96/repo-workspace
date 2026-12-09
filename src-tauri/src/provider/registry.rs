@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProviderKind(&'static str);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -58,6 +58,9 @@ pub fn catalog() -> Value {
             json!({
                 "id": provider.id,
                 "label": provider.label,
+                "available": crate::workspace::binary(kind).is_ok(),
+                "fallbackModels": fallback_models(kind),
+                "titleModel": kind.title_model(),
                 "steerMode": kind.steer_mode(),
                 "canDiscoverCommands": provider.discover_commands.is_some(),
                 "canListSessions": provider.sessions.is_some(),
@@ -65,6 +68,51 @@ pub fn catalog() -> Value {
             })
         })
         .collect::<Vec<_>>())
+}
+
+fn fallback_models(kind: ProviderKind) -> Vec<Value> {
+    let models: &[(&str, &str, &[&str], Option<&str>)] = match kind {
+        ProviderKind::Claude => &[
+            ("sonnet", "Sonnet", &["low", "medium", "high"], Some("high")),
+            (
+                "opus",
+                "Opus",
+                &["low", "medium", "high", "max"],
+                Some("high"),
+            ),
+            ("haiku", "Haiku", &[], None),
+        ],
+        ProviderKind::Codex => &[
+            (
+                "gpt-5.4",
+                "GPT-5.4",
+                &["low", "medium", "high", "xhigh"],
+                Some("medium"),
+            ),
+            (
+                "gpt-5.4-mini",
+                "GPT-5.4 Mini",
+                &["low", "medium", "high", "xhigh"],
+                Some("medium"),
+            ),
+            (
+                "gpt-5.3-codex",
+                "GPT-5.3 Codex",
+                &["low", "medium", "high", "xhigh"],
+                Some("medium"),
+            ),
+        ],
+        _ => &[],
+    };
+    models
+        .iter()
+        .map(|(model, label, levels, default)| {
+            json!({
+                "value":model, "label":label, "supportsEffort":!levels.is_empty(),
+                "supportedEffortLevels":levels, "defaultEffort":default
+            })
+        })
+        .collect()
 }
 
 impl ProviderKind {
@@ -75,6 +123,14 @@ impl ProviderKind {
 
     pub fn all() -> impl Iterator<Item = Self> {
         PROVIDERS.iter().map(|entry| Self(entry.id))
+    }
+
+    pub(super) fn title_model(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("haiku"),
+            Self::Codex => Some("gpt-5.4-mini"),
+            _ => None,
+        }
     }
 
     pub fn as_str(self) -> &'static str {

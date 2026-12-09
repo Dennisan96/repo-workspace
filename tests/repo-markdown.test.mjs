@@ -221,13 +221,13 @@ else {
     await page.reload()
     await page.getByRole('heading',{name:'Retry worker design',exact:true}).waitFor()
     assert.equal(await page.locator('#open').isEnabled(),false)
-    assert.equal(await page.getByLabel('Coding agent').isEnabled(),true)
+    assert.equal(await page.locator('#agent-settings-trigger').isEnabled(),true)
     const recovered=await browser.newPage()
     await recovered.goto(url)
     await recovered.getByRole('heading',{name:'Retry worker design',exact:true}).waitFor()
     assert.equal(await recovered.getByRole('navigation',{name:'Sessions'}).getByRole('button',{name:'Retry worker design',exact:true}).count(),1)
     assert.equal(await recovered.locator('#open').isEnabled(),false)
-    assert.equal(await recovered.getByLabel('Coding agent').isEnabled(),true)
+    assert.equal(await recovered.locator('#agent-settings-trigger').isEnabled(),true)
     await recovered.close()
     await getButton(page,'Hide sessions').click()
     const paper=page.getByRole('complementary',{name:'Session document'})
@@ -433,8 +433,9 @@ else {
     await fresh.getByText('No Markdown files found in this workspace.').waitFor()
     await getButton(fresh,'Close repository documents').click()
     await submit(fresh,'Create a new design.','Proposed the backfill plan.')
-    await commit(fresh)
+    if (!await fresh.locator('.document').isVisible()) await getButton(fresh,'Document').click()
     await fresh.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
+    await fresh.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const appSave=await save(fresh)
     const path=appSave.getByLabel('New Markdown path')
     await path.waitFor()
@@ -450,7 +451,7 @@ else {
     assert.equal(await readFile(join(dir,'private.md'),'utf8'),'# Private source\nNever list this text.\n')
     await path.fill('docs/backfill-plan.md')
     await getButton(appSave,'Save Markdown').click()
-    await appSave.getByText(/Saved version 2/).waitFor()
+    await appSave.getByText(/Saved version 1/).waitFor()
     if(screenshots) await fresh.screenshot({path:join(screenshots,'06-new-document-saved.png')})
     assert.equal(await readFile(join(appRepo,'docs','backfill-plan.md'),'utf8'),
       '# Backfill plan\n\n## Rollout\n\nStart with the oldest jobs.\n')
@@ -542,20 +543,20 @@ test('an unsaved document keeps its title, shared comments and selected agent ac
   await sidebar.getByRole('button',{name:'Backfill plan',exact:true}).waitFor()
   const attached=await id()
   assert.notEqual(attached,original)
-  await page.locator('#harness:enabled').waitFor({state:'attached'})
+  await page.locator('#agent-settings-trigger:enabled').waitFor({state:'attached'})
   assert.equal(await page.locator('#open').isEnabled(),false)
   assert.equal(await page.locator('#repo').textContent(),'backfill')
   await setHarness(page,'claude')
   await row(original).click()
   await row(attached).click()
-  assert.equal(await page.locator('#harness').inputValue(),'claude')
+  assert.equal(await page.locator('#agent-settings-provider').getAttribute('data-harness'),'claude')
   await send('Review the open backfill draft.')
   await page.locator('#messages').getByText('Claude received the message.',{exact:true}).waitFor()
   await page.reload()
   await row(attached).waitFor()
   assert.equal(await row(attached).innerText(),'Backfill plan')
   await page.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
-  assert.equal(await page.locator('#harness').inputValue(),'claude')
+  assert.equal(await page.locator('#agent-settings-provider').getAttribute('data-harness'),'claude')
   await page.setViewportSize({width:390,height:844})
   await button('Comments').click()
   const card=comments.locator('.comment-card').filter({hasText:'Which jobs should go first?'})
@@ -607,11 +608,10 @@ createInterface({input:process.stdin}).on('line',line=>{
       const commentId=text.match(/Comment ID: ([a-f0-9-]{36})/)?.[1]
       const evidenceId=text.match(/Code evidence ID: ([a-f0-9]{64})/)?.[1]
       const state=call('read_artifact')
-      let citation=''
-      if(evidenceId){
-        const ev=call('inspect_code_evidence',{id:evidenceId})
-        citation=' '+ev.citation
-      }
+      const ev=evidenceId
+        ? call('inspect_code_evidence',{id:evidenceId})
+        : call('capture_code_evidence',{path:'src/worker.js',start_line:1,end_line:1})
+      const citation=' '+ev.citation
       call('suggest_changes',{
         base_version_id:state.version,
         operation_id:'codex-edit-'+state.version,
@@ -679,18 +679,11 @@ createInterface({input:process.stdin}).on('line',line=>{
     await chooseWorkspacePath(page,repo)
     await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
 
-    // Chat 1 (Codex): open docs/spec.md, attach code evidence, leave a comment, and commit Version 2.
+    // Chat 1 (Codex): open docs/spec.md, leave a comment, and commit Version 2 with agent-captured code evidence.
     await getButton(page,'Repository documents').click()
     await page.getByRole('button',{name:/Shared Spec.*docs\/spec\.md/}).click()
     await page.getByRole('heading',{name:'Shared Spec',exact:true}).waitFor()
-
-    await getButton(page,'Attach code evidence').click()
     const evidenceModal=page.getByRole('dialog',{name:/code evidence/i})
-    await evidenceModal.getByLabel('File relative to session folder').fill(codePath)
-    await evidenceModal.getByRole('button',{name:'Inspect file'}).click()
-    await evidenceModal.getByText('MAX_ATTEMPTS = 5').waitFor()
-    await evidenceModal.getByRole('button',{name:'Add to question'}).click()
-    await evidenceModal.waitFor({state:'hidden'})
 
     await page.locator('#body').getByText('Initial spec.',{exact:true}).click()
     await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
@@ -960,10 +953,7 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     await page.getByRole('textbox',{name:'Message'}).fill('Create a new design.')
     await getButton(page,'Send message').click()
     await page.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
-    await page.locator('#document-changes').click()
-    await getButton(queue,'Accept all').click()
-    await getButton(queue,'Commit version').click()
-    await queue.waitFor({state:'hidden'})
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     await getButton(page,'Save to repository').click()
     const newPath=save.getByLabel('New Markdown path')
     await newPath.waitFor()
@@ -974,7 +964,7 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     await assert.rejects(readFile(join(workspace,'private new.md')),{code:'ENOENT'})
     await newPath.fill('RFC drafts/backfill-plan.md')
     await getButton(save,'Save Markdown').click()
-    await save.getByText('Saved version 2 to RFC drafts/backfill-plan.md.',{exact:true}).waitFor()
+    await save.getByText('Saved version 1 to RFC drafts/backfill-plan.md.',{exact:true}).waitFor()
     await getButton(save,'Close repository save').click()
     await getButton(page,'Close document').click()
 

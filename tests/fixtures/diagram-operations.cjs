@@ -73,15 +73,15 @@ createInterface({input:process.stdin}).on('line',line=>{
       reply='Staged the Click completion diagram.'
     } else if (prompt==='Show where Click resolves completion candidates.') {
       const doc=call('read_artifact')
-      assert.equal(doc.version,2)
-      const args={...request(2,'candidate-resolution'),doc_id:doc.doc_id}
-      const previewArgs={doc_id:doc.doc_id,base_version_id:2,operations}
+      assert.equal(doc.version,1)
+      const args={...request(1,'candidate-resolution'),doc_id:doc.doc_id}
+      const previewArgs={doc_id:doc.doc_id,base_version_id:1,operations}
       const render=mcp('tools/call',{name:'preview_diagram',arguments:previewArgs})
       if (render.isError) throw Error(render.content[0].text)
       assert.equal(JSON.parse(render.content[0].text).diagramId,graph.id)
       assert.equal(render.content[1].mimeType,'image/png')
       assert.deepEqual(call('read_artifact',{doc_id:doc.doc_id}).pending,[])
-      call('preview_diagram',{...previewArgs,base_version_id:1},/version changed/)
+      call('preview_diagram',{...previewArgs,base_version_id:2},/version changed/)
       call('preview_diagram',{...previewArgs,diagram:graph},/either diagram or operations/)
       call('suggest_diagram',{...args,operations:{...operations,edits:[
         ...operations.edits,{op:'reconnect_edge',id:'formatting',from:'absent',to:'format'},
@@ -93,22 +93,22 @@ createInterface({input:process.stdin}).on('line',line=>{
       reply='Staged candidate resolution for review.'
     } else if (prompt==='Stage candidate resolution again.') {
       const doc=call('read_artifact')
-      assert.equal(doc.version,2)
+      assert.equal(doc.version,1)
       assert.deepEqual(doc.pending,[])
-      call('suggest_diagram',request(2,'candidate-resolution-after-discard'))
+      call('suggest_diagram',request(1,'candidate-resolution-after-discard'))
       reply='Staged candidate resolution again.'
     } else if (prompt==='Restage candidate resolution on the saved layout.') {
       const doc=call('read_artifact')
-      assert.equal(doc.version,3)
+      assert.equal(doc.version,2)
       const moved=parsed(doc.fields.body).nodes.find(node=>node.id==='request').position
       assert.notDeepEqual(moved,graph.nodes[0].position)
-      call('suggest_diagram',request(2,'stale-layout'),/document version changed/)
-      call('suggest_diagram',request(3,'candidate-resolution-rebased'))
+      call('suggest_diagram',request(1,'stale-layout'),/document version changed/)
+      call('suggest_diagram',request(2,'candidate-resolution-rebased'))
       reply='Staged candidate resolution on the saved layout.'
     } else {
       assert.equal(prompt,'Verify the committed Click completion diagram.')
       const doc=call('read_artifact')
-      assert.equal(doc.version,4)
+      assert.equal(doc.version,3)
       const revised=parsed(doc.fields.body)
       assert.notDeepEqual(revised.nodes[0].position,graph.nodes[0].position)
       assert.deepEqual(revised.nodes.slice(1,-1),graph.nodes.slice(1))
@@ -118,7 +118,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.deepEqual(revised.edges[4],{id:'get-candidates',from:'complete',to:'resolve'})
       assert.deepEqual(revised.groups,[{...graph.groups[0],nodes:['complete','resolve','format']}])
       assert.equal(doc.fields.body.replace(JSON.stringify(revised),JSON.stringify(graph)),markdown)
-      assert.equal(call('suggest_diagram',request(3,'candidate-resolution-rebased')).status,'applied')
+      assert.equal(call('suggest_diagram',request(2,'candidate-resolution-rebased')).status,'applied')
       assert.deepEqual(call('read_artifact').pending,[])
       reply='Verified the reopened diagram and saved layout.'
     }

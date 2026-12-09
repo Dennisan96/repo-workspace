@@ -14,10 +14,10 @@ use std::{
 pub mod audit;
 pub mod upkeep;
 
-const MAX_SOURCE_BYTES: usize = 256 * 1024;
-const MAX_SOURCE_LINES: usize = 5000;
-const MAX_LINE_BYTES: usize = 8000;
-const MAX_SNAPSHOT_BYTES: usize = 6 * MAX_SOURCE_BYTES + 8192;
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SOURCE_LINES: usize = 50_000;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_SNAPSHOT_BYTES: usize = 6 * MAX_SOURCE_BYTES + 16_384;
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,14 +203,18 @@ fn read_working(repo: EvidenceRepo<'_>, path: &str) -> Result<Option<Vec<u8>>> {
 
 fn source_text(bytes: Vec<u8>) -> Result<String> {
     ensure!(
+        bytes.len() <= MAX_SOURCE_BYTES,
+        "The source exceeds {MAX_SOURCE_BYTES} bytes."
+    );
+    ensure!(
         !bytes.contains(&0),
-        "Choose a UTF-8 text file up to 256 KiB."
+        "Choose a UTF-8 text file without NUL bytes."
     );
     let text = String::from_utf8(bytes).context("Choose a UTF-8 text file.")?;
     ensure!(
         text.lines().count() <= MAX_SOURCE_LINES
             && text.lines().all(|line| line.len() <= MAX_LINE_BYTES),
-        "Choose a source file with up to 5,000 lines and 8,000 bytes per line."
+        "Choose a source file with up to {MAX_SOURCE_LINES} lines and {MAX_LINE_BYTES} bytes per line."
     );
     Ok(text)
 }
@@ -345,7 +349,8 @@ impl Evidence {
             .take(self.end_line - start + 1)
         {
             count += line.len() + 1;
-            if count > 12_000 || lines.len() == 80 {
+            // Include one complete line even when it exceeds the usual page budget.
+            if !lines.is_empty() && (count > 12_000 || lines.len() == 80) {
                 break;
             }
             lines.push(line);
@@ -1801,6 +1806,134 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    #[test]
+    fn large_committed_source_can_be_captured_paged_opened_and_audited() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let folder = fixture.path().canonicalize()?;
+        let identity = crate::workspace::folder_identity(&folder)?;
+        let repo = EvidenceRepo {
+            path: &folder,
+            identity: Some(&identity),
+        };
+        let path = "generated.txt";
+        let long_line = "x".repeat(MAX_LINE_BYTES);
+        let short_line = format!("{}\n", "a".repeat(50));
+        let source = format!("{}{long_line}\nlast line\n", short_line.repeat(6000));
+        fs::write(folder.join(path), &source)?;
+        run_git(&folder, &["init", "-q"])?;
+        run_git(&folder, &["add", "--", path])?;
+        run_git(
+            &folder,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-qm",
+                "Add generated file",
+            ],
+        )?;
+
+        let mut db = crate::store::open(Path::new(":memory:"))?;
+        let inspected = inspect(repo, path)?;
+        assert_eq!(inspected.text, source);
+        assert!(inspected.revision.committed);
+        let captured = capture_for_agent(&db, repo, path, Some(6001), Some(6002), None, None)?;
+        assert_eq!(captured["provenance"], "verified_at_capture");
+        assert_eq!(captured["lines"], json!([long_line]));
+        assert_eq!(captured["nextLine"], 6002);
+        let id = captured["id"].as_str().unwrap();
+        let next = for_agent(&db, &folder, id, Some(6002))?;
+        assert_eq!(next["lines"], json!(["last line"]));
+        assert!(next["nextLine"].is_null());
+        let opened = open(&db, repo, id)?;
+        assert_eq!(opened["sourceAvailable"], true);
+        assert_eq!(opened["evidence"]["source"]["text"], source);
+
+        crate::store::create_document_in(
+            &mut db,
+            "design",
+            folder.to_str().unwrap(),
+            "codex",
+            "create",
+            "Generated source",
+            captured["citation"].as_str().unwrap(),
+        )?;
+        let checked = audit::check(&db, repo, "design", Some(1), None)?;
+        assert_eq!(checked["citations"][0]["status"], "current");
+        assert_eq!(checked["citations"][0]["current"]["startLine"], 6001);
+        Ok(())
+    }
+
+    #[test]
+    fn citation_audit_and_upkeep_accept_hundreds_of_links() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let folder = fixture.path().canonicalize()?;
+        let identity = crate::workspace::folder_identity(&folder)?;
+        let repo = EvidenceRepo {
+            path: &folder,
+            identity: Some(&identity),
+        };
+        fs::write(folder.join("source.txt"), "captured line\n")?;
+        let mut db = crate::store::open(Path::new(":memory:"))?;
+        let saved = capture_for_agent(&db, repo, "source.txt", None, None, None, None)?;
+        let link = format!(
+            "[{}](repo-evidence:{})\n\n",
+            "claim ".repeat(65),
+            saved["id"].as_str().unwrap()
+        );
+        let body = link.repeat(512);
+        crate::store::create_document_in(
+            &mut db,
+            "design",
+            folder.to_str().unwrap(),
+            "codex",
+            "create",
+            "Many citations",
+            &body,
+        )?;
+        let report = audit::check(&db, repo, "design", Some(1), None)?;
+        let citations = report["citations"].as_array().unwrap();
+        assert_eq!(citations.len(), 512);
+        assert!(citations.iter().all(|item| item["status"] == "current"));
+        assert!(audit::source_fingerprint(&db, repo, None, &body)?.is_some());
+        assert!(
+            audit::source_fingerprint(&db, repo, None, &link.repeat(513))
+                .unwrap_err()
+                .to_string()
+                .contains("512 links")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_sources_report_the_current_bounds() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let folder = fixture.path().canonicalize()?;
+        let identity = crate::workspace::folder_identity(&folder)?;
+        let repo = EvidenceRepo {
+            path: &folder,
+            identity: Some(&identity),
+        };
+        let db = crate::store::open(Path::new(":memory:"))?;
+        let size_error = format!("The source exceeds {MAX_SOURCE_BYTES} bytes.");
+        let line_error = format!(
+            "Choose a source file with up to {MAX_SOURCE_LINES} lines and {MAX_LINE_BYTES} bytes per line."
+        );
+        for (text, expected) in [
+            ("x".repeat(MAX_SOURCE_BYTES + 1), &size_error),
+            ("x\n".repeat(MAX_SOURCE_LINES + 1), &line_error),
+            ("x".repeat(MAX_LINE_BYTES + 1), &line_error),
+        ] {
+            fs::write(folder.join("large.txt"), text)?;
+            let error =
+                capture_for_agent(&db, repo, "large.txt", None, None, None, None).unwrap_err();
+            assert_eq!(&error.to_string(), expected);
+        }
+        Ok(())
     }
 
     #[test]

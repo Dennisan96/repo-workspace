@@ -39,11 +39,11 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
   return tokenFor(number)+' '+kind+label+ids+quote+group+(detail ? '\n\n'+detail : '')
 }
 
-export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,syncChannel}) {
+export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,syncChannel,agentOptions}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
-  const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed)
+  const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed,agentOptions)
   const readImage=id=>call('read_session_image',{id})
   const output=mountChatOutput(root,readImage)
   const toolHistory=mountToolHistory(list,output)
@@ -316,7 +316,9 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       }
       if (command==='restore_followup' && draftHasContent()) {
         if (!queueBinding) throw new Error('Reconnect the workspace before swapping drafts.')
-        args={...args,swap:true,replacement:{draftVersion:version,submission:composeSubmission(queueBinding,settings)}}
+        const next=await agentSettings.read()
+        if (next.error) {agentSettings.open();return}
+        args={...args,swap:true,replacement:{draftVersion:version,submission:composeSubmission(queueBinding,next.settings)}}
       }
       const next=await call(command,args)
       if (next?.draft) await draftUpdate(next.draft,version)
@@ -929,11 +931,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     remoteHarness=remote ? chat.harness : undefined
     settings=turn?.settings?.harness ? turn.settings : chat.settings || {}
     const metadata={}
-    if (chat.harness && record.harness!==chat.harness) metadata.harness=chat.harness
-    if (!record.customTitle && chat.title && record.title!==chat.title) metadata.title=chat.title
+    const hasConversation=remote || turn?.accepted || parentItems.some(item=>item.kind==='user') || chat.external
+    if (hasConversation && chat.harness && record.harness!==chat.harness) metadata.harness=chat.harness
+    if (!record.customTitle && !record.generatedTitle && chat.title && record.title!==chat.title) metadata.title=chat.title
     if (remote && record.upstreamId!==remote) metadata.upstreamId=remote
     if (chat.external && !record.external) metadata.external=true
-    if (turn?.accepted || parentItems.some(item=>item.kind==='user') || chat.external) {
+    if (hasConversation) {
       if (!record.started) metadata.started=true
       if (!record.nativeChat) metadata.nativeChat=true
     }
@@ -1075,7 +1078,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     return snapshot
   }
 
-  function renderState(reviewReady,{binding,enabled,canChooseAgent,restoring}) {
+  function renderState(reviewReady,{binding,enabled,settingsEnabled,canChooseAgent,restoring}) {
     const state=turn?.state
     const reviewDelivery=requiresDeliveryReview(turn)
     const interrupted=turn?.steeredStop ? 'Working…' : turn?.error==='Turn stopped.' ? 'Turn stopped.' : 'Turn interrupted'
@@ -1128,7 +1131,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     $('resume-queue').disabled=locked || nativeHandoff || reviewDelivery || Boolean(connectionProblem)
     $('clear-queue').disabled=locked || queue.every(item=>item.sending)
     const effective=(!settings.harness || settings.harness===record.harness) ? settings : {}
-    agentSettings.render({effective,binding,canChooseAgent,enabled:enabled && !connectionProblem})
+    agentSettings.render({effective,binding,canChooseAgent,harnessLocked:Boolean(record.started || remote),
+      enabled:settingsEnabled && !connectionProblem})
   }
 
   function updatePrompt(selectedSkill=undefined) {
@@ -1389,6 +1393,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     hide(){visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
     show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
+    flushAgentSettings:agentSettings.flush,
     acknowledgeVisibleCompletion,
     dispose() {
       disposed=true

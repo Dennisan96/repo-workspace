@@ -22,30 +22,52 @@ pub(super) static REGISTRATION: Registration = Registration {
 const INTERRUPT: &str = "repo-workspace-interrupt";
 const SIGN_IN: &str =
     "Run claude auth login in a terminal to sign in to Claude Code, then send your message again.";
-const WRONG_MODE: &str = "Claude Code did not confirm the requested permission mode. Choose Use native setting under Permissions before sending another message.";
+const WRONG_MODE: &str = "Claude Code did not confirm the requested permission mode. Choose Native default under Permissions before sending another message.";
 const EARLY_LIMIT: usize = 256;
 
 pub(super) use crate::claude_sessions::valid_id as valid_resume_id;
 
 fn discover_settings(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
     let info = crate::claude_commands::initialize(exe, folder)?;
-    // The default alias is equivalent to inheriting the native model setting.
+    let mut default_model = None;
+    let mut default_label = None;
     let models = info["models"].as_array().map(|models| {
         models
             .iter()
-            .filter(|entry| entry["value"] != "default")
             .filter_map(|entry| {
-                model_option(
+                let alias = entry["value"].as_str()?;
+                if is_native_default_model(alias) {
+                    let resolved = string(&entry["resolvedModel"])
+                        .filter(|model| !is_native_default_model(model));
+                    if default_label.is_none() || (default_model.is_none() && resolved.is_some()) {
+                        default_model = resolved;
+                        default_label = string(&entry["displayName"]);
+                    }
+                    return None;
+                }
+                let mut option = model_option(
                     &entry["value"],
                     &entry["displayName"],
                     &entry["resolvedModel"],
-                )
+                )?;
+                for field in [
+                    "description",
+                    "supportsEffort",
+                    "supportedEffortLevels",
+                    "defaultEffort",
+                ] {
+                    if let Some(value) = entry.get(field).filter(|value| !value.is_null()) {
+                        option[field] = value.clone();
+                    }
+                }
+                Some(option)
             })
             .collect::<Vec<_>>()
     });
-    Ok(
-        json!({"modelOptions":models,"permissionOptions":mode_options(REGISTRATION.permission_modes)}),
-    )
+    Ok(json!({
+        "modelOptions":models, "permissionOptions":mode_options(REGISTRATION.permission_modes),
+        "defaultModel":default_model, "defaultModelLabel":default_label
+    }))
 }
 
 #[derive(Default)]
@@ -115,8 +137,19 @@ impl Adapter for Claude {
         if let Some(id) = &cx.expected_id {
             cmd.arg("--resume").arg(id);
         }
-        if let Some(model) = &cx.requested_model {
+        if let Some(model) = cx
+            .requested_model
+            .as_deref()
+            .filter(|m| !is_native_default_model(m))
+        {
             cmd.arg("--model").arg(model);
+        }
+        if let Some(effort) = cx
+            .requested_effort
+            .as_deref()
+            .filter(|e| !is_native_default_effort(e))
+        {
+            cmd.arg("--effort").arg(effort);
         }
         if let Some(mode) = &cx.requested_mode {
             cmd.arg("--permission-mode").arg(mode);
@@ -206,6 +239,10 @@ impl Adapter for Claude {
         }
         if init {
             cx.settings.model = string(&m["model"]).map(str::to_owned);
+            cx.settings.effort = string(&m["effort"])
+                .filter(|effort| valid_effort(effort))
+                .map(str::to_owned)
+                .or_else(|| cx.requested_effort.clone());
             Self::mode(cx, &m["permissionMode"], out);
             if string(&m["permissionMode"]).is_none() {
                 cx.settings(out);

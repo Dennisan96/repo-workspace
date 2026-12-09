@@ -14,7 +14,7 @@ import { createServer } from 'vite'
 import { chromium } from 'playwright-core'
 import { WebSocket } from 'ws'
 import { chooseWorkspacePath, openWorkspaceChooser } from './fixtures/workspace-picker.mjs'
-import { setHarness } from './fixtures/agent-settings.mjs'
+import { agentTrigger, effortRow, modelPill, modelRow, setHarness } from './fixtures/agent-settings.mjs'
 
 test('the web host finishes accepted writes before exiting on EOF', async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-stdio-drain-'))
@@ -122,7 +122,7 @@ test('browser tabs authenticate on startup and reconnect after a new server laun
   }
 })
 
-test('native composer settings send defaults and apply isolated next-turn selections over the browser bridge', {timeout:90_000}, async () => {
+test('unified picker preserves model and effort through real browser bridge sessions and shows generated titles', {timeout:90_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-agent-settings-'))
   const repo=join(dir,'delivery-service')
   const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
@@ -141,114 +141,213 @@ test('native composer settings send defaults and apply isolated next-turn select
     server=await createServer({configFile:'vite.web.config.js',server:{port:5284,strictPort:false,hmr:false},logLevel:'error'})
     await server.listen()
     browser=await chromium.launch({channel:'chrome'})
-    let page=await browser.newPage({viewport:{width:1280,height:840}})
+    const page=await browser.newPage({viewport:{width:1280,height:840},reducedMotion:'reduce'})
+    page.setDefaultTimeout(8000)
     await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
-    const trigger=page.getByRole('button',{name:/Agent settings/})
+    const trigger=agentTrigger(page)
     const panel=page.getByRole('dialog',{name:'Agent settings'})
-    const model=panel.getByRole('combobox',{name:'Model for next turn'})
     const permission=panel.getByRole('combobox',{name:'Permission mode for next turn'})
-    const send=async message=>{
-      const prompt=page.getByRole('textbox',{name:'Message',exact:true})
-      await prompt.fill(message)
-      await prompt.press('Enter')
-    }
+    const effort=page.locator('#effort-picker-trigger')
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+    const checkModel=label=>modelPill(page).getByText(label,{exact:true}).waitFor()
+    const send=async message=>{await prompt.fill(message);await prompt.press('Enter')}
     const done=()=>page.getByText('Response complete',{exact:true}).waitFor()
     const audit=async()=> (await readFile(join(dir,'settings-audit'),'utf8')).trim().split('\n').map(JSON.parse)
+    const shot=async name=>{if (screenshots) await page.screenshot({path:join(screenshots,name+'.png')})}
+    const chooseModel=async value=>{
+      await trigger.click()
+      await modelRow(page,value).click()
+      await panel.waitFor({state:'hidden'})
+    }
+    const chooseEffort=async value=>{await effort.click();await effortRow(page,value).click()}
+    const tab=harness=>panel.locator('[data-harness="'+harness+'"]')
+    const assertLayout=async()=>{
+      const [bar,model,level,menu]=await Promise.all(
+        ['.composer-tools','#agent-settings-label','#effort-picker-trigger','#agent-settings'].map(selector=>page.locator(selector).boundingBox()))
+      assert.ok(model.width>=24 && model.x>=bar.x && model.x+model.width<=level.x,JSON.stringify({bar,model,level}))
+      assert.ok(level.x+level.width<=bar.x+bar.width)
+      assert.ok(Math.abs(model.y+model.height/2-level.y-level.height/2)<=2)
+      assert.ok(menu.x>=bar.x && menu.x+menu.width<=bar.x+bar.width+1 && menu.y>=0,JSON.stringify(menu))
+    }
+
+    await page.locator('#agent-settings-trigger:enabled').waitFor()
+    await trigger.press('Enter')
+    await modelRow(page,'codex-extra').waitFor()
+    assert.equal(await modelRow(page,'codex-hidden').count(),0)
+    assert.equal(await permission.locator('option[value="on-request"]').count(),0)
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await modelRow(page,'').evaluate(row=>row===document.activeElement),true)
+    await shot('01-manuscript-open')
+    await modelRow(page,'codex-selected').click()
+    await checkModel('Selected Codex')
+    await chooseEffort('high')
+    assert.equal(await effort.innerText(),'High')
+    await effort.click()
+    await shot('09-effort-open')
+    await page.keyboard.press('Escape')
+
+    await trigger.click()
+    await tab('claude').click()
+    assert.ok(await modelRow(page,'haiku').isVisible(),'Claude fallback appears as soon as Claude is selected')
+    await modelRow(page,'fixture-alias').click()
+    await chooseEffort('low')
+    await trigger.click()
+    await tab('codex').click()
+    assert.ok(await modelRow(page,'codex-selected').isVisible(),'Returning to Codex keeps its model options')
+    await checkModel('Selected Codex')
+    assert.equal(await effort.innerText(),'High')
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(4300)
+    await checkModel('Selected Codex')
+    await shot('02-manuscript-closed')
     await chooseWorkspacePath(page,repo)
-    assert.equal(await trigger.innerText(),'Codex')
-    assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
-    if (screenshots) await page.screenshot({path:join(screenshots,'01-fresh-desktop.png')})
+    await page.reload()
+    await checkModel('Selected Codex')
+    assert.equal(await effort.innerText(),'High')
+
     await send('Fresh Codex message')
     await page.getByText('Codex received the message.',{exact:true}).waitFor()
-    assert.deepEqual(await audit(),[{provider:'codex',method:'thread/start'}])
-    await trigger.press('Enter')
-    await panel.getByText('Effective · codex-native',{exact:true}).waitFor()
-    await model.locator('option[value="codex-extra"]').waitFor({state:'attached'})
-    assert.equal(await model.locator('option[value="codex-hidden"]').count(),0)
-    assert.equal(await permission.locator('option[value="on-request"]').count(),0)
-    await page.keyboard.press('Tab')
-    assert.equal(await model.evaluate(select=>document.activeElement===select),true)
-    await model.selectOption('codex-selected')
-    assert.equal(await model.inputValue(),'codex-selected')
+    assert.deepEqual((await audit()).filter(entry=>entry.method==='thread/start'),[
+      {provider:'codex',method:'thread/start',model:'codex-selected'},
+    ])
+    assert.ok((await audit()).some(entry=>entry.method==='turn/start' && entry.effort==='high'))
+    await trigger.click()
+    assert.equal(await tab('claude').isDisabled(),true)
+    await panel.getByText('Start a new session to switch agent').waitFor()
     await permission.selectOption('untrusted')
-    await writeFile(join(dir,'release-codex'),'done')
-    await panel.getByText('Effective · codex-rerouted',{exact:true}).waitFor()
-    assert.equal(await model.inputValue(),'codex-selected')
-    if (screenshots) await page.screenshot({path:join(screenshots,'02-codex-rerouted-desktop.png')})
-    await page.keyboard.press('Escape')
-    assert.equal(await trigger.evaluate(button=>button===document.activeElement),true)
-    await done()
-    await page.reload()
-    await trigger.getByText('codex-rerouted',{exact:true}).waitFor()
-    const legacy=await page.evaluate(async()=>{
+    await modelRow(page,'codex-extra').click()
+    await checkModel('Extra Codex')
+
+    await send('First queued draft')
+    await page.locator('#queue-items').getByText('First queued draft',{exact:true}).waitFor()
+    await prompt.fill('Replacement queued draft')
+    await page.locator('#queue-items').getByRole('button',{name:'Edit',exact:true}).click()
+    await page.getByRole('button',{name:'Swap with draft',exact:true}).click()
+    await page.locator('#queue-items').getByText('Replacement queued draft',{exact:true}).waitFor()
+    assert.equal(await prompt.inputValue(),'First queued draft')
+    const swapped=await page.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const sessionId=sessionStorage.getItem('workspace.activeSession')
-      const {folder,identity}=await invoke('use_folder',{sessionId,sourceId:sessionId})
-      return {key:'workspace.agent-settings.'+sessionId+'.'+JSON.stringify([folder,identity,'codex']),
-        value:JSON.stringify({model:'codex-extra'})}
+      return (await invoke('turn_snapshot',{sessionId})).queue[0]
     })
-    const peer=await browser.newPage()
-    await peer.addInitScript(({key,value})=>localStorage.setItem(key,value),legacy)
-    const url=page.url()
-    const first=page
-    page=peer
-    await page.goto(url)
-    await page.getByText('Codex received the message.',{exact:true}).waitFor()
-    assert.equal(await page.evaluate(key=>localStorage.getItem(key),legacy.key),null)
+    assert.deepEqual(swapped.settings,{model:'codex-extra',permissionMode:'untrusted'})
+    await page.locator('#queue-items').getByRole('button',{name:'Remove',exact:true}).click()
+    await page.locator('#queued-followup').waitFor({state:'hidden'})
+    await prompt.fill('')
+    await writeFile(join(dir,'release-codex'),'done')
+    await done()
+    await page.waitForTimeout(4300)
+    await checkModel('Extra Codex')
+    await trigger.click()
+    await panel.getByText('Current turn · codex-rerouted',{exact:true}).waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await trigger.evaluate(button=>button===document.activeElement),true)
+
+    const title=page.locator('#session-title')
+    const titleIs=text=>title.getByText(text,{exact:true}).waitFor()
+    const generated='Plan the delivery service'
+    await titleIs(generated)
+    await page.locator('#sessions').getByText(generated,{exact:true}).waitFor()
+    await page.reload()
+    await titleIs(generated)
+    await checkModel('Extra Codex')
+    const id=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+    await page.locator('[data-actions="'+id+'"]').click()
+    await page.getByRole('button',{name:'Rename',exact:true}).click()
+    await page.locator('#session-name').fill('Delivery notes')
+    await page.getByRole('button',{name:'Save name',exact:true}).click()
+    await titleIs('Delivery notes')
     await send('Resume Codex with overrides')
     await page.getByText('Codex received the message.',{exact:true}).nth(1).waitFor()
     await done()
     assert.deepEqual((await audit()).filter(entry=>entry.method==='thread/resume'),[
-      {provider:'codex',method:'thread/resume',model:'codex-selected',approvalPolicy:'untrusted',threadId:'70ee0edc-dcc9-4262-a1db-0698dbb0d727'},
+      {provider:'codex',method:'thread/resume',model:'codex-extra',approvalPolicy:'untrusted',threadId:'70ee0edc-dcc9-4262-a1db-0698dbb0d727'},
     ])
+    await page.reload()
+    await titleIs('Delivery notes')
+    const legacy=await page.evaluate(async sessionId=>{
+      const {invoke}=await import('/src/transport.js')
+      const {folder,identity}=await invoke('use_folder',{sessionId,sourceId:sessionId})
+      return {key:'workspace.agent-settings.'+sessionId+'.'+JSON.stringify([folder,identity,'codex']),
+        value:JSON.stringify({model:'codex-mini'})}
+    },id)
+    const peer=await browser.newPage()
+    await peer.addInitScript(({key,value})=>localStorage.setItem(key,value),legacy)
+    await peer.goto(page.url())
+    await modelPill(peer).getByText('Extra Codex',{exact:true}).waitFor()
+    assert.equal(await peer.evaluate(key=>localStorage.getItem(key),legacy.key),null)
     await peer.close()
-    page=first
-    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
 
     await page.getByRole('button',{name:'New agent session',exact:true}).click()
-    await chooseWorkspacePath(page,repo)
     await setHarness(page,'claude')
+    await checkModel('Selected Claude')
+    assert.equal(await effort.innerText(),'Low')
+    await trigger.click()
+    await modelRow(page,'fixture-alias').waitFor()
+    assert.equal(await modelRow(page,' Auto ').count(),0)
+    assert.equal(await modelRow(page,'default').count(),0)
+    await modelRow(page,'').click()
+    await chooseWorkspacePath(page,repo)
+    await send('Fresh Claude message')
+    await page.getByText('Claude received the message.',{exact:true}).waitFor()
+    await done()
+    assert.equal(Object.hasOwn((await audit()).find(entry=>entry.provider==='claude'),'model'),false)
+    await chooseModel('fixture-alias')
+    await chooseEffort('high')
+    await page.reload()
+    await checkModel('Selected Claude')
+    assert.equal(await effort.innerText(),'High')
+    await send('Resume Claude with effort')
+    await page.getByText('Claude received the message.',{exact:true}).nth(1).waitFor()
+    await done()
+    assert.ok((await audit()).some(entry=>entry.provider==='claude' && entry.model==='fixture-alias' && entry.effort==='high'))
+    await chooseModel('haiku')
+    await effort.waitFor({state:'hidden'})
+    await send('Resume Claude with Haiku')
+    await page.getByText('Claude received the message.',{exact:true}).nth(2).waitFor()
+    const haiku=(await audit()).find(entry=>entry.provider==='claude' && entry.model==='haiku')
+    assert.ok(haiku)
+    assert.equal(Object.hasOwn(haiku,'effort'),false)
+    await chooseModel('blocked')
+    await send('Check model recovery')
+    await page.getByText('Choose Default under Model',{exact:false}).waitFor()
+    assert.equal(await prompt.inputValue(),'Check model recovery')
+    await chooseModel('fixture-alias')
+    await prompt.press('Enter')
+    await page.getByText('Claude received the message.',{exact:true}).nth(3).waitFor()
+    await done()
+
     await page.getByRole('button',{name:'Repository documents',exact:true}).click()
     await page.getByRole('button',{name:/docs\/delivery\.md/}).click()
     await page.getByRole('heading',{name:'Delivery service',exact:true}).waitFor()
-    assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
-    await send('Fresh Claude document message')
-    await page.getByText('Claude received the message.',{exact:true}).waitFor()
-    await done()
-    assert.deepEqual((await audit()).filter(entry=>entry.provider==='claude'),[{provider:'claude'}])
-
-    await page.setViewportSize({width:390,height:844})
+    await page.locator('.pane-separator').press('Home')
+    await trigger.click()
+    await assertLayout()
+    await shot('03-split-document-open')
+    await page.keyboard.press('Escape')
+    await shot('04-split-document-closed')
     await page.getByRole('button',{name:'Close document',exact:true}).click()
+    await page.setViewportSize({width:390,height:844})
+    const theme=async id=>{
+      await page.keyboard.press(process.platform==='darwin' ? 'Meta+,' : 'Control+,')
+      await page.getByRole('button',{name:'Appearance',exact:true}).click()
+      await page.locator('[data-theme-option="'+id+'"]').click()
+      await page.getByRole('button',{name:'Back to workspace'}).click()
+    }
+    for (const name of ['manuscript','editorial','obsidian','swiss','nordic','botanical','espresso']) {
+      await theme(name)
+      await trigger.click()
+      await assertLayout()
+      if (name==='manuscript' || name==='obsidian') await shot('05-'+name+'-mobile-open')
+      await page.keyboard.press('Escape')
+      if (name==='manuscript' || name==='obsidian') await shot('06-'+name+'-mobile-closed')
+    }
+    await page.setViewportSize({width:1280,height:840})
+    await theme('obsidian')
     await trigger.click()
-    await model.locator('option[value="fixture-alias"]').waitFor({state:'attached'})
-    await model.selectOption('blocked')
-    await permission.selectOption('plan')
+    await shot('07-obsidian-desktop-open')
     await page.keyboard.press('Escape')
-    await send('Resume Claude with overrides')
-    await page.getByText(/Choose Use native setting under Model/).waitFor()
-    assert.equal(await prompt.inputValue(),'Resume Claude with overrides')
-    await trigger.click()
-    await model.selectOption('fixture-alias')
-    const bounds=await panel.boundingBox()
-    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390 && bounds.y>=0,JSON.stringify(bounds))
-    if (screenshots) await page.screenshot({path:join(screenshots,'03-claude-mobile-before-send.png')})
-    await page.keyboard.press('Escape')
-    await prompt.press('Enter')
-    await page.getByText('Claude received the message.',{exact:true}).nth(1).waitFor()
-    await done()
-    await trigger.click()
-    await panel.getByText('Effective · claude-resolved',{exact:true}).waitFor()
-    await panel.getByText('Effective · Plan mode',{exact:true}).waitFor()
-    assert.equal(await trigger.innerText(),'Claude Code')
-    assert.match(await trigger.getAttribute('aria-label'),/Selected Claude/)
-    assert.equal(await trigger.locator('#agent-settings-provider').evaluate(label=>label.scrollWidth<=label.clientWidth),true)
-    assert.equal(await model.inputValue(),'fixture-alias')
-    if (screenshots) await page.screenshot({path:join(screenshots,'04-claude-mobile-effective.png')})
-    assert.deepEqual((await audit()).filter(entry=>entry.provider==='claude'),[
-      {provider:'claude'},
-      {provider:'claude',model:'blocked',permission:'plan',resume:'b660dc5f-cc7b-4b59-b856-79c0aeb4b3df'},
-      {provider:'claude',model:'fixture-alias',permission:'plan',resume:'b660dc5f-cc7b-4b59-b856-79c0aeb4b3df'},
-    ])
+    await shot('08-obsidian-desktop-closed')
   } finally {
     await browser?.close()
     await server?.close()
@@ -783,14 +882,12 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#start').click()
     await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     const copyTrigger=page.getByRole('button',{name:'Export to Google Docs',exact:true})
-    assert.equal(await copyTrigger.isVisible(),false)
+    assert.equal(await copyTrigger.isVisible(),true)
+    assert.equal(await page.locator('#document-changes').isVisible(),false)
     const body=page.locator('#body')
     const draftWidth=await body.evaluate(element=>element.clientWidth)
     await page.getByText('Previewed the draft at '+draftWidth+' px.',{exact:true}).waitFor()
-    await page.locator('#document-changes').click()
-    await page.getByRole('button',{name:'Accept all',exact:true}).click()
-    await page.getByRole('button',{name:'Commit version',exact:true}).click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     await page.setViewportSize({width:1000,height:800})
     const narrowWidth=await body.evaluate(element=>element.clientWidth)
     assert.ok(narrowWidth<draftWidth)
@@ -820,7 +917,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       })
     })
     await peer.goto(page.url())
-    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await peer.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const peerReads=peerSnapshots
     await new Promise(resolve=>setTimeout(resolve,1100))
     assert.equal(peerSnapshots,peerReads,'The second tab should not poll the document')
@@ -837,7 +934,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     for (const [width,height,size] of [[1280,830,'normal'],[900,650,'narrow'],[390,740,'compact-browser']]) {
       await page.setViewportSize({width,height})
       await versionHistory.click()
-      await page.getByRole('button',{name:/^Version 2/}).waitFor()
+      await page.getByRole('button',{name:/^Version 1/}).waitFor()
       assert.ok(await page.getByRole('button',{name:'Save to repository',exact:true}).isVisible())
       const layout=await page.locator('.doc-toolbar').evaluate(toolbar=>{
         const measure=node=>{const {left,right,top,bottom}=node.getBoundingClientRect();return {left,right,top,bottom}}
@@ -886,7 +983,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       await copy.getByText('Version '+version+' copied.',{exact:true}).waitFor()
       assert.equal(await copy.getByRole('link',{name:'Open a new Google Doc'}).getAttribute('href'),
         'https://docs.google.com/document/create')
-      if (process.env.DOC01_SCREENSHOT_DIR && version===2) {
+      if (process.env.DOC01_SCREENSHOT_DIR && version===1) {
         await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'copy-committed-version.png')})
       }
       await receiver.bringToFront()
@@ -919,15 +1016,15 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.match(text,/Timeout \| Retry after 30 seconds/)
       assert.match(text,/Delivery record \(local evidence\)/)
       assert.match(html,/data:image\/png;base64,iVBORw0KGgo/)
-      assert.equal(text.includes('Queue webhook delivery'),version===3)
-      if (process.env.DOC01_SCREENSHOT_DIR && version===2) {
+      assert.equal(text.includes('Queue webhook delivery'),expectedLabel==='Queue webhook delivery')
+      if (process.env.DOC01_SCREENSHOT_DIR && version===1) {
         await review.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'ordinary-chrome-paste.png')})
       }
       await page.bringToFront()
       return revision
     }
 
-    await openCopy(2)
+    await openCopy(1)
     await page.evaluate(()=>{
       const write=navigator.clipboard.write.bind(navigator.clipboard)
       navigator.clipboard.write=items=>{
@@ -940,7 +1037,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (process.env.DOC01_SCREENSHOT_DIR) {
       await copy.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'copy-clipboard-denied.png')})
     }
-    const firstRevision=await pasteRevision(2,'Queue delivery')
+    const firstRevision=await pasteRevision(1,'Queue delivery')
     await copy.getByText('Copy a diagram image separately',{exact:true}).click()
     await copy.getByRole('button',{name:'Copy image: Delivery flow'}).click()
     await copy.getByText('Image copied.',{exact:false}).waitFor()
@@ -973,19 +1070,19 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
     await page.getByRole('button',{name:'Commit version',exact:true}).click()
     await page.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
-    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await peer.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     peerOffline=false
-    await peer.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await peer.locator('#version').getByText('Version 2',{exact:true}).waitFor()
     await peer.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
     await peer.close()
-    await openCopy(3)
-    assert.notEqual(await pasteRevision(3,'Queue webhook delivery'),firstRevision)
+    await openCopy(2)
+    assert.notEqual(await pasteRevision(2,'Queue webhook delivery'),firstRevision)
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
     await page.getByRole('button',{name:'Version history'}).click()
-    await page.getByRole('button',{name:'Version 2',exact:true}).click()
-    await page.getByText('Viewing version 2',{exact:false}).waitFor()
-    await openCopy(2)
-    assert.equal(await pasteRevision(2,'Queue delivery'),firstRevision)
+    await page.getByRole('button',{name:'Version 1',exact:true}).click()
+    await page.getByText('Viewing version 1',{exact:false}).waitFor()
+    await openCopy(1)
+    assert.equal(await pasteRevision(1,'Queue delivery'),firstRevision)
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
     await receiver.close()
 
@@ -995,7 +1092,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await fresh.locator('#sessions').getByRole('button',{name:'Review delivery retries.',exact:true}).waitFor()
     await fresh.getByText('Create a design document.',{exact:true}).waitFor()
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
-    await fresh.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await fresh.locator('#version').getByText('Version 2',{exact:true}).waitFor()
     await fresh.getByRole('button',{name:'Queue webhook delivery',exact:true}).waitFor()
     // The renderer keeps using the captured panel width after every view closes.
     await fresh.close()
@@ -1020,7 +1117,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     const reopened = await browserContext.newPage()
     await reopened.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await reopened.getByText(outcome,{exact:true}).waitFor()
-    await reopened.locator('#version').getByText('Version 3',{exact:true}).waitFor()
+    await reopened.locator('#version').getByText('Version 2',{exact:true}).waitFor()
     if (process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR) {
       await reopened.screenshot({path:join(process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR,'headless-preview-reopened.png')})
     }
@@ -1034,7 +1131,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
 })
 
-test('Claude approval expires on host restart and the resumed turn reuses the staged proposal', {timeout:120_000}, async () => {
+test('Claude approval expires on host restart and the resumed turn reuses the committed creation receipt', {timeout:120_000}, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workspace-claude-restart-'))
   const repo = join(dir, 'delivery')
   const oldPath = process.env.PATH
@@ -1070,7 +1167,7 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
     await server.close()
     server = await startServer(port)
     await page.goto('http://127.0.0.1:'+port)
-    await page.getByText('Staged the delivery decision.',{exact:true}).waitFor()
+    await page.getByText('Created the delivery decision.',{exact:true}).waitFor()
     await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
     await page.getByRole('button',{name:'Send message',exact:true}).waitFor()
     assert.equal(await decline.count(),0)
@@ -1092,12 +1189,11 @@ test('Claude approval expires on host restart and the resumed turn reuses the st
 
     const receipts = (await readFile(join(dir,'staged'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
     assert.deepEqual(receipts.map(item=>item.resumed),[false,true])
-    assert.ok(Number.isInteger(receipts[0].proposal))
-    assert.equal(receipts[0].proposal,receipts[1].proposal)
-    await page.locator('#document-changes').click()
-    await page.getByRole('button',{name:'Accept all',exact:true}).click()
-    await page.getByRole('button',{name:'Commit version',exact:true}).click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    assert.deepEqual(receipts[0].creation,receipts[1].creation)
+    assert.equal(receipts[0].creation.status,'committed')
+    assert.equal(receipts[0].creation.version,1)
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
+    assert.equal(await page.locator('#document-changes').isVisible(),false)
   } finally {
     await browser?.close()
     await server?.close()
@@ -1188,9 +1284,15 @@ createInterface({input:process.stdin}).on('line',line=>{
           markdown:initialBody,
           operation_id:'spec-create',
         })
+        assert.equal(created.status,'committed')
+        assert.equal(created.version,1)
+        assert.equal(created.review_location,undefined)
+        assert.deepEqual(call('create_document',{
+          title:'Delivery Spec',markdown:initialBody,operation_id:'spec-create'
+        }),created)
         const draftPatchArgs={
           base_version_id:1,
-          base_proposal_id:created.proposal_id,
+
           operation_id:'spec-draft-patch',
           comment_replies:[{comment_id:'draft-note',reply:'Clarified router ownership in the draft.'}],
           patches:[
@@ -1298,7 +1400,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port)
     await chooseWorkspacePath(page, repo)
 
-    // Turn 1: draft creation + chained draft patch_document
+    // Turn 1: committed creation followed by a reviewable patch
     await page.locator('#prompt').fill('Draft and refine the delivery spec.')
     await page.locator('#start').click()
     await page.getByText('Draft spec refined with patch_document.',{exact:true}).waitFor()
@@ -1461,10 +1563,7 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     }
 
     await send('Draft Click’s shell completion flow.','Staged the Click completion diagram.')
-    await changes.click()
-    await acceptAll()
-    await commit()
-    await version(2)
+    await version(1)
     await box.waitFor()
     const original=await center()
     assert.equal(await node('resolve').count(),0)
@@ -1500,7 +1599,7 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     await changes.waitFor({state:'hidden'})
     await page.reload()
     await openDocument()
-    await version(2)
+    await version(1)
     await box.waitFor()
     assert.equal(await node('resolve').count(),0)
     assert.equal(await changes.isVisible(),false)
@@ -1523,7 +1622,7 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     assert.deepEqual(await center(),original)
     await editor.getByRole('button',{name:'Commit version',exact:true}).click()
     await editor.waitFor({state:'hidden'})
-    await version(3)
+    await version(2)
     assert.deepEqual(await center(),moved)
 
     await changes.click()
@@ -1536,10 +1635,10 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     await node('resolve',proposed).waitFor()
     await acceptAll()
     await commit()
-    await version(4)
+    await version(3)
     await page.reload()
     await openDocument()
-    await version(4)
+    await version(3)
     await node('resolve').waitFor()
     assert.deepEqual(await center(),moved)
     await capture('04-reopened')
@@ -1638,10 +1737,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     assert.deepEqual(await point('router'),draftMove)
     await cancelCanvas()
     assert.deepEqual(await point('router'),router)
-    await changes.click()
-    await queue.getByRole('button',{name:'Accept all',exact:true}).click()
-    await commit.click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
 
     await box('router').click()
     await actions.getByRole('button',{name:'Comment',exact:true}).click()
@@ -1658,7 +1754,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
       const {invoke}=await import('/src/transport.js')
       return invoke('suggest',{
         sessionId:sessionStorage.getItem('workspace.activeSession'),
-        base:2,op:'during-node-move',edits:[{target:'title',value:'Updated title'}],
+        base:1,op:'during-node-move',edits:[{target:'title',value:'Updated title'}],
       })
     })
     await pushed
@@ -1696,7 +1792,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     if (screenshots) await page.screenshot({path:join(screenshots,'02-desktop-drag-draft.png')})
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(3)
+    await version(2)
     assert.deepEqual(await point('router'),moved)
 
     // Apply the agent's separate label while leaving its competing move pending.
@@ -1707,7 +1803,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     assert.equal(await layout.count(),1)
     await label.getByRole('button',{name:'Accept',exact:true}).click()
     await commit.click()
-    await version(4)
+    await version(3)
     assert.deepEqual(await point('router'),moved)
     assert.equal(await part('router').getAttribute('data-diagram-label'),'Delivery router')
 
@@ -1766,7 +1862,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     if (screenshots) await page.screenshot({path:join(screenshots,'04-narrow-keyboard-draft.png')})
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(5)
+    await version(4)
     assert.deepEqual(await point('router'),moved)
     assert.deepEqual(await point('audit'),[audit[0],audit[1]+40])
     await part('audit').locator(':scope:focus').waitFor()
@@ -1802,7 +1898,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     assert.equal(await part('audit').getAttribute('data-diagram-label'),'Audit log')
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(6)
+    await version(5)
     assert.equal(await part('audit').getAttribute('data-diagram-label'),'Delivery audit')
 
     await box('send').dblclick()
@@ -1811,12 +1907,12 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     await edgeLabel.fill('Queue email')
     await saveCanvas()
     await editor.waitFor({state:'hidden'})
-    await version(7)
+    await version(6)
     assert.equal(await part('send').getAttribute('data-diagram-label'),'Queue email')
 
     await page.getByRole('button',{name:'Version history',exact:true}).click()
-    await page.getByRole('button',{name:'Version 2',exact:true}).click()
-    await page.getByText('Viewing version 2 · Read-only',{exact:true}).waitFor()
+    await page.getByRole('button',{name:'Version 1',exact:true}).click()
+    await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
     assert.deepEqual(await point('router'),router)
     assert.equal(await part('router').getAttribute('role'),null)
     await page.getByRole('button',{name:'Back to latest',exact:true}).click()
@@ -1827,14 +1923,14 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     // intact until the store rejects the stale version on commit.
     await part('send').press('F2')
     await edgeLabel.fill('Stale email label')
-    const current=page.locator('#version').getByText('Version 8',{exact:true})
+    const current=page.locator('#version').getByText('Version 7',{exact:true})
     await page.evaluate(async()=>{
       const {invoke}=await import('/src/transport.js')
       const sessionId=sessionStorage.getItem('workspace.activeSession')
       const {proposal_id:id}=await invoke('suggest',{
-        sessionId,base:7,op:'concurrent-title',edits:[{target:'title',value:'Concurrent title'}],
+        sessionId,base:6,op:'concurrent-title',edits:[{target:'title',value:'Concurrent title'}],
       })
-      await invoke('apply',{sessionId,head:7,ids:[id]})
+      await invoke('apply',{sessionId,head:6,ids:[id]})
     })
     await current.waitFor()
     assert.equal(await edgeLabel.inputValue(),'Stale email label')
@@ -1994,10 +2090,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await firstPage.locator('#prompt').fill('Draft the doc.')
     await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
     await firstPage.getByRole('heading', {name:'SQLite Truth', exact:true}).waitFor()
-    await firstPage.locator('#document-changes').click()
-    await firstPage.getByRole('button', {name:'Accept all', exact:true}).click()
-    await firstPage.getByRole('button', {name:'Commit version', exact:true}).click()
-    await firstPage.locator('#version').getByText('Version 2', {exact:true}).waitFor()
+    await firstPage.locator('#version').getByText('Version 1', {exact:true}).waitFor()
 
     await firstPage.locator('#prompt').fill('Stage two hunks.')
     await firstPage.getByRole('button', {name:'Send message',exact:true}).click()
@@ -2384,11 +2477,6 @@ test('terminal handoff keeps the saved provider conversation, document and draft
         await page.keyboard.press('Escape')
         await button(page,'Decline').click()
       }
-      const queue=page.getByRole('region',{name:'Review changes'})
-      if (!await queue.isVisible()) await page.locator('#document-changes').click()
-      await button(queue,'Accept all').click()
-      await button(queue,'Commit version').click()
-      await queue.waitFor({state:'hidden'})
       await page.getByText('Response complete',{exact:true}).waitFor()
       if (provider==='codex') {
         const existing=page.getByRole('dialog',{name:'Open existing session',exact:true})
@@ -2400,13 +2488,9 @@ test('terminal handoff keeps the saved provider conversation, document and draft
         assert.equal(await page.locator('#messages').getByText('Proposed the delivery design.',{exact:true}).count(),1)
       }
 
-      await prompt.fill('Draft for '+provider+' with evidence')
-      await button(page,'Attach code evidence').click()
-      const evidence=page.getByRole('dialog',{name:/code evidence/i})
-      await evidence.getByLabel('File relative to session folder').fill('delivery.js')
-      await button(evidence,'Inspect file').click()
-      await button(evidence,'Add to question').click()
-      await evidence.waitFor({state:'hidden'})
+      await prompt.fill('Draft for '+provider+' with reference ')
+      await page.locator('#body').getByText('Retry from the delivery queue.').click()
+      await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat',exact:true}).click()
       const draft=await prompt.inputValue()
       assert.match(draft,/\[@1\]/)
 
@@ -2417,7 +2501,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       const relative="docs/Owner's "+provider+".md"
       await save.getByLabel('New Markdown path').fill(relative)
       await button(save,'Save Markdown').click()
-      await save.getByText('Saved version 2 to '+relative+'.',{exact:true}).waitFor()
+      await save.getByText('Saved version 1 to '+relative+'.',{exact:true}).waitFor()
       await button(save,'Close repository save').press('Enter')
       await dialog.getByText(relative,{exact:true}).waitFor()
       await button(dialog,'Copy path').click()
@@ -2509,7 +2593,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       await viewer.waitFor({state:'hidden'})
       assert.equal(await page.locator('#messages').getByText('Proposed the delivery design.',{exact:true}).count(),1)
       assert.equal(await prompt.inputValue(),draft)
-      assert.match(await page.locator('#chat-references').innerText(),/delivery\.js/)
+      assert.match(await page.locator('#chat-references').innerText(),/Retry from the delivery queue/)
       const stale=await launch(command)
       assert.deepEqual(await stale.exited,[1,null])
       assert.match(stale.stderr(),/This handoff ended/)
@@ -2607,10 +2691,7 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
       await mkdir(repo)
       await chooseWorkspacePath(page,repo)
       await send('Draft the rollout document '+ending+'.','Staged the rollout document.')
-      await button(page,'Changes').click()
-      await button(queue,'Accept all').click()
-      await button(queue,'Commit version').click()
-      await commit(2)
+      await commit(1)
       const initial=await coordinate()
       await router.click()
       const actions=page.getByRole('group',{name:'Document review actions'})
@@ -2632,7 +2713,7 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
       assert.notDeepEqual(moved,initial)
       await page.mouse.up()
       await button(editor,'Commit version').click()
-      await commit(3)
+      await commit(2)
       assert.deepEqual(await coordinate(),moved)
       if (!proseFirst) await prose()
 
@@ -2644,7 +2725,7 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
       await button(cards,'Accept').click()
       if (shots && index===0) await page.screenshot({path:join(shots,'01-adjacent-edits-accepted.png')})
       await button(queue,'Commit version').click()
-      await commit(4)
+      await commit(3)
       await page.locator('#body').getByRole('heading',{name:'Rollout validation',exact:true}).waitFor()
       assert.deepEqual(await coordinate(),moved)
       await figure.locator('[data-diagram-element="deliver"]').waitFor()
