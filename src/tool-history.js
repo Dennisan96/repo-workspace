@@ -119,10 +119,10 @@ function updateText(slot,text) {
   slot.hidden=!text
 }
 
-function updateHeadline(group,previous,label,count) {
+function updateHeadline(group,previous,label,count,callChanged) {
   const {line,stage,headline,verb,target}=group
   const sameVerb=label && previous && label.verb===previous.verb
-  const changed=sameVerb ? label.target!==previous.target : Boolean(label || previous)
+  const changed=sameVerb ? callChanged || label.target!==previous.target : Boolean(label || previous)
   if (!changed && group.count.textContent===count) return
   const move=changed && group.root.isConnected && !document.hidden && !prefersReducedMotion() &&
     !group.root.closest('[data-chat-hidden],[data-tool-stopping]')
@@ -135,7 +135,7 @@ function updateHeadline(group,previous,label,count) {
     old.dataset.verb=previous?.verb || group.count.textContent
     old.dataset.target=previous?.target || ''
     old.toggleAttribute('data-count',!previous)
-    const targetOnly=sameVerb && !headline.hasAttribute('data-arriving')
+    const targetOnly=sameVerb && (previous.target || label.target) && !headline.hasAttribute('data-arriving')
     old.toggleAttribute('data-target-only',Boolean(targetOnly))
     old.style.width=stage.getBoundingClientRect().width+'px'
     incoming=targetOnly ? target : headline
@@ -193,12 +193,13 @@ function updateHeading(group,total,counts,active) {
     active.activityLabel?.target!==group.active?.activityLabel?.target || !group.label) {
     group.label=activityLabel(active)
   }
+  const callChanged=active?.id!==group.active?.id
   group.active=active
   const {verb='',target=''}=group.label || {}
   const count=total+(total===1 ? ' tool call' : ' tool calls')
   const concurrency=[running>1 ? '+'+(running-1)+' running' : '',queued ? queued+' queued' : ''].filter(Boolean).join(' · ')
   const result=outcomes.join(' · ')
-  updateHeadline(group,previous,group.label,count)
+  updateHeadline(group,previous,group.label,count,callChanged)
   updateText(group.activity,concurrency)
   updateText(group.result,result)
   const label=[verb && [verb,target].filter(Boolean).join(' '),count,
