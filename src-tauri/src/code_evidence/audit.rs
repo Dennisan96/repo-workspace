@@ -11,11 +11,15 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, ops::Range, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+    path::Path,
+};
 
-const MAX_CITATIONS: usize = 128;
-const MAX_LINK_BYTES: usize = 64 * 1024;
-const MAX_PORTABLE_CAPTURES: usize = 512;
+const MAX_CITATIONS: usize = 512;
+const MAX_LINK_BYTES: usize = 256 * 1024;
+const MAX_PORTABLE_CAPTURES: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -553,17 +557,18 @@ pub fn source_fingerprint(
     }
 
     let mut paths = BTreeSet::new();
+    let mut captures = HashSet::new();
     for (_, target) in links {
         match target {
             Ok(Target::Git(path, ..) | Target::Relative(path, ..)) => {
                 paths.insert(path);
             }
-            Ok(Target::Capture(id)) => {
+            Ok(Target::Capture(id)) if captures.insert(id.clone()) => {
                 if let Ok(evidence) = lookup(db, repo.path, &id) {
                     paths.insert(evidence.source.path);
                 }
             }
-            Err(_) => {}
+            _ => {}
         }
     }
 
