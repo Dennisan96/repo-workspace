@@ -52,6 +52,16 @@
   }
 }
 @keyframes tool-verb-highlight {from {background-position:100% 0} to {background-position:0% 0}}
+@media (prefers-reduced-motion:no-preference) {
+  .tool-history [data-arriving] {animation:tool-label-enter var(--dur-enter) var(--ease-standard)}
+  .tool-history-previous {animation:tool-label-exit var(--dur-enter) var(--ease-standard) both}
+}
+@keyframes tool-label-enter {from {opacity:0;translate:0 4px} to {opacity:1;translate:0 0}}
+@keyframes tool-label-exit {
+  from {opacity:var(--from-opacity,1);translate:var(--from-translate,0 0)}
+  to {opacity:0;translate:0 -4px}
+}
+:is([data-chat-hidden],[data-tool-stopping]) .tool-history :is([data-arriving],.tool-history-previous) {animation:none}
 [data-chat-hidden] .message-body[data-chat-streaming]::after,
 [data-chat-hidden] #turn-state[data-chat-live]::before {animation-play-state:paused}
 :is([data-chat-hidden],[data-tool-stopping]) .tool-history[data-state=running] .tool-history-verb {animation-play-state:paused}

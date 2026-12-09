@@ -1386,6 +1386,59 @@ test('tool history reports a failed source search among 36 calls and follows tra
   }
 })
 
+test('the live tool label crossfades between calls and keeps the verb steady for consecutive reads',async t=>{
+  const {page,state}=await workspace(t,false,{viewport:{width:390,height:740},reducedMotion:'no-preference'})
+  const read=(id,path,state='Working')=>({id,kind:'activity',state,title:'Read',activityLabel:{verb:'Reading',target:path}})
+  const command={id:'test',kind:'activity',title:'Run command',detail:'npm test',state:'Working'}
+  await page.locator('#prompt').fill('Read both modules and run the tests')
+  await page.locator('#prompt').press('Enter')
+  await state.accept(0,{items:[read('a','src/chat.js'),read('b','src/motion.js'),command]})
+  const heading=page.getByLabel('Reading src/chat.js, 3 tool calls, 3 running',{exact:true})
+  await heading.focus()
+  const header=page.locator('#messages .tool-history-heading')
+  const before=await header.boundingBox()
+  const countBefore=await header.locator('.tool-history-count').boundingBox()
+  // Hold browser animations at reproducible points while tool events keep arriving.
+  const cdp=await page.context().newCDPSession(page)
+  await cdp.send('Animation.setPlaybackRate',{playbackRate:0})
+  state.update(0,{items:[read('a','src/chat.js','Done')]})
+  await page.getByLabel('Reading src/motion.js, 3 tool calls, 2 running',{exact:true}).waitFor()
+  const midpoint=await header.evaluate(el=>{
+    const entry=el.querySelector('.tool-history-target').getAnimations()[0]
+    const old=el.querySelector('.tool-history-previous[data-target-only]')
+    const exit=old.getAnimations()[0]
+    for (const effect of [entry,exit]) effect.currentTime=effect.effect.getTiming().duration/2
+    return {
+      incoming:Number(getComputedStyle(entry.effect.target).opacity),outgoing:Number(getComputedStyle(old).opacity),
+      previous:old.dataset.target,verb:getComputedStyle(el.querySelector('.tool-history-verb')).animationName,
+      focus:document.activeElement===el,
+    }
+  })
+  assert.equal(midpoint.previous,'src/chat.js')
+  assert.ok(midpoint.incoming>0 && midpoint.incoming<1 && midpoint.outgoing>0 && midpoint.outgoing<1)
+  assert.ok(Math.abs(midpoint.incoming+midpoint.outgoing-1)<0.03)
+  assert.equal(midpoint.verb,'tool-verb-highlight')
+  assert.ok(midpoint.focus)
+  // A third call takes over while the previous pair is still crossfading.
+  state.update(0,{items:[read('b','src/motion.js','Done')]})
+  await page.getByLabel('Running npm test, 3 tool calls, 1 running',{exact:true}).waitFor()
+  assert.ok(await header.locator('.tool-history-headline').evaluate(el=>
+    el.getAnimations().some(a=>a.animationName==='tool-label-enter')))
+  assert.deepEqual(await header.boundingBox(),before)
+  assert.deepEqual(await header.locator('.tool-history-count').boundingBox(),countBefore)
+  await cdp.send('Animation.setPlaybackRate',{playbackRate:1})
+  await header.locator('.tool-history-previous').first().waitFor({state:'detached'})
+  assert.equal(await header.locator('[data-arriving]').count(),0)
+  state.update(0,{items:[{...command,state:'Done'}]})
+  await page.getByLabel('3 tool calls, Done',{exact:true}).waitFor()
+  state.update(0,{items:[read('c','README.md')]})
+  await page.getByLabel('Reading README.md, 4 tool calls, 1 running',{exact:true}).waitFor()
+  await page.emulateMedia({reducedMotion:'reduce'})
+  state.update(0,{items:[read('c','README.md','Done'),read('d','tests/web.test.mjs')]})
+  await page.getByLabel('Reading tests/web.test.mjs, 5 tool calls, 1 running',{exact:true}).waitFor()
+  assert.equal(await header.locator('.tool-history-previous,[data-arriving]').count(),0)
+})
+
 test('tool history keeps mixed terminal outcomes readable while calls are running at narrow widths',async t=>{
   const {page,state}=await workspace(t,false,{viewport:{width:1280,height:800}})
   await page.getByRole('textbox',{name:'Message'}).fill('Check the tools')

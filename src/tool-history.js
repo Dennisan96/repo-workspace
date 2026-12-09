@@ -1,5 +1,6 @@
 import { graphIcon } from './icons.js'
 import { reconcileChildren } from './chat-dom.js'
+import { prefersReducedMotion } from './motion.js'
 
 const workingStates=new Set(['working','running','in_progress','started'])
 const queuedStates=new Set(['pending','queued'])
@@ -90,6 +91,8 @@ function makeGroup() {
   const root=node('details','tool-history')
   const heading=node('summary','tool-history-heading')
   const line=node('span','tool-history-line')
+  const stage=node('span','tool-history-stage')
+  const headline=node('span','tool-history-headline')
   const verb=node('span','tool-history-verb')
   const target=node('code','tool-history-target')
   const activity=node('span','tool-history-activity')
@@ -100,17 +103,78 @@ function makeGroup() {
   const chevron=graphIcon('down')
   status.setAttribute('aria-hidden','true')
   chevron.setAttribute('aria-hidden','true')
-  line.append(verb,target,count)
-  content.append(line,activity,result)
+  headline.append(verb,target)
+  stage.append(headline)
+  line.append(stage,activity,count)
+  content.append(line,result)
   heading.append(status,content,chevron)
   const body=node('div','tool-history-items')
   root.append(heading,body)
-  return {root,body,heading,verb,target,count,activity,result,status,label:null,active:null,shortcut:null,shortcutKey:null}
+  return {root,body,heading,line,stage,headline,verb,target,count,activity,result,status,label:null,active:null,
+    shortcut:null,shortcutKey:null}
 }
 
 function updateText(slot,text) {
   if (slot.textContent!==text) slot.textContent=text
   slot.hidden=!text
+}
+
+function updateHeadline(group,previous,label,count) {
+  const {line,stage,headline,verb,target}=group
+  const sameVerb=label && previous && label.verb===previous.verb
+  const changed=sameVerb ? label.target!==previous.target : Boolean(label || previous)
+  if (!changed && group.count.textContent===count) return
+  const move=changed && group.root.isConnected && !document.hidden && !prefersReducedMotion() &&
+    !group.root.closest('[data-chat-hidden],[data-tool-stopping]')
+  let incoming
+  if (move) {
+    // Keep the outgoing pixels out of layout and the accessibility tree. Output
+    // deltas never reach this path, so the current sweep and disclosure stay put.
+    const old=node('span','tool-history-previous')
+    old.setAttribute('aria-hidden','true')
+    old.dataset.verb=previous?.verb || group.count.textContent
+    old.dataset.target=previous?.target || ''
+    old.toggleAttribute('data-count',!previous)
+    const targetOnly=sameVerb && !headline.hasAttribute('data-arriving')
+    old.toggleAttribute('data-target-only',Boolean(targetOnly))
+    old.style.width=stage.getBoundingClientRect().width+'px'
+    incoming=targetOnly ? target : headline
+    const painted=getComputedStyle(incoming)
+    old.style.setProperty('--from-opacity',painted.opacity)
+    old.style.setProperty('--from-translate',painted.translate==='none' ? '0 0' : painted.translate)
+    if (!targetOnly && target.hasAttribute('data-arriving')) {
+      const paintedTarget=getComputedStyle(target)
+      old.style.setProperty('--target-opacity',paintedTarget.opacity)
+      old.style.setProperty('--target-translate',paintedTarget.translate)
+    }
+    stage.append(old)
+    // Restart just the incoming transition if another call arrived mid-fade.
+    // The outgoing layers continue from the opacity they had on screen.
+    headline.removeAttribute('data-arriving')
+    target.removeAttribute('data-arriving')
+    void incoming.offsetWidth
+    const exit=old.getAnimations()[0]
+    if (exit) void exit.finished.then(()=>old.remove(),()=>old.remove())
+    else old.remove()
+  }
+  updateText(verb,label?.verb || '')
+  updateText(target,label?.target || '')
+  if (target.title!==target.textContent) target.title=target.textContent
+  const countParent=label ? line : headline
+  if (group.count.parentElement!==countParent) countParent.append(group.count)
+  updateText(group.count,count)
+  if (incoming) {
+    incoming.setAttribute('data-arriving','')
+    const arrival=incoming.getAnimations()[0]
+    group.arrival=arrival
+    const clear=()=>{
+      if (group.arrival!==arrival) return
+      incoming.removeAttribute('data-arriving')
+      group.arrival=null
+    }
+    if (arrival) void arrival.finished.then(clear,clear)
+    else clear()
+  }
 }
 
 function updateHeading(group,total,counts,active) {
@@ -122,6 +186,7 @@ function updateHeading(group,total,counts,active) {
     if (count) outcomes.push(count+' '+(outcome==='error' && count>1 ? 'errors' : outcome))
   }
   const state=running ? 'running' : queued ? 'queued' : outcomes.length ? 'attention' : 'done'
+  const previous=group.label
   if (!active) group.label=null
   else if (active.title!==group.active?.title || active.detail!==group.active?.detail ||
     active.activityLabel?.verb!==group.active?.activityLabel?.verb ||
@@ -133,10 +198,7 @@ function updateHeading(group,total,counts,active) {
   const count=total+(total===1 ? ' tool call' : ' tool calls')
   const concurrency=[running>1 ? '+'+(running-1)+' running' : '',queued ? queued+' queued' : ''].filter(Boolean).join(' · ')
   const result=outcomes.join(' · ')
-  updateText(group.verb,verb)
-  updateText(group.target,target)
-  if (group.target.title!==target) group.target.title=target
-  updateText(group.count,count)
+  updateHeadline(group,previous,group.label,count)
   updateText(group.activity,concurrency)
   updateText(group.result,result)
   const label=[verb && [verb,target].filter(Boolean).join(' '),count,
