@@ -144,10 +144,8 @@ test('a question and document keep captured code when Git advances or the source
     await page.getByRole('button',{name:'Send message'}).click()
     await page.getByText('Drafted the design with captured code evidence.').waitFor()
     await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
-    await page.locator('#document-changes').click()
-    await page.getByRole('button',{name:'Accept all',exact:true}).click()
-    await page.getByRole('button',{name:'Commit version',exact:true}).click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    assert.equal(await page.locator('#document-changes').isVisible(),false)
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const references=page.getByRole('button',{name:'Source 1, '+file+':3–6 (scheduleRetry)',exact:true})
     const observed=references.first(), proposed=references.last()
     const dirty=page.getByRole('button',{name:/Source 2, src\/retry \[worker\]\.js:1–6/})
@@ -344,13 +342,11 @@ test('agents capture code evidence autonomously and export portable citations to
     await page.getByRole('button',{name:'Send message'}).click()
     await page.getByText('Captured verified evidence autonomously and drafted the audit.').waitFor()
     await page.getByRole('heading',{name:'Autonomous retry audit'}).waitFor()
-    await page.locator('#document-changes').click()
-    await page.getByRole('button',{name:'Accept all',exact:true}).click()
-    await page.getByRole('button',{name:'Commit version',exact:true}).click()
-    await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+    assert.equal(await page.locator('#document-changes').isVisible(),false)
+    await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
 
     const sourceCheck=page.getByRole('button',{name:'2 sources',exact:true})
-    const sourcesPanel=page.getByRole('dialog',{name:'Sources · Version 2',exact:true})
+    const sourcesPanel=page.getByRole('dialog',{name:'Sources · Version 1',exact:true})
     assert.equal(await sourcesPanel.isVisible(),false)
     await sourceCheck.click()
     await sourcesPanel.getByRole('status').getByText('All 2 sources match.',{exact:true}).waitFor()
@@ -383,14 +379,14 @@ test('agents capture code evidence autonomously and export portable citations to
     await page.bringToFront()
     await page.getByRole('button',{name:'Export to Google Docs'}).click()
     const copyDialog=page.getByRole('dialog',{name:'Copy for Google Docs'})
-    await copyDialog.getByText('Autonomous retry audit · Version 2',{exact:true}).waitFor()
+    await copyDialog.getByText('Autonomous retry audit · Version 1',{exact:true}).waitFor()
     const appendixBox=copyDialog.getByRole('checkbox',{name:/Include source evidence appendix \(1 local capture\)/})
     await appendixBox.waitFor()
     assert.equal(await appendixBox.isChecked(),true)
 
     const pasteCopy=async()=>{
       await copyDialog.getByRole('button',{name:'Copy version',exact:true}).click()
-      await copyDialog.getByText('Version 2 copied.',{exact:true}).waitFor()
+      await copyDialog.getByText('Version 1 copied.',{exact:true}).waitFor()
       await receiver.bringToFront()
       const box=receiver.locator('#paste')
       await box.evaluate(node=>{node.replaceChildren();window.pasted=null})
@@ -422,7 +418,7 @@ test('agents capture code evidence autonomously and export portable citations to
     const saveDialog=page.locator('#repository-save')
     await saveDialog.getByLabel('New Markdown path').fill('docs/retry-audit.md')
     await saveDialog.getByRole('button',{name:'Save Markdown',exact:true}).click()
-    await saveDialog.getByText('Saved version 2 to docs/retry-audit.md.').waitFor()
+    await saveDialog.getByText('Saved version 1 to docs/retry-audit.md.').waitFor()
     await saveDialog.getByRole('button',{name:'Close repository save'}).click()
 
     const savedMarkdown=await readFile(join(folder,'docs/retry-audit.md'),'utf8')
@@ -432,7 +428,7 @@ test('agents capture code evidence autonomously and export portable citations to
 
     // Re-checking save status reports exact match.
     await page.getByRole('button',{name:'Save to repository'}).click()
-    await saveDialog.getByText('Version 2 matches the repository file.').waitFor()
+    await saveDialog.getByText('Version 1 matches the repository file.').waitFor()
     await saveDialog.getByRole('button',{name:'Close repository save'}).click()
 
     // Delete the original committed file in Git, then reopen saved Markdown in a brand-new chat.

@@ -2068,10 +2068,14 @@ pub fn dispatch(
                 | Command::SetWorkspacePref { .. }
                 | Command::SetAgentSetting { .. }
         );
+        let upsert_harness = matches!(
+            &request,
+            Command::UpsertSession { session }
+                if session.get("harness").and_then(Value::as_str).is_some()
+        );
         let snapshot = matches!(
             &request,
             Command::SetDocumentHarness { .. }
-                | Command::UpsertSession { .. }
                 | Command::SaveChat { .. }
                 | Command::ManageSession { .. }
                 | Command::OpenRepoDocument { .. }
@@ -2089,6 +2093,7 @@ pub fn dispatch(
                 }
         );
         let result = dispatch_workspace(root, state, w, session_id, request)?;
+        let snapshot = snapshot || (upsert_harness && result["started"] != true);
         if queue_changed {
             match folders(root).and_then(|db| {
                 let revision = session_store::chat_revision(&db, session_id)?;

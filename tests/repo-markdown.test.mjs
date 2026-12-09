@@ -610,7 +610,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       const state=call('read_artifact')
       const ev=evidenceId
         ? call('inspect_code_evidence',{id:evidenceId})
-        : call('capture_code_evidence',{path:'src/worker.js',start_line:1,end_line:1,summary:'Worker retry cap'})
+        : call('capture_code_evidence',{path:'src/worker.js',start_line:1,end_line:1})
       const citation=' '+ev.citation
       call('suggest_changes',{
         base_version_id:state.version,

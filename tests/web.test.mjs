@@ -2593,7 +2593,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       await viewer.waitFor({state:'hidden'})
       assert.equal(await page.locator('#messages').getByText('Proposed the delivery design.',{exact:true}).count(),1)
       assert.equal(await prompt.inputValue(),draft)
-      assert.match(await page.locator('#chat-references').innerText(),/delivery\.js/)
+      assert.match(await page.locator('#chat-references').innerText(),/Retry from the delivery queue/)
       const stale=await launch(command)
       assert.deepEqual(await stale.exited,[1,null])
       assert.match(stale.stderr(),/This handoff ended/)
