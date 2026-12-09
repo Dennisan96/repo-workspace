@@ -925,7 +925,7 @@ function makeView(record) {
     },
     editFeedback,
   })
-  const codeEvidence=mountCodeEvidence(root,{call,attach:attachReference,folder:()=>record.folder,
+  const codeEvidence=mountCodeEvidence(root,{call,
     documentId:()=>artifact?.docId,viewedCitation:()=>artifact?.viewedCitation})
   const separator=/** @type {HTMLElement} */ (root.querySelector('.pane-separator'))
   const splitGraph=el('graph')
@@ -1148,7 +1148,6 @@ function makeView(record) {
       documentReady:!artifact.busy,
     })
     if (folderStale) existingSessions?.close()
-    codeEvidence.setAvailability(bound && !archived && !folderStale,chat.busy || choosing || initializing)
     const feedbackEditDirty=artifact.feedbackEditDirty
     el('feedback-edit-status').hidden=!feedbackEditDirty
     const blocked=archived || folderStale || !agent || !chat.canSubmit || choosing || initializing || artifact.savingFeedback || feedbackEditDirty

@@ -121,14 +121,15 @@
       clamp(18px, 6cqw, 58px) 84px;
   }
 
-  #doc-title { padding-bottom: calc(var(--space-pad) + 4px); }
+  #doc-title { padding-bottom: var(--space-pad); }
 
-  .document h1 {
+  #doc-title h1 {
     margin-top: 0;
     margin-bottom: 12px;
-    font-size: clamp(32px, 7cqw, 54px);
-    font-weight: 530;
-    line-height: 1.08;
+    font-size: clamp(22px, 3cqw, 28px);
+    font-weight: 560;
+    line-height: 1.18;
+    letter-spacing: -.025em;
   }
 
   #document-path { padding: 0; background: transparent; }
@@ -136,15 +137,14 @@
 
   #body {
     margin-top: calc(var(--space-pad) + 4px);
-    font-size: clamp(16px, 2.6cqw, 19px);
+    font-size: clamp(14.5px, 1.6cqw, 16px);
     line-height: 1.62;
   }
 
   #body :is(h1,h2,h3,h4,h5,h6) {
-    font-size: 1.23em;
-    font-weight: 650;
     letter-spacing: -.025em;
   }
+  #body :is(h1,h2,h3) { font-weight: 650; }
 
   #body .workspace-diagram { font-family: var(--font-ui); }
 
