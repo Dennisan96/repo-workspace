@@ -115,7 +115,15 @@ pub struct Start {
     pub after_turn: Option<Box<dyn FnOnce() + Send>>,
 }
 
+#[cfg(test)]
 pub fn start(start: Start) -> Result<Handle> {
+    start_with_accept(start, None)
+}
+
+pub fn start_with_accept(
+    start: Start,
+    after_accept: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Handle> {
     let run_id = start
         .snapshot
         .turn
@@ -130,7 +138,13 @@ pub fn start(start: Start) -> Result<Handle> {
     let worker = thread::Builder::new()
         .name("agent-turn".into())
         .spawn(move || {
-            if let Err(error) = run(start, worker_events, receiver, worker_shutdown) {
+            if let Err(error) = run(
+                start,
+                worker_events,
+                receiver,
+                worker_shutdown,
+                after_accept,
+            ) {
                 eprintln!("Agent turn could not save state: {error}");
             }
         })?;
@@ -147,6 +161,7 @@ fn run(
     events: SyncSender<Event>,
     receiver: Receiver<Event>,
     shutdown: Arc<AtomicBool>,
+    after_accept: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<()> {
     let Start {
         db,
@@ -198,6 +213,7 @@ fn run(
         writer: None,
         stopping: None,
         pending_steer_item: None,
+        after_accept,
         trace: None,
     };
     // Keep the claim through both child teardown (including error paths) and persistence.
@@ -250,6 +266,7 @@ struct Worker {
     writer: Option<SyncSender<Value>>,
     stopping: Option<Instant>,
     pending_steer_item: Option<Value>,
+    after_accept: Option<Box<dyn FnOnce() + Send>>,
     trace: Option<trace::Trace>,
 }
 
@@ -554,6 +571,7 @@ impl Worker {
         }
         let mut writes = Vec::new();
         let mut outputs = Vec::new();
+        let mut accepted = false;
         for action in actions {
             match action {
                 Action::Write(message) => writes.push(message),
@@ -565,9 +583,11 @@ impl Worker {
                     self.snapshot.identify(id, &self.harness, self.external);
                 }
                 Action::Commands(commands) => self.snapshot.chat["commands"] = commands,
-                Action::Accepted => self
-                    .pending
-                    .extend(self.snapshot.accept(&self.harness, self.external)),
+                Action::Accepted => {
+                    accepted = true;
+                    self.pending
+                        .extend(self.snapshot.accept(&self.harness, self.external));
+                }
                 Action::SteerAccepted { id } => {
                     if self.matches_pending_steer(&id) {
                         let item = self.pending_steer_item.take().expect("pending steer item");
@@ -664,6 +684,11 @@ impl Worker {
         // Journal intent before provider writes. Persist a closed request before its
         // reply can reach the harness, so a duplicate answer cannot be delivered.
         self.commit_with_output(&outputs)?;
+        if accepted {
+            if let Some(after_accept) = self.after_accept.take() {
+                after_accept();
+            }
+        }
         if self.snapshot.active() {
             for message in writes {
                 let writer = self.writer.as_ref().expect("active agent writer");

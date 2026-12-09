@@ -18,6 +18,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ pub struct Workspace {
 pub struct SessionRegistry {
     pub chat_updates: Arc<Publisher>,
     sessions: Mutex<Option<HashMap<String, Arc<Session>>>>,
+    harness_settings: HarnessSettingsCache,
 }
 
 #[derive(Default)]
@@ -101,6 +103,7 @@ impl Default for SessionRegistry {
         Self {
             sessions: Mutex::new(Some(HashMap::new())),
             chat_updates: Arc::default(),
+            harness_settings: HarnessSettingsCache::default(),
         }
     }
 }
@@ -809,11 +812,11 @@ pub enum Command {
         session: Value,
     },
     ReadAgentSettings {
-        binding: FolderBinding,
+        binding: Option<FolderBinding>,
         harness: String,
     },
     SetAgentSetting {
-        binding: FolderBinding,
+        binding: Option<FolderBinding>,
         harness: String,
         field: String,
         value: Option<String>,
@@ -876,7 +879,9 @@ pub enum Command {
     },
     ListHarnessSettings {
         harness: String,
-        binding: FolderBinding,
+        binding: Option<FolderBinding>,
+        #[serde(default)]
+        force: bool,
     },
     ListExternalSessions {
         harness: String,
@@ -1085,7 +1090,91 @@ pub fn repository_request(
     }))
 }
 
-pub struct ProviderRequest {
+const HARNESS_SETTINGS_TTL: Duration = Duration::from_secs(300);
+type HarnessSettingsKey = (ProviderKind, Option<FolderBinding>);
+
+#[derive(Default)]
+struct HarnessSettingsCache(Mutex<HashMap<HarnessSettingsKey, (Instant, Value)>>);
+
+impl HarnessSettingsCache {
+    fn get(&self, key: &HarnessSettingsKey) -> Option<Value> {
+        let cache = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        cache
+            .get(key)
+            .filter(|(time, _)| time.elapsed() < HARNESS_SETTINGS_TTL)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn insert(&self, key: HarnessSettingsKey, value: Value) {
+        let mut cache = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        cache.retain(|_, (time, _)| time.elapsed() < HARNESS_SETTINGS_TTL);
+        if cache.len() >= 128 && !cache.contains_key(&key) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (time, _))| *time)
+                .map(|(key, _)| key.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, (Instant::now(), value));
+    }
+}
+
+pub enum ProviderRequest {
+    Settings(SettingsRequest),
+    Bound(BoundProviderRequest),
+}
+
+pub struct SettingsRequest {
+    state: Shared,
+    key: HarnessSettingsKey,
+    force: bool,
+}
+
+impl ProviderRequest {
+    pub fn cached_settings(&self) -> Option<Value> {
+        match self {
+            Self::Settings(request) if !request.force => {
+                request.state.harness_settings.get(&request.key)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn run(self) -> Result<Value, String> {
+        if let Some(cached) = self.cached_settings() {
+            return Ok(cached);
+        }
+        match self {
+            Self::Settings(request) => request.discover().map_err(|err| err.to_string()),
+            Self::Bound(request) => request.run(),
+        }
+    }
+}
+
+impl SettingsRequest {
+    fn discover(self) -> Result<Value> {
+        let (kind, binding) = &self.key;
+        let folder = if let Some(binding) = binding {
+            let folder = PathBuf::from(&binding.folder);
+            require_folder(&folder, &binding.identity)?;
+            folder
+        } else {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_dir())
+                .unwrap_or_else(std::env::temp_dir)
+        };
+        let value = kind.discover_settings(&folder, binary)?;
+        if value["modelOptions"].is_array() {
+            self.state.harness_settings.insert(self.key, value.clone());
+        }
+        Ok(value)
+    }
+}
+
+pub struct BoundProviderRequest {
     root: PathBuf,
     session: String,
     binding: FolderBinding,
@@ -1095,7 +1184,6 @@ pub struct ProviderRequest {
 
 enum ProviderQuery {
     Commands(String),
-    Settings(String),
     ExternalSessions {
         harness: String,
         upstream_id: Option<String>,
@@ -1113,8 +1201,8 @@ enum ProviderQuery {
     },
 }
 
-impl ProviderRequest {
-    pub fn run(self) -> Result<Value, String> {
+impl BoundProviderRequest {
+    fn run(self) -> Result<Value, String> {
         let folder = Path::new(&self.binding.folder);
         let identity = &self.binding.identity;
         require_folder(folder, identity).map_err(|err| err.to_string())?;
@@ -1123,11 +1211,6 @@ impl ProviderRequest {
                 let kind =
                     ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
                 kind.discover_commands(folder, binary)
-            }
-            ProviderQuery::Settings(harness) => {
-                let kind =
-                    ProviderKind::try_from(harness.as_str()).map_err(|error| anyhow!(error))?;
-                kind.discover_settings(folder, binary)
             }
             ProviderQuery::ExternalSessions {
                 harness,
@@ -1201,12 +1284,32 @@ pub fn bound_provider_request(
     session_id: &str,
     command: &Command,
 ) -> Option<Result<ProviderRequest, String>> {
+    if let Command::ListHarnessSettings {
+        harness,
+        binding,
+        force,
+    } = command
+    {
+        return Some((|| {
+            ensure_id(session_id).map_err(|err| err.to_string())?;
+            let kind = ProviderKind::try_from(harness.as_str())?;
+            if let Some(binding) = binding {
+                with(state, session_id, |workspace| {
+                    workspace.refresh_binding(root, session_id)?;
+                    workspace.visible_folder(binding)?;
+                    Ok(())
+                })?;
+            }
+            Ok(ProviderRequest::Settings(SettingsRequest {
+                state: state.clone(),
+                key: (kind, binding.clone()),
+                force: *force,
+            }))
+        })());
+    }
     let (kind, binding) = match command {
         Command::ListHarnessCommands { harness, binding } => {
             (ProviderQuery::Commands(harness.clone()), binding)
-        }
-        Command::ListHarnessSettings { harness, binding } => {
-            (ProviderQuery::Settings(harness.clone()), binding)
         }
         Command::ListExternalSessions {
             harness,
@@ -1279,13 +1382,13 @@ pub fn bound_provider_request(
     Some(with(state, session_id, |w| {
         w.refresh_binding(root, session_id)?;
         w.visible_folder(binding)?;
-        Ok(ProviderRequest {
+        Ok(ProviderRequest::Bound(BoundProviderRequest {
             root: root.to_path_buf(),
             session: session_id.to_owned(),
             binding: binding.clone(),
             updates: state.chat_updates.clone(),
             kind,
-        })
+        }))
     }))
 }
 
@@ -1426,23 +1529,99 @@ fn submit(
             }
         }
     };
-    w.turn = Some(session_runtime::start(session_runtime::Start {
-        db,
-        updates: state.chat_updates.clone(),
-        root: root.to_owned(),
-        session: session.to_owned(),
-        harness: submission.harness,
-        external,
-        prompt: submission.prompt,
-        provider,
-        command,
-        snapshot,
-        claims: (claim, native_claim),
-        after_turn: Some(Box::new(after_turn)),
-        folder,
-        identity,
-    })?);
+    let after_accept = if !external
+        && resume.is_none()
+        && !current.chat["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["kind"] == "user"))
+        && current.turn.as_ref().is_none_or(|turn| !turn.accepted)
+        && current.chat["documentOnly"] != true
+        && session_store::auto_thread_titles(&db).unwrap_or(false)
+        && matches!(kind, ProviderKind::Claude | ProviderKind::Codex)
+    {
+        let item = &submission.user_item;
+        let message = item["displayText"]
+            .as_str()
+            .or_else(|| item["text"].as_str())
+            .unwrap_or_default();
+        let message: String = message.trim().chars().take(1200).collect();
+        (!message.is_empty())
+            .then(|| title_on_accept(root, state, session, kind, &submission.binding, message))
+    } else {
+        None
+    };
+    w.turn = Some(session_runtime::start_with_accept(
+        session_runtime::Start {
+            db,
+            updates: state.chat_updates.clone(),
+            root: root.to_owned(),
+            session: session.to_owned(),
+            harness: submission.harness,
+            external,
+            prompt: submission.prompt,
+            provider,
+            command,
+            snapshot,
+            claims: (claim, native_claim),
+            after_turn: Some(Box::new(after_turn)),
+            folder,
+            identity,
+        },
+        after_accept,
+    )?);
     Ok(initial)
+}
+
+fn title_on_accept(
+    root: &Path,
+    state: &Shared,
+    session: &str,
+    kind: ProviderKind,
+    binding: &FolderBinding,
+    message: String,
+) -> Box<dyn FnOnce() + Send> {
+    let root = root.to_owned();
+    let state = Arc::downgrade(state);
+    let session = session.to_owned();
+    let binding = binding.clone();
+    Box::new(move || {
+        crate::provider::title_gen::enqueue(Box::new(move || {
+            let run = || -> Result<()> {
+                let Some(state) = state.upgrade() else {
+                    return Ok(());
+                };
+                let mut db = folders(&root)?;
+                if !session_store::can_generate_title(&db, &session)? {
+                    return Ok(());
+                }
+                let folder = Path::new(&binding.folder);
+                require_folder(folder, &binding.identity)?;
+                let models = state
+                    .harness_settings
+                    .get(&(kind, Some(binding.clone())))
+                    .or_else(|| state.harness_settings.get(&(kind, None)))
+                    .unwrap_or(Value::Null);
+                let exe = binary(kind)?;
+                let Some(title) =
+                    crate::provider::title_gen::generate(kind, &exe, folder, &models, &message)
+                else {
+                    return Ok(());
+                };
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let saved = session_store::can_generate_title(&tx, &session)?
+                    && session_store::set_generated_title(&tx, &session, &title)?;
+                let revision = session_store::chat_revision(&tx, &session)?;
+                tx.commit()?;
+                if saved {
+                    state
+                        .chat_updates
+                        .invalidate(&session, revision, Scope::Catalog);
+                }
+                Ok(())
+            };
+            let _ = run();
+        }));
+    })
 }
 
 fn continue_followup(root: &Path, state: &Shared, session: &str) {
@@ -1884,10 +2063,13 @@ pub fn dispatch(
                 | Command::UpsertSession { .. }
                 | Command::SaveChat { .. }
                 | Command::MigrateClientState { .. }
+                | Command::SetWorkspacePref { .. }
+                | Command::SetAgentSetting { .. }
         );
         let snapshot = matches!(
             &request,
             Command::SetDocumentHarness { .. }
+                | Command::UpsertSession { .. }
                 | Command::SaveChat { .. }
                 | Command::ManageSession { .. }
                 | Command::OpenRepoDocument { .. }
@@ -2240,11 +2422,18 @@ fn dispatch_workspace(
             Ok(result)
         }
         Command::UpsertSession { session } => {
-            session_store::upsert_session(&folders(root)?, session_id, &session)
+            let mut db = folders(root)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let record = session_store::upsert_session(&tx, session_id, &session)?;
+            tx.commit()?;
+            Ok(record)
         }
-        Command::ReadAgentSettings { binding, harness } => {
-            session_store::read_agent_settings(&folders(root)?, session_id, &binding, &harness)
-        }
+        Command::ReadAgentSettings { binding, harness } => session_store::read_agent_settings(
+            &folders(root)?,
+            session_id,
+            binding.as_ref(),
+            &harness,
+        ),
         Command::SetAgentSetting {
             binding,
             harness,
@@ -2254,7 +2443,7 @@ fn dispatch_workspace(
             session_store::set_agent_setting(
                 &mut folders(root)?,
                 session_id,
-                &binding,
+                binding.as_ref(),
                 &harness,
                 &field,
                 value.as_deref(),

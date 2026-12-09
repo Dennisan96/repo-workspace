@@ -40,8 +40,8 @@ fn respond(id: Value, result: Result<Value, String>) -> Result<()> {
     })
 }
 
-fn provider_worker() -> SyncSender<(Value, ProviderRequest)> {
-    let (send, jobs) = sync_channel::<(Value, ProviderRequest)>(1);
+fn provider_worker(capacity: usize) -> SyncSender<(Value, ProviderRequest)> {
+    let (send, jobs) = sync_channel::<(Value, ProviderRequest)>(capacity);
     std::thread::spawn(move || {
         for (id, job) in jobs {
             if respond(id, job.run()).is_err() {
@@ -97,6 +97,7 @@ struct Dispatcher {
     root: std::path::PathBuf,
     state: Shared,
     discovery: SyncSender<(Value, ProviderRequest)>,
+    settings: SyncSender<(Value, ProviderRequest)>,
     handoffs: SyncSender<(Value, ProviderRequest)>,
     repository: SessionWorkers,
 }
@@ -111,6 +112,11 @@ impl Dispatcher {
         {
             let (worker, label) = if matches!(&req.request, Command::NativeHandoff { .. }) {
                 (&self.handoffs, "Terminal handoff")
+            } else if matches!(&req.request, Command::ListHarnessSettings { .. }) {
+                if let Some(value) = job.as_ref().ok().and_then(ProviderRequest::cached_settings) {
+                    return respond(id, Ok(value));
+                }
+                (&self.settings, "Harness settings discovery")
             } else {
                 (&self.discovery, "Session discovery")
             };
@@ -180,8 +186,9 @@ pub fn serve(root: &Path) -> Result<()> {
     let dispatch = Dispatcher {
         root: root.to_owned(),
         state: state.clone(),
-        discovery: provider_worker(),
-        handoffs: provider_worker(),
+        discovery: provider_worker(1),
+        settings: provider_worker(32),
+        handoffs: provider_worker(1),
         repository: SessionWorkers::default(),
     };
     let workers = SessionWorkers::default();
