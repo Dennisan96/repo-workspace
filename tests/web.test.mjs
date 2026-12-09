@@ -2389,13 +2389,9 @@ test('terminal handoff keeps the saved provider conversation, document and draft
         assert.equal(await page.locator('#messages').getByText('Proposed the delivery design.',{exact:true}).count(),1)
       }
 
-      await prompt.fill('Draft for '+provider+' with evidence')
-      await button(page,'Attach code evidence').click()
-      const evidence=page.getByRole('dialog',{name:/code evidence/i})
-      await evidence.getByLabel('File relative to session folder').fill('delivery.js')
-      await button(evidence,'Inspect file').click()
-      await button(evidence,'Add to question').click()
-      await evidence.waitFor({state:'hidden'})
+      await prompt.fill('Draft for '+provider+' with reference ')
+      await page.locator('#body').getByText('Retry from the delivery queue.').click()
+      await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat',exact:true}).click()
       const draft=await prompt.inputValue()
       assert.match(draft,/\[@1\]/)
 

@@ -608,11 +608,10 @@ createInterface({input:process.stdin}).on('line',line=>{
       const commentId=text.match(/Comment ID: ([a-f0-9-]{36})/)?.[1]
       const evidenceId=text.match(/Code evidence ID: ([a-f0-9]{64})/)?.[1]
       const state=call('read_artifact')
-      let citation=''
-      if(evidenceId){
-        const ev=call('inspect_code_evidence',{id:evidenceId})
-        citation=' '+ev.citation
-      }
+      const ev=evidenceId
+        ? call('inspect_code_evidence',{id:evidenceId})
+        : call('capture_code_evidence',{path:'src/worker.js',start_line:1,end_line:1,summary:'Worker retry cap'})
+      const citation=' '+ev.citation
       call('suggest_changes',{
         base_version_id:state.version,
         operation_id:'codex-edit-'+state.version,
@@ -680,18 +679,11 @@ createInterface({input:process.stdin}).on('line',line=>{
     await chooseWorkspacePath(page,repo)
     await page.locator('#repo').getByText(basename(repo),{exact:true}).waitFor()
 
-    // Chat 1 (Codex): open docs/spec.md, attach code evidence, leave a comment, and commit Version 2.
+    // Chat 1 (Codex): open docs/spec.md, leave a comment, and commit Version 2 with agent-captured code evidence.
     await getButton(page,'Repository documents').click()
     await page.getByRole('button',{name:/Shared Spec.*docs\/spec\.md/}).click()
     await page.getByRole('heading',{name:'Shared Spec',exact:true}).waitFor()
-
-    await getButton(page,'Attach code evidence').click()
     const evidenceModal=page.getByRole('dialog',{name:/code evidence/i})
-    await evidenceModal.getByLabel('File relative to session folder').fill(codePath)
-    await evidenceModal.getByRole('button',{name:'Inspect file'}).click()
-    await evidenceModal.getByText('MAX_ATTEMPTS = 5').waitFor()
-    await evidenceModal.getByRole('button',{name:'Add to question'}).click()
-    await evidenceModal.waitFor({state:'hidden'})
 
     await page.locator('#body').getByText('Initial spec.',{exact:true}).click()
     await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
