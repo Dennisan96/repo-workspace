@@ -168,8 +168,8 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
     let label = json!({"type":"string","maxLength":diagram::MAX_LABEL});
     let replies = json!({"type":"array","maxItems":16,"items":{"type":"object","required":["comment_id","reply"],"additionalProperties":false,"properties":{"comment_id":{"type":"string"},"reply":{"type":"string","maxLength":4000}}}});
     let version = json!({"type":"integer","minimum":1,"description":"Copy version from read_artifact, or the version identified by the user's reference."});
-    let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact."});
-    let operation = json!({"type":"string","description":"A unique name for this proposal. Use the same value when retrying it."});
+    let proposal = json!({"type":"integer","minimum":1,"description":"For an uncommitted draft, copy base_proposal_id from the reference or initial_proposal_id from read_artifact. Omit for committed content."});
+    let operation = json!({"type":"string","description":"A unique ID for this operation. Reuse it only to retry the same arguments."});
     let flow = flow_diagram_schema(&id, &label);
     let diagram = diagram_schema(&flow, &id, &label);
     let mut add_node = flow["properties"]["nodes"]["items"].clone();
@@ -220,8 +220,8 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         ]
     });
     let mut list = json!([
-        {"name":"create_document","description":"Open a new editable document in the side panel. Supply its title and complete Markdown body. For a standalone diagram, include a workspace-diagram fence in the body.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":operation}}},
-        {"name":"read_artifact","description":"Read a document, its version, and pending proposals. Markdown documents include source with a section outline and numbered lines usable with patch_document. For a fresh draft, source identifies the initial proposal as its base. Returns null when no document is pinned.","annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":{"type":"object","additionalProperties":false,"properties":{"doc_id":doc_id}}},
+        {"name":"create_document","description":"Commit version 1 of a new document and open it in the side panel. Supply the title and complete Markdown body. Include workspace-diagram fences in technical designs. Use sequence for API calls and failure paths, ER for typed schemas and cardinalities, class for service interfaces, state for lifecycles, and flow for grouped architecture with a main path and failure or retry branches.","inputSchema":{"type":"object","required":["title","markdown","operation_id"],"additionalProperties":false,"properties":{"title":{"type":"string","maxLength":512},"markdown":{"type":"string"},"operation_id":operation}}},
+        {"name":"read_artifact","description":"Read a document, its version, and pending proposals. Markdown documents include source with a section outline and numbered lines usable with patch_document. For an older uncommitted document, source identifies the initial proposal as its base. Returns null when no document is pinned.","annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":{"type":"object","additionalProperties":false,"properties":{"doc_id":doc_id}}},
         {"name":"patch_document","description":"Stage targeted edits to a Markdown document body without rewriting untouched sections. Supports one or more non-overlapping patches by exact unique anchor text, 1-indexed line range, or Markdown section heading, applied atomically against the base document.","inputSchema":{"type":"object","required":["base_version_id","operation_id","patches"],"additionalProperties":false,"properties":{
             "doc_id":doc_id,"base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
             "patches":{"type":"array","minItems":1,"maxItems":document_patch::MAX_PATCHES,"items":patch_item}
@@ -233,7 +233,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "base_proposal_id":proposal,"operation_id":operation,
             "comment_replies":replies,
             "edits":{"type":"array","items":{"type":"object","required":["target","value"],"properties":{"target":{"type":"string","description":"Use title or body for Markdown documents, or a field from an existing legacy diagram."},"value":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}]}}}}}}},
-        {"name":"suggest_diagram","description":"Stage a diagram edit for review. Supply exactly one of diagram, label_edit, or operations.","inputSchema":{"type":"object","required":["base_version_id","operation_id"],"additionalProperties":false,"oneOf":[{"required":["diagram"]},{"required":["label_edit"]},{"required":["operations"]}],"properties":{
+        {"name":"suggest_diagram","description":"Stage a diagram edit for review. Supply exactly one of diagram, label_edit, or operations. Choose sequence for APIs, ER for schemas, class for interfaces, state for lifecycles, or flow for grouped system architecture. Preserve stable IDs on updates.","inputSchema":{"type":"object","required":["base_version_id","operation_id"],"additionalProperties":false,"oneOf":[{"required":["diagram"]},{"required":["label_edit"]},{"required":["operations"]}],"properties":{
             "base_version_id":version,"base_proposal_id":proposal,"operation_id":operation,"comment_replies":replies,
             "doc_id":doc_id,
             "diagram":diagram,
@@ -286,7 +286,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
         list.as_array_mut().unwrap().push(json!({
             "name":"preview_diagram",
-            "description":"Preview a full diagram or the same operations and base you will pass to suggest_diagram. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. An open workspace window is optional. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
+            "description":"Preview a full diagram or the same operations and base you will pass to suggest_diagram. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. Before creating or updating a diagram, inspect the preview for clipped labels, crossings, and readable branches at panel width. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","additionalProperties":false,
                 "oneOf":[{"required":["diagram"],"not":{"anyOf":[{"required":["base_version_id"]},{"required":["base_proposal_id"]},{"required":["operations"]}]}},
@@ -1074,11 +1074,81 @@ mod tests {
     }
 
     #[test]
+    fn artifact_instructions_diagrams_validate() -> Result<()> {
+        let instructions = include_str!("artifact-instructions.txt");
+        assert_eq!(instructions.matches("```workspace-diagram\n").count(), 3);
+        diagram::validate_body(instructions)
+    }
+
+    #[test]
+    fn creation_receipt_is_committed_and_followup_tools_stage_review() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let mut run = |name: &str, arguments: Value| -> Result<Value> {
+            let output = tool_result(
+                &mut db,
+                "codex",
+                &json!({"name":name,"arguments":arguments}),
+                None,
+                None,
+            )?;
+            Ok(serde_json::from_str(
+                output["content"][0]["text"].as_str().unwrap(),
+            )?)
+        };
+        let receipt = run(
+            "create_document",
+            json!({
+                "title":"Delivery", "markdown":"Retry once.", "operation_id":"create"
+            }),
+        )?;
+        assert_eq!(receipt["status"], "committed");
+        assert_eq!(receipt["version"], 1);
+        assert!(receipt.get("review_location").is_none());
+        for (tool, args) in [
+            (
+                "patch_document",
+                json!({"patches":[{"kind":"anchor","find":"once","replace":"twice"}]}),
+            ),
+            (
+                "suggest_changes",
+                json!({"edits":[{"target":"title","value":"Retry policy"}]}),
+            ),
+            (
+                "suggest_diagram",
+                json!({"diagram":{"id":"delivery","nodes":[{"id":"a","label":"Intake"}],"edges":[]}}),
+            ),
+        ] {
+            let mut args = args;
+            args["base_version_id"] = json!(1);
+            args["operation_id"] = json!(tool);
+            let pending = run(tool, args)?;
+            assert_eq!(pending["status"], "pending");
+            assert_eq!(pending["base_version_id"], 1);
+            assert_eq!(pending["review_location"], "Document → Changes");
+        }
+        let doc = run("read_artifact", json!({}))?;
+        assert_eq!(
+            doc["fields"],
+            json!({"title":"Delivery","body":"Retry once."})
+        );
+        assert_eq!(doc["pending"].as_array().unwrap().len(), 3);
+        assert!(doc["initial_proposal_id"].is_null());
+        assert_eq!(
+            crate::review_queue::list(&db)?["changes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_turn_patches_its_pinned_document_after_the_chat_switches() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         session_store::ensure_schema(&db)?;
         for (id, title) in [("spec", "Shared Spec"), ("rollout", "Rollout Plan")] {
-            let created = store::create_document_in(
+            store::create_document_in(
                 &mut db,
                 id,
                 "/repo",
@@ -1087,7 +1157,6 @@ mod tests {
                 title,
                 "Original prose.",
             )?;
-            store::apply_in(&mut db, id, 1, &[created["proposal_id"].as_i64().unwrap()])?;
         }
         session_store::set_active_doc(&db, "chat", "spec")?;
         db.execute(
@@ -1100,7 +1169,7 @@ mod tests {
         let read = super::call(&mut db, "codex", &json!({"name":"read_artifact"}), turn)?;
         assert_eq!(read["fields"]["title"], "Shared Spec");
         let patch = json!({"name":"patch_document","arguments":{
-            "base_version_id":2,"operation_id":"turn-patch",
+            "base_version_id":1,"operation_id":"turn-patch",
             "patches":[{"kind":"anchor","find":"Original prose.","replace":"Revised prose."}]
         }});
         let staged = super::call(&mut db, "codex", &patch, turn)?;
@@ -1113,7 +1182,7 @@ mod tests {
         let version = store::apply_in(
             &mut db,
             "spec",
-            2,
+            1,
             &[staged["proposal_id"].as_i64().unwrap()],
         )?;
         assert_eq!(
@@ -1128,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_targets_are_bound_and_fresh_draft_source_is_patchable() -> Result<()> {
+    fn explicit_targets_are_bound_and_committed_source_is_patchable() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         session_store::ensure_schema(&db)?;
         db.execute("INSERT INTO bindings VALUES ('chat', '/repo')", [])?;
@@ -1188,13 +1257,17 @@ mod tests {
 
         let request = json!({"name":"read_artifact","arguments":{"doc_id":"target"}});
         let read = super::call(&mut db, "codex", &request, TURN)?;
-        assert_eq!(read["fields"]["body"], "");
+        assert!(read["fields"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Check queue size."));
         assert_eq!(read["source"]["base_version_id"], read["version"]);
         assert_eq!(
             read["source"]["base_proposal_id"],
             read["initial_proposal_id"]
         );
-        assert!(read["initial_proposal_id"].is_i64());
+        assert!(read["initial_proposal_id"].is_null());
+        assert_eq!(read["pending"], json!([]));
         assert_eq!(read["source"]["line_count"], 12);
         assert_eq!(
             read["source"]["outline"],
@@ -1227,8 +1300,9 @@ mod tests {
                 .contains("## Admission\r\nCheck the active count.\r\n")
         );
         patch["arguments"]["operation_id"] = json!("stale");
-        let err = super::call(&mut db, "codex", &patch, TURN).unwrap_err();
-        assert!(err.to_string().contains("The draft changed"), "{err}");
+        let stale = super::call(&mut db, "codex", &patch, TURN)?;
+        assert_eq!(stale["base_version_id"], 1);
+        store::dismiss_in(&db, "target", stale["proposal_id"].as_i64().unwrap())?;
         assert_eq!(
             store::snapshot_doc(&db, "target", false)?["pending"],
             json!([])
@@ -1238,7 +1312,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            0
         );
         assert_eq!(
             session_store::active_doc_id(&db, "chat")?.as_deref(),
@@ -1292,7 +1366,20 @@ mod tests {
             assert_eq!(counts(&db)?, (0, 0));
             db.execute_batch("DROP TRIGGER fail_attach;")?;
             let receipt = super::call(&mut db, "codex", &request, turn)?;
-            assert_eq!(receipt["status"], "pending");
+            if request["name"] == "create_document" {
+                assert_eq!(receipt["status"], "committed");
+                let mut conflict = request.clone();
+                for field in ["title", "markdown"] {
+                    conflict["arguments"][field] = json!("Other text");
+                    assert!(super::call(&mut db, "codex", &conflict, turn)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Operation ID already used"));
+                    conflict = request.clone();
+                }
+            } else {
+                assert_eq!(receipt["status"], "pending");
+            }
             assert_eq!(super::call(&mut db, "codex", &request, turn)?, receipt);
             assert_eq!(counts(&db)?, (1, 1));
             assert_eq!(
@@ -1539,8 +1626,14 @@ mod tests {
             r#"{"id":"delivery","nodes":[{"id":"a","label":"Router"},{"id":"b","label":"Worker"}],"edges":[{"id":"first","from":"a","to":"b","label":"Send"},{"id":"second","from":"a","to":"b","label":"Send"}]}"#,
             "\n```\n\nLog outcomes."
         );
-        let original = store::create_document(&mut db, "codex", "create", "Delivery", body)?
-            ["proposal_id"]
+        let original = store::create_legacy_document_draft(
+            &mut db,
+            store::DEFAULT_DOC,
+            "codex",
+            "create",
+            "Delivery",
+            body,
+        )?["proposal_id"]
             .as_i64()
             .unwrap();
         let mut change = json!({"name":"suggest_diagram_label","arguments":{
@@ -1615,8 +1708,7 @@ mod tests {
     #[test]
     fn suggest_and_preview_diagram_accept_the_same_flow_extensions() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
-        let created = store::create_document(&mut db, "codex", "create", "Flow", "Intro")?;
-        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        store::create_document(&mut db, "codex", "create", "Flow", "Intro")?;
         let graph = json!({
             "id":"delivery","type":"flow",
             "nodes":[{"id":"a","label":"Start","kind":"terminal"},{"id":"b","label":"Valid?","kind":"decision"}],
@@ -1625,7 +1717,7 @@ mod tests {
         });
         let suggestion = |diagram: &Value| {
             json!({"name":"suggest_diagram","arguments":{
-                "base_version_id":2,"operation_id":"flow-extensions","diagram":diagram
+                "base_version_id":1,"operation_id":"flow-extensions","diagram":diagram
             }})
         };
         preview_request(&db, None, json!({"diagram":graph}))?;
@@ -1662,8 +1754,7 @@ mod tests {
     #[test]
     fn sequence_and_state_share_tool_validation_and_stage_typed_diagrams() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
-        let created = store::create_document(&mut db, "codex", "create", "Diagrams", "Intro")?;
-        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        store::create_document(&mut db, "codex", "create", "Diagrams", "Intro")?;
         let listed = tools(true, true);
         let preview = listed
             .as_array()
@@ -1754,8 +1845,7 @@ mod tests {
     fn timeline_and_chart_suggestions_keep_the_discriminator_and_validate_components() -> Result<()>
     {
         let mut db = store::open(Path::new(":memory:"))?;
-        let created = store::create_document(&mut db, "codex", "create", "Rollout", "Intro")?;
-        store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        store::create_document(&mut db, "codex", "create", "Rollout", "Intro")?;
         let available = tools(true, false);
         let definitions = available.as_array().unwrap();
         let schema = |name| {
@@ -1799,7 +1889,7 @@ mod tests {
             preview_request(&db, None, json!({"diagram":diagram}))?;
             let suggestion = |graph: &Value, op: &str| {
                 json!({"name":"suggest_diagram","arguments":{
-                    "base_version_id":2,"operation_id":op,"diagram":graph
+                    "base_version_id":1,"operation_id":op,"diagram":graph
                 }})
             };
             let result = call(&mut db, "codex", &suggestion(&diagram, kind))?;
@@ -1841,9 +1931,7 @@ mod tests {
             "Intro.\r\n\r\n```workspace-diagram\r\n{graph}\r\n```  \r\n\r\nUnchanged.\n\n```workspace-diagram\n{}\n```",
             json!({"id":"other","nodes":[{"id":"x","label":"Outside"}],"edges":[]})
         );
-        let created = store::create_document(&mut db, "codex", "create", "Delivery", &before)?;
-        let initial = created["proposal_id"].as_i64().unwrap();
-        assert_eq!(store::apply(&mut db, 1, &[initial])?, 2);
+        store::create_document(&mut db, "codex", "create", "Delivery", &before)?;
         let operations = json!({"diagram_id":"delivery","edits":[
             {"op":"add_node","id":"c","label":"Buffer","kind":"decision","position":[-40,200]},
             {"op":"add_edge","id":"drain","from":"c","to":"b","label":"Drain","style":"dashed"},
@@ -1895,21 +1983,21 @@ mod tests {
         ] {
             let mut batch = operations.clone();
             batch["edits"].as_array_mut().unwrap().push(invalid);
-            let error = call(&mut db, "codex", &request(2, "batch", batch)).unwrap_err();
+            let error = call(&mut db, "codex", &request(1, "batch", batch)).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
         let mut wrong_graph = operations.clone();
         wrong_graph["diagram_id"] = json!("missing");
-        assert!(call(&mut db, "codex", &request(2, "batch", wrong_graph)).is_err());
+        assert!(call(&mut db, "codex", &request(1, "batch", wrong_graph)).is_err());
         assert_eq!(store::snapshot(&db)?["pending"], json!([]));
         assert_eq!(store::snapshot(&db)?["fields"]["body"], before);
 
-        let proposal = request(2, "batch", operations.clone());
+        let proposal = request(1, "batch", operations.clone());
         let staged = call(&mut db, "codex", &proposal)?;
         assert_eq!(call(&mut db, "codex", &proposal)?, staged);
         let mut changed = operations.clone();
         changed["edits"][0]["label"] = json!("Different buffer");
-        assert!(call(&mut db, "codex", &request(2, "batch", changed))
+        assert!(call(&mut db, "codex", &request(1, "batch", changed))
             .unwrap_err()
             .to_string()
             .contains("Operation ID already used"));
@@ -1919,8 +2007,8 @@ mod tests {
         assert_eq!(queue["changes"][0]["diagram"], true);
         let picks = serde_json::from_value(json!([{"proposal":id,"index":0}]))?;
         assert_eq!(
-            crate::review_queue::commit(&mut db, 2, "commit-batch", picks)?,
-            3
+            crate::review_queue::commit(&mut db, 1, "commit-batch", picks)?,
+            2
         );
         let snapshot = store::snapshot(&db)?;
         let body = snapshot["fields"]["body"].as_str().unwrap();
@@ -1944,13 +2032,13 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(revised)?, expected);
         assert_eq!(call(&mut db, "codex", &proposal)?["status"], "applied");
         assert!(
-            call(&mut db, "codex", &request(2, "stale", operations.clone()))
+            call(&mut db, "codex", &request(1, "stale", operations.clone()))
                 .unwrap_err()
                 .to_string()
                 .contains("document version changed")
         );
         assert!(
-            call(&mut db, "codex", &request(3, "duplicate-ids", operations))
+            call(&mut db, "codex", &request(2, "duplicate-ids", operations))
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate node ID")
@@ -1980,7 +2068,7 @@ mod tests {
                 "title":"Billing","markdown":"Billing design.","operation_id":"create"
             }}),
         )?;
-        let mut head = store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?;
+        let mut head = created["version"].as_i64().unwrap();
         for (kind, key) in [("er", "entities"), ("class", "classes")] {
             let schema = variants
                 .iter()
@@ -2047,31 +2135,28 @@ mod tests {
                 "title":"Delivery","markdown":"Two dispatch paths.","operation_id":"create"
             }}),
         )?;
-        assert_eq!(
-            store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?,
-            2
-        );
+        assert_eq!(created["version"], 1);
         let diagram = call(
             &mut db,
             "claude",
             &json!({"name":"suggest_diagram","arguments":{
-                "base_version_id":2,"operation_id":"diagram",
+                "base_version_id":1,"operation_id":"diagram",
                 "diagram":{"id":"delivery","nodes":[{"id":"a","label":"Router"},{"id":"b","label":"Worker"}],
                     "edges":[{"id":"first","from":"a","to":"b","label":"Send"},{"id":"second","from":"a","to":"b","label":"Send"}]}
             }}),
         )?;
         assert_eq!(
-            store::apply(&mut db, 2, &[diagram["proposal_id"].as_i64().unwrap()])?,
-            3
+            store::apply(&mut db, 1, &[diagram["proposal_id"].as_i64().unwrap()])?,
+            2
         );
 
         let label = json!({"name":"suggest_diagram","arguments":{
-            "base_version_id":3,"operation_id":"rename",
+            "base_version_id":2,"operation_id":"rename",
             "label_edit":{"diagram_id":"delivery","element_kind":"edge","element_id":"second","label":"Retry"},
             "comment_replies":[{"comment_id":"diagram-comment","reply":"Renamed this arrow."}]
         }});
         let ambiguous = json!({"name":"suggest_diagram","arguments":{
-            "base_version_id":3,"operation_id":"ambiguous", "diagram":{}, "label_edit":{}
+            "base_version_id":2,"operation_id":"ambiguous", "diagram":{}, "label_edit":{}
         }});
         assert_eq!(
             call(&mut db, "codex", &ambiguous).unwrap_err().to_string(),
@@ -2092,14 +2177,14 @@ mod tests {
 
         let picks = serde_json::from_value(json!([{"proposal":proposal,"index":0}]))?;
         assert_eq!(
-            crate::review_queue::commit(&mut db, 3, "review-rename", picks)?,
-            4
+            crate::review_queue::commit(&mut db, 2, "review-rename", picks)?,
+            3
         );
         let read = call(&mut db, "codex", &json!({"name":"read_artifact"}))?;
         assert_eq!(
             read["addressed_comments"],
             json!([{
-                "comment_id":"diagram-comment","version":4,"reply":"Renamed this arrow.","author":"codex",
+                "comment_id":"diagram-comment","version":3,"reply":"Renamed this arrow.","author":"codex",
                 "author_kind":"agent","source":"proposal"
             }])
         );
@@ -2152,13 +2237,10 @@ mod tests {
                 "title":"Delivery Spec","markdown":initial_body,"operation_id":"create-spec"
             }}),
         )?;
-        assert_eq!(
-            store::apply(&mut db, 1, &[created["proposal_id"].as_i64().unwrap()])?,
-            2
-        );
+        assert_eq!(created["version"], 1);
 
         let patch_req = json!({"name":"patch_document","arguments":{
-            "base_version_id":2,
+            "base_version_id":1,
             "operation_id":"targeted-multi-hunk",
             "comment_replies":[{"comment_id":"rev-1","reply":"Updated retry count, rollout, and risks."}],
             "patches":[
@@ -2170,7 +2252,7 @@ mod tests {
         }});
         let receipt = call(&mut db, "codex", &patch_req)?;
         assert_eq!(receipt["status"], "pending");
-        assert_eq!(receipt["base_version_id"], 2);
+        assert_eq!(receipt["base_version_id"], 1);
         // Idempotent retry while pending returns the exact same receipt.
         assert_eq!(call(&mut db, "codex", &patch_req)?, receipt);
 
@@ -2198,7 +2280,7 @@ mod tests {
             &mut db,
             "claude",
             &json!({"name":"patch_document","arguments":{
-                "base_version_id":2,
+                "base_version_id":1,
                 "operation_id":"claude-intro",
                 "patches":[{"kind":"line_range","start_line":1,"mode":"insert_after","content":"Status: Draft"}]
             }}),
@@ -2207,14 +2289,14 @@ mod tests {
         assert_eq!(
             crate::review_queue::commit(
                 &mut db,
-                2,
+                1,
                 "commit-claude",
                 serde_json::from_value(json!([{"proposal":other_id,"index":0}]))?
             )?,
-            3
+            2
         );
 
-        // All 4 hunks of the multi-hunk patch cleanly rebase onto version 3!
+        // All 4 hunks of the multi-hunk patch cleanly rebase onto version 2!
         let rebased = crate::review_queue::list(&db)?;
         let rebased_hunks = rebased["changes"].as_array().unwrap();
         assert_eq!(rebased_hunks.len(), 4);
@@ -2225,14 +2307,14 @@ mod tests {
         assert_eq!(
             crate::review_queue::commit(
                 &mut db,
-                3,
+                2,
                 "commit-half",
                 serde_json::from_value(json!([
                     {"proposal":proposal_id,"index":0},
                     {"proposal":proposal_id,"index":1}
                 ]))?
             )?,
-            4
+            3
         );
         // Comment reply is not published until the remaining hunks are also committed.
         assert_eq!(store::snapshot(&db)?["addressed_comments"], json!([]));
@@ -2244,14 +2326,14 @@ mod tests {
         assert_eq!(
             crate::review_queue::commit(
                 &mut db,
-                4,
+                3,
                 "commit-rest",
                 serde_json::from_value(json!([
                     {"proposal":rem_proposal,"index":0},
                     {"proposal":rem_proposal,"index":1}
                 ]))?
             )?,
-            5
+            4
         );
 
         let final_doc = call(&mut db, "codex", &json!({"name":"read_artifact"}))?;
@@ -2265,7 +2347,7 @@ mod tests {
         assert_eq!(
             final_doc["addressed_comments"],
             json!([{
-                "comment_id":"rev-1","version":5,"reply":"Updated retry count, rollout, and risks.","author":"codex",
+                "comment_id":"rev-1","version":4,"reply":"Updated retry count, rollout, and risks.","author":"codex",
                 "author_kind":"agent","source":"proposal"
             }])
         );
@@ -2273,12 +2355,12 @@ mod tests {
         // Idempotent retry after commit returns applied status.
         assert_eq!(call(&mut db, "codex", &patch_req)?["status"], "applied");
 
-        // Stale anchor against version 5 fails cleanly with an actionable error.
+        // Stale anchor against version 4 fails cleanly with an actionable error.
         let stale = call(
             &mut db,
             "codex",
             &json!({"name":"patch_document","arguments":{
-                "base_version_id":5,
+                "base_version_id":4,
                 "operation_id":"stale-anchor",
                 "patches":[{"kind":"anchor","find":"Retry three times","replace":"Retry six times"}]
             }}),
@@ -2293,12 +2375,13 @@ mod tests {
     fn patch_document_supports_draft_chaining_and_retires_ancestors_on_commit() -> Result<()> {
         let mut db = store::open(Path::new(":memory:"))?;
         let draft_body = "# Plan\n\n## Goals\n\nShip v1.\n\n## Timeline\n\nWeek 1.\n";
-        let initial = call(
+        let initial = store::create_legacy_document_draft(
             &mut db,
+            store::DEFAULT_DOC,
             "codex",
-            &json!({"name":"create_document","arguments":{
-                "title":"Plan","markdown":draft_body,"operation_id":"draft-0"
-            }}),
+            "draft-0",
+            "Plan",
+            draft_body,
         )?["proposal_id"]
             .as_i64()
             .unwrap();
@@ -2401,22 +2484,18 @@ mod tests {
 
         // Diagram validation on a real Markdown document.
         let mut db2 = store::open(Path::new(":memory:"))?;
-        let created = call(
+        call(
             &mut db2,
             "codex",
             &json!({"name":"create_document","arguments":{
                 "title":"Flow","markdown":"Intro.\n","operation_id":"doc"
             }}),
         )?;
-        assert_eq!(
-            store::apply(&mut db2, 1, &[created["proposal_id"].as_i64().unwrap()])?,
-            2
-        );
         let bad_diagram = call(
             &mut db2,
             "codex",
             &json!({"name":"patch_document","arguments":{
-                "base_version_id":2,"operation_id":"bad-graph",
+                "base_version_id":1,"operation_id":"bad-graph",
                 "patches":[{"kind":"line_range","start_line":1,"mode":"insert_after",
                     "content":"\n```workspace-diagram\n{\"id\":\"broken\",\"nodes\":[],\"edges\":[]}\n```"}]
             }}),

@@ -97,7 +97,7 @@ pub fn initialize(exe: &Path, folder: &Path) -> Result<Value> {
         });
         // Keep stdin open until Claude returns the initialize response.
         receive
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(12))
             .context("Claude Code did not respond to options discovery")?
     })();
     let _ = child.kill();

@@ -1,236 +1,405 @@
 import { setPopoverOpen } from './motion.js'
-import { labelForHarness } from './harness-catalog.js'
+import { findHarness, harnesses, labelForHarness } from './harness-catalog.js'
+import { graphIcon } from './icons.js'
 
+const fields=['model','effort','permissionMode']
 const catalogs=new Map()
-const catalogLifetime=60_000
-const defaultLabel='Use native setting'
+const catalogLifetime=300_000
+const effortNames={low:'Low',medium:'Medium',high:'High',max:'Max',xhigh:'Extra High',minimal:'Minimal',none:'None'}
+export const effortLabel=value=>effortNames[value] || value
+export const modelValue=value=>value && !/^(auto|default)$/i.test(value.trim()) ? value.trim() || null : null
+const optionFor=(choices,value)=>value && choices?.find(option=>option.value===value || option.resolvedModel===value)
+export const providerIcon=harness=>graphIcon(['codex','claude'].includes(harness) ? harness : 'cpu')
+const folderKey=binding=>JSON.stringify(binding ? [binding.folder,binding.identity] : null)
+export const modelOptions=(agent,catalog)=> (catalog?.modelOptions ?? agent?.fallbackModels ?? []).filter(option=>modelValue(option.value))
+export const defaultModel=(agent,catalog)=>catalog?.defaultModel ||
+  catalog?.modelOptions?.find(option=>option.isDefault)?.value || (!catalog?.modelOptions && agent?.fallbackModels?.[0]?.value) || null
+export const modelOption=(agent,catalog,value)=>optionFor(catalog?.modelOptions,value) || optionFor(agent?.fallbackModels,value)
+const cleanModel=value=>value?.split('/').at(-1) || 'Default'
+export const modelLabel=(agent,catalog,value)=>modelOption(agent,catalog,value)?.label || cleanModel(value)
 
-function discover(key,query,force) {
+export async function discoverAgentSettings(call,harness,binding=null,force=false) {
   const now=Date.now()
-  for (const [scope,entry] of catalogs) if (entry.expires<now) catalogs.delete(scope)
+  for (const [key,entry] of catalogs) if (entry.expires<now) catalogs.delete(key)
+  const key=JSON.stringify([harness,folderKey(binding)])
   const cached=catalogs.get(key)
   if (!force && cached) return cached.result
-  const result=query()
+  const result=call('list_harness_settings',{harness,binding,force})
   const entry={result,expires:now+catalogLifetime}
   catalogs.set(key,entry)
-  return result.catch(error=>{
+  try {
+    return await result
+  } catch (error) {
     if (catalogs.get(key)===entry) catalogs.delete(key)
     throw error
-  })
+  }
 }
 
-function chosenOption(options,value) {
-  return options?.find(option=>option.value===value)
+function optionButton(value,label,description,selected) {
+  const button=document.createElement('button')
+  button.type='button'
+  button.dataset.value=value ?? ''
+  button.setAttribute('role','option')
+  button.setAttribute('aria-selected',String(selected))
+  const copy=document.createElement('span')
+  const name=document.createElement('strong')
+  name.textContent=label
+  copy.append(name)
+  if (description) {
+    const detail=document.createElement('small')
+    detail.textContent=description
+    copy.append(detail)
+  }
+  button.append(copy)
+  if (selected) button.append(graphIcon('check'))
+  return button
 }
 
-export function mountAgentSettings(root,record,call,syncChannel,preferencesChanged) {
+export function mountAgentSettings(root,record,call,syncChannel,preferencesChanged,{getDefaults,trackPreference,chooseHarness,seedDefaults}) {
   const $=id=>root.querySelector('#'+id)
   const trigger=$('agent-settings-trigger'), panel=$('agent-settings')
-  const title=$('agent-settings-label'), status=$('agent-settings-status'), retry=$('retry-agent-settings')
-  const compactTitle=$('agent-settings-provider')
-  const fields=[
-    {key:'model',options:'modelOptions',select:$('model-choice'),effective:$('effective-model')},
-    {key:'permissionMode',options:'permissionOptions',select:$('permission-mode'),effective:$('effective-permission')},
-  ]
-  let view={}, scope, discovery
-  let preferences={}, readError='', writeError='', readRequest=0, disposed=false
+  const effortTrigger=$('effort-picker-trigger'), effortPanel=$('effort-picker')
+  const modelList=$('model-choice'), provider=$('agent-settings-provider')
+  const tabs=$('agent-harnesses'), permission=$('permission-mode'), search=$('agent-model-search')
+  const status=$('agent-settings-status'), retry=$('retry-agent-settings')
+  const scopes=new Map(), epochs=new Map(), choicesToSeed=new Set(seedDefaults ? [record.harness] : [])
+  let view={}, scope, opened, disposed=false
   let writes=Promise.resolve()
+  let iconHarness, renderedTabs, renderedModels, renderedPermissions, renderedEfforts
 
-  async function readPreferences() {
-    if (!scope || disposed) return {}
-    const request=++readRequest
-    const requestedScope=scope, binding=view.binding, harness=record.harness
-    await writes
-    if (writeError) throw new Error(writeError)
-    const result=await call('read_agent_settings',{binding,harness})
-    if (request===readRequest && !disposed) {
-      const changed=fields.some(({key})=>preferences[key]!==result[key])
-      preferences=result
-      readError=''
-      paint()
-      if (changed) preferencesChanged()
-    }
-    if (requestedScope!==scope || disposed) {
-      throw new Error('The agent or workspace changed. Review your settings before sending.')
-    }
-    return result
+  const writeEpoch=(state,field)=>epochs.get(JSON.stringify([state.harness,field])) || 0
+  const active=state=>!disposed && scope===state
+  const changed=state=>{if (active(state)) {paint();preferencesChanged()}}
+  const selected=()=>scope?.selected || {}
+
+  function write(state,field,value) {
+    const key=JSON.stringify([state.harness,field])
+    const epoch=writeEpoch(state,field)+1
+    epochs.set(key,epoch)
+    state.selected[field]=value
+    state.failed.delete(field)
+    const finish=field==='permissionMode' ? null : trackPreference(
+      (field==='model' ? 'lastModel:' : 'lastEffort:')+state.harness,value)
+    writes=writes.then(async()=>{
+      try {
+        await call('set_agent_setting',{binding:state.binding,harness:state.harness,field,value})
+        finish?.(true)
+        syncChannel?.postMessage({type:'agent-settings',sessionId:record.id,scope:state.key})
+      } catch (error) {
+        finish?.(false)
+        if (epoch===writeEpoch(state,field)) state.failed.set(field,error.message || String(error))
+      }
+      if (active(state)) paint()
+    })
+    changed(state)
   }
 
-  function refreshPreferences() {
-    const requestedScope=scope
-    const request=readRequest+1
-    void readPreferences().catch(error=>{
-      if (disposed || request!==readRequest || requestedScope!==scope || error.staleFolder) return
-      readError=error.message || String(error)
-      paint()
+  async function readPreferences(state) {
+    const request=++state.readRequest
+    const before=Object.fromEntries(fields.map(field=>[field,writeEpoch(state,field)]))
+    await writes
+    const result=await call('read_agent_settings',{binding:state.binding,harness:state.harness,includeCleared:true})
+    if (disposed || request!==state.readRequest) return
+    state.readError=''
+    const defaults=state.defaults
+    state.defaults=null
+    let updated=false
+    for (const field of fields) {
+      if (before[field]!==writeEpoch(state,field) || state.failed.has(field)) continue
+      const value=field==='model' ? modelValue(result[field]) : result[field] || null
+      if (defaults?.[field] && !Object.hasOwn(result,field)) {
+        write(state,field,defaults[field])
+      } else {
+        updated ||= state.selected[field]!==value
+        state.selected[field]=value
+      }
+    }
+    if (updated) changed(state)
+    else if (active(state)) paint()
+  }
+
+  function refresh(state) {
+    const request=state.readRequest+1
+    state.loadingPreferences=readPreferences(state).catch(error=>{
+      if (!disposed && request===state.readRequest && !error.staleFolder) {
+        state.readError=error.message || String(error)
+        if (active(state)) paint()
+      }
     })
+    return state.loadingPreferences
+  }
+
+  async function load(state,force=false) {
+    if (state.loading) return
+    state.loading=true
+    state.discoveryError=''
+    if (active(state)) paint()
+    try {
+      state.catalog=await discoverAgentSettings(call,state.harness,state.binding,force)
+      if (!Array.isArray(state.catalog?.modelOptions)) state.discoveryError='Live model options are unavailable.'
+    } catch {
+      state.discoveryError='Could not load live model options.'
+    } finally {
+      state.loading=false
+      if (active(state)) paint()
+    }
   }
 
   function updatedElsewhere(event) {
-    if (event.data?.type==='agent-settings' && event.data.sessionId===record.id && event.data.scope===scope) {
-      refreshPreferences()
+    if (event.data?.type==='agent-settings' && event.data.sessionId===record.id) {
+      const state=scopes.get(event.data.scope)
+      if (state) void refresh(state)
     }
   }
   syncChannel?.addEventListener('message',updatedElsewhere)
 
   function close(restoreFocus=false) {
-    if (panel.hidden) return
+    if (!opened) return
+    const {panel,trigger}=opened
+    opened=undefined
     setPopoverOpen(panel,trigger,false)
     document.removeEventListener('pointerdown',outside,true)
     document.removeEventListener('focusin',outside,true)
-    if (restoreFocus) trigger.focus()
+    if (restoreFocus) trigger.focus({preventScroll:true})
   }
-
   function outside({target}) {
-    if (!panel.contains(target) && !trigger.contains(target)) close()
+    if (!opened.panel.contains(target) && !opened.trigger.contains(target)) close()
   }
-
-  function open() {
-    if (!panel.hidden || trigger.disabled) return
-    setPopoverOpen(panel,trigger,true)
+  function open(menu=panel) {
+    const anchor=menu===panel ? trigger : effortTrigger
+    if (anchor.disabled || anchor.hidden || opened?.panel===menu) return
+    close()
+    if (menu===panel) search.value=''
+    const bar=menu.parentElement
+    const left=anchor.getBoundingClientRect().left-bar.getBoundingClientRect().left
+    menu.style.setProperty('--agent-menu-offset',left+'px')
+    opened={panel:menu,trigger:anchor}
+    setPopoverOpen(menu,anchor,true)
+    paint()
     document.addEventListener('pointerdown',outside,true)
     document.addEventListener('focusin',outside,true)
-    panel.focus()
-    paint()
-    load()
-    refreshPreferences()
+    menu.focus({preventScroll:true})
   }
-
-  trigger.onclick=()=>panel.hidden ? open() : close(true)
-  function escape(event) {
-    if (panel.hidden || event.key!=='Escape' || event.defaultPrevented) return
-    event.stopPropagation()
-    close(true)
+  function navigate(event,list) {
+    if (!opened || event.defaultPrevented) return
+    if (event.key==='Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      close(true)
+    } else if (['ArrowUp','ArrowDown','Home','End'].includes(event.key) &&
+      (event.target===opened.panel || event.target===opened.trigger || event.target===search || list.contains(event.target))) {
+      const options=[...list.querySelectorAll('button:not(:disabled)')]
+      if (!options.length) return
+      event.preventDefault()
+      const current=options.indexOf(document.activeElement)
+      const next=event.key==='Home' ? 0 : event.key==='End' ? options.length-1 :
+        current<0 ? (event.key==='ArrowDown' ? 0 : options.length-1) :
+        (current+(event.key==='ArrowDown' ? 1 : -1)+options.length)%options.length
+      options[next].focus()
+    }
   }
-  panel.addEventListener('keydown',escape)
-  trigger.addEventListener('keydown',escape)
-
-  async function load(force=false) {
-    if (!scope || !view.enabled || discovery?.loading) return
-    const job={loading:true,catalog:discovery?.catalog}
-    discovery=job
-    const harness=record.harness
-    paint()
-    try {
-      job.catalog=await discover(scope,()=>call('list_harness_settings',{harness}),force)
-    } catch (error) {
-      job.catalog=undefined
-      job.error=error.message || String(error)
-    } finally {
-      job.loading=false
-      if (discovery===job) paint()
+  for (const [menu,anchor,list] of [[panel,trigger,modelList],[effortPanel,effortTrigger,effortPanel]]) {
+    anchor.onclick=()=>opened?.panel===menu ? close(true) : open(menu)
+    menu.onkeydown=event=>navigate(event,list)
+    anchor.onkeydown=event=>{
+      if (!opened && event.key==='ArrowDown') open(menu)
+      navigate(event,list)
     }
   }
 
+  function choose(field,value,closeMenu=true) {
+    if (!scope || !view.enabled) return
+    write(scope,field,value)
+    if (closeMenu) close(true)
+  }
+  function chooseProvider(harness) {
+    if (!view.canChooseAgent || record.harness===harness) return
+    choicesToSeed.add(harness)
+    search.value=''
+    chooseHarness(harness)
+  }
+  tabs.onclick=event=>{
+    const button=event.target.closest('button')
+    if (button) chooseProvider(button.dataset.harness)
+  }
+  modelList.onclick=event=>{
+    const option=event.target.closest('button')
+    if (option) choose('model',option.dataset.value || null)
+  }
+  effortPanel.onclick=event=>{
+    const option=event.target.closest('button')
+    if (option) choose('effort',option.dataset.value || null)
+  }
+  permission.onchange=()=>choose('permissionMode',permission.value || null,false)
+  search.oninput=paint
   retry.onclick=()=>{
-    writeError=''
-    refreshPreferences()
-    void load(true)
+    if (!scope) return
+    if (scope.failed.size) retryWrites(scope)
+    if (scope.readError) void refresh(scope)
+    if (scope.discoveryError) void load(scope,true)
   }
 
-  function preferencesError(preferences) {
-    const invalid=fields.some(({key,options})=>preferences[key] &&
-      Array.isArray(discovery?.catalog?.[options]) && !chosenOption(discovery.catalog[options],preferences[key]))
-    return invalid ? 'A selected option is unavailable. Choose Use native setting or select an available option.' : ''
+  function retryWrites(state) {
+    for (const field of state.failed.keys()) write(state,field,state.selected[field])
   }
 
-  for (const {key,select} of fields) select.onchange=()=>{
-    const savedScope=scope, binding=view.binding, harness=record.harness
-    if (!binding || !savedScope) return
-    const value=select.value || null
-    readRequest++
-    writeError=''
-    preferences={...preferences,[key]:value}
-    preferencesChanged()
-    writes=writes.then(async()=>{
-      try {
-        await call('set_agent_setting',{binding,harness,field:key,value})
-        syncChannel?.postMessage({type:'agent-settings',sessionId:record.id,scope:savedScope})
-      } catch (error) {
-        if (!disposed && scope===savedScope) {
-          writeError='Could not save your agent settings. '+(error.message || String(error))
-          paint()
-        }
-      }
-    })
-    paint()
+  function activeModel() {
+    const agent=findHarness(record.harness), catalog=scope?.catalog
+    const value=selected().model || (record.started && view.effective?.model) || defaultModel(agent,catalog)
+    return modelOption(agent,catalog,value)
   }
 
   function paint() {
+    const harness=record.harness, agent=findHarness(harness), catalog=scope?.catalog
     const effective=view.effective || {}
-    const catalog=discovery?.catalog || {}
-    const agent=labelForHarness(record.harness)
-    const effectiveModel=effective.model && (catalog.modelOptions?.find(option=>option.value===effective.model ||
-      option.resolvedModel===effective.model)?.label || effective.model)
-    title.textContent=effectiveModel || agent
-    compactTitle.textContent=agent
-    trigger.title=effective.model ? agent+' · '+effective.model : 'Agent settings'
-    trigger.setAttribute('aria-label','Agent settings, '+agent+(effectiveModel ? ', '+effectiveModel : ''))
-    if (panel.hidden) return
-
-    for (const field of fields) {
-      const {key,options,select,effective:label}=field
-      const choices=catalog[options] || []
-      const value=preferences[key] || ''
-      const missing=value && !chosenOption(choices,value)
-      const renderKey=JSON.stringify([choices,missing])
-      if (field.rendered!==renderKey) {
-        const seen=new Set()
-        const list=choices.filter(option=>!seen.has(option.value) && seen.add(option.value))
-        select.replaceChildren(new Option(defaultLabel,''),...list.map(option=>new Option(option.label,option.value)))
-        if (missing) {
-          const option=new Option(value,value)
-          option.disabled=true
-          select.add(option)
-        }
-        field.rendered=renderKey
-      }
-      select.value=value
-      select.disabled=!view.enabled || (!choices.length && !value)
-      const current=key==='model' ? effective.model :
-        chosenOption(catalog.permissionOptions || effective.permissionOptions,effective.permissionMode)?.label || effective.permissionMode
-      label.hidden=!current
-      label.textContent=current ? 'Effective · '+current : ''
+    const preferences=selected()
+    const current=record.started && effective.model && modelLabel(agent,catalog,effective.model)
+    const nativeLabel=catalog?.defaultModelLabel || (catalog?.defaultModel && modelLabel(agent,catalog,catalog.defaultModel))
+    const label=preferences.model ? modelLabel(agent,catalog,preferences.model) :
+      (record.started && current) || nativeLabel || 'Default'
+    $('agent-settings-label').textContent=label
+    if (iconHarness!==harness) {
+      iconHarness=harness
+      provider.dataset.harness=harness
+      provider.replaceChildren(providerIcon(harness))
     }
+    const name=labelForHarness(harness)
+    trigger.title=name+' · '+label+(current && label!==current ? '\nCurrent turn · '+current : '')
+    trigger.setAttribute('aria-label','Agent settings, '+name+', '+label)
+    trigger.disabled=!view.enabled && Boolean(agent)
+    const model=activeModel()
+    const levels=model?.supportedEffortLevels || []
+    const effort=levels.includes(preferences.effort) ? preferences.effort : null
+    $('effort-picker-label').textContent=effortLabel(effort || model?.defaultEffort) || 'Default'
+    effortTrigger.setAttribute('aria-label','Effort, '+$('effort-picker-label').textContent)
+    effortTrigger.disabled=!view.enabled
+    effortTrigger.hidden=!levels.length
+    if (opened?.panel===effortPanel && !levels.length) close(true)
+    if (opened?.panel===effortPanel) {
+      const key=JSON.stringify([levels,effort,model?.defaultEffort,view.enabled])
+      if (key!==renderedEfforts) {
+        renderedEfforts=key
+        effortPanel.replaceChildren(optionButton(null,'Default',effortLabel(model?.defaultEffort),!effort),
+          ...levels.map(level=>optionButton(level,effortLabel(level),null,level===effort)))
+        for (const option of effortPanel.children) option.disabled=!view.enabled
+      }
+    }
+    if (opened?.panel!==panel) return
+    const agents=agent ? harnesses() : [...harnesses(),{id:harness,label:name,available:false}]
+    const tabsKey=JSON.stringify([harness,view.canChooseAgent,agents.map(agent=>[agent.id,agent.label,agent.available])])
+    if (tabsKey!==renderedTabs) {
+      const focus=tabs.contains(document.activeElement) && document.activeElement.closest('button')?.dataset.harness
+      renderedTabs=tabsKey
+      tabs.replaceChildren(...agents.map(agent=>{
+        const tab=document.createElement('button')
+        tab.type='button'
+        tab.dataset.harness=agent.id
+        tab.setAttribute('aria-pressed',String(agent.id===harness))
+        tab.disabled=agent.id!==harness && !view.canChooseAgent
+        tab.append(providerIcon(agent.id),agent.label)
+        if (agent.available===false) {
+          const unavailable=document.createElement('small')
+          unavailable.textContent='Unavailable'
+          tab.append(unavailable)
+        }
+        return tab
+      }))
+      if (focus) [...tabs.querySelectorAll('button')].find(tab=>tab.dataset.harness===focus)?.focus({preventScroll:true})
+    }
+    $('agent-harness-hint').hidden=!view.harnessLocked
+    const options=modelOptions(agent,catalog)
+    search.parentElement.hidden=options.length<=6
+    const term=search.parentElement.hidden ? '' : search.value.trim().toLowerCase()
+    const match=(...parts)=>parts.some(part=>part?.toLowerCase().includes(term))
+    const rows=options.filter(option=>match(option.label,option.value,option.description))
+    if (preferences.model && !options.some(option=>option.value===preferences.model) && match(label,preferences.model)) {
+      rows.unshift({value:preferences.model,label,description:'Selected model'})
+    }
+    const showDefault=match('Default',nativeLabel)
+    const modelKey=JSON.stringify([harness,rows,showDefault,nativeLabel,preferences.model,view.enabled])
+    if (modelKey!==renderedModels) {
+      const focus=modelList.contains(document.activeElement) ? document.activeElement.closest('button')?.dataset.value : undefined
+      renderedModels=modelKey
+      const buttons=rows.map(option=>optionButton(option.value,option.label,option.description,option.value===preferences.model))
+      if (showDefault) buttons.unshift(optionButton(null,'Default',nativeLabel,!preferences.model))
+      for (const button of buttons) button.disabled=!view.enabled
+      modelList.replaceChildren(...buttons)
+      if (focus!==undefined) (buttons.find(button=>button.dataset.value===focus) || panel).focus({preventScroll:true})
+    }
+    $('agent-model-empty').hidden=showDefault || rows.length>0
+    $('effective-model').hidden=!current
+    $('effective-model').textContent=current ? 'Current turn · '+current : ''
 
-    const missing=fields.filter(({options})=>!Array.isArray(catalog[options]))
-    const unavailable=missing.length===2 ? 'Native options are unavailable.' : missing.length===1 ?
-      (missing[0].key==='model' ? 'Model choices are unavailable.' : 'Permission choices are unavailable.') : ''
-    const message=writeError || readError || preferencesError(preferences) || (view.enabled ?
-      (discovery?.loading ? 'Loading native options…' : discovery?.error || unavailable) :
-      !scope && view.canChooseAgent ? 'Select a workspace to load options.' : '')
+    const permissions=catalog?.permissionOptions || effective.permissionOptions || []
+    const missing=preferences.permissionMode && !optionFor(permissions,preferences.permissionMode)
+    const permissionKey=JSON.stringify([permissions,missing && preferences.permissionMode])
+    if (permissionKey!==renderedPermissions) {
+      renderedPermissions=permissionKey
+      permission.replaceChildren(new Option('Native default',''),...permissions.map(option=>new Option(option.label,option.value)))
+      if (missing) permission.add(new Option(preferences.permissionMode,preferences.permissionMode))
+    }
+    permission.value=preferences.permissionMode || ''
+    permission.disabled=!view.enabled || (!permissions.length && !missing)
+    const mode=effective.permissionMode && (optionFor(permissions,effective.permissionMode)?.label || effective.permissionMode)
+    $('effective-permission').textContent=mode ? 'Current turn · '+mode : ''
+    $('effective-permission').hidden=!mode
+    const failed=scope?.failed.values().next().value
+    const message=failed ? 'Could not save agent settings. '+failed :
+      scope?.readError || scope?.discoveryError || (scope?.loading && !catalog ? 'Loading live options…' : '')
     if (status.textContent!==message) status.textContent=message
     status.hidden=!message
-    retry.hidden=!view.enabled || (!writeError && !readError && (Boolean(discovery?.loading) || !missing.length))
+    retry.hidden=!view.enabled || !(failed || scope?.readError || scope?.discoveryError)
+  }
+
+  function submissionSettings() {
+    const result=Object.fromEntries(fields.filter(field=>selected()[field]).map(field=>[field,selected()[field]]))
+    const model=activeModel()
+    if (model && !model.supportedEffortLevels?.includes(result.effort)) delete result.effort
+    return result
+  }
+
+  async function readSettings(state) {
+    await state.loadingPreferences
+    await writes
+    retryWrites(state)
+    await writes
+    if (!active(state)) throw new Error('The agent or workspace changed. Review your settings before sending.')
+    if (state.readError) await refresh(state)
+    return {settings:submissionSettings(),error:state.failed.size || state.readError}
   }
 
   return {
-    open,
-    close,
-    get preferences(){return preferences},
+    open,close,
+    get preferences(){return submissionSettings()},
+    async flush() {
+      if (!scope) return
+      const result=await readSettings(scope)
+      if (result.error) throw new Error('Could not save agent settings. Open the model picker to retry.')
+    },
     dispose() {
       disposed=true
       close()
       syncChannel?.removeEventListener('message',updatedElsewhere)
     },
-    async read() {
-      const settings=await readPreferences()
-      return {settings,error:preferencesError(settings)}
-    },
+    read:()=>readSettings(scope),
     render(next) {
-      const previous=view
       view=next
-      const key=next.binding && JSON.stringify([next.binding.folder,next.binding.identity,record.harness])
-      const changed=key!==scope
-      if (changed) {
-        readRequest++
-        scope=key
-        discovery=undefined
-        preferences={}
-        writeError=readError=''
-        refreshPreferences()
+      const harness=record.harness, binding=next.binding || null
+      const key=JSON.stringify([harness,folderKey(binding)])
+      if ((next.enabled || scope) && key!==scope?.key) {
+        const previous=scope
+        scope=scopes.get(key)
+        const defaults=getDefaults()
+        const remembered=choicesToSeed.delete(harness) ? {model:defaults.models[harness],effort:defaults.efforts[harness]} : null
+        if (!scope) {
+          const inherited=scopes.get(JSON.stringify([harness,folderKey(null)]))
+          scope={key,binding,harness,selected:{...remembered,...inherited?.selected},defaults:remembered,readRequest:0,failed:new Map()}
+          scopes.set(key,scope)
+        } else if (remembered) scope.defaults=remembered
+        if (previous?.harness!==harness) search.value=''
+        void refresh(scope)
+        if (!scope.catalog) void load(scope)
       }
-      if (!panel.hidden && (changed || next.enabled && !previous.enabled)) void load()
       paint()
     },
   }

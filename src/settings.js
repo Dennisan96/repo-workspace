@@ -1,11 +1,9 @@
 import { animateIn } from './motion.js'
 import { paintIcons } from './icons.js'
+import { defaultModel, discoverAgentSettings, effortLabel, modelLabel, modelOption, modelOptions, providerIcon } from './agent-settings.js'
 import { resolveTheme, THEMES } from './themes.js'
 
-const agentProtocols = new Map([
-  ['codex', 'App Server'],
-  ['claude', 'Stream JSON'],
-])
+const agentProtocols={codex:'App Server',claude:'Stream JSON'}
 
 function themeCard(root, theme) {
   const button = root.createElement('button')
@@ -83,7 +81,7 @@ function mountRadioGroup(group, option, onSelect) {
 }
 
 export function mountSettingsPage(root, {
-  onThemeSelect, onDocFontSelect, onDensitySelect, onBusySubmitSelect, getWorkspaceScope, getHarnesses, onOpenChange,
+  onThemeSelect, onDocFontSelect, onDensitySelect, onBusySubmitSelect, getWorkspaceScope, getHarnesses, getAgentDefaults, onAgentPreference, callAgentSettings, onOpenChange,
 }) {
   const $ = id => root.getElementById(id)
   const trigger = $('settings-trigger')
@@ -109,6 +107,21 @@ export function mountSettingsPage(root, {
   const scopeLabel = $('settings-workspace-scope')
   const retry = $('settings-workspace-retry')
   const agentsList = $('settings-agents-list')
+  const defaultAgent = /** @type {HTMLSelectElement} */ ($('default-coding-agent'))
+  const autoTitles = /** @type {HTMLInputElement} */ ($('auto-thread-titles'))
+  const agentStatus = $('settings-agent-status')
+  const agentCatalogs = new Map()
+  let agentRenderKey
+  async function saveAgent(key,value) {
+    agentStatus.textContent=''
+    try {
+      await onAgentPreference(key,value)
+    } catch (error) {
+      agentStatus.textContent='Could not save preference. '+(error.message || String(error))
+    }
+  }
+  defaultAgent.onchange=()=>void saveAgent('defaultHarness',defaultAgent.value)
+  autoTitles.onchange=()=>void saveAgent('autoThreadTitles',autoTitles.checked)
   let section = 'appearance'
   let previousFocus
   let scope
@@ -143,7 +156,10 @@ export function mountSettingsPage(root, {
       workspaceRequest++
       scope = undefined
     }
-    if (section === 'agents') refreshAgents()
+    if (section === 'agents') {
+      if (changed) agentCatalogs.clear()
+      refreshAgents()
+    }
   }
 
   function setOpen(open) {
@@ -249,28 +265,80 @@ export function mountSettingsPage(root, {
 
   function refreshAgents() {
     if (!isOpen() || section !== 'agents') return
-    const agents = getHarnesses()
-    if (!agents.length) {
-      agentsList.textContent = 'No coding agents are registered.'
-      return
+    const agents=getHarnesses()
+    const defaults=getAgentDefaults()
+    if (JSON.stringify(agents.map(agent=>[agent.id,agent.label]))!==defaultAgent.dataset.choices) {
+      defaultAgent.dataset.choices=JSON.stringify(agents.map(agent=>[agent.id,agent.label]))
+      defaultAgent.replaceChildren(...agents.map(agent=>new Option(agent.label,agent.id)))
     }
-    agentsList.replaceChildren(...agents.map(agent => {
-      const row = root.createElement('div')
-      row.className = 'settings-row settings-agent-row'
-      const name = root.createElement('strong')
-      name.textContent = agent.label
-      const badges = root.createElement('span')
-      badges.className = 'settings-agent-badges'
-      const protocol = agent.protocol || agentProtocols.get(agent.id)
-      for (const label of [protocol, agent.available === false ? 'Unavailable' : 'Registered'].filter(Boolean)) {
-        const badge = root.createElement('span')
-        badge.className = 'settings-agent-badge'
-        badge.textContent = label
-        badges.append(badge)
+    defaultAgent.disabled=!agents.length
+    defaultAgent.value=defaults.harness || agents[0]?.id || ''
+    autoTitles.checked=defaults.autoThreadTitles
+    for (const agent of agents) {
+      if (agentCatalogs.has(agent.id)) continue
+      agentCatalogs.set(agent.id,null)
+      void discoverAgentSettings(callAgentSettings,agent.id).then(catalog=>{
+        agentCatalogs.set(agent.id,catalog)
+        refreshAgents()
+      }).catch(()=>{})
+    }
+    const renderKey=JSON.stringify([agents,defaults.models,defaults.efforts,[...agentCatalogs]])
+    if (renderKey===agentRenderKey) return
+    agentRenderKey=renderKey
+    const focusedKey=agentsList.contains(root.activeElement) && root.activeElement.id
+    agentsList.replaceChildren(...agents.map(agent=>{
+      const card=root.createElement('div')
+      card.className='settings-agent-preferences'
+      const heading=root.createElement('div')
+      heading.className='settings-row settings-agent-row'
+      const name=root.createElement('strong')
+      name.append(providerIcon(agent.id),agent.label)
+      const badge=root.createElement('span')
+      badge.className='settings-agent-badge'
+      badge.dataset.available=String(agent.available===true)
+      badge.textContent=agent.available ? 'Available' : 'Not installed'
+      const badges=root.createElement('span')
+      badges.className='settings-agent-badges'
+      const protocol=agent.protocol || agentProtocols[agent.id]
+      if (protocol) {
+        const protocolBadge=root.createElement('span')
+        protocolBadge.textContent=protocol
+        badges.append(protocolBadge)
       }
-      row.append(name, badges)
-      return row
+      badges.append(badge)
+      heading.append(name,badges)
+
+      const catalog=agentCatalogs.get(agent.id)
+      const rememberedModel=defaults.models[agent.id]
+      const models=modelOptions(agent,catalog)
+      if (rememberedModel && !models.some(option=>option.value===rememberedModel)) {
+        models.unshift({value:rememberedModel,label:modelLabel(agent,catalog,rememberedModel)})
+      }
+      const model=modelOption(agent,catalog,rememberedModel || defaultModel(agent,catalog))
+      const levels=model?.supportedEffortLevels || []
+      const rememberedEffort=defaults.efforts[agent.id]
+      const makeRow=(label,key,options,value,placeholder)=>{
+        const row=root.createElement('label')
+        row.className='settings-row settings-agent-control'
+        const select=root.createElement('select')
+        select.id=key
+        select.setAttribute('aria-label',agent.label+' '+label.toLowerCase())
+        select.append(new Option(placeholder,''),...options.map(option=>new Option(option.label,option.value)))
+        select.value=value || ''
+        select.onchange=()=>void saveAgent(key,select.value || null)
+        row.append(label,select)
+        return row
+      }
+      const native=catalog?.defaultModelLabel || (catalog?.defaultModel && modelLabel(agent,catalog,catalog.defaultModel))
+      card.append(heading,
+        makeRow('Default model','lastModel:'+agent.id,models,rememberedModel,native ? 'Native default · '+native : 'Native default'),
+        makeRow('Default effort','lastEffort:'+agent.id,
+          levels.map(value=>({value,label:effortLabel(value)})),levels.includes(rememberedEffort) ? rememberedEffort : null,
+          model?.defaultEffort ? 'Model default · '+effortLabel(model.defaultEffort) : 'Model default'))
+      return card
     }))
+    if (!agents.length) agentsList.textContent='No coding agents are registered.'
+    if (focusedKey) $(focusedKey)?.focus({preventScroll:true})
   }
 
   trigger.onclick = toggle

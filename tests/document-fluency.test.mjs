@@ -76,16 +76,13 @@ async function fixture(t,compact) {
     body.append(figure,renderDiagram(chart))
     const requests=[]
     const call=(method,data)=>new Promise((resolve,reject)=>requests.push({method,data,resolve,reject}))
-    const viewed={docId:'delivery',version:7,allowCheck:true,citations:markDocumentCitations(body)}
+    let viewed={docId:'delivery',version:7,allowCheck:true,citations:markDocumentCitations(body)}
     const evidence=mountCodeEvidence(workspace,{
-      call,attach:()=>{},folder:()=>'/fixture/delivery',documentId:()=>viewed.docId,viewedCitation:()=>viewed,
+      call,documentId:()=>viewed.docId,viewedCitation:()=>viewed,
     })
     const controller=new AbortController()
     const sources=mountCitationCheck(documentPane,call,evidence,controller.signal)
     sources.sync(viewed)
-    evidence.setAvailability(true,false)
-    const attach=document.querySelector('#attach-code')
-    documentPane.querySelector('#doc-title').append(attach)
     let committed=[],previewed=[]
     const showSelection=()=>{
       for (const part of figure.querySelectorAll('[data-diagram-element]')) {
@@ -107,7 +104,10 @@ async function fixture(t,compact) {
     const observer=new ResizeObserver(()=>fitDocumentDiagrams(documentPane))
     observer.observe(documentPane)
     paintIcons(workspace)
-    window.fixture={requests}
+    window.fixture={requests,setVersion(version){
+      viewed={...viewed,version}
+      sources.sync(viewed)
+    }}
   },{flow,chart:barFixture})
   await page.evaluate(()=>document.fonts.ready)
   return page
@@ -197,6 +197,11 @@ for (const compact of [false,true]) {
     await preview.getByRole('button',{name:'Open code evidence'}).click()
     await modal.waitFor()
     const citationModal=await modalFrame(modal)
+    await page.evaluate(()=>window.fixture.setVersion(8))
+    await modal.getByText('Source from version 7',{exact:true}).waitFor()
+    assert.deepEqual(await modalFrame(modal),citationModal)
+    await page.evaluate(()=>window.fixture.setVersion(7))
+    await modal.locator('#code-evidence-version').waitFor({state:'hidden'})
     await page.keyboard.press('Escape')
     await modal.waitFor({state:'hidden'})
 
@@ -242,51 +247,6 @@ for (const compact of [false,true]) {
     assert.deepEqual(await modalFrame(modal),citationModal)
     assert.equal(await portable.getAttribute('aria-busy'),null)
     await page.keyboard.press('Escape')
-    const attach=page.locator('#attach-code')
-    const input=page.locator('#code-path')
-    const inspect=page.locator('#inspect-code')
-    const code=page.locator('#code-evidence-preview')
-    await attach.click()
-    await input.fill('worker.js')
-    await inspect.click()
-    const initial=await request(page,'inspect_code_file',0)
-    await code.locator('.skeleton-row').first().waitFor()
-    const pickerFrame=await modalFrame(modal)
-    await initial.resolve(file('worker.js',sourceText))
-    await code.getByText('Delivery retry step 2',{exact:true}).waitFor()
-    assert.deepEqual(await modalFrame(modal),pickerFrame)
-    await input.fill('old.js')
-    await inspect.click()
-    const stale=await request(page,'inspect_code_file',1)
-    assert.equal(await code.evaluate(el=>el.hasAttribute('data-stale')),true)
-    assert.equal(await page.locator('#capture-code').isDisabled(),true)
-    assert.match(await page.locator('#code-evidence-location').textContent(),/^worker\.js · Git commit/)
-    await code.getByText('Delivery retry step 2',{exact:true}).waitFor()
-    assert.deepEqual(await modalFrame(modal),pickerFrame)
-    await shot(page,'code-reinspection-'+size)
-    await input.fill('latest.js')
-    await inspect.click()
-    const latest=await request(page,'inspect_code_file',2)
-    await latest.resolve(file('latest.js',Array.from({length:70},(_,i)=>'deliveryStep'+(i+1)).join('\n')))
-    await code.getByText('deliveryStep70',{exact:true}).waitFor()
-    await stale.resolve(file('old.js','stale'))
-    await page.locator('#code-symbol').fill('deliveryStep70')
-    await page.waitForFunction(()=>{
-      const preview=document.querySelector('#code-evidence-preview').getBoundingClientRect()
-      const match=document.querySelector('.code-evidence-row.selected')?.getBoundingClientRect()
-      return match && match.top>=preview.top-1 && match.bottom<=preview.bottom+1
-    })
-    assert.equal(await page.locator('.code-evidence-row.selected').getAttribute('data-line'),'70')
-    assert.deepEqual(await modalFrame(modal),pickerFrame)
-    await shot(page,'code-symbol-'+size)
-    await input.fill('closing.js')
-    await inspect.click()
-    const closing=await request(page,'inspect_code_file',3)
-    await page.keyboard.press('Escape')
-    await attach.click()
-    await closing.resolve(file('closing.js','stale after close'))
-    await nextPaint(page)
-    assert.equal(await code.isVisible(),false)
   })
 }
 

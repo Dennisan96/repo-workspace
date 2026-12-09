@@ -134,7 +134,8 @@ pub fn manage(root: &Path, session: &str, operation: Operation) -> Result<Value>
         }
     }
     let state = tx.query_row(
-        "SELECT coalesce(sm.title,sc.title), sm.title IS NOT NULL, sm.archived_at
+        "SELECT coalesce(sm.title,nullif(sc.generated_title, ''),sc.title), sm.title IS NOT NULL, sm.archived_at,
+                sm.title IS NULL AND nullif(sc.generated_title, '') IS NOT NULL
          FROM session_catalog sc LEFT JOIN session_management sm USING(session) WHERE sc.session=?",
         [session],
         |row| {
@@ -142,6 +143,7 @@ pub fn manage(root: &Path, session: &str, operation: Operation) -> Result<Value>
                 "title":row.get::<_, String>(0)?,
                 "customTitle":row.get::<_, bool>(1)?,
                 "archivedAt":row.get::<_, Option<i64>>(2)?,
+                "generatedTitle":row.get::<_, bool>(3)?,
             }))
         },
     )?;

@@ -11,6 +11,7 @@ pub(crate) use codex::{
 };
 mod registry;
 mod subagent;
+pub(crate) mod title_gen;
 
 pub use registry::{catalog, ProviderKind, SteerMode};
 
@@ -122,11 +123,20 @@ impl Provider {
         let registration = kind.registration();
         let model = match &settings["model"] {
             Value::Null => None,
+            Value::String(model) if is_native_default_model(model) => None,
             Value::String(model) if valid_model(model) => Some(model.clone()),
             _ => {
                 return Err(
                     "Choose a model listed by the harness or use its native setting.".into(),
                 )
+            }
+        };
+        let effort = match &settings["effort"] {
+            Value::Null => None,
+            Value::String(effort) if is_native_default_effort(effort) => None,
+            Value::String(effort) if valid_effort(effort) => Some(effort.clone()),
+            _ => {
+                return Err("Choose a supported reasoning effort or use the native setting.".into())
             }
         };
         let mode = match &settings["permissionMode"] {
@@ -149,6 +159,7 @@ impl Provider {
                 cwd,
                 expected_id: thread_id,
                 requested_model: model,
+                requested_effort: effort,
                 requested_mode: mode,
                 phase: Phase::Idle,
                 stopping: false,
@@ -295,6 +306,7 @@ struct Context {
     cwd: PathBuf,
     expected_id: Option<String>,
     requested_model: Option<String>,
+    requested_effort: Option<String>,
     requested_mode: Option<String>,
     phase: Phase,
     stopping: bool,
@@ -446,29 +458,45 @@ impl Context {
 
     fn setting_recovery(&self, error: String) -> String {
         let detail = error.to_ascii_lowercase();
-        let field = if self.requested_model.is_some() && detail.contains("model") {
-            "Model"
+        let recovery = if self.requested_model.is_some() && detail.contains("model") {
+            "Default under Model"
         } else if self.requested_mode.is_some()
             && (detail.contains("approval polic") || detail.contains("permission mode"))
         {
-            "Permissions"
+            "Native default under Permissions"
         } else {
             return error;
         };
-        format!("{error}\nChoose Use native setting under {field} in Agent settings before sending another message.")
+        format!("{error}\nChoose {recovery} in Agent settings before sending another message.")
     }
 
     fn settings(&self, out: &mut Vec<Action>) {
         let s = &self.settings;
         out.push(Action::Settings(json!({
             "harness": self.kind.as_str(),
-            "model": s.model, "permissionMode": s.mode, "permissionOptions": mode_options(&s.options),
+            "model": s.model, "effort": s.effort, "permissionMode": s.mode, "permissionOptions": mode_options(&s.options),
             "sandbox": s.sandbox, "approvalReviewer": s.reviewer
         })));
     }
 }
 
-fn valid_model(model: &str) -> bool {
+pub(crate) fn is_native_default_model(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || value.eq_ignore_ascii_case("default") || value.eq_ignore_ascii_case("auto")
+}
+
+pub(crate) fn is_native_default_effort(value: &str) -> bool {
+    is_native_default_model(value)
+}
+
+pub(crate) fn valid_effort(effort: &str) -> bool {
+    matches!(
+        effort,
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+}
+
+pub(crate) fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 256
         && !model.starts_with('-')
@@ -476,7 +504,8 @@ fn valid_model(model: &str) -> bool {
 }
 
 fn model_option(value: &Value, label: &Value, resolved: &Value) -> Option<Value> {
-    let value = string(value).filter(|value| valid_model(value))?;
+    let value =
+        string(value).filter(|value| valid_model(value) && !is_native_default_model(value))?;
     Some(
         json!({"value":value,"label":string(label).unwrap_or(value),"resolvedModel":string(resolved)}),
     )
@@ -492,6 +521,7 @@ fn mode_options(modes: &[(&str, &str)]) -> Vec<Value> {
 #[derive(Default)]
 struct Settings {
     model: Option<String>,
+    effort: Option<String>,
     mode: Option<String>,
     options: Vec<(&'static str, &'static str)>,
     sandbox: Option<String>,

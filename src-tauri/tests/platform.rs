@@ -504,7 +504,7 @@ fn citation_audit_checks_frozen_revisions_through_workspace_and_mcp_stdio() -> R
         true
     );
 
-    let too_many = "[citation](repo-evidence:unknown) ".repeat(129);
+    let too_many = "[citation](repo-evidence:unknown) ".repeat(513);
     db.execute(
         "INSERT INTO doc_versions VALUES (?,?,?,1)",
         params![doc_id, 6, json!({"body":too_many}).to_string()],

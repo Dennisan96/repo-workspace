@@ -1051,6 +1051,12 @@ pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Res
     let Some((head, doc, is_repo_rev)) = latest else {
         return Ok(Value::Null);
     };
+    let is_committed = is_repo_rev == 1
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM doc_proposals WHERE doc_id = ? AND committed = ?)",
+            params![doc_id, head],
+            |row| row.get::<_, bool>(0),
+        )?;
     let mut stmt = tx.prepare(
         "SELECT p.id, p.author, p.base, p.edits, d.draft_id FROM doc_proposals p
          LEFT JOIN doc_proposal_drafts d ON d.proposal_id = p.id
@@ -1115,6 +1121,7 @@ pub fn snapshot_doc(db: &Connection, doc_id: &str, has_local_draft: bool) -> Res
         "file_path": file_path,
         "artifact_id": legacy_artifact::artifact_id(&fields),
         "version": head,
+        "is_committed": is_committed,
         "fields": fields,
         "pending": pending,
         "initial_proposal_id": initial,
@@ -1437,27 +1444,115 @@ pub fn create_document_tx(
     title: &str,
     markdown: &str,
 ) -> Result<Value> {
-    propose_with_template(
-        tx,
-        doc_id,
-        repo_path,
-        author,
-        op,
-        0,
-        vec![
-            Edit {
-                target: "title".into(),
-                value: json!(title),
-            },
-            Edit {
-                target: "body".into(),
-                value: json!(markdown),
-            },
-        ],
-        Vec::new(),
-        json!({"title":"","body":""}),
-        ProposalLinks::default(),
-    )
+    ensure!(
+        !op.is_empty() && op.len() <= 200,
+        "Supply an operation ID up to 200 bytes."
+    );
+    ensure!(
+        !title.trim().is_empty() && title.len() <= 512,
+        "Expected a nonempty title up to 512 bytes."
+    );
+    let edits = vec![
+        Edit {
+            target: "title".into(),
+            value: json!(title),
+        },
+        Edit {
+            target: "body".into(),
+            value: json!(markdown),
+        },
+    ];
+    let encoded = serde_json::to_string(&edits)?;
+    let previous: Option<(i64, i64, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT id, base, edits, committed FROM doc_proposals
+             WHERE doc_id = ? AND author = ? AND op = ?",
+            params![doc_id, author, op],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let version = if let Some((id, base, previous_edits, committed)) = previous {
+        ensure!(
+            previous_edits == encoded,
+            "Operation ID already used for different edits"
+        );
+        if base > 0 {
+            // Existing creation proposals still use the review workflow.
+            let baseline = json!({"title":"","body":""});
+            ensure!(
+                version_in(tx, doc_id, base)? == baseline && draft_parent(tx, id)?.is_none(),
+                "Operation ID already used for a different suggestion."
+            );
+            return propose_with_template(
+                tx,
+                doc_id,
+                repo_path,
+                author,
+                op,
+                base,
+                edits,
+                Vec::new(),
+                baseline,
+                ProposalLinks::default(),
+            );
+        }
+        committed.ok_or_else(|| anyhow::anyhow!("Creation receipt is missing its version."))?
+    } else {
+        let doc = json!({"title":title,"body":markdown});
+        validate_document(&doc)?;
+        ensure!(
+            can_create_artifact_in(tx, doc_id)?,
+            "An artifact already exists. Read it and suggest edits against its current version."
+        );
+        ensure_document(tx, doc_id, repo_path, title)?;
+        let version = next_version_in(tx, doc_id)?;
+        tx.execute(
+            "INSERT INTO doc_versions(doc_id, version, doc, is_repo_revision) VALUES (?, ?, ?, 0)",
+            params![doc_id, version, doc.to_string()],
+        )?;
+        // A zero base identifies creation. The committed row supplies history and retry identity.
+        tx.execute(
+            "INSERT INTO doc_proposals(doc_id, author, op, base, edits, committed) VALUES (?, ?, ?, 0, ?, ?)",
+            params![doc_id, author, op, encoded, version],
+        )?;
+        touch_document(tx, doc_id, Some(title))?;
+        version
+    };
+    Ok(json!({"doc_id":doc_id,"status":"committed","version":version}))
+}
+
+#[cfg(test)]
+pub(crate) fn create_legacy_document_draft(
+    db: &mut Connection,
+    doc_id: &str,
+    author: &str,
+    op: &str,
+    title: &str,
+    body: &str,
+) -> Result<Value> {
+    proposal_transaction(db, |tx| {
+        propose_with_template(
+            tx,
+            doc_id,
+            "",
+            author,
+            op,
+            0,
+            vec![
+                Edit {
+                    target: "title".into(),
+                    value: json!(title),
+                },
+                Edit {
+                    target: "body".into(),
+                    value: json!(body),
+                },
+            ],
+            Vec::new(),
+            json!({"title":"","body":""}),
+            ProposalLinks::default(),
+        )
+    })
 }
 
 pub fn create_document(
@@ -2253,7 +2348,8 @@ mod tests {
     fn direct_diagram_commit_can_save_an_initial_draft_and_retry_after_newer_work() -> Result<()> {
         let mut db = open(Path::new(":memory:"))?;
         let body = "Intro\n\n```workspace-diagram\n{\"id\":\"flow\",\"nodes\":[{\"id\":\"in\",\"label\":\"Inbox\"}],\"edges\":[]}\n```\n";
-        let creation = create_document_in(&mut db, "design", "", "Codex", "initial", "Design", body)?;
+        let creation =
+            create_legacy_document_draft(&mut db, "design", "Codex", "initial", "Design", body)?;
         let draft = creation["proposal_id"].as_i64();
         assert_eq!(
             commit_diagram_edit(&mut db, "design", 1, "unchanged", body.into(), draft)?,
@@ -2324,42 +2420,34 @@ mod tests {
     #[test]
     fn multiple_documents_coexist_with_independent_versions_and_shared_evidence() -> Result<()> {
         let mut db = open(Path::new(":memory:"))?;
-        let d1 = create_document_in(&mut db, "doc-a", "/repo", "codex", "c1", "Doc A", "Body A")?;
-        let d2 = create_document_in(&mut db, "doc-b", "/repo", "claude", "c1", "Doc B", "Body B")?;
-        assert_eq!(
-            apply_in(&mut db, "doc-a", 1, &[d1["proposal_id"].as_i64().unwrap()])?,
-            2
-        );
-        assert_eq!(
-            apply_in(&mut db, "doc-b", 1, &[d2["proposal_id"].as_i64().unwrap()])?,
-            2
-        );
+        create_document_in(&mut db, "doc-a", "/repo", "codex", "c1", "Doc A", "Body A")?;
+        create_document_in(&mut db, "doc-b", "/repo", "claude", "c1", "Doc B", "Body B")?;
         let edit_a = propose_in(
             &mut db,
             "doc-a",
             "/repo",
             "claude",
             "e1",
-            2,
+            1,
             vec![Edit {
                 target: "body".into(),
-                value: json!("Body A v3"),
+                value: json!("Body A v2"),
             }],
         )?;
         assert_eq!(
             apply_in(
                 &mut db,
                 "doc-a",
-                2,
+                1,
                 &[edit_a["proposal_id"].as_i64().unwrap()]
             )?,
-            3
+            2
         );
-        assert_eq!(committed_versions_in(&db, "doc-a")?, vec![3, 2]);
-        assert_eq!(committed_versions_in(&db, "doc-b")?, vec![2]);
+        assert_eq!(committed_versions_in(&db, "doc-a")?, vec![2, 1]);
+        assert_eq!(committed_versions_in(&db, "doc-b")?, vec![1]);
         assert_eq!(
             snapshot_doc(&db, "doc-a", false)?["fields"]["body"],
-            "Body A v3"
+            "Body A v2"
         );
         assert_eq!(
             snapshot_doc(&db, "doc-b", false)?["fields"]["body"],
@@ -2372,7 +2460,7 @@ mod tests {
             "/repo",
             "codex",
             "e2",
-            2,
+            1,
             vec![Edit {
                 target: "body".into(),
                 value: json!("Body B pending"),
@@ -2398,38 +2486,46 @@ mod tests {
     #[test]
     fn reopening_a_comment_is_retryable_and_checks_the_resolution_version() -> Result<()> {
         let mut db = open(Path::new(":memory:"))?;
-        let draft = create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
-        apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
-        resolve_comment(&db, "retry-comment", 2)?;
+        create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
+        resolve_comment(&db, "retry-comment", 1)?;
 
-        assert!(reopen_comment(&mut db, "retry-comment", 1).is_err());
+        assert!(reopen_comment(&mut db, "retry-comment", 2).is_err());
         let resolved = snapshot(&db)?;
-        assert_eq!(resolved["addressed_comments"][0]["version"], 2);
+        assert_eq!(resolved["addressed_comments"][0]["version"], 1);
         assert_eq!(resolved["reopened_comments"], json!({}));
 
-        reopen_comment(&mut db, "retry-comment", 2)?;
-        reopen_comment(&mut db, "retry-comment", 2)?;
+        reopen_comment(&mut db, "retry-comment", 1)?;
+        reopen_comment(&mut db, "retry-comment", 1)?;
         let reopened = snapshot(&db)?;
         assert_eq!(reopened["addressed_comments"], json!([]));
-        assert_eq!(reopened["reopened_comments"], json!({"retry-comment":2}));
-        assert_eq!(committed_versions(&db)?, vec![2]);
+        assert_eq!(reopened["reopened_comments"], json!({"retry-comment":1}));
+        assert_eq!(committed_versions(&db)?, vec![1]);
         Ok(())
     }
 
     #[test]
     fn human_replies_survive_retry_reopen_and_revision_changes_in_conversation_order() -> Result<()> {
         let mut db = open(Path::new(":memory:"))?;
-        let draft = create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
-        apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
-        let reference = json!({"id":"q1","version":2,"excerpt":"retry log","comment":"Who owns it?"});
-        record_comment(&db, DEFAULT_DOC, "q1", "original-chat", "original-turn", &reference, None)?;
-        let first = post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "first", "Can it be automated?")?;
+        create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
+        let reference =
+            json!({"id":"q1","version":1,"excerpt":"retry log","comment":"Who owns it?"});
+        record_comment(
+            &db,
+            DEFAULT_DOC,
+            "q1",
+            "original-chat",
+            "original-turn",
+            &reference,
+            None,
+        )?;
+        let first =
+            post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "first", "Can it be automated?")?;
         record_chat_fallback(&db, DEFAULT_DOC, "q1", "The reviewer owns it.")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         post_comment_reply(&tx, DEFAULT_DOC, ("other-chat", "agent-turn"), "codex", "agent-op", "q1", "Yes.")?;
         tx.commit()?;
-        assert_eq!(snapshot(&db)?["version"], 2);
-        resolve_comment(&db, "q1", 2)?;
+        assert_eq!(snapshot(&db)?["version"], 1);
+        resolve_comment(&db, "q1", 1)?;
         let invalidation = |db: &Connection| -> Result<i64> {
             Ok(db.query_row("SELECT revision FROM artifact_revision WHERE id = 1", [], |row| row.get(0))?)
         };
@@ -2440,29 +2536,59 @@ mod tests {
         assert!(post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "second", "When?").is_err());
         assert!(post_human_comment_reply(&mut db, "other-doc", "q1", "other", "When?").is_err());
 
-        let draft = propose(&mut db, "codex", "move", 2, vec![Edit {
-            target: "body".into(), value: json!("Use the escalation board."),
-        }])?;
-        apply(&mut db, 2, &[draft["proposal_id"].as_i64().unwrap()])?;
-        reopen_comment(&mut db, "q1", 2)?;
+        let draft = propose(
+            &mut db,
+            "codex",
+            "move",
+            1,
+            vec![Edit {
+                target: "body".into(),
+                value: json!("Use the escalation board."),
+            }],
+        )?;
+        apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+        reopen_comment(&mut db, "q1", 1)?;
         let second = post_human_comment_reply(&mut db, DEFAULT_DOC, "q1", "second", "When?")?;
-        assert_eq!(second["version"], 3);
+        assert_eq!(second["version"], 2);
         let snap = snapshot(&db)?;
-        assert_eq!(snap["version"], 3);
+        assert_eq!(snap["version"], 2);
         assert_eq!(snap["comments"][0]["reference"], reference);
-        assert_eq!(snap["reopened_comments"]["q1"], 3);
-        assert_eq!(snap["comment_state_changes"], json!([
-            {"comment_id":"q1","version":2,"state":"resolved"},
-            {"comment_id":"q1","version":3,"state":"reopened"},
-        ]));
+        assert_eq!(snap["reopened_comments"]["q1"], 2);
+        assert_eq!(
+            snap["comment_state_changes"],
+            json!([
+                {"comment_id":"q1","version":1,"state":"resolved"},
+                {"comment_id":"q1","version":2,"state":"reopened"},
+            ])
+        );
         let replies = snap["addressed_comments"].as_array().unwrap();
-        assert_eq!(replies.iter().map(|r| (&r["author_kind"], &r["source"], &r["reply"])).collect::<Vec<_>>(), vec![
-            (&json!("human"), &json!("direct"), &json!("Can it be automated?")),
-            (&json!("agent"), &json!("chat"), &json!("The reviewer owns it.")),
-            (&json!("agent"), &json!("direct"), &json!("Yes.")),
-            (&json!("human"), &json!("direct"), &json!("When?")),
-        ]);
-        assert_eq!(replies.iter().filter(|r| r["version"].as_i64().unwrap() <= 2).count(), 3);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|r| (&r["author_kind"], &r["source"], &r["reply"]))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    &json!("human"),
+                    &json!("direct"),
+                    &json!("Can it be automated?")
+                ),
+                (
+                    &json!("agent"),
+                    &json!("chat"),
+                    &json!("The reviewer owns it.")
+                ),
+                (&json!("agent"), &json!("direct"), &json!("Yes.")),
+                (&json!("human"), &json!("direct"), &json!("When?")),
+            ]
+        );
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|r| r["version"].as_i64().unwrap() <= 1)
+                .count(),
+            3
+        );
         Ok(())
     }
 
@@ -2471,8 +2597,7 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("replies.sqlite");
         let mut db = open(&path)?;
-        let draft = create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
-        apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?;
+        create_document(&mut db, "You", "new", "Delivery", "Keep a retry log.")?;
         record_comment(&db, DEFAULT_DOC, "race", "origin", "turn", &json!({"id":"race"}), None)?;
 
         let first_db = open(&path)?;
@@ -2491,7 +2616,7 @@ mod tests {
             let retry = post(retry_db);
             let resolved = scope.spawn(move || {
                 start.wait();
-                resolve_comment(&resolve_db, "race", 2)
+                resolve_comment(&resolve_db, "race", 1)
             });
             (first.join().unwrap(), retry.join().unwrap(), resolved.join().unwrap())
         });
@@ -2550,70 +2675,96 @@ mod tests {
     }
 
     #[test]
-    fn document_creation_respects_versions_retries_and_dismissal() {
-        let mut db = open(Path::new(":memory:")).unwrap();
-        let create = |db: &mut Connection, op: &str| {
-            create_document(
-                db,
-                "codex",
-                op,
-                "Invoice scanner",
-                "## Goals\nExtract totals.",
-            )
-        };
-        let first = create(&mut db, "request-1").unwrap();
-        assert_eq!(first, create(&mut db, "request-1").unwrap());
-        assert!(create(&mut db, "competing-request").is_err());
-        let id = first["proposal_id"].as_i64().unwrap();
-        assert_eq!(snapshot(&db).unwrap()["artifact_id"], "document");
-        dismiss(&db, id).unwrap();
-        assert!(snapshot(&db).unwrap().is_null());
-        let diagram = stage(&mut db, "You", "email", json!("Mail worker"));
-        dismiss(&db, diagram).unwrap();
-        let next = create(&mut db, "request-2").unwrap();
-        let head = next["base_version_id"].as_i64().unwrap();
-        assert!(head > 1);
-        apply(&mut db, head, &[next["proposal_id"].as_i64().unwrap()]).unwrap();
-        assert_eq!(snapshot(&db).unwrap()["fields"]["title"], "Invoice scanner");
-        assert!(create(&mut db, "overwrite").is_err());
-    }
+    fn document_creation_commits_validated_version_one_and_retries() -> Result<()> {
+        let mut db = open(Path::new(":memory:"))?;
+        for (title, body) in [
+            (" ", "Valid body"),
+            (&"é".repeat(257), "Valid body"),
+            ("Valid title", " "),
+            ("Valid title", &"x".repeat(512_001)),
+            ("Valid title", "```workspace-diagram\n{}\n```"),
+        ] {
+            assert!(create_document(&mut db, "codex", "create", title, body).is_err());
+            assert!(snapshot(&db)?.is_null());
+            assert!(document_meta(&db, DEFAULT_DOC)?.is_none());
+        }
+        let create =
+            |db: &mut Connection| create_document(db, "codex", "create", "Example", "First text");
+        let first = create(&mut db)?;
+        assert_eq!(
+            first,
+            json!({"status":"committed","version":1,"doc_id":DEFAULT_DOC})
+        );
+        assert_eq!(first, create(&mut db)?);
+        assert!(create_document(&mut db, "codex", "create", "Example", "Different text").is_err());
+        assert!(create_document(&mut db, "codex", "other", "Example", "First text").is_err());
+        let state = snapshot(&db)?;
+        assert_eq!(state["version"], 1);
+        assert_eq!(state["is_committed"], true);
+        assert_eq!(
+            state["fields"],
+            json!({"title":"Example","body":"First text"})
+        );
+        assert_eq!(state["pending"], json!([]));
+        assert!(state["initial_proposal_id"].is_null());
+        assert_eq!(
+            version_history_in(&db, DEFAULT_DOC)?,
+            json!([{"version":1,"note":null}])
+        );
+        assert_eq!(version_in(&db, DEFAULT_DOC, 1)?, state["fields"]);
 
-    #[test]
-    fn history_returns_only_applied_versions_and_keeps_older_content() {
-        let mut db = open(Path::new(":memory:")).unwrap();
-        let draft = create_document(&mut db, "codex", "new-document", "Example", "First text")
-            .unwrap()["proposal_id"]
-            .as_i64()
-            .unwrap();
-        assert!(committed_versions(&db).unwrap().is_empty());
-        assert!(committed_version(&db, 1).is_err());
-        assert_eq!(apply(&mut db, 1, &[draft]).unwrap(), 2);
-        let changes = propose(
+        let edit = propose(
             &mut db,
             "You",
             "revise",
-            2,
+            1,
             vec![Edit {
                 target: "body".into(),
                 value: json!("Changed text"),
             }],
-        )
-        .unwrap();
-        assert_eq!(committed_versions(&db).unwrap(), vec![2]);
-        assert!(committed_version(&db, 3).is_err());
+        )?;
+        assert_eq!(committed_versions(&db)?, vec![1]);
         assert_eq!(
-            apply(&mut db, 2, &[changes["proposal_id"].as_i64().unwrap()]).unwrap(),
-            3
+            apply(&mut db, 1, &[edit["proposal_id"].as_i64().unwrap()])?,
+            2
         );
-        assert_eq!(committed_versions(&db).unwrap(), vec![3, 2]);
+        assert_eq!(committed_versions(&db)?, vec![2, 1]);
+        assert_eq!(committed_version(&db, 1)?["fields"]["body"], "First text");
+        assert_eq!(committed_version(&db, 2)?["fields"]["body"], "Changed text");
+        assert_eq!(first, create(&mut db)?);
+        assert_eq!(snapshot(&db)?["version"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_uncommitted_document_loads_retries_and_can_be_applied() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("legacy.sqlite");
+        let draft = create_legacy_document_draft(
+            &mut open(&path)?,
+            DEFAULT_DOC,
+            "codex",
+            "draft",
+            "Legacy",
+            "Saved draft",
+        )?;
+        let mut db = open(&path)?;
+        let state = snapshot(&db)?;
+        assert_eq!(state["fields"]["body"], "");
+        assert_eq!(state["is_committed"], false);
+        assert_eq!(state["initial_proposal_id"], draft["proposal_id"]);
+        assert!(committed_versions(&db)?.is_empty());
         assert_eq!(
-            committed_version(&db, 2).unwrap()["fields"]["body"],
-            "First text"
+            create_document(&mut db, "codex", "draft", "Legacy", "Saved draft")?,
+            draft
         );
         assert_eq!(
-            committed_version(&db, 3).unwrap()["fields"]["body"],
-            "Changed text"
+            apply(&mut db, 1, &[draft["proposal_id"].as_i64().unwrap()])?,
+            2
         );
+        assert_eq!(committed_versions(&db)?, vec![2]);
+        assert_eq!(snapshot(&db)?["fields"]["body"], "Saved draft");
+        Ok(())
     }
 
     #[test]

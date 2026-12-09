@@ -511,3 +511,12 @@ body.viewing-settings #workspace { display: none }
   .theme-gallery .theme-card { transition: none }
   .theme-gallery .theme-card:hover { transform: none }
 }
+
+
+.settings-agent-row strong {display:inline-flex;align-items:center;gap:8px}
+.settings-agent-row strong svg {width:15px;height:15px}
+.settings-agent-badge[data-available="true"] {color:var(--status-ok);background:var(--status-ok-bg)}
+.settings-agent-control {display:flex;justify-content:space-between;align-items:center;gap:12px}
+.settings-agent-control input {accent-color:var(--accent)}
+.settings-agent-preferences + .settings-agent-preferences {border-top:1px solid var(--border-strong)}
+#settings-agent-status:empty {display:none}
