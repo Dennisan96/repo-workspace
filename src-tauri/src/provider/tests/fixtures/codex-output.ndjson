@@ -1,5 +1,5 @@
 {"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"fixture-thread"}}}
-{"method":"item/started","params":{"threadId":"fixture-thread","turnId":"parent-turn","item":{"id":"shell","type":"commandExecution","command":"printf parent","status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"fixture-thread","turnId":"parent-turn","item":{"id":"shell","type":"commandExecution","command":"cat src/main.rs","status":"inProgress"}}}
 {"method":"item/started","params":{"threadId":"child","turnId":"child-turn","item":{"id":"shell","type":"commandExecution","command":"printf child","status":"inProgress"}}}
 {"method":"item/commandExecution/outputDelta","params":{"threadId":"fixture-thread","turnId":"parent-turn","itemId":"shell","delta":"parent\n"}}
 {"method":"item/commandExecution/outputDelta","params":{"threadId":"child","turnId":"child-turn","itemId":"shell","delta":"child\n"}}

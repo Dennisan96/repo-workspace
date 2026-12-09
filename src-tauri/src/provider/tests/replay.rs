@@ -123,6 +123,41 @@ fn item<'a>(actions: &'a [Action], id: &str) -> (&'a Value, bool) {
         .expect("normalized item")
 }
 
+fn replay_items_into_store(actions: &[Vec<Action>]) -> anyhow::Result<Value> {
+    use crate::session_store::{ensure_schema, read_chat_data, save_chat, Snapshot};
+
+    let mut snapshot = Snapshot {
+        chat: json!({"items":[{"id":"legacy","kind":"activity","state":"Done","title":"Old tool"}]}),
+        revision: 0,
+        turn: None,
+        unread_completion: None,
+        stream_cursor: None,
+        pending_steer: None,
+        native_handoff: false,
+        delivery: false,
+    };
+    for action in actions.iter().flatten() {
+        if let Action::Item { item, append } = action {
+            snapshot.publish(item.clone(), *append);
+        }
+    }
+    let mut db = rusqlite::Connection::open_in_memory()?;
+    ensure_schema(&db)?;
+    let transaction = db.transaction()?;
+    save_chat(&transaction, "fixture", &Value::Null, &snapshot.chat)?;
+    transaction.commit()?;
+    let saved: Value = serde_json::from_str(&read_chat_data(&db, "fixture")?.unwrap())?;
+    assert_eq!(saved, snapshot.chat);
+    assert!(saved["items"][0].get("activityLabel").is_none());
+    Ok(saved)
+}
+
+fn saved_item<'a>(chat: &'a Value, id: &str) -> &'a Value {
+    elements(&chat["items"])
+        .find(|item| item["id"] == id)
+        .unwrap()
+}
+
 fn codex_initialized(adapter: &mut Provider) {
     assert_eq!(
         write(&adapter.start("Inspect the design").unwrap())["method"],
@@ -650,18 +685,46 @@ fn claude_attributes_early_child_messages_and_only_the_verified_child_request() 
 }
 
 #[test]
-fn codex_replays_scoped_command_output_and_public_summaries() {
+fn codex_replays_scoped_command_output_and_public_summaries() -> anyhow::Result<()> {
     let mut provider = adapter(ProviderKind::Codex, Some(CODEX_THREAD), None);
     codex_initialized(&mut provider);
     provider.receive(json!({"id":2,"result":{"thread":{"id":CODEX_THREAD}}}));
     provider.receive(json!({"id":3,"result":{"turn":{"id":"parent-turn"}}}));
 
     let events = fixture(include_str!("fixtures/codex-output.ndjson"));
+    let mut duplicate = events[1].clone();
+    duplicate["params"]["item"]["aggregatedOutput"] = json!("stale");
+    duplicate["params"]["item"]["commandActions"] =
+        json!([{"type":"read","path":"src/main.rs","name":"main.rs","command":"cat src/main.rs"}]);
+    let mut refined = Vec::new();
     let actions: Vec<_> = events
         .into_iter()
-        .map(|event| provider.receive(event))
+        .enumerate()
+        .map(|(index, event)| {
+            let actions = provider.receive(event);
+            if index == 4 {
+                refined = provider.receive(duplicate.clone());
+                assert!(provider.receive(duplicate.clone()).is_empty());
+            }
+            actions
+        })
         .collect();
     let child = "subagent:\"child\":entry:\"shell\"";
+    assert_eq!(
+        item(&actions[1], "shell").0["activityLabel"],
+        json!({"verb":"Running","target":"cat src/main.rs"})
+    );
+    let (item_update, append) = item(&refined, "shell");
+    assert!(!append);
+    assert_eq!(
+        item_update["activityLabel"],
+        json!({"verb":"Reading","target":"src/main.rs"})
+    );
+    assert!(item_update.get("output").is_none());
+    assert_eq!(
+        item(&actions[2], child).0["activityLabel"],
+        json!({"verb":"Running","target":"printf child"})
+    );
     for (at, id, expected) in [(3, "shell", "parent\n"), (4, child, "child\n")] {
         let (delta, append) = item(&actions[at], id);
         assert!(append);
@@ -704,37 +767,195 @@ fn codex_replays_scoped_command_output_and_public_summaries() {
         crate::chat_updates::OUTPUT_LIMIT - 1
     );
     assert_eq!(large["outputTruncated"], true);
+
+    let refined_label = item_update["activityLabel"].clone();
+    let mut actions = actions;
+    actions.insert(5, refined);
+    let saved = replay_items_into_store(&actions)?;
+    let shell = saved_item(&saved, "shell");
+    assert_eq!(shell["activityLabel"], refined_label);
+    assert_eq!(shell["output"], "authoritative parent\n");
+    assert_eq!(shell["detail"], "cat src/main.rs");
+    let child = saved_item(&saved, "subagent:\"child\":entry:\"shell\"");
+    assert_eq!(child["childId"], "subagent:\"child\"");
+    assert_eq!(
+        child["activityLabel"],
+        json!({"verb":"Running","target":"printf child"})
+    );
+    assert_eq!(child["output"], "");
+    Ok(())
 }
 
 #[test]
-fn claude_replays_streamed_tool_input_and_authoritative_tool_results() {
+fn claude_replays_streamed_tool_input_and_authoritative_tool_results() -> anyhow::Result<()> {
     let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
     provider.start("Run the fixture").unwrap();
     provider.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION}));
-    let actions: Vec<_> = fixture(include_str!("fixtures/claude-output.ndjson"))
+    let events = fixture(include_str!("fixtures/claude-output.ndjson"));
+    let actions: Vec<_> = events
+        .clone()
         .into_iter()
         .map(|event| provider.receive(event))
         .collect();
 
     assert_eq!(item(&actions[1], "tool").0["title"], "Bash");
     assert_eq!(item(&actions[1], "tool").0["state"], "Working");
+    assert_eq!(
+        item(&actions[1], "tool").0["activityLabel"],
+        json!({"verb":"Running","target":""})
+    );
     let (delta, append) = item(&actions[2], "tool");
     assert!(append);
     assert_eq!(delta["output"], "{\"command\":\"printf");
-    assert!(actions[3].is_empty());
-    assert!(actions[5].is_empty());
-    let (input, append) = item(&actions[6], "tool");
+    assert!(actions[4].is_empty());
+    let (refined, append) = item(&actions[5], "tool");
+    assert!(!append);
+    assert_eq!(
+        refined["activityLabel"],
+        json!({"verb":"Running","target":"printf hello"})
+    );
+    assert!(refined.get("output").is_none());
+    assert!(actions[6].is_empty());
+    let (input, append) = item(&actions[7], "tool");
     assert!(!append);
     assert!(input["detail"].as_str().unwrap().contains("printf hello"));
     assert_eq!(input["output"], "");
-    let (result, append) = item(&actions[7], "tool");
+    let (result, append) = item(&actions[8], "tool");
     assert!(!append);
     assert_eq!(result["state"], "Failed");
     assert_eq!(result["output"], "Command failed.\nExit code 1");
-    let (summary, append) = item(&actions[8], "progress:8aebfa9f-5c03-41f3-b095-0cdb43ab74ce");
+    let (summary, append) = item(&actions[9], "progress:8aebfa9f-5c03-41f3-b095-0cdb43ab74ce");
     assert!(!append);
     assert_eq!(summary["kind"], "progress");
     assert_eq!(summary["output"], "Checked the command result.");
+    assert!(provider.receive(events[7].clone()).is_empty());
+
+    let saved = replay_items_into_store(&actions)?;
+    let tool = saved_item(&saved, "tool");
+    assert_eq!(tool["activityLabel"], refined["activityLabel"]);
+    assert_eq!(tool["title"], "Bash");
+    assert_eq!(tool["detail"], input["detail"]);
+    assert_eq!(tool["state"], "Failed");
+    assert_eq!(tool["output"], "Command failed.\nExit code 1");
+    Ok(())
+}
+
+#[test]
+fn codex_activity_labels_use_structured_targets_and_keep_details() {
+    let (mut provider, replay) = codex_before_acceptance();
+    provider.receive(replay[6].clone());
+    let long_command = format!("echo {}\nsecret second line", "🌿".repeat(100));
+    for (entry, verb, target) in [
+        (
+            json!({"type":"commandExecution","command":"rg pending src","commandActions":[
+                {"type":"search","command":"rg pending src","query":"pending","path":"src"}]}),
+            "Searching",
+            "pending",
+        ),
+        (
+            json!({"type":"commandExecution","command":"ls src","commandActions":[
+                {"type":"listFiles","command":"ls src","path":"src"}]}),
+            "Listing",
+            "src",
+        ),
+        (
+            json!({"type":"fileChange","changes":[{"path":"src/main.rs","diff":"+private patch"}]}),
+            "Editing",
+            "src/main.rs",
+        ),
+        (
+            json!({"type":"mcpToolCall","server":"workspace_artifacts","tool":"list_documents",
+                "arguments":{"prompt":"private text"}}),
+            "Calling",
+            "list_documents",
+        ),
+        (
+            json!({"type":"dynamicToolCall","tool":"get_status","arguments":{"query":"internal"}}),
+            "Calling",
+            "get_status",
+        ),
+        (
+            json!({"type":"webSearch","action":{"type":"openPage","url":"https://example.com"}}),
+            "Opening",
+            "https://example.com",
+        ),
+        (
+            json!({"type":"imageGeneration","revisedPrompt":"private prompt"}),
+            "Generating",
+            "image",
+        ),
+        (
+            json!({"type":"commandExecution","aggregatedOutput":"Contents of src/main.rs"}),
+            "Running",
+            "",
+        ),
+        (
+            json!({"type":"commandExecution","command":long_command}),
+            "Running",
+            &format!("echo {}…", "🌿".repeat(75)),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (mut entry, verb, target))| {
+        entry["id"] = json!(format!("activity-{index}"));
+        (entry, verb, target)
+    }) {
+        let actions = provider.receive(json!({"method":"item/completed","params":{
+            "threadId": CODEX_THREAD, "turnId":"fixture-turn","item":entry
+        }}));
+        let (stored, _) = item(&actions, entry["id"].as_str().unwrap());
+        assert_eq!(
+            stored["activityLabel"],
+            json!({"verb":verb,"target":target})
+        );
+        if entry["command"] == long_command {
+            assert_eq!(stored["detail"], long_command);
+        }
+    }
+}
+
+#[test]
+fn claude_activity_labels_follow_child_tool_use_and_interruption() -> anyhow::Result<()> {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    provider.start("Run the fixture").unwrap();
+    provider.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION}));
+    let parent = provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "message":{"id":"parent","content":[{"type":"tool_use","id":"delegate","name":"Agent",
+            "input":{"name":"Reviewer","prompt":"Private task prompt"}}]}}));
+    let child = provider.receive(json!({"type":"assistant","session_id":CLAUDE_SESSION,
+        "parent_tool_use_id":"delegate","message":{"id":"child","content":[
+            {"type":"tool_use","id":"read","name":"Read","input":{"file_path":"src/main.rs"}},
+            {"type":"tool_use","id":"grep","name":"Grep","input":{"pattern":"pending","path":"src"}},
+            {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"src/main.rs","new_string":"private edit"}},
+            {"type":"tool_use","id":"mcp","name":"mcp__docs__list","input":{"prompt":"private query"}}
+        ]}}));
+    let result = provider.receive(json!({"type":"user","session_id":CLAUDE_SESSION,
+    "parent_tool_use_id":"delegate","message":{"content":[
+        {"type":"tool_result","tool_use_id":"read","content":"One file read"}
+    ]}}));
+    let stopped = provider.interrupt().unwrap();
+    let saved = replay_items_into_store(&[parent, child, result, stopped])?;
+    let child_id = r#"subagent:"delegate""#;
+    for (id, verb, target, state) in [
+        ("read", "Reading", "src/main.rs", "Done"),
+        ("grep", "Searching", "pending", "Interrupted"),
+        ("edit", "Editing", "src/main.rs", "Interrupted"),
+        ("mcp", "Calling", "mcp__docs__list", "Interrupted"),
+    ] {
+        let activity = saved_item(&saved, &format!(r#"{child_id}:entry:"{id}""#));
+        assert_eq!(
+            activity["activityLabel"],
+            json!({"verb":verb,"target":target})
+        );
+        assert_eq!(activity["childId"], child_id);
+        assert_eq!(activity["state"], state);
+    }
+    assert_eq!(
+        saved_item(&saved, "delegate")["activityLabel"],
+        json!({"verb":"Starting","target":"Reviewer"})
+    );
+    Ok(())
 }
 
 fn steer_input(id: &str) -> SteerInput {
