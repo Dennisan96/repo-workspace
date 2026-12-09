@@ -878,7 +878,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     })
     assert.equal(layout.scrollX,0)
     assert.ok(layout.nav.every(([,fits])=>fits),JSON.stringify(layout.nav))
-    assert.deepEqual(layout.tools.map(([id])=>id),['open','agent-settings-trigger','open-existing-session','attach-code','attach-image','start'])
+    assert.deepEqual(layout.tools.map(([id])=>id),['open','agent-settings-trigger','open-existing-session','attach-image','start'])
     assert.ok(layout.tools.every(([,fits])=>fits),JSON.stringify(layout.tools))
     assert.ok(layout.prompt>=160 && layout.reading>=180 && layout.toolRows<=2,JSON.stringify(layout))
     assert.match(await documentToggle.innerText(),/Document\s*Changes/)
