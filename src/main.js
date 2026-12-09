@@ -57,6 +57,46 @@ let appearanceWrites = Promise.resolve()
 let pendingAppearanceWrites = 0
 let appearanceRevision = 0
 let settingsAgents, settingsAgentsRead
+let agentDefaults={harness:null,models:{},efforts:{},autoThreadTitles:true}
+let agentPreferenceRevision=0
+let pendingAgentPreferences=0
+let agentPreferenceWrites=Promise.resolve()
+
+function applyAgentPreference(key,value) {
+  const [field,harness]=key.split(':')
+  if (field==='defaultHarness') agentDefaults={...agentDefaults,harness:value}
+  else if (field==='autoThreadTitles') agentDefaults={...agentDefaults,autoThreadTitles:value}
+  else {
+    const group=field==='lastModel' ? 'models' : 'efforts'
+    agentDefaults={...agentDefaults,[group]:{...agentDefaults[group],[harness]:value || null}}
+  }
+  settingsPage.refreshAgents()
+}
+function trackAgentPreference(key,value) {
+  agentPreferenceRevision++
+  pendingAgentPreferences++
+  applyAgentPreference(key,value)
+  return saved=>{
+    pendingAgentPreferences--
+    agentPreferenceRevision++
+    if (saved) syncChannel?.postMessage({type:'agent-defaults'})
+    if (!pendingAgentPreferences) void refreshCatalog()
+  }
+}
+function saveAgentPreference(key,value) {
+  const finish=trackAgentPreference(key,value)
+  const result=agentPreferenceWrites.then(()=>invoke('set_workspace_pref',{
+    sessionId:current?.id || startupId,key,value:String(value ?? ''),
+  }))
+  agentPreferenceWrites=result.catch(()=>{})
+  return result.then(()=>finish(true),error=>{finish(false);throw error})
+}
+function restoreAgentDefaults(stored,revision) {
+  if (stored?.agentDefaults && !pendingAgentPreferences && revision===agentPreferenceRevision) {
+    agentDefaults=stored.agentDefaults
+    settingsPage.refreshAgents()
+  }
+}
 const settingsPage = mountSettingsPage(document, {
   onThemeSelect: value => saveAppearance('theme', value),
   onDocFontSelect: value => saveAppearance('docFont', value),
@@ -64,6 +104,9 @@ const settingsPage = mountSettingsPage(document, {
   onBusySubmitSelect: value => saveAppearance('busySubmitBehavior', value),
   getWorkspaceScope: () => views.get(current?.id)?.settingsScope ?? null,
   getHarnesses: () => settingsAgents ?? harnesses(),
+  getAgentDefaults: () => agentDefaults,
+  onAgentPreference: saveAgentPreference,
+  callAgentSettings: (command,args) => invoke(command,{sessionId:current?.id || startupId,...args}),
   onOpenChange(open) {
     if (open) {
       setDrawerOpen(false, false)
@@ -498,6 +541,7 @@ function renderSessionAction(kind) {
 async function changeSession(record,operation) {
   await saveChains.get(record.id)
   const result=await invoke('manage_session',{sessionId:record.id,operation})
+  catalogRequest++
   if (result.deleted) forgetSession(record)
   else {
     Object.assign(record,result)
@@ -561,14 +605,16 @@ function activate(record) {
   view.show()
   drawSidebar()
 }
+const defaultHarness=()=>findHarness(agentDefaults.harness) || harnesses()[0]
 function create() {
-  const defaultAgent=harnesses()[0]
+  const defaultAgent=defaultHarness()
   if (!defaultAgent) return
   const record={id:crypto.randomUUID(),title:'New session',folder:null,harness:defaultAgent.id,draft:'',started:false,nativeChat:false,repoDocument:false,activeDocId:null}
+  record.seedAgentDefaults=true
   records.unshift(record);void save(record);activate(record)
 }
 async function createChatForDocument(sourceRecord, docId) {
-  const defaultAgent=harnesses()[0]
+  const defaultAgent=defaultHarness()
   if (!defaultAgent || !sourceRecord.folder || !docId) return
   const id=crypto.randomUUID()
   const folder=await invoke('use_folder',{sessionId:id,sourceId:sourceRecord.id,expectedFolder:sourceRecord.folder})
@@ -584,6 +630,7 @@ async function createChatForDocument(sourceRecord, docId) {
     nativeChat:true,
     repoDocument:Boolean(opened.path),
     activeDocId:opened.docId,
+    seedAgentDefaults:true,
   }
   records.unshift(record)
   serverRecords.add(id)
@@ -595,11 +642,13 @@ async function refreshCatalog() {
     const request=++catalogRequest
     const before=new Set(serverRecords)
     const requestedAppearanceRevision = appearanceRevision
+    const requestedAgentRevision=agentPreferenceRevision
     const requestedSidebarRevision=pendingSidebarWrites ? -1 : sidebarRevision
     const data=await invoke('list_sessions',{sessionId:current?.id || startupId})
     if (request!==catalogRequest) return
     dataDirectory=data?.dataDirectory
     readSavedAppearance(data, requestedAppearanceRevision)
+    restoreAgentDefaults(data,requestedAgentRevision)
     restoreSidebar(data, requestedSidebarRevision)
     const remoteRecords=data?.sessions || []
     const known=new Map(records.map(r=>[r.id,r]))
@@ -615,7 +664,7 @@ async function refreshCatalog() {
       else {
         const wasArchived=Boolean(existing.archivedAt)
         Object.assign(existing,{
-          title:remote.title,customTitle:remote.customTitle,archivedAt:remote.archivedAt,
+          title:remote.title,customTitle:remote.customTitle,generatedTitle:remote.generatedTitle,archivedAt:remote.archivedAt,
           activeDocId:remote.activeDocId,turnState:remote.turnState,turnRevision:remote.turnRevision,
           unreadCompletion:remote.unreadCompletion,
         })
@@ -639,7 +688,7 @@ async function switchToSession(sessionId, turnId=null) {
   if (turnId) views.get(target.id)?.locateTurn(turnId)
 }
 syncChannel?.addEventListener('message',event=>{
-  if (event.data?.type==='sessions') void refreshCatalog()
+  if (['sessions','agent-defaults'].includes(event.data?.type)) void refreshCatalog()
   if (event.data?.type==='appearance') {
     appearanceRevision++
     if (!pendingAppearanceWrites) void refreshCatalog()
@@ -764,7 +813,7 @@ $('new-session').onclick=create
 $('compact-new').onclick=create
 syncSidebar()
 
-/** @typedef {{prompt:HTMLTextAreaElement,harness:HTMLSelectElement} & Record<'open'|'start'|'stop'|'refresh-folder'|'open-existing-session'|'save-repository-document',HTMLButtonElement>} SessionControls */
+/** @typedef {{prompt:HTMLTextAreaElement} & Record<'open'|'start'|'stop'|'refresh-folder'|'open-existing-session'|'save-repository-document',HTMLButtonElement>} SessionControls */
 
 function makeView(record) {
   const template=/** @type {HTMLTemplateElement} */ ($('session-template'))
@@ -786,7 +835,7 @@ function makeView(record) {
   const call=async(name,args={})=>{
     const saving=['apply','commit_changes','commit_diagram_edit','dismiss','suggest'].includes(name)
     const scoped=scopedCommands.has(name)
-    const requestedBinding=args.binding || (scoped ? binding : undefined)
+    const requestedBinding=Object.hasOwn(args,'binding') ? args.binding : scoped ? binding : undefined
     try {
       const result=await invoke(name,{...args,...(requestedBinding ? {binding:requestedBinding} : {}),sessionId:record.id})
       if(saving)trace('artifact.'+name,{op:args.op,base:args.base,head:args.head,ids:args.ids || [args.id],targets:args.edits?.map(e=>e.target),result})
@@ -900,6 +949,9 @@ function makeView(record) {
   }
   let artifact
   const chat=mountChat({record,root,call,trace,syncChannel,saveRecord:fields=>{void save(record,fields)},
+    agentOptions:{getDefaults:()=>agentDefaults,trackPreference:trackAgentPreference,
+      chooseHarness,seedDefaults:record.seedAgentDefaults},
+
     completionUpdated(){
       void refreshCatalog()
       syncChannel?.postMessage({type:'sessions'})
@@ -1139,7 +1191,6 @@ function makeView(record) {
     folderTrigger.disabled=locked || chat.documentOnly || record.repoDocument || artifact.busy
     el('folder-recovery').hidden=!folderStale
     el('refresh-folder').disabled=choosing || initializing
-    el('harness').disabled=locked || folderStale
     el('open-existing-session').hidden=sessionArchived || !bound || archived || folderStale || !agent?.canListSessions
     el('open-existing-session').disabled=chat.busy || choosing || initializing
     handoff.setAvailability({
@@ -1167,9 +1218,9 @@ function makeView(record) {
     }
     el('stop').hidden=!chat.busy
     el('stop').disabled=!chat.canStop
-    syncHarnessPicker()
     chat.renderState(artifact.agentReviewReady,{
-      binding,restoring:initializing,canChooseAgent:!el('harness').disabled,
+      binding,restoring:initializing,canChooseAgent:!locked && !folderStale,
+      settingsEnabled:!sessionArchived && !archived && !folderStale && !choosing && !initializing && Boolean(agent),
       enabled:bound && !archived && !folderStale && !choosing && !initializing && Boolean(agent),
     })
     const folderName=workspaceName(record.folder)
@@ -1264,6 +1315,7 @@ function makeView(record) {
     choosing=true
     controls()
     try {
+      await chat.flushAgentSettings()
       const next=sourceId ? await call('use_folder',{sourceId,expectedFolder}) : path
         ? await call('bind_folder',{path}) : await call('choose_repo')
       if (!next) return false
@@ -1303,36 +1355,21 @@ function makeView(record) {
     if (feedbackId) chat.revealFeedback(feedbackId)
   }
   el('document-unsent').onclick=()=>showUnsentFeedback()
-  const harnessPicker=el('harness')
-  harnessPicker.append(...harnesses().map(agent=>new Option(agent.label,agent.id)))
-  function syncHarnessPicker() {
-    const value=record.harness || ''
-    const unavailable=/** @type {HTMLOptionElement|null} */ (harnessPicker.querySelector('option[data-unavailable]'))
-    if (!findHarness(value) && unavailable?.value!==value) {
-      unavailable?.remove()
-      const option=new Option(labelForHarness(value)+' (unavailable)',value)
-      option.dataset.unavailable=''
-      option.disabled=true
-      harnessPicker.prepend(option)
-    }
-    harnessPicker.value=value
-  }
-  harnessPicker.onchange=async()=>{
-    const next=harnessPicker.value
-    if (!findHarness(next)) return
+  async function chooseHarness(next) {
+    if (!findHarness(next) || record.started || chat.hasConversationIdentity || chat.busy || choosing) return
+    const previous=record.harness
+    record.harness=next
+    status.textContent=''
+    chat.commandScopeChanged()
     if (chat.documentOnly) {
       choosing=true
       controls()
       try { await chat.setDocumentHarness(next,binding) }
-      catch (error) { status.textContent=String(error); return }
-      finally { choosing=false; controls() }
-    }
-    record.harness=next
-    harnessPicker.querySelector('[data-unavailable]')?.remove()
-    void save(record,{harness:record.harness})
-    status.textContent=''
-    chat.commandScopeChanged()
-    controls()
+      catch (error) { record.harness=previous;status.textContent=String(error);return }
+      finally { choosing=false;controls() }
+    } else controls()
+    void save(record,{harness:next})
+    void saveAgentPreference('defaultHarness',next).catch(error=>{status.textContent=String(error)})
   }
   const existingSessions=mountExistingSessions(root,{
     call,attach:attachExistingSession,deliveryReview:()=>{
@@ -1377,7 +1414,7 @@ function makeView(record) {
     if(!bound){folderPicker.open();return}
     const expected=binding
     const targetRunId=chat.runId
-    void chat.submit(expected,action,targetRunId,recordPreviewWidth(true))
+    void chat.submit(expected,action,targetRunId,Promise.all([recordPreviewWidth(true),saveChains.get(record.id)]).then(()=>{}))
   }
   composer.onsubmit=e=>{
     e.preventDefault()
@@ -1427,6 +1464,7 @@ function makeView(record) {
     hide() {
       endSplitDrag()
       chat.hide()
+      chat.closeAgentSettings()
       folderPicker.close()
       repository.close()
       existingSessions.close()
@@ -1491,10 +1529,12 @@ async function openWorkspace() {
       for (const key of legacy.keys) localStorage.removeItem(key)
     }
     const requestedAppearanceRevision = appearanceRevision
+    const requestedAgentRevision=agentPreferenceRevision
     const requestedSidebarRevision=pendingSidebarWrites ? -1 : sidebarRevision
     const stored=await invoke('list_sessions',{sessionId:startupId})
     dataDirectory=stored?.dataDirectory
     readSavedAppearance(stored, requestedAppearanceRevision)
+    restoreAgentDefaults(stored,requestedAgentRevision)
     records.length=0
     serverRecords.clear()
     for (const item of stored?.sessions || []) {records.push(item);serverRecords.add(item.id)}

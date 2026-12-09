@@ -814,6 +814,8 @@ pub enum Command {
     ReadAgentSettings {
         binding: Option<FolderBinding>,
         harness: String,
+        #[serde(default)]
+        include_cleared: bool,
     },
     SetAgentSetting {
         binding: Option<FolderBinding>,
@@ -2428,12 +2430,23 @@ fn dispatch_workspace(
             tx.commit()?;
             Ok(record)
         }
-        Command::ReadAgentSettings { binding, harness } => session_store::read_agent_settings(
-            &folders(root)?,
-            session_id,
-            binding.as_ref(),
-            &harness,
-        ),
+        Command::ReadAgentSettings {
+            binding,
+            harness,
+            include_cleared,
+        } => {
+            let db = folders(root)?;
+            if include_cleared {
+                session_store::read_agent_setting_overrides(
+                    &db,
+                    session_id,
+                    binding.as_ref(),
+                    &harness,
+                )
+            } else {
+                session_store::read_agent_settings(&db, session_id, binding.as_ref(), &harness)
+            }
+        }
         Command::SetAgentSetting {
             binding,
             harness,

@@ -64,6 +64,7 @@ function claude(message) {
       {value:'fixture-alias',displayName:'Selected Claude',resolvedModel:'claude-resolved',
         description:'Fixture Claude model',supportsEffort:true,supportedEffortLevels:['low','high'],defaultEffort:'high'},
       {value:'blocked',displayName:'Blocked Claude'},
+      {value:'haiku',displayName:'Haiku',supportedEffortLevels:[]},
     ]
     send({type:'control_response',response:{subtype:'success',request_id:message.request_id,response:{commands:[],models}}})
   }

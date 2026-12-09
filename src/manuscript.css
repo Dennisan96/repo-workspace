@@ -163,14 +163,6 @@
     max-width: calc(100cqw - 20px);
   }
 
-  @container conversation (max-width: 390px) {
-    .composer-tools { flex-wrap: wrap; }
-    .composer-tools .folder-wrap { max-width: 40%; }
-    .composer-tools .folder-wrap:has([data-unbound]) { max-width: 100%; }
-    #agent-settings-trigger { max-width: 43%; }
-    .composer-tools > .icon-button { width: 28px; }
-  }
-
   @media (max-width: 800px) {
     .workspace-view.has-document .document {
       position: relative;

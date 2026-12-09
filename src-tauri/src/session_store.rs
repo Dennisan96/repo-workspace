@@ -2394,7 +2394,22 @@ pub fn read_agent_settings<'a>(
     binding: impl Into<Option<&'a FolderBinding>>,
     harness: &str,
 ) -> Result<Value> {
-    let (folder, identity) = settings_scope(db, session, binding.into())?;
+    read_agent_setting_overrides(db, session, binding.into(), harness).map(|mut settings| {
+        if let Some(fields) = settings.as_object_mut() {
+            fields.retain(|_, value| !value.is_null());
+        }
+        settings
+    })
+}
+
+/// Keep explicit clears distinct from fields that have never been selected.
+pub fn read_agent_setting_overrides(
+    db: &Connection,
+    session: &str,
+    binding: Option<&FolderBinding>,
+    harness: &str,
+) -> Result<Value> {
+    let (folder, identity) = settings_scope(db, session, binding)?;
     let mut stmt = db.prepare(
         "SELECT field, value FROM session_agent_settings
          WHERE session=?1 AND harness=?2
@@ -2407,11 +2422,8 @@ pub fn read_agent_settings<'a>(
     let mut settings = serde_json::Map::new();
     for row in rows {
         let (field, value) = row?;
-        if let Some(value) = normalized_setting(&field, value.as_deref()) {
-            settings.insert(field, json!(value));
-        } else {
-            settings.remove(&field);
-        }
+        let value = normalized_setting(&field, value.as_deref());
+        settings.insert(field, json!(value));
     }
     Ok(Value::Object(settings))
 }

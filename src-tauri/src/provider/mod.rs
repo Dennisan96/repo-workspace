@@ -458,16 +458,16 @@ impl Context {
 
     fn setting_recovery(&self, error: String) -> String {
         let detail = error.to_ascii_lowercase();
-        let field = if self.requested_model.is_some() && detail.contains("model") {
-            "Model"
+        let recovery = if self.requested_model.is_some() && detail.contains("model") {
+            "Default under Model"
         } else if self.requested_mode.is_some()
             && (detail.contains("approval polic") || detail.contains("permission mode"))
         {
-            "Permissions"
+            "Native default under Permissions"
         } else {
             return error;
         };
-        format!("{error}\nChoose Use native setting under {field} in Agent settings before sending another message.")
+        format!("{error}\nChoose {recovery} in Agent settings before sending another message.")
     }
 
     fn settings(&self, out: &mut Vec<Action>) {

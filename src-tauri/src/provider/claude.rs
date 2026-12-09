@@ -22,7 +22,7 @@ pub(super) static REGISTRATION: Registration = Registration {
 const INTERRUPT: &str = "repo-workspace-interrupt";
 const SIGN_IN: &str =
     "Run claude auth login in a terminal to sign in to Claude Code, then send your message again.";
-const WRONG_MODE: &str = "Claude Code did not confirm the requested permission mode. Choose Use native setting under Permissions before sending another message.";
+const WRONG_MODE: &str = "Claude Code did not confirm the requested permission mode. Choose Native default under Permissions before sending another message.";
 const EARLY_LIMIT: usize = 256;
 
 pub(super) use crate::claude_sessions::valid_id as valid_resume_id;

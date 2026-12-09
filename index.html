@@ -117,6 +117,11 @@
           </section>
           <section class="settings-panel" id="settings-agents" data-settings-panel="agents" aria-labelledby="settings-agents-heading" hidden>
             <h2 id="settings-agents-heading">Agents</h2>
+            <div class="settings-card">
+              <label class="settings-row settings-agent-control">Default coding agent <select id="default-coding-agent"></select></label>
+              <label class="settings-row settings-agent-control">Automatic thread titles <input id="auto-thread-titles" type="checkbox"></label>
+            </div>
+            <p id="settings-agent-status" class="settings-status" role="status"></p>
             <div id="settings-agents-list" class="settings-card"></div>
             <div class="settings-card">
               <div class="settings-row settings-follow-up">
@@ -227,26 +232,27 @@
                   <button id="browse" type="button"><span data-icon="folder-open"></span>Open folder…</button>
                 </div>
               </div>
-              <button id="agent-settings-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agent-settings" title="Agent settings"><span id="agent-settings-label"></span><span id="agent-settings-provider"></span><span data-icon="down"></span></button>
-              <div id="agent-settings" class="agent-settings" role="dialog" aria-labelledby="agent-settings-heading" tabindex="-1" hidden>
-                <h2 id="agent-settings-heading">Agent settings</h2>
-                <label class="agent-settings-agent"><span>Coding agent</span><select id="harness"></select></label>
-                <fieldset class="agent-settings-next">
-                  <legend>Next turn</legend>
-                  <label class="agent-setting">
-                    <span class="agent-setting-label">Model <small id="effective-model" hidden></small></span>
-                    <select id="model-choice" aria-label="Model for next turn"></select>
-                  </label>
-                  <label class="agent-setting">
-                    <span class="agent-setting-label">Permissions <small id="effective-permission" hidden></small></span>
-                    <select id="permission-mode" aria-label="Permission mode for next turn"></select>
-                  </label>
-                </fieldset>
+              <div class="agent-pills">
+                <button id="agent-settings-trigger" class="agent-pill" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agent-settings"><span id="agent-settings-provider" aria-hidden="true"></span><span id="agent-settings-label">Default</span><span data-icon="down"></span></button>
+                <button id="effort-picker-trigger" class="agent-pill" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="effort-picker" hidden><span data-icon="effort"></span><span id="effort-picker-label"></span><span data-icon="down"></span></button>
+              </div>
+              <div id="agent-settings" class="agent-settings" role="dialog" aria-label="Agent settings" tabindex="-1" hidden>
+                <div id="agent-harnesses" role="group" aria-label="Coding agent"></div>
+                <p id="agent-harness-hint" class="agent-setting-note" hidden>Start a new session to switch agent</p>
+                <label class="agent-search" hidden><span data-icon="search"></span><input id="agent-model-search" type="search" placeholder="Search models" aria-label="Search models"></label>
+                <div id="model-choice" class="agent-options" role="listbox" aria-label="Model for next turn"></div>
+                <p id="agent-model-empty" class="agent-setting-note" hidden>No matching models</p>
+                <p id="effective-model" class="agent-setting-note" hidden></p>
+                <label class="agent-setting">
+                  <span class="agent-setting-label">Permissions <small id="effective-permission" hidden></small></span>
+                  <select id="permission-mode" aria-label="Permission mode for next turn"></select>
+                </label>
                 <div class="agent-settings-feedback">
                   <p id="agent-settings-status" role="status" hidden></p>
-                  <button id="retry-agent-settings" type="button" class="quiet" hidden>Reload options</button>
+                  <button id="retry-agent-settings" type="button" class="quiet" hidden>Retry</button>
                 </div>
               </div>
+              <div id="effort-picker" class="agent-settings agent-options" role="listbox" aria-label="Effort for next turn" tabindex="-1" hidden></div>
               <button id="open-existing-session" type="button" class="quiet existing-session-trigger" aria-label="Open existing session" title="Open existing session" aria-haspopup="dialog" hidden><span data-icon="history"></span><span>Open existing session</span></button>
               <input id="image-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
               <button id="attach-image" type="button" class="quiet icon-button" aria-label="Attach image" title="Attach image"><span data-icon="paperclip"></span></button>

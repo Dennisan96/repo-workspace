@@ -511,7 +511,7 @@ impl Codex {
                 }
                 if cx.requested_mode.is_some() && cx.requested_mode != cx.settings.mode {
                     cx.finish(
-                        Some("Codex did not confirm the requested approval policy. Choose Use native setting under Permissions and send again.".into()),
+                        Some("Codex did not confirm the requested approval policy. Choose Native default under Permissions and send again.".into()),
                         out,
                     );
                     return;

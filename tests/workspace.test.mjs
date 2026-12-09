@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { chromium, webkit } from 'playwright-core'
 import { invoiceDiagram, scoreInvoiceDiagram } from './fixtures/invoice-diagram.mjs'
-import { setHarness } from './fixtures/agent-settings.mjs'
+import { agentTrigger, effortRow, modelPill, modelRow, setHarness } from './fixtures/agent-settings.mjs'
 import { resolveDocFont, resolveTheme, resolveUiDensity } from '../src/themes.js'
 
 let browser
@@ -53,8 +53,8 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   page.on('pageerror', error => errors.push(error.message))
   t.after(() => assert.deepEqual(errors, []))
   const state = {beforeSuggest:undefined,harnesses:[
-    {id:'codex',label:'Codex',canDiscoverCommands:false,canListSessions:true},
-    {id:'claude',label:'Claude Code',canDiscoverCommands:true,canListSessions:true},
+    {id:'codex',label:'Codex',available:true,canDiscoverCommands:false,canListSessions:true},
+    {id:'claude',label:'Claude Code',available:false,canDiscoverCommands:true,canListSessions:true},
   ], folder:dir, bindings:new Map(), screens:new Map(), nativeSelections:0,
     chats:new Map(), submissions:[], answers:[], events:[],
     sessions:[], prefs:{}, agentSettings:new Map(), drafts:new Map(), pendingSubmissions:new Map(), docReviews:new Map()}
@@ -246,6 +246,10 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
         docFont:resolveDocFont(state.prefs.docFont),
         uiDensity:resolveUiDensity(state.prefs.uiDensity),
         busySubmitBehavior:state.prefs.busySubmitBehavior ?? 'queue',
+        agentDefaults:{harness:state.prefs.defaultHarness || 'codex',
+          models:Object.fromEntries(['codex','claude'].map(h=>[h,state.prefs['lastModel:'+h] || null])),
+          efforts:Object.fromEntries(['codex','claude'].map(h=>[h,state.prefs['lastEffort:'+h] || null])),
+          autoThreadTitles:state.prefs.autoThreadTitles!=='false'},
       }
     }
     if(cmd==='upsert_session') {
@@ -267,17 +271,25 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       return {title:record.title,customTitle:record.customTitle,archivedAt:record.archivedAt}
     }
     if(cmd==='read_agent_settings' || cmd==='set_agent_setting') {
-      assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
+      if (data.binding) assert.deepEqual(data.binding,binding(state.bindings.get(sessionId)))
+      const unbound=JSON.stringify([sessionId,null,data.harness])
       const key=JSON.stringify([sessionId,data.binding,data.harness])
       const saved=state.agentSettings.get(key) || {}
-      if (cmd==='read_agent_settings') return saved
-      if (data.value) saved[data.field]=data.value
-      else delete saved[data.field]
+      if (cmd==='read_agent_settings') {
+        const result={...state.agentSettings.get(unbound),...saved}
+        await state.beforeSettingsRead?.(data)
+        return result
+      }
+      await state.beforeSettingsWrite?.(data)
+      saved[data.field]=data.value
       state.agentSettings.set(key,saved)
+      if (data.field!=='permissionMode') {
+        state.prefs[(data.field==='model' ? 'lastModel:' : 'lastEffort:')+data.harness]=data.value || ''
+      }
       return null
     }
     if(cmd==='set_workspace_pref') {
-      if (!['activeSession','sidebarCollapsed','theme','docFont','uiDensity','busySubmitBehavior'].includes(data.key)) throw new Error('Unsupported workspace preference')
+      if (!['activeSession','sidebarCollapsed','theme','docFont','uiDensity','busySubmitBehavior','defaultHarness','autoThreadTitles','lastModel:claude','lastModel:codex','lastEffort:claude','lastEffort:codex'].includes(data.key)) throw new Error('Unsupported workspace preference')
       if (data.key==='theme' && resolveTheme(data.value).id!==data.value) throw new Error('Unknown workspace theme')
       if (data.key==='docFont' && resolveDocFont(data.value)!==data.value) throw new Error('Unknown document heading font')
       if (data.key==='uiDensity' && resolveUiDensity(data.value)!==data.value) throw new Error('Unknown interface density')
@@ -631,9 +643,11 @@ test('Settings applies appearance choices and returns to the active session', as
 
   await panel.getByRole('button',{name:'Agents',exact:true}).click()
   const agents=panel.getByRole('region',{name:'Agents',exact:true})
-  await agents.getByText('Codex',{exact:true}).waitFor()
+  await agents.locator('#settings-agents-list').getByText('Codex',{exact:true}).waitFor()
   await agents.getByText('App Server',{exact:true}).waitFor()
-  await agents.getByText('Claude Code',{exact:true}).waitFor()
+  await agents.getByText('Available',{exact:true}).waitFor()
+  await agents.getByText('Not installed',{exact:true}).waitFor()
+  await agents.locator('#settings-agents-list').getByText('Claude Code',{exact:true}).waitFor()
   await panel.getByRole('button',{name:'Shortcuts',exact:true}).click()
   await panel.getByText('Toggle Settings',{exact:true}).waitFor()
   await panel.getByRole('button',{name:'Back to workspace'}).click()
@@ -1626,10 +1640,10 @@ test('the composer shows confirmed settings and reloads pending approval with th
   const trigger=page.getByRole('button',{name:/Agent settings/})
   const panel=page.getByRole('dialog',{name:'Agent settings'})
   const permission=page.getByRole('combobox',{name:'Permission mode for next turn'})
-  const model=page.getByRole('combobox',{name:'Model for next turn'})
   state.discoverSettings=()=>({permissionOptions:options,modelOptions:[{value:'fixture-next',label:'Next model'}]})
   assert.equal(await permission.isVisible(),false)
-  assert.equal(await trigger.innerText(),'Codex')
+  await page.reload()
+  await modelPill(page).getByText('Default',{exact:true}).waitFor()
   assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
   await prompt.fill('Review the route')
   await send.click()
@@ -1639,11 +1653,10 @@ test('the composer shows confirmed settings and reloads pending approval with th
   await page.getByText('Response complete',{exact:true}).waitFor()
   assert.equal(await trigger.innerText(),'fixture-codex')
   await trigger.press('Enter')
-  await panel.getByText('Effective · fixture-codex',{exact:true}).waitFor()
+  await panel.getByText('Current turn · fixture-codex',{exact:true}).waitFor()
   await permission.selectOption('on-request')
-  await model.selectOption('fixture-next')
-  await panel.getByText('Effective · Ask for untrusted actions',{exact:true}).waitFor()
-  await page.keyboard.press('Escape')
+  await panel.getByText('Current turn · Ask for untrusted actions',{exact:true}).waitFor()
+  await modelRow(page,'fixture-next').click()
   assert.equal(await trigger.evaluate(button=>button===document.activeElement),true)
 
   await page.getByRole('button',{name:'Email events',exact:true}).click()
@@ -1669,10 +1682,10 @@ test('the composer shows confirmed settings and reloads pending approval with th
   })
   await page.getByText('Waiting for your input',{exact:true}).waitFor()
   await trigger.click()
-  await panel.getByText('Effective · Ask when requested',{exact:true}).waitFor()
-  await panel.getByText('Effective · fixture-rerouted',{exact:true}).waitFor()
-  await model.locator('option[value="fixture-next"]').waitFor({state:'attached'})
-  assert.equal(await model.inputValue(),'fixture-next')
+  await panel.getByText('Current turn · Ask when requested',{exact:true}).waitFor()
+  await panel.getByText('Current turn · fixture-rerouted',{exact:true}).waitFor()
+  assert.equal(await modelRow(page,'fixture-next').getAttribute('aria-selected'),'true')
+  assert.equal(await modelPill(page).innerText(),'Next model')
   await page.keyboard.press('Escape')
   assert.equal(await prompt.inputValue(),'')
   assert.equal(await page.locator('#chat-references').isVisible(),false)
@@ -1872,7 +1885,7 @@ test('skill navigation uses the current caret even before selectionchange fires'
 test('a registered provider works without UI changes and unavailable sessions keep their provider',async t=>{
   const {page,state}=await workspace(t,false)
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
-  const picker=page.getByRole('combobox',{name:'Coding agent'})
+  const picker=page.locator('#agent-harnesses [aria-pressed=true]')
   const settings=page.getByRole('button',{name:/Agent settings/})
   state.harnesses.unshift({id:'fixture-agent',label:'Fixture Agent',canDiscoverCommands:true,canListSessions:false})
   let unavailable=true
@@ -1906,7 +1919,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   await page.reload()
   await page.getByText('Lookup complete.',{exact:true}).waitFor()
   await settings.click()
-  assert.equal(await picker.inputValue(),'fixture-agent')
+  assert.equal(await picker.getAttribute('data-harness'),'fixture-agent')
   assert.equal(await page.getByRole('button',{name:'Send message'}).isDisabled(),true)
   await page.getByText('fixture-agent is unavailable in this workspace.',{exact:true}).waitFor()
 
@@ -1914,7 +1927,7 @@ test('a registered provider works without UI changes and unavailable sessions ke
   await page.reload()
   await page.getByRole('button',{name:'New agent session'}).click()
   await settings.click()
-  assert.equal(await picker.inputValue(),'fixture-agent')
+  assert.equal(await picker.getAttribute('data-harness'),'fixture-agent')
 })
 
 test('a signed-out Claude Code turn gives one sign-in message and retries the original draft',async t=>{
@@ -5509,4 +5522,127 @@ test('a shared selection follows its occurrence and detaches when an identical p
     await button(cardFor(ref),'Show in document').waitFor()
   }
   assert.equal(await card.getByText('The retry applies to the north delivery.',{exact:true}).count(),0)
+})
+
+test('unified picker rejects stale reads, preloads searchable options, and retries a closed-picker write', async t=>{
+  const {page,state}=await workspace(t,false,undefined,false)
+  await page.locator('#agent-settings-trigger:enabled').waitFor()
+  const initialId=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
+  const staleRead=Promise.withResolvers(), reading=Promise.withResolvers()
+  let hold=true
+  state.beforeSettingsRead=async data=>{
+    if (hold && data.harness==='codex') {
+      hold=false
+      reading.resolve()
+      await staleRead.promise
+    }
+  }
+  state.discoverSettings=harness=>harness==='codex' ? {
+    defaultModelLabel:'Fixture native model',
+    defaultModel:'old',
+    modelOptions:[
+      {value:'old',label:'Old Model'},
+      {value:'preferred',label:'Preferred Model',description:'Deep reasoning',supportedEffortLevels:['low','high'],defaultEffort:'low'},
+      ...Array.from({length:6},(_,index)=>({value:'extra-'+index,label:'Extra Model '+index})),
+    ],
+    permissionOptions:[{value:'untrusted',label:'Ask for untrusted'}],
+  } : {modelOptions:[{value:'haiku',label:'Haiku'}],permissionOptions:[{value:'plan',label:'Plan'}]}
+  const label=modelPill(page), trigger=agentTrigger(page)
+  const picker=page.locator('#agent-settings'), effort=page.locator('#effort-picker-trigger')
+  const checkModel=text=>label.getByText(text,{exact:true}).waitFor()
+  await page.reload()
+  await reading.promise
+  await trigger.click()
+  const search=picker.getByRole('searchbox',{name:'Search models'})
+  await search.fill('deep reasoning')
+  assert.equal(await picker.getByRole('listbox').getByRole('option').count(),1)
+  await search.press('ArrowDown')
+  assert.equal(await modelRow(page,'preferred').evaluate(row=>row===document.activeElement),true)
+  await page.keyboard.press('Space')
+  await checkModel('Preferred Model')
+  await effort.click()
+  await effortRow(page,'high').click()
+  assert.equal(await effort.innerText(),'High')
+  staleRead.resolve()
+  await page.waitForFunction(()=>document.querySelector('#open').disabled===false)
+
+  await trigger.click()
+  await picker.locator('[data-harness="claude"]').click()
+  await modelRow(page,'haiku').waitFor()
+  await modelRow(page,'haiku').click()
+  await effort.waitFor({state:'hidden'})
+  state.chats.set(initialId,{revision:1,chat:{harness:'codex',title:'Unstarted chat snapshot',items:[],commands:[],remote:null},turn:null})
+  await page.locator('#session-title').getByText('Unstarted chat snapshot',{exact:true}).waitFor()
+  await checkModel('Haiku')
+  await setHarness(page,'codex')
+  await checkModel('Preferred Model')
+  assert.equal(await effort.innerText(),'High')
+
+  await page.locator('#open').click()
+  await page.locator('#repo').getByText(state.folder.split('/').pop(),{exact:true}).waitFor()
+  await page.reload()
+  await checkModel('Preferred Model')
+  assert.equal(await effort.innerText(),'High')
+
+  let attempts=0
+  state.beforeSettingsWrite=({field})=>{
+    if (field==='effort' && ++attempts===1) throw new Error('Transient write failure')
+  }
+  await effort.click()
+  await effortRow(page,'low').click()
+  assert.equal(await effort.innerText(),'Low')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill('Use the saved preferences')
+  await prompt.press('Enter')
+  const first=await state.accept(0,{settings:{harness:'codex',model:'old',effort:'low'}})
+  assert.deepEqual(first.settings,{model:'preferred',effort:'low'})
+  assert.equal(attempts,2)
+  await trigger.click()
+  await picker.getByText('Current turn · Old Model',{exact:true}).waitFor()
+  assert.equal(await picker.locator('[data-harness="claude"]').isDisabled(),true)
+  assert.equal(await modelRow(page,'preferred').getAttribute('aria-selected'),'true')
+  await page.keyboard.press('Escape')
+  await checkModel('Preferred Model')
+  state.complete(0)
+})
+
+test('Agents settings configure defaults for new sessions and preserve an explicit model clear', async t=>{
+  const {page,state}=await workspace(t,false,undefined,false)
+  state.discoverSettings=harness=>harness==='claude' ? {
+    modelOptions:[
+      {value:'sonnet',label:'Sonnet',supportedEffortLevels:['low','high'],defaultEffort:'high'},
+      {value:'haiku',label:'Haiku'},
+    ],
+  } : {modelOptions:[{value:'gpt',label:'GPT'}]}
+  const settings=page.locator('#settings-page')
+  const agents=settings.getByRole('region',{name:'Agents',exact:true})
+  const open=async()=>{
+    await page.locator('#settings-trigger').click()
+    await settings.getByRole('button',{name:'Agents',exact:true}).click()
+  }
+  await open()
+  await agents.getByText('Available',{exact:true}).waitFor()
+  await agents.getByText('Not installed',{exact:true}).waitFor()
+  await agents.getByLabel('Default coding agent').selectOption('claude')
+  await agents.getByLabel('Claude Code default model',{exact:true}).selectOption('sonnet')
+  await agents.getByLabel('Claude Code default effort',{exact:true}).selectOption('low')
+  await agents.getByLabel('Automatic thread titles').uncheck()
+  await settings.getByRole('button',{name:'Back to workspace'}).click()
+  await page.getByRole('button',{name:'New agent session',exact:true}).click()
+  await modelPill(page).getByText('Sonnet',{exact:true}).waitFor()
+  assert.equal(await page.locator('#effort-picker-label').innerText(),'Low')
+  assert.equal(state.prefs.defaultHarness,'claude')
+  assert.equal(state.prefs.autoThreadTitles,'false')
+  await agentTrigger(page).click()
+  await modelRow(page,'').click()
+  await setHarness(page,'codex')
+  await open()
+  await agents.getByLabel('Claude Code default model',{exact:true}).selectOption('haiku')
+  await settings.getByRole('button',{name:'Back to workspace'}).click()
+  await page.reload()
+  await setHarness(page,'claude')
+  await modelPill(page).getByText('Default',{exact:true}).waitFor()
+  await agentTrigger(page).click()
+  assert.equal(await modelRow(page,'').getAttribute('aria-selected'),'true')
+  assert.equal(await modelRow(page,'haiku').getAttribute('aria-selected'),'false')
 })
