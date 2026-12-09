@@ -1396,6 +1396,8 @@ test('the live tool label crossfades between calls and keeps the verb steady for
   const heading=page.getByLabel('Reading src/chat.js, 3 tool calls, 3 running',{exact:true})
   await heading.focus()
   const header=page.locator('#messages .tool-history-heading')
+  const background=()=>header.evaluate(el=>getComputedStyle(el).backgroundColor)
+  assert.equal(await background(),'rgba(0, 0, 0, 0)')
   const before=await header.boundingBox()
   const countBefore=await header.locator('.tool-history-count').boundingBox()
   // Hold browser animations at reproducible points while tool events keep arriving.
@@ -1430,6 +1432,7 @@ test('the live tool label crossfades between calls and keeps the verb steady for
   assert.equal(await header.locator('[data-arriving]').count(),0)
   state.update(0,{items:[{...command,state:'Done'}]})
   await page.getByLabel('3 tool calls, Done',{exact:true}).waitFor()
+  assert.equal(await background(),'rgba(0, 0, 0, 0)')
   state.update(0,{items:[read('c','README.md')]})
   await page.getByLabel('Reading README.md, 4 tool calls, 1 running',{exact:true}).waitFor()
   await header.locator('[data-arriving]').waitFor({state:'detached'})

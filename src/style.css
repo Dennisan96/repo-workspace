@@ -350,7 +350,6 @@ h1,h2,h3,p,figure {margin:0}
 .tool-history summary {list-style:none}
 .tool-history summary::-webkit-details-marker {display:none}
 .tool-history-heading {display:flex;align-items:center;gap:8px;min-height:32px;padding:5px 9px;border-radius:var(--radius-sm);cursor:pointer}
-.tool-history[data-state=running] > .tool-history-heading {background:var(--fill-subtle)}
 .tool-history > .tool-history-heading:hover {background:var(--fill-hover)}
 .tool-history-heading:focus-visible {outline:2px solid var(--ref-ink);outline-offset:2px}
 .tool-history-summary {display:flex;flex:1;flex-wrap:wrap;align-items:baseline;gap:2px 8px;min-width:0}
