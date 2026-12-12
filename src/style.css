@@ -959,7 +959,7 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
   .agent-pills {flex:none;max-width:100%}
   #agent-settings-trigger {max-width:47cqw}
   .existing-session-trigger > span:last-child {display:none}
-  .composer-tools > .icon-button {width:26px;flex:none}
+  .composer-actions-row > .icon-button {width:26px;flex:none}
 }
 @container conversation (max-width: 345px) {
   .workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) .composer-tools {gap:3px}

@@ -44,45 +44,6 @@
     border-inline-start: 1px solid var(--line);
   }
 
-  .has-document .margin-heading {
-    display: block;
-    padding: calc(var(--space-pad) + 2px) calc(var(--space-pad) + 6px) 0;
-    font: 600 20px/1.25 var(--font-serif);
-    letter-spacing: -.025em;
-  }
-
-  .has-document .chat-center {
-    flex: 1;
-    align-items: stretch;
-    justify-content: flex-end;
-    padding: 0 var(--space-pad) var(--space-pad);
-  }
-
-  .has-document .greeting { display: none; }
-  .has-document #messages { padding: var(--space-pad) 6px 0; }
-  .has-document .chat-item { font-size: 14px; }
-
-  .has-document .chat-item.user {
-    width: auto;
-    max-width: none;
-    padding: 0;
-    margin-left: 0;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-    box-shadow: none;
-  }
-
-  .has-document .chat-item:has(.sent-reference-source) {
-    border-inline-start: 2px solid var(--ref-border);
-    padding-inline-start: var(--space-gap);
-  }
-
-  .has-document .user .byline { position: static; clip-path: none; }
-  .has-document .byline { color: var(--ink); margin-bottom: 2px; }
-  .has-document .sent-references { margin-top: var(--space-gap); }
-  .has-document .sent-references summary { color: var(--muted); }
-
   .composer {
     border-radius: var(--radius-md);
     border-color: var(--line);
@@ -90,21 +51,92 @@
   }
 
   .composer:focus-within { box-shadow: 0 0 0 2px var(--accent-soft); }
+  .send { border-radius: var(--radius-sm); box-shadow: none; }
 
-  .has-document .composer {
-    width: 100%;
-    flex: none;
-    padding: var(--space-row) 8px var(--space-row);
+  :is(.has-document, [data-compact-document-chat]) {
+    .conversation {
+      --margin-inset: clamp(14px, 5.5cqw, 26px);
+      flex-direction: column;
+    }
+
+    .margin-heading {
+      display: block;
+      flex: none;
+      margin-inline: var(--margin-inset);
+      padding-block: 15px 12px;
+      border-bottom: 1px solid var(--line);
+      font: 600 21px/1.2 var(--font-serif);
+      letter-spacing: -.025em;
+    }
+
+    .chat-center {
+      flex: 1;
+      align-items: stretch;
+      justify-content: flex-end;
+      padding: 0 var(--margin-inset) var(--space-pad);
+    }
+
+    .greeting { display: none; }
+    #messages { width: 100%; padding: 16px 2px 8px; }
+    .chat-item { font-size: 14px; line-height: 1.6; }
+
+    .chat-item.user {
+      width: auto;
+      max-width: none;
+      margin-inline: 0;
+      padding: 9px 11px 10px;
+      border: 1px solid color-mix(in srgb, var(--accent) 16%, transparent);
+      border-radius: var(--radius-sm);
+      background: color-mix(in srgb, var(--accent) 5%, var(--surface-canvas));
+      box-shadow: none;
+    }
+
+    .chat-item:has(.sent-reference-source) { border-inline-start: 2px solid var(--ref-border); }
+
+    .byline {
+      margin-bottom: 4px;
+      color: var(--ink-soft);
+      font-size: 11px;
+      font-weight: 650;
+    }
+
+    .user .byline { position: static; clip-path: none; color: var(--ref-ink); }
+    .sent-references { margin-top: 8px; }
+    .sent-references summary { color: var(--muted); }
+
+    .conversation-status { width: 100%; }
+    .conversation-status > #turn-state { padding-inline-start: 2px; }
+    .chat-jump { border-radius: var(--radius-sm); box-shadow: none; }
+
+    .composer {
+      width: 100%;
+      flex: none;
+      padding: 9px 8px 8px;
+    }
+
+    .composer-message { margin-bottom: 6px; }
+    :is(#prompt, .composer-message .reference-backdrop) { font-size: 14px; }
+    #prompt { min-height: 44px; }
+
+    :is(.folder-trigger, .agent-pill, .repository-git-status) {
+      border-radius: var(--radius-sm);
+      background: transparent;
+    }
+
+    :is(.folder-trigger, .agent-pill, .repository-git-status):is(:hover:not(:disabled), [aria-expanded="true"]) {
+      background: var(--surface-subtle);
+    }
+
+    .folder-trigger:disabled { opacity: 1; color: var(--muted); }
+    .folder-trigger:disabled [data-icon="down"] { display: none; }
+    #repository-git-status { border-color: transparent; }
   }
 
-  .has-document:not(.has-history) #commands {
+  .has-document:not(.has-history) #commands,
+  [data-compact-document-chat]:not(.has-history) #commands {
     top: auto;
     bottom: calc(100% + 7px);
   }
-
-  .has-document :is(#prompt, .composer-message .reference-backdrop) { font-size: 14px; }
-  .has-document #prompt { min-height: 42px; }
-  .send { border-radius: var(--radius-sm); box-shadow: none; }
 
   .main:has(.has-document .document[data-matches-session]:not(.reviewing-changes,.reviewing-comments)) #session-title {
     display: none;
