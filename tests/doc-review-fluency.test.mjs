@@ -55,7 +55,7 @@ createInterface({input:process.stdin}).on('line',line=>{
 const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
 const settle=page=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
 
-test('document review preserves reading, overlays, queue diagrams, comment siblings and comparison height', {timeout:180000}, async t=>{
+async function reviewWorkspace(t,markdown) {
   const dir=await mkdtemp(join(tmpdir(),'doc-fluency-'))
   const repo=join(dir,'repo')
   const previousPath=process.env.PATH, previousData=process.env.REPO_WORKSPACE_WEB_DATA
@@ -63,7 +63,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   await mkdir(repo)
   if (shots) await mkdir(shots,{recursive:true})
   execFileSync('git',['init','--quiet',repo])
-  await writeFile(join(repo,'rollout.md'),'# Rollout review\n\n'+source)
+  await writeFile(join(repo,'rollout.md'),'# Rollout review\n\n'+markdown)
   await writeFile(join(dir,'codex'),replyHarness,{mode:0o700})
   process.env.PATH=dir+':'+previousPath
   process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
@@ -86,6 +86,89 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   const errors=[]
   page.on('pageerror',error=>errors.push(error.message))
   const capture=name=>shots && page.screenshot({path:join(shots,name+'.png'),animations:'disabled'})
+  const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
+  const open=async()=>{
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    await chooseWorkspacePath(page,repo)
+    await button(page,'Repository documents').click()
+    await page.getByRole('button',{name:/Rollout review.*rollout\.md/}).click()
+    await version(1)
+  }
+  return {page,open,version,capture,errors}
+}
+
+test('Changes compares a reply label at desktop and compact widths and commits only its text', {timeout:60000}, async t=>{
+  const flow={id:'delivery',title:'Delivery flow',nodes:[
+    {id:'caller',label:'Caller'},{id:'api',label:'API'},{id:'queue',label:'Durable queue'},{id:'worker',label:'Worker'},
+  ],edges:[
+    {id:'request',from:'caller',to:'api',label:'POST'},{id:'reply',from:'api',to:'caller',label:'202 or 503'},
+    {id:'enqueue',from:'api',to:'queue',label:'Commit'},{id:'wake',from:'queue',to:'worker',label:'Dequeue'},
+  ]}
+  const markdown=[...sections.slice(0,10),fence(flow),...sections.slice(10)].join('\n\n')+'\n'
+  const {page,open,version,capture,errors}=await reviewWorkspace(t,markdown)
+  const desktop={width:1366,height:840}
+  await page.setViewportSize(desktop)
+  await page.emulateMedia({reducedMotion:'reduce'})
+  await open()
+  const sourceField=page.getByRole('textbox',{name:'Markdown source',exact:true})
+  await button(page,'Edit Markdown').click()
+  const original=await sourceField.inputValue()
+  await sourceField.press('Escape')
+  const draft='Check the retry policy before the pilot.'
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  await prompt.fill(draft)
+  const reply=page.locator('#body [data-diagram-element="reply"]')
+  await reply.evaluate(node=>node.scrollIntoView({block:'center'}))
+  await reply.press('Space')
+  await button(page,'Suggest edit').click()
+  const input=page.getByRole('textbox',{name:'Edit edge label',exact:true})
+  const oldLabel='202 or 503',newLabel='202 if commit confirmed, else 503'
+  assert.equal(await input.inputValue(),oldLabel)
+  await input.fill(newLabel)
+  await button(page,'Save suggestion').click()
+  await page.locator('#body [data-diagram-element="reply"][data-diagram-label="'+newLabel+'"]').waitFor()
+  const initial=(await reply.boundingBox()).y
+  await button(page,'Changes').click()
+  const queue=page.getByRole('region',{name:'Review changes'})
+  const card=queue.getByRole('article')
+  await card.getByRole('heading',{name:'Edge label · reply · API → Caller'}).waitFor()
+  const labels=card.locator('.change-label-comparison')
+  assert.equal(await labels.getByRole('group',{name:'Before'}).locator('.change-text').innerText(),oldLabel)
+  assert.equal(await labels.getByRole('group',{name:'After'}).locator('.change-text').innerText(),newLabel)
+  for (const viewport of [desktop,{width:900,height:580},{width:390,height:844}]) {
+    await page.setViewportSize(viewport)
+    await settle(page)
+    assert.ok(await labels.evaluate(node=>{
+      const list=node.closest('.change-queue-items')
+      const box=node.getBoundingClientRect(),bounds=list.getBoundingClientRect()
+      return box.top>=bounds.top && box.bottom<=bounds.bottom && list.scrollWidth===list.clientWidth &&
+        [...node.querySelectorAll('.change-excerpt')].every(row=>row.scrollWidth===row.clientWidth)
+    }),'both labels fit in the first view at '+viewport.width)
+    await capture('reply-'+viewport.width)
+  }
+  const disclosure=card.locator('summary')
+  await disclosure.press('Enter')
+  assert.equal(await card.getByRole('img').count(),0)
+  await disclosure.press('Space')
+  assert.equal(await card.getByRole('img',{name:'Delivery flow'}).count(),2)
+  assert.deepEqual(await card.locator('.change-diagram-part').evaluateAll(parts=>parts.map(part=>
+    [part.dataset.diagramElement,part.dataset.diagramLabel])),[['reply',oldLabel],['reply',newLabel]])
+  await page.setViewportSize(desktop)
+  await button(queue,'View document').click()
+  assert.ok(Math.abs((await reply.boundingBox()).y-initial)<=2)
+  assert.equal(await prompt.inputValue(),draft)
+  await button(page,'Changes').click()
+  await button(card,'Accept').press('Enter')
+  await button(queue,'Commit version').click()
+  await version(2)
+  assert.equal(await prompt.inputValue(),draft)
+  await button(page,'Edit Markdown').click()
+  assert.equal(await sourceField.inputValue(),original.replace(oldLabel,newLabel))
+  assert.deepEqual(errors,[])
+})
+
+test('document review preserves reading, overlays, queue diagrams, comment siblings and comparison height', {timeout:180000}, async t=>{
+  const {page,open,version,capture,errors}=await reviewWorkspace(t,source)
   const requests=new Map(), held=new Map()
   let holdComparisons=false
   await page.routeWebSocket('**/api/workspace',socket=>{
@@ -101,12 +184,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
       else socket.send(raw)
     })
   })
-  await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
-  await chooseWorkspacePath(page,repo)
-  await button(page,'Repository documents').click()
-  await page.getByRole('button',{name:/Rollout review.*rollout\.md/}).click()
-  const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
-  await version(1)
+  await open()
 
   const reading=page.locator('.document .scroll')
   const queue=page.getByRole('region',{name:'Review changes'})
