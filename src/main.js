@@ -881,6 +881,7 @@ function makeView(record) {
   const docPane=/** @type {HTMLElement} */ (root.querySelector('aside.document'))
   const prompt=el('prompt'), status=el('status')
   const composer=/** @type {HTMLFormElement} */ (root.querySelector('.composer'))
+  const designStarts=root.querySelector('.design-starts')
   const promptPlaceholder=prompt.placeholder
   const compactDocument=matchMedia('(max-width: 800px)')
   const manuscript=()=>document.documentElement.dataset.theme==='manuscript'
@@ -894,7 +895,7 @@ function makeView(record) {
   let choosing=false, bound=false, archived=false, initializing=true, disposed=false, pendingFeedbackId, pendingChatTurn
   const openingFeedback='Opening the document…'
   const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
-  let hadArtifact=false
+  let previousDocId=null
   const conversation=el('conversation-pane')
   function panel(open,reason){
     if (!open) {artifact.rememberReading();endSplitDrag()}
@@ -1219,6 +1220,10 @@ function makeView(record) {
     const folderTrigger=el('open')
     const locked=record.started || chat.hasConversationIdentity || chat.busy || choosing || initializing
     folderTrigger.disabled=locked || chat.documentOnly || record.repoDocument || artifact.busy
+    designStarts.toggleAttribute('hidden',sessionArchived || artifact.exists)
+    for (const button of designStarts.querySelectorAll('button')) {
+      button.disabled=locked || archived || folderStale || artifact.busy || (bound && !artifact.loaded)
+    }
     el('folder-recovery').hidden=!folderStale
     el('refresh-folder').disabled=choosing || initializing
     el('open-existing-session').hidden=sessionArchived || !bound || archived || folderStale || !agent?.canListSessions
@@ -1277,14 +1282,15 @@ function makeView(record) {
     const description=artifact.updates ? 'Review incoming document changes' : ''
     artifactButton.setAttribute('aria-description',description)
     artifactButton.title=description
+    const deferOpening=manuscript() && compactDocument.matches && !initializing && (chat.busy || record.started)
     if (!artifact.exists) {
       if(!docPane.hidden)panel(false,'artifact_unavailable')
       if(artifact.loaded && artifact.panelState) artifact.setPanelState(null)
-    } else if(!folderStale && !hadArtifact && artifact.panelState!=='closed' &&
-      !(manuscript() && compactDocument.matches && !initializing && (chat.busy || record.started))) {
+    } else if(!folderStale && previousDocId!==artifact.docId && artifact.panelState!=='closed' &&
+      (chat.requestedDesign || (!previousDocId && !deferOpening))) {
       panel(true,'artifact_available')
     }
-    hadArtifact=artifact.exists
+    previousDocId=artifact.docId
     if (docPane.hidden) root.classList.remove('review-focus')
     const expanded=root.classList.contains('review-focus')
     const expand=el('expand-doc')
@@ -1366,6 +1372,12 @@ function makeView(record) {
     call,choose:chooseWorkspace,currentFolder:()=>record.folder,records:()=>[record,...records],trace,
     focusComposer:()=>{if (current===record) prompt.focus()},
   })
+  function startDesignTask(task) {
+    if (bound) task()
+    else folderPicker.open(task)
+  }
+  el('new-design').onclick=()=>startDesignTask(chat.startDesign)
+  el('review-markdown').onclick=()=>startDesignTask(()=>repository.button.click())
   artifactButton.onclick=()=>{
     if (artifact.updates && !artifact.reviewingChanges) {
       if (docPane.hidden) panel(true,'user')
