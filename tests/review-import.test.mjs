@@ -182,3 +182,207 @@ test('pasted teammate notes reach agent replies and preserve passage choices acr
     await rm(dir,{recursive:true,force:true})
   }
 })
+
+test('mixed feedback keeps the reviewed document, revision and thread across switches and reload', {timeout:90000}, async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-mixed-feedback-'))
+  const repo=join(dir,'delivery'), screens=process.env.MIXED_FEEDBACK_SCREENSHOTS
+  const previousPath=process.env.PATH, previousData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser,server,page
+  t.after(async()=>{
+    if (t.error && screens && page) await page.screenshot({path:join(screens,'failure.png')})
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=previousPath
+    if (previousData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=previousData
+    await rm(dir,{recursive:true,force:true})
+  })
+  await mkdir(repo)
+  const passage='Whoever approves this gate must record the decision.'
+  for (const name of ['pilot','rollout']) {
+    const sections=['# Delivery review','## Schedule',passage,
+      ...Array.from({length:18},(_,index)=>'## Gate '+(index+1)+'\n\nCheck '+name+' record '+(index+1)+' before continuing.')]
+    await writeFile(join(repo,name+'.md'),sections.join('\n\n')+'\n')
+  }
+  const fixture=await readFile(new URL('./fixtures/mixed-feedback.cjs',import.meta.url))
+  await writeFile(join(dir,'codex'),fixture,{mode:0o700})
+  process.env.PATH=dir+':'+previousPath
+  process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+  server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+  await server.listen()
+  browser=await chromium.launch({channel:'chrome'})
+  const desktop={width:1280,height:840}
+  page=await browser.newPage({viewport:desktop,reducedMotion:'reduce'})
+  page.setDefaultTimeout(10000)
+  const capture=name=>screens && page.screenshot({path:join(screens,name+'.png')})
+  let unavailable=false
+  await page.routeWebSocket('**/api/workspace',socket=>{
+    const upstream=socket.connectToServer()
+    socket.onMessage(message=>{
+      const {id,request}=JSON.parse(message)
+      if (unavailable && request?.command==='read_version') socket.send(JSON.stringify({id,error:'Missing version'}))
+      else upstream.send(message)
+    })
+  })
+  const button=(name,scope=page)=>scope.getByRole('button',{name,exact:true})
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const references=page.locator('#chat-references')
+  const chips=references.locator('.chat-reference')
+  const ids=()=>chips.evaluateAll(items=>items.map(item=>item.dataset.referenceId))
+  const locate=number=>button('Find [@'+number+'] in document',references).click()
+  const toolbar=page.locator('#document-unsent')
+  const comments=page.getByRole('region',{name:'Comments',exact:true})
+  const scroll=page.locator('.document .scroll')
+  const open=async path=>{
+    await button('Repository documents').click()
+    await page.locator('#repository-document-results button').filter({hasText:path}).click()
+    await page.locator('#document-path').getByText(path,{exact:true}).waitFor()
+  }
+  const direct=async (target,text)=>{
+    await target.click({position:{x:20,y:10}})
+    await button('Comment',page.getByRole('group',{name:'Document review actions'})).click()
+    await page.getByRole('textbox',{name:'Comment for the agent'}).fill(text)
+    await button('Save comment').click()
+    await button('Edit unsent comment: '+text).waitFor()
+  }
+  const send=async count=>{
+    await button('Send message').click()
+    await page.getByText('Reviewed '+count+(count===1?' document':' documents')+'.',{exact:true}).waitFor()
+    await page.locator('#stop').waitFor({state:'hidden'})
+  }
+  const root='Who approves the pilot?', imported='Where is approval recorded?', whole='Review the entire pilot.'
+  const reply='What about weekends?', edited='Who schedules rollout?', message='Address both documents together.'
+  await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+  await chooseWorkspacePath(page,repo)
+  await open('pilot.md')
+  await direct(page.getByRole('heading',{name:'Schedule',exact:true}),root)
+  const [rootId]=await ids()
+  await send(1)
+  await prompt.fill(message)
+  await button('Comments').click()
+  await button('Import notes').click()
+  const dialog=page.getByRole('dialog',{name:'Import review notes'})
+  await dialog.getByRole('textbox',{name:'Review notes',exact:true}).fill([
+    'Comment: Remove this duplicate.', '---','Quote: '+passage,'Comment: '+imported,'---','Comment: '+whole,
+  ].join('\n'))
+  await button('Preview matches',dialog).click()
+  await button('Queue 3 comments',dialog).click()
+  await button('Comments').click()
+  await button('Reply',comments).click()
+  await comments.getByRole('textbox',{name:'Reply to comment'}).fill(reply)
+  await button('Save reply',comments).click()
+  if (await comments.isVisible()) await button('View document',comments).click()
+  await toolbar.getByText('4 unsent here').waitFor()
+  await scroll.evaluate(el=>{el.scrollTop=900})
+  const before=await scroll.evaluate(el=>el.scrollTop)
+  assert.ok(before>600)
+  await open('rollout.md')
+  await toolbar.waitFor({state:'hidden'})
+  // Identical text on the second document must open a fresh editor.
+  await direct(page.locator('#body').getByText(passage),'Edit this note.')
+  const [,importId,wholeId,replyId,directId]=await ids()
+  const expected=[importId,wholeId,replyId,directId]
+  await button('Edit unsent comment: Edit this note.').click()
+  await page.getByRole('textbox',{name:'Edit unsent comment'}).fill(edited)
+  await locate(3)
+  assert.equal(await page.getByRole('textbox',{name:'Edit unsent comment'}).inputValue(),edited)
+  await button('Save changes').click()
+  await button('Remove reference to Remove this duplicate.').click()
+  assert.deepEqual(await ids(),expected)
+  await toolbar.getByText('1 unsent here').waitFor()
+  await page.getByText(/3 comments and 1 reply across 2 documents/).waitFor()
+  await capture('01-desktop')
+  await locate(2)
+  await page.locator('#document-path').getByText('pilot.md').waitFor()
+  await toolbar.getByText('3 unsent here').waitFor()
+  assert.ok(Math.abs(await scroll.evaluate(el=>el.scrollTop)-before)<5)
+  await locate(4)
+  await page.locator('#document-path').getByText('rollout.md').waitFor()
+  await page.reload()
+  await button('Edit unsent comment: '+edited).waitFor()
+  assert.deepEqual(await ids(),expected)
+  const source=path=>'Delivery review · Version 1 · '+path+'.md'
+  assert.deepEqual(await references.locator('.reference-source').allTextContents(),
+    [source('pilot'),source('pilot'),source('pilot'),source('rollout')])
+  assert.equal(await prompt.inputValue(),message)
+  await page.setViewportSize({width:390,height:844})
+  if (!await prompt.isVisible()) await toolbar.click()
+  await capture('02-compact')
+  assert.ok(await references.evaluate(el=>el.scrollWidth<=el.clientWidth))
+  await locate(3)
+  await comments.getByText(root,{exact:true}).waitFor()
+  await toolbar.getByText('3 unsent here').waitFor()
+  await capture('03-reply')
+  await toolbar.click()
+  await locate(1)
+  await page.locator('.document-feedback-badge[data-reference-id="'+importId+'"]').waitFor()
+  await capture('04-passage')
+  await page.setViewportSize(desktop)
+
+  // A title edit and deleted passage must not move the existing note to the new revision.
+  await button('Edit Markdown').click()
+  const editor=page.getByRole('dialog',{name:'Edit Markdown'})
+  await editor.getByLabel('Document title').fill('Revised pilot')
+  const markdown=editor.getByLabel('Markdown source')
+  await markdown.fill((await markdown.inputValue()).replace(passage,'Appointment required.'))
+  await button('Review changes',editor).click()
+  const changes=page.getByRole('region',{name:'Review changes'})
+  await button('Accept all',changes).click()
+  await button('Commit version',changes).click()
+  await page.locator('#version').getByText('Version 2').waitFor()
+  await button('Edit unsent comment: '+imported).click()
+  await page.locator('#selection-quote').getByText(passage).waitFor()
+  await page.locator('#selection-feedback').getByText(/passage changed/).waitFor()
+  await capture('05-changed')
+  await button('Cancel',page.locator('#selection-review')).click()
+  unavailable=true
+  await locate(1)
+  await references.getByText(/The reviewed version is unavailable/).waitFor()
+  await references.getByText('“'+passage+'”',{exact:true}).waitFor()
+  assert.equal(await prompt.inputValue(),message)
+  assert.deepEqual(await ids(),expected)
+  await capture('05-unavailable')
+  unavailable=false
+  await locate(1)
+  await references.getByText(/The reviewed version is unavailable/).waitFor({state:'hidden'})
+  await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
+  await page.locator('#body').getByText(passage).waitFor()
+  await capture('06-original')
+  await button('Back to latest').click()
+  await locate(4)
+  await toolbar.getByText('1 unsent here').waitFor()
+  assert.deepEqual(await ids(),expected)
+  await send(2)
+  const turns=(await readFile(join(dir,'turns'),'utf8')).trim().split('\n').map(JSON.parse)
+  assert.equal(turns.length,2)
+  const {prompt:outgoing,documents:[pilot,rollout]}=turns[1]
+  assert.equal(pilot.doc_id,turns[0].documents[0].doc_id)
+  assert.notEqual(pilot.doc_id,rollout.doc_id)
+  assert.ok(outgoing.startsWith(message))
+  assert.doesNotMatch(outgoing,/Remove this duplicate|Edit this note|Appointment required/)
+  const blocks=outgoing.split(/\n\[@\d+\] /).slice(1)
+  assert.equal(blocks.length,4)
+  for (const [index,text] of [imported,whole,reply,edited].entries()) {
+    const block=blocks[index]
+    assert.ok(block.includes(text))
+    assert.ok(block.includes('Comment ID: '+(index===2?rootId:expected[index])))
+    assert.ok(block.includes('doc_id: '+(index===3?rollout:pilot).doc_id))
+    assert.match(block,/version 1\)/)
+    assert.ok(block.includes('Document: Delivery review · Path: '+(index===3?'rollout':'pilot')+'.md'))
+  }
+  for (const index of [0,3]) assert.ok(blocks[index].includes('> '+passage))
+  assert.deepEqual(pilot.comments.map(item=>item.comment_id).sort(),[rootId,importId,wholeId].sort())
+  assert.deepEqual(pilot.comments.find(item=>item.comment_id===rootId).replies.map(item=>item.reply),['Reviewed 1 document.',reply])
+  assert.deepEqual(rollout.comments.map(item=>item.comment_id),[directId])
+  await page.reload()
+  await button('Comments').click()
+  await comments.getByText(edited,{exact:true}).waitFor()
+  assert.equal(await comments.locator('.comment-card').count(),1)
+  await open('pilot.md')
+  await button('Comments').click()
+  await comments.getByText(whole,{exact:true}).waitFor()
+  await comments.getByText(imported,{exact:true}).waitFor()
+  assert.equal(await comments.locator('.comment-card').count(),3)
+  assert.deepEqual((await comments.locator('.comment-reply-text').allTextContents()).map(text=>text.trim()),['Reviewed 1 document.',reply])
+  await capture('07-threads')
+})

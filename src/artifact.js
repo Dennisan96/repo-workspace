@@ -12,7 +12,7 @@ import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
 import { mountCitationCheck } from './citation-check.js'
 import { preserveCitationCopy } from './document-citations.js'
-import { referenceAnchor, referenceNumbers, renumberReferences, tokenFor } from './references.js'
+import { referenceAnchor, referenceNumbers, referenceVersion, renumberReferences, tokenFor } from './references.js'
 import { mountReviewImport } from './review-import.js'
 import { part } from './dom.js'
 import { isAddressedCommentReply, mountArtifactComments } from './artifact-comments.js'
@@ -326,7 +326,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function rememberFeedbackPreviews() {
     const feedbackPreviews=[...selected].filter(id=>
-      chat.pendingFeedback().some(item=>item.suggestion?.id===id))
+      chat.pendingFeedback(doc.doc_id).some(item=>item.suggestion?.id===id))
     saveReviewState({feedbackPreviews})
   }
   function hasAgentChanges() {
@@ -784,7 +784,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     return {
       label:kind+' ('+(diagram ? diagramLocation(diagram)+', ' : '')+'suggestion '+proposal.id+', base version '+proposal.base+')',
       excerpt,
-      anchor,
+      anchor,version:proposal.base,
       ...(doc?.doc_id ? {docId:doc.doc_id} : {}),
       ...(doc?.file_path ? {docPath:doc.file_path} : {}),
       ...(doc?.fields?.title ? {docTitle:doc.fields.title} : {}),
@@ -1035,7 +1035,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (event.detail!==1 || !window.getSelection().isCollapsed) return false
     const target=event.target.closest('[data-diagram-element]')
     let group
-    const hit=chat.pendingFeedback().find(reference=>{
+    const hit=chat.pendingFeedback(doc.doc_id).find(reference=>{
       if (reference.replyToCommentId || (!reference.comment && !reference.suggestion?.editable)) return false
       const resolved=feedbackTarget(reference)
       if (Array.isArray(resolved)) {
@@ -1319,7 +1319,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     reviewText.focus({preventScroll:true})
   }
   function editFeedback(reference) {
-    if (!doc || savingReview || !chat.canEditFeedback(reference.id)) return
+    if (!doc || (reference.docId && reference.docId!==doc.doc_id) || savingReview || !chat.canEditFeedback(reference.id)) return
     if (feedbackEditDirty()) {focusFeedbackEdit();return}
     comments.closePeek()
     if (changeQueue.open) closeChanges()
@@ -1343,6 +1343,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range,parts},context:reference}
     if (reference.comment) {
       showReview({...common,mode:'comment',key},reference.comment)
+      const version=referenceVersion(reference)
+      if (referenceAnchor(reference) && !resolved) {
+        $('selection-feedback').textContent='The passage changed. This note keeps its original quote and version.'
+      } else if (version && version!==doc.version) {
+        $('selection-feedback').textContent='This note stays on Version '+version+'. You are viewing Version '+doc.version+'.'
+      }
       return
     }
     const {suggestion}=reference
@@ -1646,7 +1652,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     reference.disabled=busy
     reference.dataset.feedbackProposal=proposal.id
     reference.onclick=()=>{
-      const queued=chat.pendingFeedback().find(item=>item.suggestion?.id===proposal.id)
+      const queued=chat.pendingFeedback(doc.doc_id).find(item=>item.suggestion?.id===proposal.id)
       if (queued) editFeedback(queued)
       else attachReference(suggestionReference(proposal))
     }
@@ -1655,7 +1661,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function updateSuggestionAction(button) {
     const id=Number(button.dataset.feedbackProposal)
-    const suggestion=chat.pendingFeedback().find(item=>item.suggestion?.id===id)?.suggestion
+    const suggestion=chat.pendingFeedback(doc.doc_id).find(item=>item.suggestion?.id===id)?.suggestion
     button.hidden=Boolean(suggestion && !suggestion.editable)
     button.textContent=suggestion?'Edit unsent suggestion':'Reference in chat'
     button.setAttribute('aria-label',suggestion?'Edit unsent suggestion '+id:'Reference suggestion '+id+' in chat')
@@ -1749,13 +1755,32 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       }
       scheduleReferenceHighlights()
     },
-    locateReference(reference) {
+    async locateReference(reference) {
+      if (!doc || (reference.docId && reference.docId!==doc.doc_id)) return 'The original document is unavailable.'
+      if (feedbackEditDirty()) {focusFeedbackEdit();return}
       if (changeQueue.open) closeChanges()
       comments.closePeek()
       comments.close(false)
       if (historical) showVersion(null)
-      if (reference.replyToCommentId) return comments.open(reference.replyToCommentId)
-      return locateAnchor(referenceAnchor(reference))
+      if (reference.replyToCommentId) {
+        if (!comments.open(reference.replyToCommentId)) return 'The original comment is unavailable.'
+        return
+      }
+      const version=referenceVersion(reference)
+      if (reference.comment && version && version!==doc.version) {
+        const source=doc
+        const snapshot=await callDocument('read_version',{version}).catch(()=>null)
+        if (source!==doc || signal.aborted || feedbackEditDirty()) return
+        if (snapshot?.version!==version) return 'The reviewed version is unavailable.'
+        showVersion(snapshot)
+      }
+      const anchor=referenceAnchor(reference)
+      if (anchor) {
+        if (!locateAnchor(anchor)) return 'The original passage changed or is unavailable.'
+      } else {
+        if (!historical) restorePosition()
+        $('body').focus({preventScroll:true})
+      }
     },
     get loaded(){return loaded},
     get refreshed(){return refreshQueue},

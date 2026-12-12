@@ -943,8 +943,17 @@ function makeView(record) {
     root.classList.remove('review-focus')
     if (!docPane.hidden && compactDocument.matches) panel(false,'agent_input')
   }
+  function referenceProblem(reference,message) {
+    if (!chat.draftReferences().some(item=>item.id===reference.id)) {
+      status.textContent=message
+      return
+    }
+    if (compactDocument.matches) panel(false,'reference_unavailable')
+    chat.showReferenceProblem(reference,message)
+  }
   async function showReferenceDocument(reference) {
     const {docId}=reference
+    chat.clearReferenceProblem(reference)
     if (!docId || docId===artifact.docId) return true
     if (chat.busy) {
       status.textContent='Wait for the agent turn to finish before switching documents.'
@@ -960,11 +969,12 @@ function makeView(record) {
       record.activeDocId=docId
       await artifact.refresh(true)
       status.textContent=''
-      return artifact.docId===docId
+      if (artifact.docId===docId) return true
+      referenceProblem(reference,'The original document is unavailable.')
     } catch (error) {
-      status.textContent=error.message || String(error)
-      return false
+      referenceProblem(reference,error.message || String(error))
     }
+    return false
   }
   let artifact
   const chat=mountChat({record,root,call,trace,syncChannel,saveRecord:fields=>{void save(record,fields)},
@@ -992,7 +1002,8 @@ function makeView(record) {
       }
       if (!(await showReferenceDocument(reference))) return
       if (docPane.hidden && artifact.exists) {panel(true,'locate_reference');controls()}
-      if (!artifact.locateReference(reference)) status.textContent='This reference points to content that has changed.'
+      const problem=await artifact.locateReference(reference)
+      if (problem) referenceProblem(reference,problem)
     },
     editFeedback,
   })
@@ -1247,9 +1258,10 @@ function makeView(record) {
     folderTrigger.toggleAttribute('data-unbound',!folderName)
     if (folderName) folderTrigger.removeAttribute('aria-label')
     else folderTrigger.setAttribute('aria-label','Select workspace')
-    const unsent=chat.pendingFeedback().length
+    const unsent=chat.pendingFeedback(artifact.docId).length
+    el('document-unsent').setAttribute('aria-description','For this document')
     el('document-unsent').hidden=!unsent
-    el('document-unsent').textContent=unsent+' unsent'
+    el('document-unsent').textContent=unsent+' unsent here'
     el('document-unsent').setAttribute('aria-label','Show '+unsent+' unsent feedback '+(unsent===1?'item':'items')+' in chat')
     folderTrigger.title=record.folder || 'Select workspace'
     repository.setAvailability({
@@ -1257,7 +1269,7 @@ function makeView(record) {
       open:bound && !archived && !folderStale && artifact.loaded,
       save:bound && !archived && !folderStale && !!artifact.markdownTitle,
       disabled:initializing || choosing || artifact.busy,
-      openingDisabled:chat.busy,
+      openingDisabled:chat.busy || feedbackEditDirty,
     })
     artifactButton.hidden=!bound || folderStale || !artifact.exists
     artifactUpdates.hidden=!artifact.updates
@@ -1373,7 +1385,7 @@ function makeView(record) {
     prompt.focus()
     if (feedbackId) chat.revealFeedback(feedbackId)
   }
-  el('document-unsent').onclick=()=>showUnsentFeedback()
+  el('document-unsent').onclick=()=>showUnsentFeedback(chat.pendingFeedback(artifact.docId)[0]?.id)
   async function chooseHarness(next) {
     if (!findHarness(next) || record.started || chat.hasConversationIdentity || chat.busy || choosing) return
     const previous=record.harness
