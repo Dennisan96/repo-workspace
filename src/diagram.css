@@ -209,14 +209,14 @@
   font-weight: 550;
 }
 
-.workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"])
+.workspace-diagram :is(.change-diagram-part,[role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]))
   :is(.workspace-diagram-node-box,.workspace-diagram-edge-badge) {
   fill: var(--diagram-wash,#f3ecfa);
   stroke: var(--diagram-focus,#69459a);
   stroke-width: 2;
 }
 
-.workspace-diagram [role="button"]:is(:hover,:focus-visible,[aria-pressed="true"]) .workspace-diagram-wire {
+.workspace-diagram :is(.change-diagram-part,[role="button"]:is(:hover,:focus-visible,[aria-pressed="true"])) .workspace-diagram-wire {
   stroke: var(--diagram-focus,#69459a);
   stroke-width: 2.2;
 }
