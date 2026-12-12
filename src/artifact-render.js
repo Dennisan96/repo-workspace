@@ -203,6 +203,18 @@ export function mountArtifactRenderer(root,{
       const showContext=!historical && general && Boolean(doc?.doc_id) && Boolean(onNewChatForDocument) && (attached.length>0 || Boolean(doc?.file_path))
       docContext.hidden=!showContext
       if (showContext) {
+        const matchingByHarness=new Map()
+        for (const entry of attached) {
+          if (entry.title!==title) continue
+          const matches=matchingByHarness.get(entry.harness) || []
+          matches.push(entry.id)
+          matchingByHarness.set(entry.harness,matches)
+        }
+        const chatNumbers=new Map()
+        // Recent activity reorders the chips. Number matching chats by their stable IDs.
+        for (const matches of matchingByHarness.values()) {
+          if (matches.length>1) matches.sort().forEach((id,index)=>chatNumbers.set(id,index+1))
+        }
         const current=new Map([...docChats.children].map(chip=>[chip.dataset.sessionId,chip]))
         reconcileChildren(docChats,attached.map(entry=>{
           let chip=current.get(entry.id)
@@ -215,11 +227,13 @@ export function mountArtifactRenderer(root,{
           }
           const harness=labelForHarness(entry.harness)
           const label=entry.title || 'New session'
+          const number=chatNumbers.get(entry.id)
+          const provider=number ? harness+' '+number : harness
           chip.setAttribute('aria-current',String(entry.id===sessionId))
-          chip.toggleAttribute('data-matches-title',attached.length===1 && entry.id===sessionId && label===title)
-          chip.title=[entry.title,harness].filter(Boolean).join(' · ')
+          chip.toggleAttribute('data-matches-title',entry.title===title)
+          chip.title=[label,provider].join(' · ')
           if (chip.firstElementChild.textContent!==label) chip.firstElementChild.textContent=label
-          if (chip.lastElementChild.textContent!==harness) chip.lastElementChild.textContent=harness
+          if (chip.lastElementChild.textContent!==provider) chip.lastElementChild.textContent=provider
           return chip
         }))
         newChatBtn.onclick=()=>onNewChatForDocument(doc.doc_id)

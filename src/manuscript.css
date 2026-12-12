@@ -121,7 +121,7 @@
   #document-changes:not([hidden]) { color: var(--ref-ink); }
 
   .document article {
-    width: min(100%, 50rem);
+    width: min(100%, 54rem);
     padding: calc(var(--space-pad) + clamp(12px, 3.6cqw, 35px))
       clamp(21px, 7.8cqw, 68px) 68px;
   }
@@ -131,7 +131,7 @@
   #doc-title h1 {
     margin: 0 0 10px;
     color: var(--ink);
-    font-size: clamp(30px, 5.8cqw, 48px);
+    font-size: clamp(30px, 5.1cqw, 38px);
     font-weight: 560;
     line-height: 1.08;
     letter-spacing: -.035em;
@@ -157,7 +157,7 @@
   .document-chats:empty { display: none; }
 
   .document-chat-chip { border-radius: var(--radius-sm); }
-  .document-chat-chip[data-matches-title] {
+  .document-chat-chip[data-matches-title]:only-child {
     border-color: var(--line);
     background: transparent;
     color: var(--ink-soft);
@@ -198,6 +198,12 @@
       order: 1;
       flex-basis: 100%;
     }
+  }
+
+  @container (max-width: 390px) {
+    #doc-title h1 { font-size: clamp(24px, 7.5cqw, 30px); }
+    .document-header-details { column-gap: 6px; }
+    .document-chat-chip[data-matches-title] { padding-inline: 6px; }
   }
 
   #body .workspace-diagram { font-family: var(--font-ui); }
