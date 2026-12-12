@@ -654,6 +654,7 @@ struct ActivityDetails<'a> {
     detail: &'a str,
     output: Option<&'a str>,
     label: Option<ActivityLabel>,
+    capture_path: Option<&'a str>,
 }
 
 impl Items {
@@ -703,6 +704,7 @@ impl Items {
             detail,
             output,
             label,
+            capture_path,
         }: ActivityDetails<'_>,
         out: &mut Vec<Action>,
     ) {
@@ -726,6 +728,9 @@ impl Items {
         }
         if !detail.is_empty() && !preserve_details {
             item["detail"] = json!(detail);
+        }
+        if let Some(path) = capture_path {
+            item["capturePath"] = json!(path.chars().take(1024).collect::<String>());
         }
         if let Some(output) = output.filter(|_| !late_start) {
             replace_output(&mut item, output);
