@@ -87,3 +87,60 @@
   #prompt {transition:none}
 }
 .chat-output-parts {margin:5px 0}
+
+.composer-footer {position:relative}
+.composer-actions-row {display:contents}
+
+@container conversation (max-width: 440px) {
+  .workspace-view:is(.has-history,.has-document,[data-compact-document-chat]) {
+    .composer-footer {--repository-status-width:52%}
+    .composer-tools {
+      display:grid;
+      grid-template-columns:minmax(0,1fr);
+      gap:4px;
+    }
+    .composer-footer:has(#repository-git-status:not([hidden])) .composer-tools {
+      grid-template-columns:minmax(0,1fr) var(--repository-status-width);
+    }
+    .composer-tools .folder-wrap {max-width:100%}
+    .composer-tools .folder-trigger #repo {display:block}
+    .composer-tools .folder-trigger .folder-compact-label {display:none}
+    .composer-tools .folder-trigger {justify-content:flex-start;min-height:30px}
+    .composer-footer #repository-git-status {
+      position:absolute;
+      inset-block-start:0;
+      inset-inline-end:0;
+      max-width:var(--repository-status-width);
+      min-height:30px;
+      margin:0;
+    }
+    .composer-actions-row {
+      grid-column:1/-1;
+      display:flex;
+      align-items:center;
+      min-width:0;
+      gap:4px;
+    }
+    .composer-actions-row .agent-pills {flex:0 1 auto;max-width:100%}
+    .composer-actions-row .agent-pill {padding-inline:6px;gap:4px}
+    .composer-actions-row #agent-settings-trigger {max-width:100%}
+    .composer-actions-row #effort-picker-trigger {max-width:50%;flex:0 1 auto}
+    #effort-picker-label {min-width:0;overflow:hidden;text-overflow:ellipsis}
+    .composer-actions-row > :is(#open-existing-session,#attach-image) {flex:none;width:28px;padding-inline:0}
+    .composer-actions-row > .existing-session-trigger > span:last-child {display:none}
+    .reference-label,.sent-reference > .sent-reference-source {
+      overflow-wrap:anywhere;
+      white-space:normal;
+    }
+  }
+}
+
+:root[data-theme="manuscript"] :is(.has-document, [data-compact-document-chat]) {
+  .reference-label,.sent-reference > .sent-reference-source {
+    overflow-wrap:anywhere;
+    white-space:normal;
+  }
+  @container conversation (max-width: 440px) {
+    .composer-actions-row {padding-top:4px;border-top:1px solid var(--line)}
+  }
+}

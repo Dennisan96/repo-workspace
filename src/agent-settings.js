@@ -175,7 +175,7 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
     if (anchor.disabled || anchor.hidden || opened?.panel===menu) return
     close()
     if (menu===panel) search.value=''
-    const bar=menu.parentElement
+    const bar=menu.closest('.composer-tools')
     const left=anchor.getBoundingClientRect().left-bar.getBoundingClientRect().left
     menu.style.setProperty('--agent-menu-offset',left+'px')
     opened={panel:menu,trigger:anchor}

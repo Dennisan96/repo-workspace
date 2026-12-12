@@ -1210,7 +1210,11 @@ function makeView(record) {
   const macKeyboard=/Mac|iPhone|iPad/.test(navigator.platform)
   const primaryBusyAction=()=>appearance.busySubmitBehavior
   const secondaryBusyAction=()=>primaryBusyAction()==='queue' ? 'steer' : 'queue'
+  function syncCompactDocumentChat() {
+    root.toggleAttribute('data-compact-document-chat',compactDocument.matches && artifact.exists && !folderStale)
+  }
   function controls() {
+    syncCompactDocumentChat()
     const agent=findHarness(record.harness)
     const sessionArchived=Boolean(record.archivedAt)
     el('archived-session').hidden=!sessionArchived
@@ -1496,6 +1500,7 @@ function makeView(record) {
       }
     }
   })
+  compactDocument.addEventListener('change',syncCompactDocumentChat)
   controls()
   return {
     root,
@@ -1550,6 +1555,7 @@ function makeView(record) {
       endSplitDrag()
       clearTimeout(splitSettleTimer)
       previewObserver.disconnect()
+      compactDocument.removeEventListener('change',syncCompactDocumentChat)
       if (previewWidthFrame) cancelAnimationFrame(previewWidthFrame)
       artifact.dispose()
       repository.dispose()

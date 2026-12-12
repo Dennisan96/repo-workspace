@@ -266,12 +266,26 @@ else {
     await locate.click()
     if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-desktop.png')})
 
+    await page.setViewportSize({width:820,height:860})
+    const controls=await margin.locator('.composer-tools').evaluate(toolbar=>{
+      const workspace=toolbar.querySelector('#repo')
+      const actions=toolbar.querySelector('.composer-actions-row')
+      const repository=toolbar.parentElement.querySelector('#repository-git-label')
+      return {workspaceFits:workspace.clientWidth>=workspace.scrollWidth,
+        repositoryFits:repository.clientWidth>0 && repository.clientWidth>=repository.scrollWidth,
+        actionsFit:actions.clientWidth>=actions.scrollWidth}
+    })
+    assert.deepEqual(controls,{workspaceFits:true,repositoryFits:true,actionsFit:true})
+    if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-narrow-split.png')})
+
     await prompt.fill('What should happen after the last retry?')
     await page.setViewportSize({width:390,height:844})
     await paper.getByRole('heading',{name:'Rollout',exact:true}).scrollIntoViewIfNeeded()
     const scrollPosition=await scroller.evaluate(node=>node.scrollTop)
     assert.ok(scrollPosition>0)
     await getButton(paper,'Show chat').click()
+    await margin.getByRole('heading',{name:'Margin notes'}).waitFor()
+    assert.equal(await prompt.evaluate(node=>node===document.activeElement),true)
     assert.equal(await prompt.inputValue(),'What should happen after the last retry?')
     await getButton(page,'Document').click()
     assert.equal(await scroller.evaluate(node=>node.scrollTop),scrollPosition)
