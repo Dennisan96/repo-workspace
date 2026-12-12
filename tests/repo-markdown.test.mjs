@@ -910,7 +910,9 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
 
     // Attach Chat 2 (Claude Code!) to the SAME Document via "New chat on this document".
+    const originalSession=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
     await page.getByRole('button',{name:'New chat on this document',exact:true}).click()
+    await page.waitForFunction(id=>sessionStorage.getItem('workspace.activeSession')!==id,originalSession)
     await setHarness(page,'claude')
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
 

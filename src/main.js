@@ -1193,7 +1193,10 @@ function makeView(record) {
       panel(true,'user')
       await artifact.refresh(true)
       controls()
-      artifactButton.focus({preventScroll:true})
+      // Loading can finish after the reader has tabbed into the sidebar or composer.
+      if (document.activeElement===repository.button || document.activeElement===document.body) {
+        artifactButton.focus({preventScroll:true})
+      }
     },
     reconciled:()=>artifact.refresh(),
   })
