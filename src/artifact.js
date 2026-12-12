@@ -13,7 +13,6 @@ import { mountDocumentCopy } from './document-copy.js'
 import { mountCitationCheck } from './citation-check.js'
 import { preserveCitationCopy } from './document-citations.js'
 import { referenceAnchor, referenceNumbers, referenceVersion, renumberReferences, tokenFor } from './references.js'
-import { mountReviewImport } from './review-import.js'
 import { part } from './dom.js'
 import { isAddressedCommentReply, mountArtifactComments } from './artifact-comments.js'
 import { materializeSelectionEdit, mountSelectionEditor, prepareInlineEdit, selectionEditOffset } from './artifact-inline-edit.js'
@@ -120,6 +119,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
     referenceTarget,locateAnchor,showChatTurn,openLink:url=>invoke('open_link',{url}),
     callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,
+    enqueue:chat.addFeedbackBatch,
+    onQueued(count) {
+      if (historical) showVersion(null)
+      else comments.close(false)
+      setDocumentStatus(count===1?'Comment queued in chat.':count+' comments queued in chat.')
+      $('document-unsent').focus({preventScroll:true})
+    },
     saveReply:saveCommentFeedback,revealDraft:feedbackId=>callbacks.showUnsentFeedback?.(feedbackId),
   })
   const documentRenderer=mountArtifactRenderer(root,{
@@ -136,24 +142,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   })
   const citationCheck=mountCitationCheck(root,invoke,callbacks.showCodeEvidence,signal)
   const status=$('document-update-status')
-  const importNotes=$('import-review-notes')
-  function reviewTarget() {
-    const snapshot=historical || doc
-    if (!doc?.doc_id || !snapshot || !(historical || doc.is_committed)) return null
-    return {docId:doc.doc_id,version:snapshot.version,artifact:snapshot.artifact_id,body:snapshot.fields.body,
-      title:snapshot.fields.title,path:doc.file_path}
-  }
-  const reviewImport=mountReviewImport($('review-import'),{
-    getTarget:reviewTarget,
-    enqueue:chat.addFeedbackBatch,
-    finished(count) {
-      if (historical) showVersion(null)
-      else comments.close(false)
-      setDocumentStatus(count===1?'Review comment queued in chat.':count+' review comments queued in chat.')
-      $('document-unsent').focus({preventScroll:true})
-    },
-  })
-  importNotes.onclick=reviewImport.open
   const report=e=>{ setDocumentStatus(String(e));trace('artifact.error',{error:String(e)}) }
   function saveReviewState(patch) {
     reviewState={...reviewState,...patch}
@@ -290,9 +278,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     changesButton.hidden=!!historical || (!doc?.pending.length && !changeQueue.open)
     changesButton.disabled=editingRequests>0 || changeQueue.busy
     changesButton.setAttribute('aria-expanded',String(changeQueue.open))
-    const canImport=Boolean(reviewTarget())
-    importNotes.hidden=!canImport
-    importNotes.disabled=comments.sync(canImport)
+    comments.sync()
     const move=activeMovePreview()
     const previewAction=$('apply-preview')
     previewAction.hidden=!!historical || changeQueue.open || !selected.size
@@ -640,7 +626,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       documentSource.close()
       documentCopy.close()
       citationCheck.close()
-      reviewImport.close()
       selected.clear()
       target='body'
       documentRenderer.reset()
@@ -1808,7 +1793,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       nodeMove.cancel()
       documentCopy.close()
       citationCheck.close()
-      reviewImport.close()
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); scopeGeneration++
       citationCheck.sync(null)
       refreshQueue=Promise.resolve()

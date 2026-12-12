@@ -771,31 +771,27 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 #document-comments svg {width:14px;height:14px}
 #comment-panel {display:flex;flex:1;flex-direction:column;min-height:0;background:var(--surface-doc);border-radius:0 0 var(--pane-radius) var(--pane-radius)}
 #comment-panel .change-queue-heading {flex-wrap:wrap}
-#comment-panel .change-heading-actions {margin-left:auto}
-#import-review-notes {color:var(--ref-ink)}
-.review-import-content {padding:14px 16px;font-size:13px}
-#review-import-paste > label,.review-import-row label {font-weight:560}
-#review-import-paste p,#review-import-paste details,.review-import-context {margin-top:5px;color:var(--muted);font-size:12px}
-#review-import-paste summary {cursor:pointer}
-#review-import-paste code {font:12px var(--mono);color:var(--ink)}
-#review-import-paste details label {display:flex;align-items:center;gap:5px;margin-top:6px;color:var(--ink)}
-#review-import-items {display:grid;gap:12px}
-.review-import-card {min-width:0;padding:8px 12px 12px;border:1px solid var(--line);border-radius:var(--radius-md);overflow-wrap:anywhere}
-.review-import-row {display:flex;align-items:center;flex-wrap:wrap;gap:0 4px;font-size:12px}
-.review-import-row label {margin-right:auto}
-.review-import-card .quiet {color:var(--ref-ink)}
-.review-import-card .quiet:hover {background:var(--surface-subtle)}
-.review-import-card textarea {margin:2px 0 6px;background:var(--surface-doc);field-sizing:content;max-height:160px}
-.review-import-card textarea[id] {min-height:58px}
-.review-import-picker input {width:100%;margin:0 0 4px;font-size:12px}
-.review-import-card select {display:block;width:100%;min-height:32px;font-size:12px}
-.review-import-passages {margin-bottom:6px;max-height:min(180px,27dvh);overflow:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:var(--radius-sm);padding:4px}
-.review-import-passages .quiet {display:block;text-align:left;width:100%;color:var(--ink)}
-#review-import .existing-session-footer {flex-wrap:wrap;justify-content:flex-end}
-#review-import-add {background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
-#review-import-add:hover:enabled {background:var(--accent-hover)}
-#review-import-status:not(:empty) {flex-basis:100%}
-#comment-threads {flex:1;min-height:0;overflow:auto;padding:14px 16px}
+#comment-scroll {flex:1;min-height:0;overflow:auto;padding:14px 16px}
+#comment-composer {margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#comment-version {margin:0 0 8px;color:var(--ink-soft);font-size:12px;font-weight:550}
+.comment-draft + .comment-draft {margin-top:12px;padding-top:8px;border-top:1px solid var(--line)}
+.comment-draft-row,.comment-draft-actions {display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;font-size:12px}
+.comment-draft-row label {margin-right:auto;font-weight:550}
+.comment-draft-row span,.comment-match {color:var(--muted);font-size:12px}
+#comment-composer .quiet {color:var(--ref-ink)}
+#comment-composer .quiet:hover {background:var(--surface-subtle)}
+.comment-draft textarea {margin:3px 0;field-sizing:content;max-height:160px}
+.comment-draft textarea[id] {min-height:60px}
+.comment-picker input {width:100%;margin:0 0 4px;font-size:12px}
+.comment-draft select {display:block;width:100%;min-height:32px;font-size:12px}
+.comment-passages {margin-bottom:6px;max-height:min(180px,27dvh);overflow:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:var(--radius-sm);padding:4px}
+#comment-composer .comment-passages .quiet {display:block;text-align:left;width:100%;color:var(--ink)}
+.comment-draft-actions {justify-content:flex-end;margin-top:4px}
+#comment-plain {margin-right:auto}
+#comment-queue {font-size:12px}
+#comment-queue:enabled {background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+#comment-queue:hover:enabled {background:var(--accent-hover)}
+#comment-draft-status:not(:empty) {margin:6px 0;color:var(--ref-ink);font-size:12px}
 .comment-group + .comment-group {margin-top:20px}
 .comment-group h3 {margin:0 0 8px;font-size:12px;font-weight:600;color:var(--muted)}
 .comment-resolved {padding:7px 8px;border-radius:var(--radius-sm);background:var(--surface-subtle);color:var(--ink-soft);font-size:12px;font-weight:600;cursor:pointer}
