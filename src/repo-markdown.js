@@ -4,6 +4,11 @@ import {mountRepoGit} from './repo-git.js'
 import {mountCitationUpkeepSettings} from './citation-upkeep-settings.js'
 import './repo-markdown.css'
 
+export function documentMatches({title,path},words) {
+  return words.every(word=>title.toLocaleLowerCase().includes(word) ||
+    (path || 'workspace draft').toLocaleLowerCase().includes(word))
+}
+
 export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocumentId,opened,reconciled}) {
   const $=id=>root.querySelector('#'+id)
   const button=document.createElement('button')
@@ -64,8 +69,7 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
   })
   function drawResults() {
     const query=search.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
-    const matching=entries.filter(({title,path})=>query.every(word=>
-      title.toLocaleLowerCase().includes(word) || (path || 'workspace draft').toLocaleLowerCase().includes(word)))
+    const matching=entries.filter(entry=>documentMatches(entry,query))
     results.replaceChildren(...matching.slice(0,visible).map(entry=>{
       const item=document.createElement('li')
       const row=document.createElement('button')

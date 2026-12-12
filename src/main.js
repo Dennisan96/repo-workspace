@@ -10,6 +10,8 @@ import { mountCodeEvidence } from './code-evidence.js'
 import { mountRepoMarkdown } from './repo-markdown.js'
 import { mountWorkspacePicker, workspaceName } from './workspace-picker.js'
 import { mountSettingsPage } from './settings.js'
+import { reconcileChildren } from './chat-dom.js'
+import { mountSidebarDesigns } from './sidebar-designs.js'
 import { mountSessionLocator } from './session-locator.js'
 import {
   applyDocFont, applyTheme, applyUiDensity, readCachedDocFont, readCachedTheme, readCachedUiDensity,
@@ -45,6 +47,7 @@ const legacyDraftFields = new Set(['body','title','router','email','webhook','em
 const syncChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('repo-workspace-sync') : null
 const startupId = crypto.randomUUID()
 const records = []
+let designs=[]
 const views = new Map()
 const saveChains = new Map()
 const serverRecords = new Set()
@@ -360,6 +363,18 @@ const sidebarLines=new Map()
 const unreadGroup=Symbol('Unread replies')
 const sidebarEmpty=document.createElement('p')
 sidebarEmpty.className='session-group'
+const resetSearch=document.createElement('button')
+resetSearch.className='session-reset'
+resetSearch.textContent='Clear search and filters'
+resetSearch.onclick=()=>{
+  searchSessions.value=repositoryFilter.value=''
+  drawSidebar()
+  searchSessions.focus()
+}
+const drawDesigns=mountSidebarDesigns(sessionLabel,drawSidebar,(design,record,review)=>{
+  activate(record)
+  void views.get(record.id).openDesign(design,review)
+})
 
 function makeSessionLine(id) {
   const line=document.createElement('div')
@@ -417,8 +432,8 @@ function drawSidebar() {
   const groups=new Map()
   const unread=[]
   groups.set(unreadGroup,unread)
-  for (const record of available) {
-    if (repositoryFilter.value && record.folder!==repositoryFilter.value) continue
+  const filtered=available.filter(record=>!repositoryFilter.value || record.folder===repositoryFilter.value)
+  for (const record of filtered) {
     if (search && ![sessionLabel(record),record.folder].some(value=>value?.toLocaleLowerCase().includes(search))) continue
     if (record.unreadCompletion) {unread.push(record);continue}
     const folder=record.folder || ''
@@ -476,9 +491,13 @@ function drawSidebar() {
       desired.push(line)
     }
   }
-  if (!groups.size && current) {
-    sidebarEmpty.textContent=search || repositoryFilter.value ? 'No matching sessions' : 'No archived sessions'
+  const designsSection=drawDesigns(designs,filtered,folders,search)
+  if (designsSection) desired.splice(unread.length ? unread.length+1 : 0,0,designsSection)
+  if (!desired.length && current) {
+    const filtering=search || repositoryFilter.value
+    sidebarEmpty.textContent=filtering ? 'No matching chats or designs' : 'No archived sessions'
     desired.push(sidebarEmpty)
+    if (filtering) desired.push(resetSearch)
   }
   for (const [folder,heading] of sidebarHeadings) {
     if (groups.has(folder)) continue
@@ -490,12 +509,7 @@ function drawSidebar() {
     line.remove()
     sidebarLines.delete(id)
   }
-  if (groups.size || !current) sidebarEmpty.remove()
-  let next=nav.firstElementChild
-  for (const element of desired) {
-    if (element!==next) nav.insertBefore(element,next)
-    next=element.nextElementSibling
-  }
+  reconcileChildren(nav,desired)
   if (focused?.isConnected && focused!==document.activeElement) focused.focus({preventScroll:true})
   if (nav.scrollTop!==scrollTop) nav.scrollTop=scrollTop
   archiveFilter.setAttribute('aria-pressed',String(showArchived))
@@ -503,7 +517,11 @@ function drawSidebar() {
   $('session-title').textContent=current?.title || ''
   showSessionLocator(current?.id, dataDirectory)
 }
-searchSessions.oninput=drawSidebar
+searchSessions.oninput=()=>{
+  $('sessions').scrollTop=0
+  drawSidebar()
+}
+searchSessions.onfocus=()=>void refreshCatalog()
 repositoryFilter.onchange=drawSidebar
 archiveFilter.onclick=()=>{showArchived=!showArchived;drawSidebar()}
 
@@ -650,6 +668,7 @@ async function refreshCatalog() {
     readSavedAppearance(data, requestedAppearanceRevision)
     restoreAgentDefaults(data,requestedAgentRevision)
     restoreSidebar(data, requestedSidebarRevision)
+    designs=data?.designs || []
     const remoteRecords=data?.sessions || []
     const known=new Map(records.map(r=>[r.id,r]))
     const remoteIds=new Set(remoteRecords.map(record=>record.id))
@@ -878,7 +897,7 @@ function makeView(record) {
   let hadArtifact=false
   const conversation=el('conversation-pane')
   function panel(open,reason){
-    if (!open) endSplitDrag()
+    if (!open) {artifact.rememberReading();endSplitDrag()}
     const changed=docPane.hidden===open
     docPane.hidden=!open
     root.classList.toggle('has-document',open)
@@ -1438,7 +1457,7 @@ function makeView(record) {
     if (chatError) throw chatError
   }
   if (record.activeDocId || record.repoDocument) root.setAttribute('data-restoring-chat','')
-  restore().catch(error=>{status.textContent=String(error)}).finally(()=>{
+  const restored=restore().catch(error=>{status.textContent=String(error)}).finally(()=>{
     initializing=false
     if (!disposed) {
       controls()
@@ -1461,7 +1480,30 @@ function makeView(record) {
     trace,
     updateControls:controls,
     get settingsScope() {return folderStale ? null : settingsScope},
+    async openDesign(design,review) {
+      await restored
+      // A mounted chat may have changed documents in another window. Wait for
+      // show() to finish refreshing it before deciding whether to switch.
+      try {await artifact.refreshed}
+      catch (error) {status.textContent=error.message || String(error);return}
+      if (!root.isConnected || disposed || folderStale) return
+      if (design.folder!==record.folder) {
+        status.textContent='This workspace changed. Search again to open the design.'
+        void refreshCatalog()
+        return
+      }
+      if (artifact.busy || choosing) {
+        status.textContent='Finish the current edit before opening a design.'
+        return
+      }
+      if (!(await showReferenceDocument({docId:design.id})) || !root.isConnected) return
+      panel(true,'user')
+      controls()
+      artifact.resumeReading(review)
+      void refreshCatalog()
+    },
     hide() {
+      artifact.rememberReading()
       endSplitDrag()
       chat.hide()
       chat.closeAgentSettings()
@@ -1535,6 +1577,7 @@ async function openWorkspace() {
     dataDirectory=stored?.dataDirectory
     readSavedAppearance(stored, requestedAppearanceRevision)
     restoreAgentDefaults(stored,requestedAgentRevision)
+    designs=stored?.designs || []
     records.length=0
     serverRecords.clear()
     for (const item of stored?.sessions || []) {records.push(item);serverRecords.add(item.id)}
@@ -1551,12 +1594,14 @@ async function openWorkspace() {
   }
 }
 retryStartup.onclick=openWorkspace
-const artifactUpdated=()=>views.get(current?.id)?.artifactUpdated()
+const artifactUpdated=()=>{
+  views.get(current?.id)?.artifactUpdated()
+  if (current) void refreshCatalog()
+}
 void subscribeArtifactUpdates(artifactUpdated).catch(error=>console.warn('Could not subscribe to workspace documents',error))
 window.addEventListener('focus',()=>{
   artifactUpdated()
   views.get(current?.id)?.pollChat()
-  if (current) void refreshCatalog()
 })
 document.addEventListener('visibilitychange',()=>{
   if (document.visibilityState==='visible') views.get(current?.id)?.pollChat()
