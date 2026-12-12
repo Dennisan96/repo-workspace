@@ -25,6 +25,8 @@ const messageFor=error=>String(error?.message || error)
 const designId=textId=>textId.startsWith('design:') ? textId.split(':')[1] : null
 const nextTextId=requestId=>(requestId ? 'design:'+requestId+':' : '')+crypto.randomUUID()
 const attachedContext=reference=>reference.codeEvidenceId || reference.answerId
+const reviewSource=(reference,others)=>isReviewItem(reference) ? referenceSource(reference,others) : ''
+const previewReference=(reference,source)=>[source,formatReference(reference)].filter(Boolean).join('\n')
 
 export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
 
@@ -504,7 +506,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     reviewQueue.textContent=summary ? 'Unsent · '+summary+scope+' · Sends with your message' : ''
     const chips=[]
     for (const reference of record.references || []) {
-      const source=isReviewItem(reference) ? referenceSource(reference,record.references) : ''
+      const source=reviewSource(reference,record.references)
       const fingerprint=JSON.stringify([reference,source,pending.includes(reference),Boolean(sending(reference.id)),
         record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
       const previous=referenceChips.get(reference.id)
@@ -515,7 +517,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       const item=previous?.item || node('li','chat-reference')
       referenceChips.set(reference.id,{item,fingerprint})
       const label=reference.answerPreview || referenceLabel(reference)
-      item.title=source ? source+'\n'+formatReference(reference) : formatReference(reference)
+      item.title=previewReference(reference,source)
       item.dataset.referenceId=reference.id
       const insert=node('button','reference-insert')
       insert.type='button'
@@ -1253,8 +1255,9 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     retryDialog.dataset.run=runId
     $('model-retry-reason').textContent=error
     $('model-retry-note').hidden=!draftHasContent() || modelRetry.draft?.textId===draft.textId
+    const references=userItem.references || []
     $('model-retry-preview').textContent=[userItem.displayText ?? userItem.text,
-      ...(userItem.references || []).map(reference=>formatReference(reference))].filter(Boolean).join('\n\n')
+      ...references.map(reference=>previewReference(reference,reviewSource(reference,references)))].filter(Boolean).join('\n\n')
     const attachments=$('model-retry-images')
     attachments.hidden=!userItem.images?.length
     if (!attachments.hidden) output.renderSent(attachments,userItem)
