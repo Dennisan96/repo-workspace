@@ -333,7 +333,7 @@ h1,h2,h3,p,figure {margin:0}
 .existing-session-preview-header h3 {font-size:15px;font-weight:580;overflow-wrap:anywhere}
 .existing-session-message {padding:10px;border-radius:var(--radius-md);margin:4px 0 8px;overflow-wrap:anywhere}
 .existing-session-message.child {margin-inline-start:12px;border-inline-start:1px solid var(--line)}
-.existing-session-message.user {background:var(--surface-subtle);white-space:pre-wrap}
+.existing-session-message.user,#model-retry-preview {background:var(--surface-subtle);white-space:pre-wrap}
 .existing-session-message .message-body {margin-top:4px}
 .existing-session-message .message-body a {color:inherit;text-decoration:none;pointer-events:none}
 .existing-session-footer {display:flex;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--line)}
