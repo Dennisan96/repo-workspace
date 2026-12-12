@@ -3,6 +3,7 @@ import {animateReviewExit,reconcileChildren} from './artifact-render.js'
 import { labelForHarness } from './harness-catalog.js'
 import { markdown } from './markdown.js'
 import { graphIcon } from './icons.js'
+import { mountCommentComposer } from './comment-composer.js'
 import { part } from './dom.js'
 import { referenceAnchor } from './references.js'
 import { diagramStage, highlightKey, placeAnchoredCard, targetRect } from './artifact-selection.js'
@@ -14,13 +15,14 @@ export function isAddressedCommentReply({reply,author_kind,source}) {
 export function mountArtifactComments(root,{
   getDocument,getHistorical,getChatThreads,isBusy,isEditing,beginEdit,endEdit,controls,
   beforeOpen,showPanel,showPeek,restoreReview,referenceTarget,locateAnchor,showChatTurn,
-  openLink,callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,saveReply,revealDraft,
+  openLink,callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,saveReply,revealDraft,enqueue,onQueued,
 }) {
   const $=id=>root.querySelector('#'+id)
   const commentsButton=$('document-comments'), commentPanel=$('comment-panel')
   const commentFeedback=$('comment-status')
   const commentPeek=$('comment-peek'), peekThreads=$('comment-peek-threads'), peekStatus=$('comment-peek-status')
   const scroll=root.querySelector('.scroll'), referenceLayer=root.querySelector('.document-reference-layer')
+  const composer=mountCommentComposer($('comment-composer'),{getDocument,getHistorical,enqueue,onQueued})
   const list=$('comment-threads')
   const openGroup=part('section','comment-group','')
   const openHeading=part('h3','','Open')
@@ -37,15 +39,15 @@ export function mountArtifactComments(root,{
     return JSON.stringify([docId,id])
   }
 
-  function sync(canImport) {
-    commentsButton.hidden=!getDocument() || (!canImport && !commentThreads().length)
+  function sync() {
     const disabled=isEditing() || isBusy()
+    const canComment=composer.sync(!commentPanel.hidden,disabled)
+    commentsButton.hidden=!getDocument() || (!canComment && !commentThreads().length)
     if (commentsButton.disabled!==disabled) {
       commentsButton.disabled=disabled
       for (const button of root.querySelectorAll('.comment-status-action')) button.disabled=disabled
     }
     commentsButton.setAttribute('aria-expanded',String(!commentPanel.hidden))
-    return disabled
   }
 
   function mergedCommentThreads(doc) {
@@ -102,6 +104,7 @@ export function mountArtifactComments(root,{
     commentFeedback.textContent=''
     root.classList.add('reviewing-comments')
     commentPanel.hidden=false
+    if (!id) $('comment-scroll').scrollTop=0
     animateIn(commentPanel)
     renderComments(id ? true : undefined)
     scheduleReferenceHighlights()

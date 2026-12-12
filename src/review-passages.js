@@ -1,10 +1,9 @@
 import {textNodes} from './dom.js'
 import {hydrateDocumentDiagrams,renderDocumentMarkdown} from './markdown.js'
 
-export function parseReviewNotes(input,plain=false) {
+export function parseReviewNotes(input) {
   const source=input.replace(/\r\n?/g,'\n')
-  if (!source.trim()) throw new Error('Paste at least one review note.')
-  if (plain || !/^\s*(?:Quote|Comment):/i.test(source)) {
+  if (!/^\s*(?:Quote|Comment):/i.test(source)) {
     // Suggest breaks between labeled messages, keeping the labels in the text.
     // Unlabeled lines (including blank lines) stay part of the same comment.
     const messages=source.split(/\n(?=[ \t]*[\p{L}][\p{L}\p{M} .’'-]{0,60}:[ \t]+)/u)
@@ -12,7 +11,10 @@ export function parseReviewNotes(input,plain=false) {
     return messages.map(comment=>({quote:'',comment}))
   }
   const notes=source.split(/^[ \t]*---[ \t]*$\n(?=(?:[ \t]*\n)*[ \t]*(?:Quote|Comment):)/im)
+  let offset=0
   return notes.map((note,index)=>{
+    const start=source.indexOf(note,offset)
+    offset=start+note.length
     const value=note.trim()
     const body=/^[ \t]*Comment:[ \t]*/im.exec(value)
     if (!body || (body.index!==0 && !/^Quote:/i.test(value))) {
@@ -20,7 +22,8 @@ export function parseReviewNotes(input,plain=false) {
     }
     const comment=value.slice(body.index+body[0].length).trim()
     if (!comment) throw new Error('Add comment text to note '+(index+1)+'.')
-    return {quote:value.slice(0,body.index).replace(/^Quote:[ \t]*/i,'').trim(),comment}
+    const commentAt=start+note.lastIndexOf(comment)
+    return {commentAt,quote:value.slice(0,body.index).replace(/^Quote:[ \t]*/i,'').trim(),comment}
   })
 }
 const normalizeQuote=value=>value.trim().replace(/\s+/g,' ')

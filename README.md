@@ -151,7 +151,9 @@ Commit the changes you want a teammate to review. In **Document**, use **Version
 
 Use **Share** in Google Docs and give your teammate **Commenter** access to request feedback. For each later revision, paste into another new Google Doc so the earlier review and comments stay in place. If Google Docs omits an inline image, return to Repo Workspace and use **Copy a diagram image separately** to paste the PNG below its caption. The workspace uses your local clipboard and requires no Google credentials.
 
-To bring feedback back, open the reviewed version and choose **Comments**, then **Import notes**. Put the quoted passage after `Quote:` and the feedback after `Comment:` on a new line. Separate successive notes with `---` on its own line. If an excerpt matches more than one passage, choose its location or keep it as a whole-document comment. **Queue comments** adds the notes to the current chat's unsent feedback. They enter the document's comment history when the agent accepts your message.
+Open the reviewed version and choose **Comments**. Write or paste feedback into the comment box. A comment applies to the whole document unless you **Choose passage**. Pasting separate lines labeled with names such as `Priya:` and `Leo:` creates editable comments. Use **Split at cursor** or **Combine with previous** to adjust the breaks.
+
+You can also paste an excerpt after `Quote:` and feedback after `Comment:` on a new line. Separate these comments with `---` on its own line. If an excerpt matches several passages, choose a location or the whole document. **Queue comment** adds feedback to the current chat’s unsent draft. Review the draft and choose **Send** to share it with the agent.
 
 ## Design principle
 
