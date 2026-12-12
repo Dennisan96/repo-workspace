@@ -10,10 +10,10 @@
 <body>
   <div class="sidebar-slot">
     <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
-      <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong><button id="close-sidebar" type="button" class="icon-button" aria-label="Close sessions" hidden><span data-icon="close"></span></button></div>
-      <div class="list-heading"><h2>Sessions</h2><button id="new-session" class="icon-button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span></button></div>
+      <div class="side-brand"><span class="brand-glyph" aria-hidden="true"></span><strong>Workspace</strong><button id="close-sidebar" type="button" class="icon-button" aria-label="Close sessions" hidden><span data-icon="close"></span></button></div>
+      <div class="list-heading"><h2>Sessions</h2><button id="new-session" type="button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span>New</button></div>
       <div class="session-filters">
-        <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search chats and designs" title="Search chats, workspaces and designs by title or path" disabled></label>
+        <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search sessions" title="Search chats, workspaces and designs by title or path" disabled></label>
         <div class="session-filter-row">
           <div class="session-repository-field"><select id="session-repository" aria-label="Filter sessions by repository"><option value="">All workspaces</option></select><span data-icon="down"></span></div>
           <button id="session-archives" type="button" aria-pressed="false" title="Archived sessions">Archived</button>
@@ -181,11 +181,7 @@
         <h2 class="margin-heading">Margin notes</h2>
         <div class="chat-center">
           <div class="greeting">
-            <h1>What are we working on?</h1>
-            <div class="design-starts">
-              <button type="button" class="secondary" id="new-design"><span data-icon="square-plus"></span>New design</button>
-              <button type="button" class="secondary" id="review-markdown" aria-haspopup="dialog"><span data-icon="file"></span>Review Markdown</button>
-            </div>
+            <h1>What are we <em>working on?</em></h1>
           </div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
           <div class="conversation-status">
@@ -275,6 +271,18 @@
             </div>
             <button id="repository-git-status" class="repository-git-status" type="button" hidden><span data-icon="router"></span><span id="repository-git-label"></span></button>
           </form>
+          <div class="design-starts" role="group" aria-label="Document starters">
+            <button type="button" id="new-design">
+              <span class="starter-icon" data-icon="square-plus"></span>
+              <span>New design</span>
+              <span class="starter-arrow" data-icon="arrow"></span>
+            </button>
+            <button type="button" id="review-markdown" aria-haspopup="dialog">
+              <span class="starter-icon" data-icon="file"></span>
+              <span>Review Markdown</span>
+              <span class="starter-arrow" data-icon="arrow"></span>
+            </button>
+          </div>
           <div id="status" role="status"></div>
           <div id="folder-recovery" hidden><button id="refresh-folder" class="secondary" type="button">Refresh folder</button></div>
         </div>

@@ -10,7 +10,7 @@ export const THEMES = [
     name: 'Manuscript',
     mode: 'light',
     description: 'Ivory reading page, serif text, warm margin notes',
-    preview: { frame: '#f1eee4', side: '#f1eee4', chat: '#f7f4ea', doc: '#fbf8ef', ink: '#342c24', sideInk: '#342c24', accent: '#985336', cite: '#316346' },
+    preview: { frame: '#f1eee4', side: '#ebe3d6', chat: '#f5eee1', doc: '#fbf8ef', ink: '#2d251e', sideInk: '#2d251e', accent: '#934b34', cite: '#316346' },
   },
   {
     id: 'espresso',
