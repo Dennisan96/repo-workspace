@@ -1425,7 +1425,7 @@ function makeView(record) {
   function submitComposer(action) {
     if(initializing || record.archivedAt || choosing || archived || folderStale || !findHarness(record.harness) ||
       !chat.canSubmit || (action==='queue' && !chat.canQueue) || (action==='steer' && !chat.canSteer) || artifact.savingFeedback)return
-    if(artifact.feedbackEditDirty){
+    if(action!=='retry' && artifact.feedbackEditDirty){
       if(docPane.hidden) {panel(true,'finish_feedback_edit');controls()}
       artifact.focusFeedbackEdit()
       return
@@ -1435,6 +1435,7 @@ function makeView(record) {
     const targetRunId=chat.runId
     void chat.submit(expected,action,targetRunId,Promise.all([recordPreviewWidth(true),saveChains.get(record.id)]).then(()=>{}))
   }
+  el('model-retry-send').onclick=()=>submitComposer('retry')
   composer.onsubmit=e=>{
     e.preventDefault()
     submitComposer(chat.busy ? primaryBusyAction() : 'send')

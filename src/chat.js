@@ -43,6 +43,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
+  const reviewRetry=$('review-model-retry'), retryDialog=$('model-retry')
+  const retryChoice=$('model-retry-choice'), retrySend=$('model-retry-send')
   const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed,agentOptions)
   const readImage=id=>call('read_session_image',{id})
   const output=mountChatOutput(root,readImage)
@@ -1143,6 +1145,39 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     return snapshot
   }
 
+  reviewRetry.onclick=async()=>{
+    if (reviewRetry.disabled || retryDialog.open) return
+    const {runId,userItem,modelRetry,error,settings,requestedSettings}=turn
+    const rejected=settings?.model || requestedSettings?.model
+    retryDialog.dataset.run=runId
+    $('model-retry-reason').textContent=error
+    $('model-retry-note').hidden=!draftHasContent() || modelRetry.draft?.textId===draft.textId
+    $('model-retry-preview').textContent=[userItem.displayText ?? userItem.text,
+      ...(userItem.references || []).map(reference=>formatReference(reference))].filter(Boolean).join('\n\n')
+    const attachments=$('model-retry-images')
+    attachments.hidden=!userItem.images?.length
+    if (!attachments.hidden) output.renderSent(attachments,userItem)
+    $('model-retry-skills').textContent=modelRetry.skills.map(skill=>'$'+skill.name).join(' · ')
+    retryChoice.replaceChildren(new Option('Loading models…',''))
+    retrySend.disabled=true
+    retryDialog.showModal()
+    const models=await agentSettings.models()
+    if (!retryDialog.open || retryDialog.dataset.run!==runId) return
+    const available=models.filter(model=>model.value!==rejected)
+    retryChoice.replaceChildren(new Option(available.length ? 'Choose another model' : 'No other models available',''),
+      ...available.map(model=>new Option(model.label,model.value)))
+    const selected=agentSettings.preferences.model
+    if (available.some(model=>model.value===selected)) retryChoice.value=selected
+    retrySend.disabled=!retryChoice.value
+  }
+  retryChoice.onchange=()=>{retrySend.disabled=!retryChoice.value}
+  $('model-retry-cancel').onclick=()=>retryDialog.close()
+  retryDialog.onclose=()=>{
+    const attachments=$('model-retry-images')
+    output.clear(attachments)
+    attachments.replaceChildren()
+  }
+
   function renderState(reviewReady,{binding,enabled,settingsEnabled,canChooseAgent,restoring}) {
     const state=turn?.state
     const reviewDelivery=requiresDeliveryReview(turn)
@@ -1151,7 +1186,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const label=nativeHandoff ? 'Terminal handoff active' : stopping ? 'Stopping…' : sending ? 'Starting…' : ({
       starting:'Starting…',running:'Working…',awaiting_input:'Waiting for your input',
       completed:reviewReady ? 'Ready for document review' : 'Response complete',
-      failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
+      failed:turn?.modelRetry ? 'Codex model unavailable' : 'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
     })[state]
     turnStatus.hidden=restoring || !label
     turnStatus.toggleAttribute('data-chat-live',!stopping && !nativeHandoff && !connectionProblem && (state==='starting' || state==='running'))
@@ -1172,6 +1207,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const recovery=$('review-uncertain-delivery')
     recovery.parentElement.hidden=!reviewDelivery
     recovery.disabled=Boolean(connectionProblem || submission)
+    const retry=state==='failed' && record.harness==='codex' && turn.modelRetry
+    reviewRetry.parentElement.hidden=!retry || record.archivedAt || !binding ||
+      retry.folder!==binding.folder || retry.identity!==binding.identity
+    reviewRetry.disabled=Boolean(!enabled || nativeHandoff || connectionProblem || preparingSubmit || submission || queueMutation || imagePending)
+    if (retryDialog.open && (reviewRetry.parentElement.hidden || retryDialog.dataset.run!==turn.runId || reviewRetry.disabled)) {
+      retryDialog.close()
+    }
 
     $('attach-image').disabled=prompt.readOnly || imagePending || !findHarness(record.harness)
     for (const remove of attachmentList.querySelectorAll('button')) remove.disabled=prompt.readOnly || imagePending
@@ -1257,7 +1299,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
 
   async function submit(binding,action,targetRunId,prepareContext=Promise.resolve()) {
     if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
-    if (commandPicker.openSkillShortcut(draft.skills)) return
+    const retry=action==='retry'
+    if (retry) {
+      if (!retryDialog.open || retryDialog.dataset.run!==turn?.runId || reviewRetry.disabled || !retryChoice.value) return
+      retryDialog.close()
+      action='send'
+    } else if (commandPicker.openSkillShortcut(draft.skills)) return
     if (action!=='send' && (!activeTurn(turn) || turn.runId!==targetRunId)) {
       operationError='The current turn ended. Your draft is ready to send.'
       changed()
@@ -1265,12 +1312,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     }
     if (action==='queue' && composerQueueBlock() || action==='steer' && composerSteerBlock() ||
       action==='send' && activeTurn(turn)) return
-    if (!draftReady()) return
+    if (!retry && !draftReady()) return
     const id=crypto.randomUUID()
     preparingSubmit=true
     if (action==='send') {
       layout.prepare()
-      optimistic={id,kind:'user',text:prompt.value.trim(),images:[...images],pending:'Preparing…'}
+      optimistic=retry ? {...turn.userItem,id,pending:'Preparing…'} :
+        {id,kind:'user',text:prompt.value.trim(),images:[...images],pending:'Preparing…'}
       if (!optimistic.text && !images.length) optimistic.text='Review the queued items below.'
       operationError=''
       scroll.pin()
@@ -1278,7 +1326,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       changed()
     }
     try {
-      await submitDraft(binding,action,targetRunId,id,prepareContext)
+      if (retry) await retryMessage(binding,id,prepareContext)
+      else await submitDraft(binding,action,targetRunId,id,prepareContext)
     } catch (error) {
       operationError=error.staleFolder ? '' : 'Could not prepare your message. Send again to retry. '+messageFor(error)
       changed()
@@ -1291,6 +1340,20 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       changed()
     }
   }
+  async function retryMessage(binding,id,prepareContext) {
+    // Use the failed turn's exact inputs and revision. A newer draft belongs to a separate message.
+    const {runId,userItem,modelRetry}=turn
+    const expectedRevision=revision, model=retryChoice.value
+    agentSettings.selectModel(model)
+    await prepareContext
+    const {settings,error}=await agentSettings.read()
+    if (error || settings.model!==model) {agentSettings.open();return}
+    if (disposed || turn?.runId!==runId || revision!==expectedRevision || nativeHandoff) return
+    await deliver({runId:id,harness:record.harness,resume:remote,external:record.external===true,
+      prompt:userItem.text,userItem:{...userItem,id},binding,settings,expectedRevision,
+      commands:commandPicker.commands,skills:modelRetry.skills},modelRetry.draft)
+  }
+
   async function submitDraft(binding,action,targetRunId,id,prepareContext) {
     await saveDraftPromise
     if (draftSaveError || !draft.version) {
@@ -1343,12 +1406,18 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       }
       return
     }
-    const sent={text:raw,textId:draft.textId,references}
-    await call('save_pending_submission',{runId:id,...sent})
-    submission={id,references}
-    localSubmissions.set(id,sent)
+    await deliver(payload,{text:raw,textId:draft.textId,references})
+  }
+
+  async function deliver(payload,sent) {
+    const id=payload.runId
+    if (sent) {
+      await call('save_pending_submission',{runId:id,...sent})
+      localSubmissions.set(id,sent)
+      commandPicker.submitted()
+    }
+    submission={id,references:sent?.references || []}
     if (optimistic) optimistic={...payload.userItem,pending:'Preparing…'}
-    commandPicker.submitted()
     operationError=''
     renderReferences()
     trace('chat.submit',{harness:record.harness,characters:payload.prompt.length},id)
@@ -1462,7 +1531,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       return reference
     },
     setLayout:layout.setLayout,
-    hide(){visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
+    hide(){retryDialog.close();visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
     show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
     flushAgentSettings:agentSettings.flush,

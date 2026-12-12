@@ -191,6 +191,9 @@
           <div class="turn-recovery" hidden>
             <button id="review-uncertain-delivery" type="button" class="secondary" aria-haspopup="dialog">Review delivery</button>
           </div>
+          <div class="turn-recovery" hidden>
+            <button id="review-model-retry" type="button" class="secondary" aria-haspopup="dialog">Choose model and retry…</button>
+          </div>
           <div id="requests" aria-live="polite"></div>
           <div class="archived-session" id="archived-session" hidden>
             <span>This session is archived.</span>
@@ -267,6 +270,25 @@
           <div id="folder-recovery" hidden><button id="refresh-folder" class="secondary" type="button">Refresh folder</button></div>
         </div>
       </section>
+      <dialog id="model-retry" class="existing-session-dialog" aria-labelledby="model-retry-heading">
+        <header class="existing-session-header">
+          <div class="existing-session-heading-group">
+            <h2 id="model-retry-heading">Retry message</h2>
+            <p id="model-retry-reason"></p>
+          </div>
+        </header>
+        <div class="existing-session-content" tabindex="0">
+          <div id="model-retry-preview" class="existing-session-message user"></div>
+          <ul id="model-retry-images" class="chat-images sent-images" aria-label="Attached images" hidden></ul>
+          <p id="model-retry-skills"></p>
+        </div>
+        <label>Model <select id="model-retry-choice" autofocus></select></label>
+        <footer class="existing-session-footer">
+          <p id="model-retry-note">Your newer draft stays in chat.</p>
+          <button type="button" class="secondary" id="model-retry-cancel">Cancel</button>
+          <button type="button" class="folder-choose" id="model-retry-send" disabled>Retry message</button>
+        </footer>
+      </dialog>
       <dialog class="existing-session-dialog subagent-dialog" aria-labelledby="subagent-heading">
         <header class="existing-session-header">
           <button class="quiet subagent-back" type="button" hidden><span data-icon="arrow"></span>Subagents</button>

@@ -446,6 +446,16 @@ h1,h2,h3,p,figure {margin:0}
 #turn-state[data-state=failed] {color:var(--status-err)}
 #turn-message {overflow-wrap:anywhere}
 .turn-recovery {width:min(100%,730px);padding:0 8px 8px;flex:none}
+#model-retry {width:min(480px,calc(100vw - 24px))}
+#model-retry label {display:flex;align-items:center;gap:12px;padding:4px 16px 14px;font-weight:550}
+#model-retry-choice {flex:1;min-width:0;font-weight:400}
+#model-retry-skills {font-size:12px;color:var(--ink-soft);overflow-wrap:anywhere}
+#model-retry .existing-session-footer {flex-wrap:wrap;justify-content:flex-end}
+#model-retry .existing-session-footer p {flex-basis:140px}
+@media (max-width:420px) {
+  #model-retry .existing-session-footer p {flex-basis:100%}
+}
+#model-retry .existing-session-footer button {min-height:34px;padding-inline:12px}
 #requests {max-height:38%;overflow:auto}
 .approval {padding:12px 14px;border:1px solid var(--ref-border);border-radius:var(--radius-md);margin:5px 0 9px;font-size:13px}
 .approval pre {max-height:120px}

@@ -643,6 +643,42 @@ impl Worker {
                     self.snapshot.chat["settings"] = settings;
                 }
                 Action::Interrupted(reason) => self.pending.extend(self.snapshot.lost(reason)),
+                Action::ModelRejected { error, skills } => {
+                    if self.stopping.is_some() {
+                        self.pending.extend(
+                            self.snapshot
+                                .finish(Status::Interrupted, Some("Turn stopped.".into())),
+                        );
+                    } else {
+                        // Accepted messages have already consumed their draft. Before
+                        // acceptance, retain its identity to clear only the original on retry.
+                        let turn = self.snapshot.turn_mut();
+                        let draft = if turn.accepted {
+                            Value::Null
+                        } else {
+                            session_store::pending_submission(
+                                &self.db,
+                                &self.session,
+                                &self.run_id,
+                            )?
+                        };
+                        // Before acceptance a queued item still lives in the queue.
+                        // Do not create a second way to submit that same item.
+                        let queued = !turn.accepted
+                            && draft.is_null()
+                            && session_followup::queued(&self.db, &self.session, None)?
+                                .is_some_and(|item| {
+                                    item.attempt_run.as_ref() == Some(&self.run_id)
+                                });
+                        if !queued {
+                            turn.model_retry = Some(json!({
+                                "skills":skills,"folder":self.folder,"identity":self.identity,"draft":draft
+                            }));
+                        }
+                        self.pending
+                            .extend(self.snapshot.finish(Status::Failed, Some(error)));
+                    }
+                }
                 Action::Rejected(error) => {
                     let (state, error) = if self.stopping.is_some() {
                         (Status::Interrupted, "Turn stopped.".into())

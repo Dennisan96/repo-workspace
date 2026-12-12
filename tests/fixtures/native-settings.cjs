@@ -10,13 +10,21 @@ const claudeThread='b660dc5f-cc7b-4b59-b856-79c0aeb4b3df'
 const args=process.argv.slice(2)
 const flag=name=>args.includes(name) ? args[args.indexOf(name)+1] : undefined
 
-let privateCodex=false
+let privateCodex=false,activeModel
+const rejectDefault=existsSync(join(__dirname,'reject-default'))
 
 function codex(message) {
   const {id,method,params}=message
   if (method==='initialize') send({id,result:{}})
-  if (method==='config/read') send({id,result:{config:{mcp_servers:{fixture:{enabled:true}}}}})
-  if (method==='skills/list') send({id,result:{data:[]}})
+  if (method==='config/read') {
+    const model=basename(params.cwd)==='unresolved' ? null : 'codex-native'
+    send({id,result:{config:{model,mcp_servers:{fixture:{enabled:true}}}}})
+  }
+  if (method==='skills/list') {
+    const cwd=params.cwds[0]
+    const skills=rejectDefault ? [{name:'batch-check',path:join(cwd,'check/SKILL.md'),enabled:true}] : []
+    send({id,result:{data:[{cwd,skills}]}})
+  }
   if (method==='configRequirements/read') send({id,result:{requirements:{allowedApprovalPolicies:['untrusted']}}})
   if (method==='model/list') {
     audit({provider:'codex',method,cursor:params.cursor})
@@ -34,16 +42,30 @@ function codex(message) {
   if (method==='thread/start' || method==='thread/resume') {
     const {model,approvalPolicy,threadId}=params
     privateCodex=params.ephemeral===true
+    activeModel=model || 'codex-native'
     audit({provider:'codex',method,model,approvalPolicy,threadId,
       ...(privateCodex ? {ephemeral:params.ephemeral,mcp:params.config.mcp_servers} : {})},privateCodex)
-    send({id,result:{thread:{id:codexThread},model:model || 'codex-native',approvalPolicy:approvalPolicy || 'untrusted',
+    send({id,result:{thread:{id:codexThread},model:activeModel,approvalPolicy:approvalPolicy || 'untrusted',
       ...(privateCodex ? {sandbox:{type:'readOnly',networkAccess:false}} : {})}})
   }
   if (method==='turn/start') {
     const prompt=params.input[0].text
-    if (privateCodex || params.effort!==undefined) audit({provider:'codex',method,effort:params.effort,prompt},privateCodex)
+    if (rejectDefault && !privateCodex) {
+      audit({method,input:params.input,effort:params.effort,model:activeModel})
+      if (prompt==='Lose the acknowledgement') process.exit(0)
+    } else if (privateCodex || params.effort!==undefined) audit({provider:'codex',method,effort:params.effort,prompt},privateCodex)
+    const error={message:"The 'codex-native' model is not supported when using Codex with a ChatGPT account."}
+    if (rejectDefault && prompt==='Reject before acceptance' && activeModel==='codex-native') {
+      send({id,error})
+      return
+    }
     send({id,result:{turn:{id:'turn'}}})
     const paramsForTurn={threadId:codexThread,turnId:'turn'}
+    if (rejectDefault && !privateCodex && activeModel==='codex-native') {
+      send({method:'error',params:{...paramsForTurn,error,willRetry:false}})
+      send({method:'turn/completed',params:{...paramsForTurn,turn:{id:'turn',status:'failed',error}}})
+      return
+    }
     send({method:'item/agentMessage/delta',params:{...paramsForTurn,itemId:'answer',delta:privateCodex ? '• “Plan the delivery service!”' : 'Codex received the message.'}})
     const finish=()=>send({method:'turn/completed',params:{...paramsForTurn,turn:{id:'turn',status:'completed'}}})
     if (prompt!=='Fresh Codex message') {finish();return}

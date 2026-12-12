@@ -96,6 +96,7 @@ pub(super) fn run_private_prompt(
                 }
                 Action::Finished { error: Some(error) }
                 | Action::Rejected(error)
+                | Action::ModelRejected { error, .. }
                 | Action::Interrupted(error) => bail!("{error}"),
                 _ => {}
             }

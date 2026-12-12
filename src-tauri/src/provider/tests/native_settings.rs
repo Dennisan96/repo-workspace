@@ -108,6 +108,41 @@ fn codex_protocol(provider: &mut Provider) -> (Value, Value, Vec<Action>) {
     (thread, write(&delivery).clone(), accepted)
 }
 
+#[test]
+fn codex_limits_model_retry_to_confirmed_rejections() {
+    for (detail, rejected) in [
+        (
+            "The 'codex-native' model is not supported when using Codex with a ChatGPT account.",
+            true,
+        ),
+        ("The model is unavailable for this account.", true),
+        ("The selected effort is not supported by this model.", false),
+        ("The model connection timed out.", false),
+        ("Unsupported model parameter: effort.", false),
+        ("The model is unavailable. Try again later.", false),
+        (
+            "The thread does not exist or you do not have access to it.",
+            false,
+        ),
+    ] {
+        let mut provider = adapter(ProviderKind::Codex, None, None);
+        codex_protocol(&mut provider);
+        let params = json!({"threadId":CODEX_THREAD,"turnId":"turn","error":{"message":detail},"willRetry":true});
+        let retrying = provider.receive(json!({"method":"error","params":params}));
+        assert!(retrying.is_empty());
+        let failed = provider.receive(json!({"method":"turn/completed","params":{
+            "threadId":CODEX_THREAD,"turn":{"id":"turn","status":"failed","error":{"message":detail}}
+        }}));
+        assert_eq!(
+            matches!(failed.as_slice(), [Action::ModelRejected { .. }]),
+            rejected
+        );
+        assert!(provider
+            .receive(json!({"method":"error","params":params}))
+            .is_empty());
+    }
+}
+
 fn native_fixture(folder: &Path, kind: ProviderKind) -> Result<PathBuf> {
     let binary = folder.join(kind.as_str());
     fs::write(
@@ -139,7 +174,9 @@ fn fixture_discovers_native_defaults_and_effort_and_generates_private_titles() -
             assert_eq!(first["defaultEffort"], "high");
             assert_eq!(first["description"], "Fixture Claude model");
         } else {
-            assert_eq!(discovery["defaultModel"], "codex-selected");
+            assert_eq!(discovery["defaultModel"], "codex-native");
+            assert_eq!(first["value"], "codex-selected");
+            assert!(discovery["defaultEffort"].is_null());
             assert_eq!(first["isDefault"], true);
             assert_eq!(first["defaultEffort"], "low");
             assert_eq!(first["description"], "Fixture model");
