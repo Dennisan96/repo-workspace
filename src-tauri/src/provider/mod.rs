@@ -61,6 +61,11 @@ pub enum Action {
     Settings(Value),
     // The harness explicitly rejected the prompt before accepting it.
     Rejected(String),
+    // The model can be refused even after Codex acknowledges turn/start.
+    ModelRejected {
+        error: String,
+        skills: Vec<SkillInput>,
+    },
     Interrupted(String),
     Finished {
         error: Option<String>,
@@ -94,7 +99,7 @@ pub struct Provider {
     context: Context,
 }
 
-#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SkillInput {
     pub name: String,
     pub path: String,

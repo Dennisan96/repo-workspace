@@ -206,6 +206,8 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub requested_settings: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_retry: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     provisional_identity: Option<ProvisionalIdentity>,
 }
 
@@ -2225,7 +2227,14 @@ pub fn consume_pending_submission(
     run_id: &str,
 ) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String, String)> = tx
+    let result = pending_submission(&tx, session_id, run_id)?;
+    delete_pending_submission(&tx, session_id, run_id)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub fn pending_submission(db: &Connection, session_id: &str, run_id: &str) -> Result<Value> {
+    let row: Option<(String, String, String)> = db
         .query_row(
             "SELECT text, text_id, references_json FROM pending_submissions WHERE run_id = ? AND session_id = ?",
             params![run_id, session_id],
@@ -2234,10 +2243,6 @@ pub fn consume_pending_submission(
         .optional()?;
     let result = match row {
         Some((text, text_id, refs_raw)) => {
-            tx.execute(
-                "DELETE FROM pending_submissions WHERE run_id = ? AND session_id = ?",
-                params![run_id, session_id],
-            )?;
             let references: Value = serde_json::from_str(&refs_raw).unwrap_or_else(|_| json!([]));
             json!({
                 "text": text,
@@ -2247,7 +2252,6 @@ pub fn consume_pending_submission(
         }
         None => Value::Null,
     };
-    tx.commit()?;
     Ok(result)
 }
 
@@ -3181,6 +3185,7 @@ pub fn claim(
         error: None,
         settings: None,
         requested_settings: intent.submission.settings.clone(),
+        model_retry: None,
         provisional_identity: None,
     };
     let mut stored_intent = serde_json::to_value(intent)?;
