@@ -236,6 +236,13 @@ h1,h2,h3,p,figure {margin:0}
 .reference-token {flex:none;color:var(--ref-ink);font:11px var(--mono)}
 .reference-locate {align-self:center;padding:3px 4px;background:transparent}
 .reference-locate:hover {background:var(--ref-bg-hover)}
+#chat-references:has(.reference-source) {max-height:min(264px,32vh)}
+.chat-reference:has(.reference-source) {flex:1 1 270px}
+.chat-reference:has(.reference-source) .reference-insert {flex:1}
+.reference-text {display:grid;min-width:0;gap:2px;text-align:left}
+.reference-source {font-size:11px;line-height:1.3;color:var(--muted);white-space:normal;overflow-wrap:anywhere}
+.reference-problem,.reference-quote {display:block;white-space:normal;overflow-wrap:anywhere;line-height:1.4}
+.reference-quote {max-height:4.2em;overflow:auto;color:var(--muted)}
 .reference-label {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .reference-remove {width:22px;height:22px;padding:0;flex:none;color:var(--muted);border-radius:var(--radius-sm)}
 .reference-remove:hover {background:var(--wash);color:var(--ink)}

@@ -13,7 +13,7 @@ import { graphIcon } from './icons.js'
 import { readImageFile, renderDraftImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
 import { mountToolHistory, settleToolActivity } from './tool-history.js'
-import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
+import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, referenceSource, renumberReferences, tokenFor } from './references.js'
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
 const activeTurn=turn=>['starting','running','awaiting_input'].includes(turn?.state)
@@ -28,10 +28,11 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
   const kind=codeEvidenceId ? 'Code evidence for ' : replyToCommentId ? 'Follow-up on ' :
     comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
-  const docContext=includeId && includeDoc && !codeEvidenceId ? (docPath ? ' · Document: '+docPath : docTitle ? ' · Document: '+docTitle : '') : ''
+  const docContext=includeId && !codeEvidenceId && (includeDoc || comment || suggestion)
+    ? (docId?' · doc_id: '+docId:'')+(docTitle?' · Document: '+docTitle:'')+(docPath?' · Path: '+docPath:'') : ''
   const ids=includeId?(comment?' · Comment ID: '+(replyToCommentId || id):'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
     (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:'')+
-    (replyToCommentId && docId?' · doc_id: '+docId:'')+docContext:''
+    docContext:''
   const group=includeId && anchor?.members ? '\n\nSelected diagram group members:\n'+anchor.members.map(member=>
     '- '+member.kind+' '+member.id+' '+JSON.stringify(member.label)+
     (member.from && member.to?' (from '+member.from+' to '+member.to+')':'')
@@ -81,7 +82,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   record.draft=restoredDraft.value
   prompt.value=record.draft
   const draftReferences=()=>record.references
-  const pendingFeedback=()=>draftReferences().filter(item=>isReviewItem(item) && !item.reused)
+  const pendingFeedback=(docId=undefined)=>draftReferences().filter(item=>isReviewItem(item) && !item.reused &&
+    (docId===undefined || item.docId===docId))
   const sending=id=>submission && (submission.id!==turn?.runId || !turn.accepted) &&
     submission.references.some(reference=>reference.id===id) ||
     activeTurn(turn) && !turn.accepted && turn.userItem?.references?.some(reference=>reference.id===id)
@@ -484,13 +486,21 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     referenceList.hidden=!record.references?.length
     referenceList.setAttribute('aria-label',record.references.some(item=>item.codeEvidenceId) ? 'Chat references' : 'Document references')
     const pending=pendingFeedback()
-    const counts=[[pending.filter(item=>item.comment).length,'comment'],[pending.filter(item=>item.suggestion).length,'suggestion']]
-    const summary=counts.filter(([count])=>count).map(([count,name])=>count+' '+name+(count===1?'':'s')).join(' and ')
+    const counts=[
+      [pending.filter(item=>item.comment && !item.replyToCommentId).length,'comment','comments'],
+      [pending.filter(item=>item.replyToCommentId).length,'reply','replies'],
+      [pending.filter(item=>item.suggestion).length,'suggestion','suggestions'],
+    ]
+    const summary=new Intl.ListFormat('en').format(counts.filter(([count])=>count)
+      .map(([count,one,many])=>count+' '+(count===1?one:many)))
+    const documents=new Set(pending.map(item=>item.docId).filter(Boolean))
+    const scope=documents.size>1?' across '+documents.size+' documents':''
     reviewQueue.hidden=!summary
-    reviewQueue.textContent=summary ? 'Unsent · '+summary+' · Sends with your message' : ''
+    reviewQueue.textContent=summary ? 'Unsent · '+summary+scope+' · Sends with your message' : ''
     const chips=[]
     for (const reference of record.references || []) {
-      const fingerprint=JSON.stringify([reference,pending.includes(reference),Boolean(sending(reference.id)),
+      const source=isReviewItem(reference) ? referenceSource(reference,record.references) : ''
+      const fingerprint=JSON.stringify([reference,source,pending.includes(reference),Boolean(sending(reference.id)),
         record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
       const previous=referenceChips.get(reference.id)
       if (previous?.fingerprint===fingerprint) {
@@ -500,7 +510,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       const item=previous?.item || node('li','chat-reference')
       referenceChips.set(reference.id,{item,fingerprint})
       const label=referenceLabel(reference)
-      item.title=formatReference(reference)
+      item.title=source ? source+'\n'+formatReference(reference) : formatReference(reference)
+      item.dataset.referenceId=reference.id
       const insert=node('button','reference-insert')
       insert.type='button'
       const draft=pending.includes(reference)
@@ -513,14 +524,21 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       const badge=node('button','reference-token reference-locate',tokenFor(reference.number))
       badge.type='button'
       badge.setAttribute('aria-label',reference.codeEvidenceId ? 'Open code for '+tokenFor(reference.number) : 'Find '+tokenFor(reference.number)+' in document')
-      badge.disabled=!(reference.codeEvidenceId || reference.replyToCommentId || referenceAnchor(reference))
+      badge.disabled=!(reference.codeEvidenceId || reference.docId || referenceAnchor(reference))
       badge.onclick=()=>locateReference(reference)
-      insert.append(graphIcon(icon),node('span','reference-label',label))
+      const text=node('span','reference-text')
+      if (source) {
+        text.append(node('span','reference-source',source))
+        for (const button of [badge,insert]) button.setAttribute('aria-description',source)
+      }
+      text.append(node('span','reference-label',label))
+      insert.append(graphIcon(icon),text)
       insert.disabled=Boolean(canEdit && sending(reference.id))
       insert.onclick=()=>canEdit ? editFeedback(reference) : insertReference(prompt,reference.number)
       const remove=node('button','reference-remove')
       remove.type='button'
       remove.setAttribute('aria-label','Remove reference to '+label)
+      if (source) remove.setAttribute('aria-description',source)
       remove.append(graphIcon('close'))
       const linked=record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))
       remove.disabled=linked || Boolean(sending(reference.id))
@@ -553,7 +571,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const pending=pendingFeedback()
     const previous=previousId
       ? pending.find(item=>item.id===previousId)
-      : reference.suggestion && pending.find(item=>item.suggestion?.id===reference.suggestion.id)
+      : reference.suggestion && pending.find(item=>item.docId===reference.docId && item.suggestion?.id===reference.suggestion.id)
     if (previousId && (!previous || sending(previousId))) throw new Error('This feedback is no longer available to edit.')
     if (previous && !previousId) return previous
     if (!previous) return addFeedbackBatch([reference])[0]
@@ -754,7 +772,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
             source.setAttribute('aria-label','Open code evidence '+referenceLabel(reference))
             source.onclick=()=>locateReference(reference)
             row.append(source)
-          } else if (reference.replyToCommentId || referenceAnchor(reference)) {
+          } else if (reference.docId || referenceAnchor(reference)) {
             const label=reference.replyToCommentId ? referenceLabel(reference) : reference.excerpt || referenceLabel(reference)
             const source=node('button','sent-reference-source',label)
             source.type='button'
@@ -1506,6 +1524,18 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
     pendingFeedback,saveFeedback,addFeedbackBatch,reconcileSuggestions,commentReferences,
     revealFeedback(id){referenceChips.get(id)?.item.scrollIntoView({block:'nearest',inline:'nearest'})},
+    clearReferenceProblem(reference) {
+      referenceChips.get(reference.id)?.item.querySelector('.reference-problem')?.remove()
+    },
+    showReferenceProblem(reference,message) {
+      const item=referenceChips.get(reference.id)?.item
+      if (!item) return
+      const problem=node('span','reference-problem',message+' Select '+tokenFor(reference.number)+' to retry or × to remove.')
+      problem.setAttribute('role','status')
+      if (reference.excerpt) problem.append(node('span','reference-quote','“'+reference.excerpt+'”'))
+      item.querySelector('.reference-text').append(problem)
+      item.scrollIntoView({block:'nearest'})
+    },
     canEditFeedback(id){return !sending(id) && pendingFeedback().some(item=>item.id===id)},
     renderHighlights,
     addReference(reference,editor=prompt) {
