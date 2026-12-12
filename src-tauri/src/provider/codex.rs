@@ -67,13 +67,16 @@ fn discover_settings(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
         .and_then(|value| permission_options(&value))
         .map(|options| mode_options(&options));
     let models = list_models(&mut server);
-    let default_model = models
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .find(|model| model["isDefault"] == true)
-        .and_then(|model| model["value"].as_str());
-    Ok(json!({"modelOptions":models,"permissionOptions":modes,"defaultModel":default_model}))
+    // model/list recommends a model, but thread/start inherits the folder's config.
+    let config = server
+        .request(23, "config/read", json!({"cwd":folder}))
+        .unwrap_or_default();
+    let default_model = string(&config["config"]["model"])
+        .filter(|model| valid_model(model) && !is_native_default_model(model));
+    let effort =
+        string(&config["config"]["model_reasoning_effort"]).filter(|level| valid_effort(level));
+    Ok(json!({"modelOptions":models,"permissionOptions":modes,
+        "defaultModel":default_model,"defaultEffort":effort}))
 }
 
 fn discover_commands(exe: &Path, folder: &Path) -> anyhow::Result<Value> {
@@ -468,11 +471,10 @@ impl Codex {
                 if self.initialized && cx.identity.is_none() && cx.phase == Phase::Starting =>
             {
                 let Some(id) = string(&result["thread"]["id"]) else {
-                    cx.finish(
-                        Some(cx.setting_recovery(codex_error(
-                            &m["error"],
-                            "Codex did not confirm a thread identity.",
-                        ))),
+                    fail(
+                        cx,
+                        &m["error"],
+                        "Codex did not confirm a thread identity.",
                         out,
                     );
                     return;
@@ -520,15 +522,12 @@ impl Codex {
             }
             Some(TURN) if cx.phase == Phase::Delivered => {
                 let Some(turn_id) = string(&result["turn"]["id"]) else {
-                    let error = cx.setting_recovery(codex_error(
+                    fail(
+                        cx,
                         &m["error"],
                         "Codex did not confirm acceptance of the turn.",
-                    ));
-                    if m["error"].is_object() {
-                        cx.reject(error, out);
-                    } else {
-                        cx.finish(Some(error), out);
-                    }
+                        out,
+                    );
                     return;
                 };
                 self.turn_id = Some(turn_id.into());
@@ -693,8 +692,7 @@ impl Codex {
             "turn/completed" => self.complete(cx, &p["turn"], out),
             "error" if p["willRetry"] != true && self.terminal.is_none() => {
                 self.flush_output(out);
-                let error = cx.setting_recovery(codex_error(&p["error"], "Codex failed."));
-                cx.finish(Some(error), out);
+                fail(cx, &p["error"], "Codex failed.", out);
             }
             "model/rerouted" => {
                 if let Some(model) = string(&p["toModel"]) {
@@ -868,10 +866,11 @@ impl Codex {
                 );
                 return;
             }
-            Some("failed") => Some(cx.setting_recovery(codex_error(
-                &turn["error"],
-                "Codex could not finish the turn.",
-            ))),
+            Some("failed") => {
+                self.flush_output(out);
+                fail(cx, &turn["error"], "Codex could not finish the turn.", out);
+                return;
+            }
             _ => Some("Codex did not report a recognized terminal turn status.".into()),
         };
         if cx.private || cx.stopping || turn["status"] != "completed" {
@@ -1232,6 +1231,46 @@ fn rpc_value(id: impl Serialize, method: &str, params: Value) -> Value {
     }
 }
 
+fn fail(cx: &mut Context, error: &Value, fallback: &str, out: &mut Vec<Action>) {
+    let message = codex_error(error, fallback);
+    let detail = message.to_ascii_lowercase();
+    let code = error["code"]
+        .as_str()
+        .or_else(|| error["data"]["code"].as_str());
+    // Only a definite model refusal is retryable here. Unsupported parameters,
+    // transient failures and missing acknowledgements use normal delivery handling.
+    let unsupported = matches!(code, Some("model_not_found" | "unsupported_model"))
+        || matches!(
+            detail.trim_end_matches('.'),
+            "unsupported model" | "model not found"
+        )
+        || detail.contains("unsupported model:")
+        || detail.contains("model is not supported")
+        || detail.contains("model is unavailable for")
+        || detail.contains("model is not available for")
+        || detail.contains("do not have access to model")
+        || (detail.contains("model ")
+            && (detail.contains("does not exist or you do not have access to it")
+                || detail.contains("is not supported when using codex")));
+    if unsupported && !cx.items.showed_text && cx.items.activity_labels.is_empty() {
+        let model = cx.settings.model.as_ref().or(cx.requested_model.as_ref());
+        let name = model.map(String::as_str).unwrap_or("this model");
+        cx.end(
+            Action::ModelRejected {
+                error: format!(
+                    "Codex can’t use {name}. Choose another model to retry this message."
+                ),
+                skills: cx.skills.clone(),
+            },
+            out,
+        );
+    } else if cx.phase == Phase::Delivered && error.is_object() {
+        cx.reject(cx.setting_recovery(message), out);
+    } else {
+        cx.finish(Some(cx.setting_recovery(message)), out);
+    }
+}
+
 fn codex_error(error: &Value, fallback: &str) -> String {
     let message = string(&error["message"]).unwrap_or(fallback);
     let normalized = message.to_ascii_lowercase();
@@ -1456,7 +1495,12 @@ fn web_activity_label(item: &Value) -> ActivityLabel {
 
 fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
     let Some(id) = string(&i["id"]) else { return };
+    let capture = i["type"] == "mcpToolCall"
+        && i["server"] == "workspace_artifacts"
+        && i["tool"] == "capture_code_evidence";
     let state = match i["status"].as_str() {
+        _ if capture && (i["result"]["isError"] == true || !i["error"].is_null()) => "Failed",
+        Some("denied" | "rejected") if capture => "Declined",
         Some("inProgress" | "in_progress" | "generating") => "Working",
         _ if i["success"] == false => "Failed",
         Some("failed" | "errored") => "Failed",
@@ -1519,6 +1563,7 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
                     detail: &detail,
                     output: i["aggregatedOutput"].as_str(),
                     label: Some(label),
+                    ..Default::default()
                 },
                 out,
             );
@@ -1590,6 +1635,7 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
             title: title.as_deref(),
             detail: &detail,
             label: Some(label),
+            capture_path: string(&i["arguments"]["path"]).filter(|_| capture),
             ..Default::default()
         },
         out,

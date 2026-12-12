@@ -1,6 +1,6 @@
 import { animateIn } from './motion.js'
 import { paintIcons } from './icons.js'
-import { defaultModel, discoverAgentSettings, effortLabel, modelLabel, modelOption, modelOptions, providerIcon } from './agent-settings.js'
+import { defaultEffort, defaultModel, nativeModelLabel, discoverAgentSettings, effortLabel, modelLabel, modelOption, modelOptions, providerIcon } from './agent-settings.js'
 import { resolveTheme, THEMES } from './themes.js'
 
 const agentProtocols={codex:'App Server',claude:'Stream JSON'}
@@ -329,12 +329,14 @@ export function mountSettingsPage(root, {
         row.append(label,select)
         return row
       }
-      const native=catalog?.defaultModelLabel || (catalog?.defaultModel && modelLabel(agent,catalog,catalog.defaultModel))
+      const native=nativeModelLabel(agent,catalog)
+      const inherited=agent.id==='codex' ? 'Codex default' : 'Native default'
+      const effort=defaultEffort(agent,catalog,model)
       card.append(heading,
-        makeRow('Default model','lastModel:'+agent.id,models,rememberedModel,native ? 'Native default · '+native : 'Native default'),
+        makeRow('Default model','lastModel:'+agent.id,models,rememberedModel,native ? inherited+' · '+native : inherited),
         makeRow('Default effort','lastEffort:'+agent.id,
           levels.map(value=>({value,label:effortLabel(value)})),levels.includes(rememberedEffort) ? rememberedEffort : null,
-          model?.defaultEffort ? 'Model default · '+effortLabel(model.defaultEffort) : 'Model default'))
+          effort ? 'Model default · '+effortLabel(effort) : 'Model default'))
       return card
     }))
     if (!agents.length) agentsList.textContent='No coding agents are registered.'

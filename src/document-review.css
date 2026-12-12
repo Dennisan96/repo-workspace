@@ -52,3 +52,38 @@
 @media (prefers-reduced-motion: reduce) {
   .doc-block-updated, .doc-arrival { animation: none; }
 }
+.change-card h4 { overflow-wrap: anywhere; }
+.change-label-comparison .change-excerpt {
+  display: flex;
+  gap: 10px;
+  max-height: none;
+}
+.change-label-comparison .change-diff-caption {
+  flex: none;
+  min-width: 48px;
+  margin: 0;
+  font-size: 12px;
+}
+.change-diagram-context {
+  border-top: 1px solid var(--border-subtle);
+  padding: 0 10px;
+  overflow-wrap: anywhere;
+}
+.change-diagram-context summary {
+  cursor: pointer;
+  padding: 9px 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 540;
+}
+.change-diagram-context > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+}
+.change-diagram-context .workspace-diagram {
+  flex: 1 1 auto;
+  max-width: 100%;
+  margin: 0;
+}

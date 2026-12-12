@@ -459,7 +459,14 @@ impl ElementChange {
         let flow = diagram.as_flow_mut().context(FLOW_LABEL_ONLY)?;
         match &self.after {
             ElementValue::Label(label) => {
-                flow.set_label(self.target.kind, &self.target.element_id, label)?;
+                let payload = label_payload(
+                    fence,
+                    flow,
+                    self.target.kind,
+                    &self.target.element_id,
+                    label,
+                )?;
+                return replace_payload(fence, &payload);
             }
             ElementValue::Position(position) => {
                 let node = flow
@@ -568,7 +575,7 @@ fn replace_payload(fence: &str, json: &str) -> Result<String> {
 const FLOW_LABEL_ONLY: &str =
     "Targeted label edits are only supported for flow diagrams. Supply the full diagram object instead.";
 
-fn edited_block(body: &str, request: DiagramOperations) -> Result<Block> {
+pub(crate) fn edit_operations(body: &str, request: DiagramOperations) -> Result<DiagramEdit> {
     let DiagramOperations { diagram_id, edits } = request;
     ensure!(
         (1..=MAX_OPERATIONS).contains(&edits.len()),
@@ -588,26 +595,15 @@ fn edited_block(body: &str, request: DiagramOperations) -> Result<Block> {
             .map_err(|error| anyhow::anyhow!("Diagram operation {} failed: {error}", index + 1))?;
     }
     block.diagram.validate()?;
+    let payload = serde_json::to_string(&block.diagram)?;
     ensure!(
-        original != serde_json::to_string(&block.diagram)?,
+        original != payload,
         "The diagram operations make no changes."
     );
-    Ok(block)
-}
-
-pub(crate) fn preview_operations(body: &str, request: DiagramOperations) -> Result<Diagram> {
-    Ok(edited_block(body, request)?.diagram)
-}
-
-pub(crate) fn apply_operations(body: &str, request: DiagramOperations) -> Result<String> {
-    let block = edited_block(body, request)?;
-    let replacement = replace_payload(
-        &body[block.bytes.clone()],
-        &serde_json::to_string(&block.diagram)?,
-    )?;
-    let mut updated = body.to_owned();
-    updated.replace_range(block.bytes, &replacement);
-    Ok(updated)
+    Ok(DiagramEdit {
+        bytes: block.bytes,
+        payload,
+    })
 }
 
 pub fn upsert(body: &str, diagram: Diagram) -> Result<String> {
@@ -636,23 +632,112 @@ pub fn upsert(body: &str, diagram: Diagram) -> Result<String> {
     Ok(updated)
 }
 
-pub fn relabel(
+pub(crate) struct DiagramEdit {
+    bytes: Range<usize>,
+    pub payload: String,
+}
+
+impl DiagramEdit {
+    pub fn apply(self, body: &str) -> Result<String> {
+        let mut updated = body.to_owned();
+        let fence = replace_payload(&body[self.bytes.clone()], &self.payload)?;
+        updated.replace_range(self.bytes, &fence);
+        Ok(updated)
+    }
+}
+
+// Work on the validated source line. Reserializing a FlowDiagram would discard
+// explicit defaults (e.g. style: solid) and reorder unrelated fields.
+fn label_payload(
+    fence: &str,
+    flow: &FlowDiagram,
+    kind: ElementKind,
+    element_id: &str,
+    label: &str,
+) -> Result<String> {
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Elements<'a> {
+        #[serde(borrow)]
+        nodes: Vec<&'a RawValue>,
+        #[serde(borrow)]
+        edges: Vec<&'a RawValue>,
+    }
+    let source = fence.lines().nth(1).context("Missing diagram payload.")?;
+    let elements: Elements = serde_json::from_str(source)?;
+    let (name, element) = match kind {
+        ElementKind::Node => (
+            "node",
+            flow.nodes
+                .iter()
+                .zip(elements.nodes)
+                .find_map(|(node, raw)| (node.id == element_id).then_some(raw)),
+        ),
+        ElementKind::Edge => (
+            "edge",
+            flow.edges
+                .iter()
+                .zip(elements.edges)
+                .find_map(|(edge, raw)| (edge.id == element_id).then_some(raw)),
+        ),
+    };
+    let element = element.with_context(|| format!("Unknown {name} {element_id}. Read the current diagram and check label_edit.element_kind and label_edit.element_id."))?.get();
+    validate_label(label, kind == ElementKind::Edge)
+        .map_err(|error| anyhow::anyhow!("Invalid label_edit.label for {name}. {error}"))?;
+    let fields: HashMap<String, &RawValue> = serde_json::from_str(element)?;
+    let existing = fields.get("label").map(|value| value.get());
+    let old: Option<String> = serde_json::from_str(existing.unwrap_or("null"))?;
+    ensure!(
+        old.as_deref().unwrap_or_default() != label,
+        "The {name} {element_id} already has this label. Supply a different label_edit.label."
+    );
+    let encoded = serde_json::to_string(label)?;
+    let (original, replacement) = match existing {
+        Some(value) if label.is_empty() => {
+            // Only the label key and the separator can precede this parsed
+            // value back to the previous comma. A first key uses the next comma.
+            let span = element.substr_range(value).context("Missing edge label.")?;
+            let member = if let Some(start) = element[..span.start].rfind(',') {
+                &element[start..span.end]
+            } else {
+                let comma = element[span.end..]
+                    .find(',')
+                    .context("Missing edge fields.")?;
+                &element[1..span.end + comma + 1]
+            };
+            (member, String::new())
+        }
+        Some(value) => (value, encoded),
+        None => {
+            let end = &element[element.len() - 1..];
+            (end, format!(",\"label\":{encoded}}}"))
+        }
+    };
+    let range = source
+        .substr_range(original)
+        .context("Could not locate the diagram label.")?;
+    let mut payload = source.to_owned();
+    payload.replace_range(range, &replacement);
+    Ok(payload)
+}
+
+pub(crate) fn relabel(
     body: &str,
     diagram_id: &str,
     kind: ElementKind,
     element_id: &str,
     label: &str,
-) -> Result<String> {
-    let mut block = blocks(body)?
+) -> Result<DiagramEdit> {
+    let block = blocks(body)?
         .into_iter()
         .find(|block| block.diagram.id() == diagram_id)
-        .with_context(|| format!("Unknown diagram ID: {diagram_id}"))?;
-    block
-        .diagram
-        .as_flow_mut()
-        .context(FLOW_LABEL_ONLY)?
-        .set_label(kind, element_id, label)?;
-    replace(body, block.bytes, &block.diagram)
+        .with_context(|| format!("Unknown diagram ID: {diagram_id}. Read the current document and check label_edit.diagram_id."))?;
+    let flow = block.diagram.as_flow().context(FLOW_LABEL_ONLY)?;
+    let payload = label_payload(&body[block.bytes.clone()], flow, kind, element_id, label)?;
+    Ok(DiagramEdit {
+        bytes: block.bytes,
+        payload,
+    })
 }
 
 #[cfg(test)]
@@ -691,7 +776,8 @@ mod tests {
         assert_eq!(serialized["edges"], graph["edges"]);
         assert!(serialized.get("type").is_none());
 
-        let relabeled = relabel(&body, "delivery", ElementKind::Node, "router", "Valid?")?;
+        let relabeled =
+            relabel(&body, "delivery", ElementKind::Node, "router", "Valid?")?.apply(&body)?;
         assert_eq!(element_changes(&body, &relabeled).unwrap().len(), 1);
         let restyled = body.replace("dashed", "bidirectional");
         assert!(element_changes(&body, &restyled).is_none());
@@ -780,7 +866,8 @@ mod tests {
         }
         graph["layout"] = json!({"main_path":["first"],"return_edges":["back","loop"]});
         let body = upsert("", serde_json::from_value(graph)?)?;
-        let updated = relabel(&body, "delivery", ElementKind::Edge, "back", "Retry")?;
+        let updated =
+            relabel(&body, "delivery", ElementKind::Edge, "back", "Retry")?.apply(&body)?;
         let block = blocks(&updated)?.remove(0);
         let diagram = block.diagram.as_flow().unwrap();
         assert_eq!(diagram.layout.main_path, ["first"]);
@@ -831,7 +918,8 @@ mod tests {
         }
         graph["nodes"][0]["position"] = json!([-110, 72.0]);
         let before = upsert("", serde_json::from_value(graph)?)?;
-        let after = relabel(&before, "delivery", ElementKind::Node, "router", "Dispatch")?;
+        let after = relabel(&before, "delivery", ElementKind::Node, "router", "Dispatch")?
+            .apply(&before)?;
         let diagram = blocks(&after)?.remove(0).diagram;
         assert_eq!(
             diagram.as_flow().unwrap().nodes[0].position,
@@ -842,9 +930,33 @@ mod tests {
     }
 
     #[test]
+    fn label_edits_preserve_source_defaults_and_support_adding_or_clearing_an_arrow_label(
+    ) -> Result<()> {
+        let source = r#"{"type":"flow","id":"delivery", "nodes":[{"label":"α","id":"a","position":[0, 11.0]}],"edges":[{"from":"a", "id":"reply", "to":"a","style":"solid"}],"groups":[], "layout":{"main_path":[]}}"#;
+        let body = format!("{OPEN}\n{source}\n{CLOSE}\n");
+        let rename = |body: &str, label| {
+            relabel(body, "delivery", ElementKind::Edge, "reply", label)?.apply(body)
+        };
+        let labeled = rename(&body, r#"Say "α""#)?;
+        assert_eq!(
+            labeled,
+            body.replace(r#""solid""#, r#""solid","label":"Say \"α\"""#)
+        );
+        let renamed = rename(&labeled, "Delivered")?;
+        assert_eq!(renamed, labeled.replace(r#"Say \"α\""#, "Delivered"));
+        let cleared = rename(&renamed, "")?;
+        assert_eq!(cleared, body);
+        assert!(rename(&body, "").is_err());
+        let first = body.replace(r#"{"from""#, r#"{"label":"A, B","from""#);
+        assert_eq!(rename(&first, "")?, body);
+        Ok(())
+    }
+
+    #[test]
     fn relabel_uses_stable_ids_when_labels_match() -> Result<()> {
         let body = upsert("Introduction.", serde_json::from_str(EXAMPLE)?)?;
-        let updated = relabel(&body, "delivery", ElementKind::Edge, "second", "Retry")?;
+        let updated =
+            relabel(&body, "delivery", ElementKind::Edge, "second", "Retry")?.apply(&body)?;
         assert!(updated.starts_with("Introduction.\n\n"));
         let block = blocks(&updated)?.remove(0);
         let graph = block.diagram.as_flow().unwrap();

@@ -1,9 +1,16 @@
 import {textNodes} from './dom.js'
 import {hydrateDocumentDiagrams,renderDocumentMarkdown} from './markdown.js'
 
-export function parseReviewNotes(input) {
-  const source=input.replace(/\r\n?/g,'\n').trim()
-  if (!source) throw new Error('Paste at least one review note.')
+export function parseReviewNotes(input,plain=false) {
+  const source=input.replace(/\r\n?/g,'\n')
+  if (!source.trim()) throw new Error('Paste at least one review note.')
+  if (plain || !/^\s*(?:Quote|Comment):/i.test(source)) {
+    // Suggest breaks between labeled messages, keeping the labels in the text.
+    // Unlabeled lines (including blank lines) stay part of the same comment.
+    const messages=source.split(/\n(?=[ \t]*[\p{L}][\p{L}\p{M} .’'-]{0,60}:[ \t]+)/u)
+    if (!messages[0].trim()) messages.splice(0,2,messages.slice(0,2).join('\n'))
+    return messages.map(comment=>({quote:'',comment}))
+  }
   const notes=source.split(/^[ \t]*---[ \t]*$\n(?=(?:[ \t]*\n)*[ \t]*(?:Quote|Comment):)/im)
   return notes.map((note,index)=>{
     const value=note.trim()

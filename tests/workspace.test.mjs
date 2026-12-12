@@ -1737,7 +1737,7 @@ test('the composer shows confirmed settings and reloads pending approval with th
   state.discoverSettings=()=>({permissionOptions:options,modelOptions:[{value:'fixture-next',label:'Next model'}]})
   assert.equal(await permission.isVisible(),false)
   await page.reload()
-  await modelPill(page).getByText('Default',{exact:true}).waitFor()
+  await modelPill(page).getByText('Codex default',{exact:true}).waitFor()
   assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
   await prompt.fill('Review the route')
   await send.click()
@@ -1745,7 +1745,7 @@ test('the composer shows confirmed settings and reloads pending approval with th
   await state.accept(0,{settings:{model:'fixture-codex',permissionMode:'untrusted',permissionOptions:options}})
   state.complete(0)
   await page.getByText('Response complete',{exact:true}).waitFor()
-  assert.equal(await trigger.innerText(),'fixture-codex')
+  assert.equal(await trigger.innerText(),'Codex default')
   await trigger.press('Enter')
   await panel.getByText('Current turn · fixture-codex',{exact:true}).waitFor()
   await permission.selectOption('on-request')
@@ -4901,6 +4901,51 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   await edge.getByText('Queue delivery job',{exact:true}).waitFor()
 })
 
+test('diagram label review disambiguates duplicates and isolates empty and long labels',async t=>{
+  const {page,store}=await workspace(t,false,{viewport:{width:1366,height:840}})
+  const graph={id:'routes',nodes:[{id:'first',label:'API'},{id:'second',label:'API'}],
+    edges:[{id:'second',from:'first',to:'second',style:'bidirectional'}]}
+  const body=diagramFence(graph)
+  store('create_document',{title:'Routing',markdown:body,op:'base'})
+  const longLabel='Confirm <commit> '+'x'.repeat(140)
+  const proposed=structuredClone(graph)
+  proposed.nodes[1].label='Backup API'
+  proposed.edges[0].label=longLabel
+  const proposal=store('suggest',{author:'codex',base:1,op:'labels',
+    edits:[{target:'body',value:diagramFence(proposed)}]}).proposal_id
+  const queue=await openChanges(page)
+  const node=queue.getByRole('article').filter({hasText:'Node label · second'})
+  const edge=queue.getByRole('article').filter({hasText:'Edge label · second'})
+  await edge.getByRole('heading',{name:'Edge label · second · API (first) ↔ API (second)'}).waitFor()
+  const rows=card=>card.locator('.change-label-comparison .change-text')
+  assert.deepEqual(await rows(node).allTextContents(),['API','Backup API'])
+  assert.deepEqual(await rows(edge).allTextContents(),['(No label)',longLabel])
+  for (const [card,kind] of [[node,'node'],[edge,'edge']]) {
+    assert.deepEqual(await card.locator('.change-diagram-part').evaluateAll(parts=>parts.map(part=>
+      [part.dataset.diagramKind,part.dataset.diagramElement])),[[kind,'second'],[kind,'second']])
+  }
+  assert.equal(await edge.locator('.added [data-diagram-kind="node"][data-diagram-element="second"]').getAttribute('data-diagram-label'),'API')
+  await page.setViewportSize({width:390,height:844})
+  assert.ok(await rows(edge).last().evaluate(row=>row.offsetHeight>40 && row.scrollWidth===row.clientWidth))
+  await page.setViewportSize({width:1366,height:840})
+  await queue.getByRole('button',{name:'Reference suggestion '+proposal+' in chat'}).click()
+  await page.getByRole('list',{name:'Document references'}).getByText('Suggestion '+proposal+' · Document body').waitFor()
+  await openChanges(page)
+  await edge.getByRole('button',{name:'Accept',exact:true}).click()
+  await queue.getByRole('button',{name:'Commit version'}).click()
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
+  const committed=store('snapshot')
+  assert.deepEqual(JSON.parse(committed.fields.body.split('\n')[1]),{...graph,edges:proposed.edges})
+  const [remaining]=committed.pending
+  await openChanges(page)
+  await node.waitFor()
+  assert.equal(await edge.count(),0)
+  await queue.getByRole('button',{name:'Discard suggestion '+remaining.id,exact:true}).click()
+  await queue.waitFor({state:'hidden'})
+  assert.deepEqual(store('snapshot').pending,[])
+  assert.equal(store('snapshot').fields.body,committed.fields.body)
+})
+
 test('inline prose and explicit diagram suggestions stay reviewable alongside overlapping agent drafts',{timeout:30000},async t=>{
   const {page,store,state}=await workspace(t,false,{viewport:{width:1260,height:920}})
   const graph={id:'receipts',title:'Receipt delivery',nodes:[
@@ -5070,6 +5115,8 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   await page.getByRole('button',{name:'Review update',exact:true}).click()
   const replacement=queue.getByRole('button',{name:'Use proposed change',exact:true})
   await replacement.waitFor()
+  const stale=queue.getByRole('article').filter({hasText:'Edge label · send'})
+  assert.deepEqual(await stale.locator('.change-label-comparison .change-text').allTextContents(),['Queue receipt','Send immediately'])
   assert.equal(await queue.getByRole('button',{name:'Commit version',exact:true}).isDisabled(),true)
   await replacement.click()
   await commit()
@@ -5078,10 +5125,11 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   assert.equal(await part('send').getAttribute('data-diagram-label'),'Send immediately')
   assert.match(store('snapshot').fields.body,/Evidence expires quarterly\.$/)
   store('suggest',{author:'codex',base:4,op:'agent-structure',edits:[
-    {target:'body',value:store('snapshot').fields.body.replace('Receipt delivery','Receipt workflow')}
+    {target:'body',value:store('snapshot').fields.body.replace('Receipt delivery','Receipt workflow').replace('Send immediately','Send later')}
   ]})
   await openChanges(page)
   await queue.locator('.added').getByRole('img',{name:'Receipt workflow',exact:true}).waitFor()
+  assert.equal(await queue.locator('.change-label-comparison').count(),0)
   await queue.getByRole('button',{name:'View document',exact:true}).click()
 
   await page.getByRole('button',{name:'Version history',exact:true}).click()

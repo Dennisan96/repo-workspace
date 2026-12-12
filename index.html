@@ -13,7 +13,7 @@
       <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong><button id="close-sidebar" type="button" class="icon-button" aria-label="Close sessions" hidden><span data-icon="close"></span></button></div>
       <div class="list-heading"><h2>Sessions</h2><button id="new-session" class="icon-button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span></button></div>
       <div class="session-filters">
-        <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search"></label>
+        <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search chats and designs" title="Search chats, workspaces and designs by title or path" disabled></label>
         <div class="session-filter-row">
           <div class="session-repository-field"><select id="session-repository" aria-label="Filter sessions by repository"><option value="">All workspaces</option></select><span data-icon="down"></span></div>
           <button id="session-archives" type="button" aria-pressed="false" title="Archived sessions">Archived</button>
@@ -180,7 +180,13 @@
       <section class="conversation" id="conversation-pane" aria-label="Agent chat">
         <h2 class="margin-heading">Margin notes</h2>
         <div class="chat-center">
-          <div class="greeting"><h1>What are we working on?</h1></div>
+          <div class="greeting">
+            <h1>What are we working on?</h1>
+            <div class="design-starts">
+              <button type="button" class="secondary" id="new-design"><span data-icon="square-plus"></span>New design</button>
+              <button type="button" class="secondary" id="review-markdown" aria-haspopup="dialog"><span data-icon="file"></span>Review Markdown</button>
+            </div>
+          </div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
           <div class="conversation-status">
             <div id="turn-state" role="status" hidden></div>
@@ -190,6 +196,12 @@
           <div id="turn-message" role="status" hidden></div>
           <div class="turn-recovery" hidden>
             <button id="review-uncertain-delivery" type="button" class="secondary" aria-haspopup="dialog">Review delivery</button>
+          </div>
+          <div class="turn-recovery" hidden>
+            <button id="review-model-retry" type="button" class="secondary" aria-haspopup="dialog">Choose model and retry…</button>
+          </div>
+          <div class="turn-recovery" hidden>
+            <button id="revise-design" type="button" class="secondary">Revise design request</button>
           </div>
           <div id="requests" aria-live="polite"></div>
           <div class="archived-session" id="archived-session" hidden>
@@ -267,6 +279,25 @@
           <div id="folder-recovery" hidden><button id="refresh-folder" class="secondary" type="button">Refresh folder</button></div>
         </div>
       </section>
+      <dialog id="model-retry" class="existing-session-dialog" aria-labelledby="model-retry-heading">
+        <header class="existing-session-header">
+          <div class="existing-session-heading-group">
+            <h2 id="model-retry-heading">Retry message</h2>
+            <p id="model-retry-reason"></p>
+          </div>
+        </header>
+        <div class="existing-session-content" tabindex="0">
+          <div id="model-retry-preview" class="existing-session-message"></div>
+          <ul id="model-retry-images" class="chat-images sent-images" aria-label="Attached images" hidden></ul>
+          <p id="model-retry-skills"></p>
+        </div>
+        <label>Model <select id="model-retry-choice" autofocus></select></label>
+        <footer class="existing-session-footer">
+          <p id="model-retry-note">Your newer draft stays in chat.</p>
+          <button type="button" class="secondary" id="model-retry-cancel">Cancel</button>
+          <button type="button" class="folder-choose" id="model-retry-send" disabled>Retry message</button>
+        </footer>
+      </dialog>
       <dialog class="existing-session-dialog subagent-dialog" aria-labelledby="subagent-heading">
         <header class="existing-session-header">
           <button class="quiet subagent-back" type="button" hidden><span data-icon="arrow"></span>Subagents</button>
@@ -699,23 +730,30 @@
         </section>
         <dialog id="review-import" class="existing-session-dialog" aria-labelledby="review-import-heading">
           <header class="existing-session-header">
-            <h2 id="review-import-heading" tabindex="-1">Import review notes</h2>
+            <div>
+              <h2 id="review-import-heading" tabindex="-1">Import review notes</h2>
+              <p id="review-import-version"></p>
+            </div>
             <button type="button" class="icon-button" id="review-import-close" aria-label="Close review import"><span data-icon="close"></span></button>
           </header>
           <div class="existing-session-content review-import-content">
             <section id="review-import-paste">
               <label for="review-import-input">Review notes</label>
-              <p id="review-import-format">Paste the excerpt after <code>Quote:</code> and the feedback after <code>Comment:</code> on a new line. Put <code>---</code> on its own line between notes. Omit <code>Quote:</code> for a whole-document comment.</p>
-              <textarea id="review-import-input" rows="8" aria-describedby="review-import-format" placeholder="Quote: Keep the dispatch record.&#10;Comment: Who owns the record?&#10;---&#10;Comment: Please include the rollout date."></textarea>
+              <p id="review-import-format">Paste feedback as written. You can edit, split and match comments to passages before queuing them in chat.</p>
+              <textarea id="review-import-input" rows="8" aria-describedby="review-import-format" placeholder="Priya: What backoff do we use between attempts?&#10;Leo: Please define a rollback trigger before we pilot."></textarea>
+              <details>
+                <summary>Using quotes or structured notes</summary>
+                <p>Put <code>Quote:</code> before an exact passage and <code>Comment:</code> before the feedback on a new line. Separate notes with <code>---</code> on its own line.</p>
+                <label><input type="checkbox" id="review-import-plain"> Keep field names as plain text</label>
+              </details>
             </section>
             <section id="review-import-triage" hidden>
-              <p id="review-import-version"></p>
               <div id="review-import-items"></div>
             </section>
           </div>
           <footer class="existing-session-footer">
             <p id="review-import-status" role="status"></p>
-            <button type="button" class="quiet" id="review-import-edit" hidden>Edit notes</button>
+            <button type="button" class="quiet" id="review-import-edit" hidden>Edit original</button>
             <button type="button" class="secondary" id="review-import-preview">Preview matches</button>
             <button type="button" class="secondary" id="review-import-add" hidden>Queue comments</button>
           </footer>

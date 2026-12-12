@@ -1,4 +1,4 @@
-use super::{valid_id, validate_label, ElementKind, NodePosition, MAX_NODE_COORDINATE};
+use super::{valid_id, validate_label, NodePosition, MAX_NODE_COORDINATE};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -331,35 +331,6 @@ impl FlowDiagram {
                 if let Some(nodes) = nodes {
                     group.nodes = nodes;
                 }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn set_label(
-        &mut self,
-        kind: ElementKind,
-        element_id: &str,
-        label: &str,
-    ) -> Result<()> {
-        match kind {
-            ElementKind::Node => {
-                validate_label(label, false)?;
-                let node = self
-                    .nodes
-                    .iter_mut()
-                    .find(|node| node.id == element_id)
-                    .with_context(|| format!("Unknown node {element_id} in diagram {}", self.id))?;
-                node.label = label.to_owned();
-            }
-            ElementKind::Edge => {
-                validate_label(label, true)?;
-                let edge = self
-                    .edges
-                    .iter_mut()
-                    .find(|edge| edge.id == element_id)
-                    .with_context(|| format!("Unknown edge {element_id} in diagram {}", self.id))?;
-                edge.label = (!label.is_empty()).then(|| label.to_owned());
             }
         }
         Ok(())

@@ -1338,3 +1338,37 @@ mod image_outputs;
 
 #[path = "native_settings.rs"]
 mod native_settings;
+
+#[test]
+fn claude_capture_path_survives_streamed_and_complete_tool_errors() -> anyhow::Result<()> {
+    let mut provider = adapter(ProviderKind::Claude, Some(CLAUDE_SESSION), None);
+    provider.start("Cite the handler").unwrap();
+    provider.receive(json!({"type":"system","subtype":"init","session_id":CLAUDE_SESSION}));
+    let name = "mcp__workspace_artifacts__capture_code_evidence";
+    let events = [
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"stream","model":"fixture"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"streamed","name":name,"input":{}}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":"{\"path\":\"src/delivery.js\"}"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}),
+        json!({"type":"assistant","message":{"id":"next","content":[
+            {"type":"tool_use","id":"complete","name":name,"input":{"path":"notes.md"}},
+            {"type":"tool_use","id":"other","name":"mcp__other__capture_code_evidence","input":{"path":"private.md"}}
+        ]}}),
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"streamed","is_error":true,"content":"Declined"},
+            {"type":"tool_result","tool_use_id":"complete","is_error":true,"content":"Out of scope"}
+        ]}}),
+    ];
+    let saved = replay_items_into_store(&events.map(|event| provider.receive(event)))?;
+    assert_eq!(
+        saved_item(&saved, "streamed")["capturePath"],
+        "src/delivery.js"
+    );
+    assert_eq!(saved_item(&saved, "streamed")["output"], "Declined");
+    assert_eq!(saved_item(&saved, "complete")["capturePath"], "notes.md");
+    assert_eq!(saved_item(&saved, "complete")["state"], "Failed");
+    assert!(saved_item(&saved, "other").get("capturePath").is_none());
+    Ok(())
+}

@@ -4,6 +4,21 @@ export const tokenFor=number=>'[@'+number+']'
 export const isReviewItem=reference=>Boolean(reference.comment || reference.suggestion)
 export const referenceLabel=reference=>reference.codeEvidenceId ? reference.label : reference.comment || reference.suggestion?.label || reference.excerpt || reference.label
 
+export function referenceVersion(reference) {
+  return reference.version ?? Number(/(?:, |base )version (\d+)/.exec(reference.label)?.[1])
+}
+
+// The title and path belong to the reviewed snapshot. Only docId is a locator.
+export function referenceSource(reference,others) {
+  const {docTitle,docPath,docId}=reference
+  const version=referenceVersion(reference)
+  const title=docTitle || 'Untitled document'
+  const duplicate=docId && others.some(item=>item.docId && item.docId!==docId &&
+    (item.docTitle || 'Untitled document')===title && (item.docPath || '')===(docPath || ''))
+  return [title,Number.isFinite(version)?'Version '+version:'Version unknown',docPath,
+    duplicate?'ID '+docId.slice(-8):null].filter(Boolean).join(' · ')
+}
+
 export function referenceAnchor(reference) {
   let anchor=reference.anchor
   if (anchor===undefined) {
@@ -15,7 +30,7 @@ export function referenceAnchor(reference) {
       : legacyReferenceAnchor(reference)
   }
   if (anchor?.artifact==='document' && anchor.text && !anchor.review && Number.isInteger(anchor.start)) {
-    const version=reference.version ?? Number(/(?:, |base )version (\d+)/.exec(reference.label)?.[1])
+    const version=referenceVersion(reference)
     const preview=/, preview(?: proposal |ing suggestions )([\d, ]+)/.exec(reference.label)?.[1]?.trim()
     return {...anchor,offsetVersion:version || null,...(preview ? {offsetPreview:preview} : {})}
   }

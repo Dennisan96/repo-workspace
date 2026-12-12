@@ -178,6 +178,11 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         schema["required"].as_array_mut().unwrap().push(json!("op"));
         schema["properties"]["op"] = json!({"const":name});
     }
+    let label_edit = json!({
+        "description":"Rename one flow node or arrow. Copy the stable IDs and kind from the reference. Use the same label_edit with base_version_id in preview_diagram and suggest_diagram.",
+        "type":"object","required":["diagram_id","element_kind","element_id","label"],"additionalProperties":false,
+        "properties":{"diagram_id":id,"element_kind":{"type":"string","enum":["node","edge"]},"element_id":id,"label":label}
+    });
     let diagram_operations = json!({
         "type":"object","required":["diagram_id","edits"],"additionalProperties":false,
         "description":"Supply an object with diagram_id and an edits array. Each edit has an op and stable element IDs. Edits run in order and the entire batch must leave a valid graph. Copy the latest document version, preserve other elements, and reuse operation_id on retry.",
@@ -238,9 +243,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             "doc_id":doc_id,
             "diagram":diagram,
             "operations":diagram_operations,
-            "label_edit":{"description":"Rename a single node or arrow. Copy its IDs and kind from the user's reference.","type":"object","required":["diagram_id","element_kind","element_id","label"],"additionalProperties":false,"properties":{
-                "diagram_id":id,"element_kind":{"enum":["node","edge"]},"element_id":id,"label":label
-            }}
+            "label_edit":label_edit
         }}}
     ]);
     if workspace_available {
@@ -263,7 +266,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             }));
             list.as_array_mut().unwrap().push(json!({
                 "name":"capture_code_evidence",
-                "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in the bound repository and returns its lines, provenance, and Markdown citations ready to embed in the document. Pass a short distinguishing summary whenever citing code so co-anchored references are identifiable at a glance.",
+                "description":"Read an authorized file relative to the session folder and compare it with Git HEAD. The app stores the entire file text, revision and selected range in its local SQLite database (workspace.sqlite), even for a one-line citation. Capture does not write repository files. Returns an evidence ID, a page of selected lines, commit or working-copy provenance, Markdown citations and a permalink when available. Include a short distinguishing summary. Use inspect_code_evidence for more lines.",
                 "annotations":{"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false},
                 "inputSchema":{"type":"object","required":["path"],"additionalProperties":false,"properties":{
                     "path":{"type":"string","minLength":1,"maxLength":1024,"description":"File path relative to the bound session folder (no leading slash, '..', or symlinks)."},
@@ -276,7 +279,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         }
         list.as_array_mut().unwrap().push(json!({
             "name":"inspect_code_evidence",
-            "description":"Inspect an immutable snapshot captured in the bound repository and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
+            "description":"Inspect the selected range of a snapshot in the app’s local SQLite database for the bound repository and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","required":["id"],"additionalProperties":false,"properties":{
                 "id":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"The exact Code evidence ID from the user's reference."},
@@ -286,12 +289,13 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         let offset = json!({"type":"integer","minimum":0,"maximum":100000,"default":0});
         list.as_array_mut().unwrap().push(json!({
             "name":"preview_diagram",
-            "description":"Preview a full diagram or the same operations and base you will pass to suggest_diagram. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. Before creating or updating a diagram, inspect the preview for clipped labels, crossings, and readable branches at panel width. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
+            "description":"Preview a full diagram, or pass the same label_edit or operations and base_version_id as for suggest_diagram. Returns a rendered PNG and layout observations at the saved panel width or the default width, without changing the document or staging a proposal. Before creating or updating a diagram, inspect the preview for clipped labels, crossings, and readable branches at panel width. Start with offsets of zero. Use scroll_x or scroll_y in CSS pixels to see additional areas.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","additionalProperties":false,
-                "oneOf":[{"required":["diagram"],"not":{"anyOf":[{"required":["base_version_id"]},{"required":["base_proposal_id"]},{"required":["operations"]}]}},
-                         {"required":["operations","base_version_id"],"not":{"required":["diagram"]}}],
-                "properties":{"doc_id":doc_id,"diagram":diagram,"operations":diagram_operations,
+                "oneOf":[{"required":["diagram"],"not":{"anyOf":[{"required":["base_version_id"]},{"required":["base_proposal_id"]},{"required":["operations"]},{"required":["label_edit"]}]}},
+                         {"required":["operations","base_version_id"],"not":{"required":["diagram"]}},
+                         {"required":["label_edit","base_version_id"],"not":{"required":["diagram"]}}],
+                "properties":{"doc_id":doc_id,"diagram":diagram,"operations":diagram_operations,"label_edit":label_edit,
                     "base_version_id":version,"base_proposal_id":proposal,"scroll_x":offset,"scroll_y":offset}
             }
         }));
@@ -400,6 +404,16 @@ fn call(
             let markdown = a["markdown"].as_str().unwrap_or("");
             if let Some((sid, run)) = session_run {
                 store::proposal_transaction(db, |tx| {
+                    // A retry may arrive on a different turn with a different tool
+                    // operation ID, even after the first creation committed.
+                    let request: Option<String> = tx.query_row(
+                        "SELECT json_extract(intent, '$.submission.userItem.designRequestId')
+                         FROM turn_runs WHERE session=? AND run=?",
+                        (sid, run),
+                        |row| row.get(0),
+                    )?;
+                    let design_op = request.map(|id| format!("design:{id}"));
+                    let op = design_op.as_deref().unwrap_or(op);
                     let doc_ids = session_store::session_doc_ids(tx, sid)?;
                     if let Some(existing) = store::find_proposal_doc(tx, author, op, &doc_ids)? {
                         return store::create_document_tx(
@@ -522,31 +536,15 @@ fn call(
             }
         }
         Some(name @ ("suggest_diagram" | "suggest_diagram_label")) => {
-            let graph = a.get("diagram");
-            let label = if name == "suggest_diagram_label" {
-                Some(a)
-            } else {
-                a.get("label_edit")
-            };
-            let operations = a.get("operations");
-            ensure!(
-                [graph, label, operations].into_iter().flatten().count() == 1,
-                "Pass exactly one of diagram, label_edit, or operations."
-            );
+            let targeted = targeted_diagram_edit(a, name == "suggest_diagram_label")?;
             let doc_id = resolve_document(db, a, session_run)?
                 .ok_or_else(|| anyhow::anyhow!("Create a document with create_document first."))?;
-            let base = a["base_version_id"]
-                .as_i64()
-                .filter(|version| *version > 0)
-                .ok_or_else(|| anyhow::anyhow!("Expected a document version"))?;
-            let op = a["operation_id"].as_str().unwrap_or("");
-            let requested_draft = a["base_proposal_id"].as_i64();
-            if operations.is_some() && a.get("base_proposal_id").is_some() {
-                ensure!(
-                    requested_draft.is_some_and(|id| id > 0),
-                    "Expected a positive base_proposal_id."
-                );
-            }
+            let base = diagram_base(a)?;
+            let op = a["operation_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .context("Supply a unique operation_id. Reuse it only to retry the same edit.")?;
+            let requested_draft = diagram_draft(a)?;
             let draft = store::edit_draft_in(db, &doc_id, author, op, base, requested_draft)?;
             let accepted;
             let fields = if let Some((_, fields)) = &draft {
@@ -562,21 +560,9 @@ fn call(
             let body = fields["body"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("The selected version has no Markdown body"))?;
-            let updated = if let Some(graph) = graph {
-                diagram::upsert(body, serde_json::from_value(graph.clone())?)?
-            } else if let Some(operations) = operations {
-                diagram::apply_operations(body, parse_diagram_operations(operations.clone())?)?
-            } else {
-                let label = label.unwrap();
-                diagram::relabel(
-                    body,
-                    label["diagram_id"].as_str().unwrap_or(""),
-                    serde_json::from_value(label["element_kind"].clone())?,
-                    label["element_id"].as_str().unwrap_or(""),
-                    label["label"]
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("Supply a label"))?,
-                )?
+            let updated = match targeted {
+                Some(edit) => edit.candidate(body)?.apply(body)?,
+                None => diagram::upsert(body, serde_json::from_value(a["diagram"].clone())?)?,
             };
             let edits = vec![store::Edit {
                 target: "body".into(),
@@ -587,7 +573,7 @@ fn call(
                 Some((id, fields)) => store::propose_draft_in(
                     db, &doc_id, author, op, base, id, fields, edits, replies,
                 ),
-                None if operations.is_some() => store::proposal_transaction(db, |tx| {
+                None if targeted.is_some() => store::proposal_transaction(db, |tx| {
                     // Compare the head in the same transaction that stages a new proposal.
                     // A retry still needs the stored receipt through normal proposal validation.
                     ensure!(
@@ -741,11 +727,96 @@ fn bound_evidence_repo<'a>(
     Ok((folder, identity.to_owned()))
 }
 
+fn diagram_base(args: &Value) -> Result<i64> {
+    args["base_version_id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .context("Supply a positive base_version_id from read_artifact or the referenced version.")
+}
+
+fn diagram_draft(args: &Value) -> Result<Option<i64>> {
+    args.get("base_proposal_id")
+        .map(|id| {
+            id.as_i64().filter(|id| *id > 0).context(
+                "Supply a positive base_proposal_id for a draft or omit it for committed content.",
+            )
+        })
+        .transpose()
+}
+
+#[derive(Clone, Copy)]
+enum TargetedEdit<'a> {
+    Operations(&'a Value),
+    Label { edit: &'a Value, legacy: bool },
+}
+
+fn targeted_diagram_edit(args: &Value, legacy: bool) -> Result<Option<TargetedEdit<'_>>> {
+    let label = if legacy {
+        Some(args)
+    } else {
+        args.get("label_edit")
+    };
+    match (args.get("diagram"), args.get("operations"), label) {
+        (Some(_), None, None) => Ok(None),
+        (None, Some(ops), None) => Ok(Some(TargetedEdit::Operations(ops))),
+        (None, None, Some(edit)) => Ok(Some(TargetedEdit::Label { edit, legacy })),
+        _ => anyhow::bail!("Pass exactly one of diagram, label_edit, or operations."),
+    }
+}
+
+impl TargetedEdit<'_> {
+    fn candidate(self, body: &str) -> Result<diagram::DiagramEdit> {
+        match self {
+            Self::Operations(ops) => {
+                diagram::edit_operations(body, parse_diagram_operations(ops.clone())?)
+            }
+            Self::Label { edit, legacy } => label_candidate(body, edit, legacy),
+        }
+    }
+}
+
+fn label_candidate(body: &str, edit: &Value, legacy: bool) -> Result<diagram::DiagramEdit> {
+    let fields = edit.as_object().context(
+        "Supply label_edit as an object with diagram_id, element_kind, element_id and label.",
+    )?;
+    if !legacy {
+        for field in fields.keys() {
+            ensure!(matches!(field.as_str(), "diagram_id" | "element_kind" | "element_id" | "label"),
+                "Unknown label_edit.{field}. Supply only diagram_id, element_kind, element_id and label.");
+        }
+    }
+    let id = |key: &str| {
+        edit[key]
+            .as_str()
+            .filter(|id| diagram::valid_id(id))
+            .with_context(|| {
+                format!(
+                    "Supply label_edit.{key} as a stable ID from the reference or read_artifact."
+                )
+            })
+    };
+    let kind = match edit["element_kind"].as_str() {
+        Some("node") => diagram::ElementKind::Node,
+        Some("edge") => diagram::ElementKind::Edge,
+        _ => anyhow::bail!("Set label_edit.element_kind to 'node' or 'edge' (for an arrow)."),
+    };
+    let label = edit["label"]
+        .as_str()
+        .context("Supply label_edit.label as a single-line string.")?;
+    diagram::relabel(body, id("diagram_id")?, kind, id("element_id")?, label)
+}
+
 fn parse_diagram_operations(value: Value) -> Result<diagram::DiagramOperations> {
     ensure!(
         value.is_object(),
         "Pass operations as an object with diagram_id and an edits array."
     );
+    if let Some(edits) = value["edits"].as_array() {
+        for (index, edit) in edits.iter().enumerate() {
+            ensure!(matches!(edit["op"].as_str(), Some("add_node" | "add_edge" | "reconnect_edge" | "update_group")),
+                "Invalid operations.edits[{index}].op ({}). Use add_node, add_edge, reconnect_edge or update_group. To rename one node or arrow, replace operations with label_edit and supply diagram_id, element_kind, element_id and label.", edit["op"]);
+        }
+    }
     Ok(serde_json::from_value(value)?)
 }
 
@@ -754,38 +825,34 @@ fn preview_request(
     doc_id: Option<&str>,
     mut arguments: Value,
 ) -> Result<diagram_preview::Request> {
-    let args = arguments
-        .as_object_mut()
-        .context("Supply diagram preview arguments.")?;
-    args.remove("doc_id");
-    if let Some(operations) = args.remove("operations") {
-        ensure!(
-            !args.contains_key("diagram"),
-            "Supply either diagram or operations."
-        );
-        let doc_id = doc_id.context("Choose an existing document for diagram operations.")?;
+    if let Some(edit) = targeted_diagram_edit(&arguments, false)? {
+        let base = diagram_base(&arguments)?;
+        let doc_id = doc_id.context("Choose an existing document for a targeted diagram edit.")?;
         let snapshot = store::snapshot_doc(db, doc_id, false)?;
-        let base = args
-            .remove("base_version_id")
-            .and_then(|v| v.as_i64())
-            .filter(|id| *id > 0)
-            .context("Supply the current base_version_id to preview operations.")?;
         ensure!(snapshot["artifact_id"] == "document" && snapshot["version"].as_i64() == Some(base),
             "The document version changed or is unavailable. Read the current document before previewing.");
-        let draft = args
-            .remove("base_proposal_id")
-            .map(|v| {
-                v.as_i64()
-                    .filter(|id| *id > 0)
-                    .context("Supply a positive base_proposal_id.")
-            })
-            .transpose()?
-            .or(snapshot["initial_proposal_id"].as_i64());
+        let draft = diagram_draft(&arguments)?.or(snapshot["initial_proposal_id"].as_i64());
         let body = markdown_body(&snapshot, draft)
-            .context("The selected document or draft has no current Markdown body.")?;
-        let candidate = diagram::preview_operations(body, parse_diagram_operations(operations)?)?;
-        args.insert("diagram".to_owned(), serde_json::to_value(candidate)?);
+            .context("The selected document or draft has no current Markdown body. Read the current document before previewing.")?;
+        let candidate = edit.candidate(body)?;
+        let args = arguments.as_object_mut().unwrap();
+        for field in [
+            "base_version_id",
+            "base_proposal_id",
+            "operations",
+            "label_edit",
+        ] {
+            args.remove(field);
+        }
+        args.insert(
+            "diagram".to_owned(),
+            serde_json::from_str(&candidate.payload)?,
+        );
     }
+    arguments
+        .as_object_mut()
+        .context("Supply diagram preview arguments.")?
+        .remove("doc_id");
     Ok(serde_json::from_value(arguments)?)
 }
 
@@ -1325,6 +1392,34 @@ mod tests {
         let committed = super::call(&mut db, "codex", &request, TURN)?;
         assert!(committed["source"]["base_proposal_id"].is_null());
         assert_eq!(committed["source"]["base_version_id"], version);
+        Ok(())
+    }
+
+    #[test]
+    fn design_retries_reuse_one_document_across_turns() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        session_store::ensure_schema(&db)?;
+        let mut create = |run: &str, request: &str, body: &str| {
+            let intent = json!({"submission":{"userItem":{"designRequestId":request}}});
+            db.execute(
+                "INSERT INTO turn_runs VALUES (?, 'chat', ?, '{}', 0)",
+                (run, intent.to_string()),
+            )?;
+            super::call(
+                &mut db,
+                "codex",
+                &json!({"name":"create_document","arguments":{
+                    "operation_id":run,"title":"Delivery","markdown":body
+                }}),
+                Some(("chat", run)),
+            )
+        };
+        let first = create("first", "request", "Retry once.")?;
+        assert_eq!(create("retry", "request", "Retry once.")?, first);
+        assert!(create("conflict", "request", "Retry twice.").is_err());
+        let separate = create("next", "another", "Retry once.")?;
+        assert_ne!(separate["doc_id"], first["doc_id"]);
+        assert_eq!(session_store::session_doc_ids(&db, "chat")?.len(), 2);
         Ok(())
     }
 
@@ -1912,6 +2007,217 @@ mod tests {
             invalid["extra"] = json!(true);
             assert!(preview_request(&db, None, json!({"diagram":invalid})).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn flow_label_edits_preview_and_stage_the_same_single_change() -> Result<()> {
+        let listed = tools(true, true);
+        let schema = |name| {
+            &listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap()["inputSchema"]
+        };
+        let preview = schema("preview_diagram");
+        let suggest = schema("suggest_diagram");
+        assert_eq!(
+            preview["properties"]["label_edit"],
+            suggest["properties"]["label_edit"]
+        );
+        assert_eq!(
+            preview["properties"]["label_edit"]["required"],
+            json!(["diagram_id", "element_kind", "element_id", "label"])
+        );
+        assert!(preview["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|variant| variant["required"] == json!(["label_edit", "base_version_id"])));
+        let graph = json!({
+            "id":"delivery","type":"flow","nodes":[
+                {"id":"caller","label":"Caller","kind":"external"},
+                {"id":"api","label":"API","position":[-40,100]},
+                {"id":"queue","label":"Queue","kind":"queue"}
+            ],
+            "edges":[
+                {"id":"request","from":"caller","to":"api","label":"POST","style":"solid"},
+                {"id":"reply","from":"api","to":"caller","label":"Result","style":"dashed"},
+                {"id":"other","from":"api","to":"queue","label":"Result"}
+            ],
+            "groups":[{"id":"cluster","label":"Cluster","nodes":["api","queue"]}],
+            "layout":{"main_path":["request","other"],"return_edges":["reply"]}
+        });
+        let before = format!("Intro.\r\n\r\n```workspace-diagram\r\n{graph}\r\n```  \r\n\r\nEnd.");
+        for (kind, id, name) in [
+            ("node", "api", "Delivery API"),
+            ("edge", "reply", "202 Accepted"),
+        ] {
+            let mut db = store::open(Path::new(":memory:"))?;
+            store::create_document(&mut db, "codex", "create", "Delivery", &before)?;
+            let mut expected = graph.clone();
+            expected[format!("{kind}s")][1]["label"] = json!(name);
+            let mut args = json!({"base_version_id":1,"label_edit":{
+                "diagram_id":"delivery","element_kind":kind,"element_id":id,"label":name
+            }});
+            let original = store::snapshot(&db)?;
+            preview_request(&db, Some(store::DEFAULT_DOC), args.clone())?;
+            assert_eq!(
+                label_candidate(&before, &args["label_edit"], false)?.payload,
+                expected.to_string()
+            );
+            assert_eq!(store::snapshot(&db)?, original);
+            args["operation_id"] = json!("rename");
+            let mut request = json!({"name":"suggest_diagram","arguments":args});
+            let staged = call(&mut db, "codex", &request)?;
+            assert_eq!(call(&mut db, "codex", &request)?, staged);
+            let queue = crate::review_queue::list(&db)?;
+            assert_eq!(queue["changes"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                queue["changes"][0]["label_target"],
+                json!({"diagram_id":"delivery","kind":kind,"element_id":id})
+            );
+            let picks =
+                serde_json::from_value(json!([{"proposal":staged["proposal_id"],"index":0}]))?;
+            crate::review_queue::commit(&mut db, 1, "commit", picks)?;
+            assert_eq!(
+                store::snapshot(&db)?["fields"]["body"],
+                before.replace(&graph.to_string(), &expected.to_string())
+            );
+            assert_eq!(call(&mut db, "codex", &request)?["status"], "applied");
+            request["arguments"]["label_edit"]["label"] = json!("Conflicting rename");
+            assert!(call(&mut db, "codex", &request)
+                .unwrap_err()
+                .to_string()
+                .contains("Operation ID already used"));
+            request["arguments"]["operation_id"] = json!("stale");
+            assert!(call(&mut db, "codex", &request)
+                .unwrap_err()
+                .to_string()
+                .contains("version changed"));
+            assert!(preview_request(&db, Some(store::DEFAULT_DOC), args)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("version changed"));
+            assert_eq!(store::snapshot(&db)?["pending"], json!([]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_rename_requires_a_review_decision() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let graph = json!({"id":"delivery","nodes":[{"id":"api","label":"API"}],"edges":[]});
+        let before = format!("```workspace-diagram\n{graph}\n```");
+        store::create_document(&mut db, "codex", "create", "Delivery", &before)?;
+        let staged = call(
+            &mut db,
+            "codex",
+            &json!({"name":"suggest_diagram","arguments":{
+                "base_version_id":1,"operation_id":"rename","label_edit":{
+                    "diagram_id":"delivery","element_kind":"node","element_id":"api","label":"Delivery API"
+                }
+            }}),
+        )?;
+        let concurrent = before.replace("API", "Gateway");
+        let human = store::propose(
+            &mut db,
+            "You",
+            "concurrent",
+            1,
+            vec![store::Edit {
+                target: "body".into(),
+                value: json!(concurrent),
+            }],
+        )?;
+        store::apply(&mut db, 1, &[human["proposal_id"].as_i64().unwrap()])?;
+        let queue = crate::review_queue::list(&db)?;
+        assert_eq!(queue["changes"][0]["status"], "replace");
+        let picks = serde_json::from_value(json!([{"proposal":staged["proposal_id"],"index":0}]))?;
+        assert!(crate::review_queue::commit(&mut db, 2, "commit", picks).is_err());
+        assert_eq!(store::snapshot(&db)?["fields"]["body"], concurrent);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_diagram_label_arguments_are_actionable_and_atomic() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        let graph = json!({"id":"delivery","nodes":[{"id":"api","label":"API"}],"edges":[]});
+        let before = format!("```workspace-diagram\n{graph}\n```");
+        store::create_document(&mut db, "codex", "create", "Delivery", &before)?;
+        let valid = json!({"base_version_id":1,"label_edit":{
+            "diagram_id":"delivery","element_kind":"node","element_id":"api","label":"Delivery API"
+        }});
+        let mut reject = |mut args: Value, expected: &str| -> Result<()> {
+            let preview = preview_request(&db, Some(store::DEFAULT_DOC), args.clone())
+                .err()
+                .unwrap();
+            args["operation_id"] = json!("invalid");
+            let stage = call(
+                &mut db,
+                "codex",
+                &json!({"name":"suggest_diagram","arguments":args}),
+            )
+            .unwrap_err();
+            assert_eq!(preview.to_string(), stage.to_string());
+            assert!(stage.to_string().contains(expected), "{stage}");
+            Ok(())
+        };
+        for field in [
+            "base_version_id",
+            "label_edit",
+            "diagram_id",
+            "element_kind",
+            "element_id",
+            "label",
+        ] {
+            for missing in [true, false] {
+                let mut args = valid.clone();
+                let parent = if valid.get(field).is_none() {
+                    &mut args["label_edit"]
+                } else {
+                    &mut args
+                };
+                if missing {
+                    parent.as_object_mut().unwrap().remove(field);
+                } else {
+                    parent[field] = Value::Null;
+                }
+                reject(args, field)?;
+            }
+        }
+        for (field, value) in [
+            ("element_kind", "arrow"),
+            ("element_id", "missing"),
+            ("diagram_id", "missing"),
+            ("label", ""),
+        ] {
+            let mut args = valid.clone();
+            args["label_edit"][field] = json!(value);
+            reject(args, field)?;
+        }
+        let invalid = json!({"base_version_id":1,"operations":{"diagram_id":"delivery","edits":[
+            {"op":"add_node","id":"temp","label":"Temporary"},{"op":"update_edge","id":"reply","label":"Response"}
+        ]}});
+        reject(invalid.clone(), "update_edge")?;
+        reject(invalid, "label_edit")?;
+        let mut null = valid.clone();
+        null["operation_id"] = Value::Null;
+        for args in [valid, null] {
+            assert!(call(
+                &mut db,
+                "codex",
+                &json!({"name":"suggest_diagram","arguments":args})
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("operation_id"));
+        }
+        assert_eq!(store::snapshot(&db)?["pending"], json!([]));
+        assert_eq!(store::snapshot(&db)?["fields"]["body"], before);
         Ok(())
     }
 

@@ -1,10 +1,10 @@
 import {animateIn,prefersReducedMotion} from './motion.js'
 import {animateReviewExit,reconcileChildren} from './artifact-render.js'
 import {labelForHarness} from './harness-catalog.js'
-import { fitDocumentDiagrams } from './diagram.js'
+import { fitDocumentDiagrams, isFlowDiagram, renderDiagram } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { legacyChangeLabels } from './legacy-artifact.js'
-import { documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
+import { diagramElement, documentDiagram, documentMarkdown, hydrateDocumentDiagrams } from './markdown.js'
 
 const action=(label,className='quiet')=>{
   const button=document.createElement('button')
@@ -104,6 +104,50 @@ export function appendDiff(panel,value,kind,label,html) {
   excerpt.append(content)
   row.append(sign,excerpt)
   panel.append(row)
+}
+
+// The store splits independent edits into per-element fences. Use those
+// resolved fences, since the proposal body can also contain other changes.
+function appendLabelComparison(diff,item,title) {
+  const {diagram_id,kind,element_id}=item.label_target
+  const before=documentDiagram(item.before,diagram_id)?.diagram
+  const after=documentDiagram(item.after,diagram_id)?.diagram
+  if (!isFlowDiagram(before) || !isFlowDiagram(after)) return false
+  const previous=diagramElement(before,kind,element_id)
+  const proposed=diagramElement(after,kind,element_id)
+  if (!previous || !proposed) return false
+  if ('from' in previous) {
+    const endpoint=id=>{
+      const label=before.nodes.find(node=>node.id===id).label
+      return before.nodes.some(node=>node.id!==id && node.label===label) ? label+' ('+id+')' : label
+    }
+    title.append(' · '+endpoint(previous.from)+(previous.style==='bidirectional'?' ↔ ':' → ')+endpoint(previous.to))
+  }
+  const comparison=document.createElement('div')
+  comparison.className='change-label-comparison'
+  const context=document.createElement('details')
+  context.open=true
+  context.className='change-diagram-context'
+  const summary=document.createElement('summary')
+  summary.textContent='Full diagrams · '+diagram_id
+  const figures=document.createElement('div')
+  context.append(summary,figures)
+  context.ontoggle=()=>{if (context.open) fitDocumentDiagrams(figures)}
+  const side=(diagram,element,change,caption)=>{
+    appendDiff(comparison,element.label?.trim()?element.label:'(No label)',change,caption,null)
+    const figure=renderDiagram(diagram,{interactive:false})
+    figure.classList.add(change)
+    const part=figure.querySelector('[data-diagram-kind="'+kind+'"][data-diagram-element="'+element_id+'"]')
+    part.classList.add('change-diagram-part')
+    const heading=figure.querySelector('figcaption') || document.createElement('figcaption')
+    heading.textContent=caption+(diagram.title?.trim()?' · '+diagram.title:'')
+    figure.prepend(heading)
+    figures.append(figure)
+  }
+  side(before,previous,'removed',item.status==='replace'?'Current version':'Before')
+  side(after,proposed,'added',item.status==='replace'?'Proposed change':'After')
+  diff.append(comparison,context)
+  return true
 }
 
 export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClose,onCommit,changed,proposalActions}) {
@@ -250,7 +294,6 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
         const titleText=position ? 'Node position · '+position.element_id
           : label ? (label.kind==='node'?'Node':'Edge')+' label · '+label.element_id
           : (labels[item.target] || item.target)+(item.line && !item.initial?' · Line '+item.line:'')
-        if (title.textContent!==titleText) title.textContent=titleText
         const selected=accepted.has(key)
         choose.hidden=!selectable(item)
         choose.disabled=busy
@@ -272,12 +315,13 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
           ? olderBodies.get(item.base_version) : doc?.fields.body
         const after=proposals.get(item.proposal)?.edits.find(edit=>edit.target===item.target)?.value
         const inputs=[markdown,showSource,before,after,item.before,item.after,item.status,item.line,item.proposed_start,
-          item.target,item.draft_before,JSON.stringify(item.draft_diff)]
+          item.target,item.draft_before,JSON.stringify(item.draft_diff),titleText,label?.diagram_id]
         if (inputs.some((value,index)=>value!==entry.inputs[index])) {
           entry.inputs=inputs
           newDiff=true
           diff.replaceChildren()
-          renderDiff(diff,item,{markdown,before,after})
+          title.textContent=titleText
+          renderDiff(diff,item,{markdown,before,after,title})
         }
         return card
       })
@@ -291,9 +335,10 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
     controls()
   }
 
-  function renderDiff(diff,item,{markdown,before,after}) {
+  function renderDiff(diff,item,{markdown,before,after,title}) {
     let beforeHtml,afterHtml
     if (markdown && !showSource && item.target==='body' && item.status!=='applied') {
+      if (item.label_target && appendLabelComparison(diff,item,title)) return
       beforeHtml=markdownExcerpt(item.before,before,item.line-1,parsed)
       afterHtml=markdownExcerpt(item.after,after,item.proposed_start,parsed)
     }
@@ -489,7 +534,7 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
     dispose:()=>observer.disconnect(),
     get open(){return !panel.hidden},
     get busy(){return busy},
-    show(proposals){
+    show(proposals,focusTarget){
       if (panel.hidden) feedback.textContent='Loading changes…'
       reviewProposals=proposals?.length ? new Set(proposals) : null
       if (scopedReview || reviewProposals || stateDocId!==currentDocId() || state?.head!==getDocument()?.version) {
@@ -500,7 +545,8 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
       scopedReview=Boolean(reviewProposals)
       panel.hidden=false
       render()
-      heading.focus({preventScroll:true})
+      const focus=focusTarget || heading
+      focus.focus({preventScroll:true})
       void load()
     },
     hide(){

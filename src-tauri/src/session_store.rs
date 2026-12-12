@@ -206,6 +206,8 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub requested_settings: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_retry: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     provisional_identity: Option<ProvisionalIdentity>,
 }
 
@@ -575,7 +577,7 @@ const LEGACY_MIGRATION: &str = "legacy:workspace-files-v1";
 pub fn ensure_schema(db: &Connection) -> Result<()> {
     let version = check_schema_version(db)?;
     store::ensure_schema(db)?;
-    if version == SCHEMA_VERSION && has_generated_title(db)? {
+    if version == SCHEMA_VERSION && has_generated_title(db)? && has_review_position(db)? {
         return crate::chat_visuals::ensure_schema(db);
     }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
@@ -635,9 +637,20 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
     if !has_generated_title(&tx)? {
         tx.execute_batch("ALTER TABLE session_catalog ADD COLUMN generated_title TEXT")?;
     }
+    if !has_review_position(&tx)? {
+        tx.execute_batch("ALTER TABLE doc_review_state ADD COLUMN position_json TEXT")?;
+    }
     crate::chat_visuals::ensure_schema(&tx)?;
     tx.commit()?;
     Ok(())
+}
+
+fn has_review_position(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('doc_review_state') WHERE name='position_json')",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn has_generated_title(db: &Connection) -> Result<bool> {
@@ -1792,6 +1805,73 @@ fn backfill_catalog_from_chats(db: &Connection, root: &Path) -> Result<()> {
     Ok(())
 }
 
+// Read only catalog metadata here. Opening every snapshot would deserialize the
+// full design, proposals and comments on every background sidebar refresh.
+fn design_associations(db: &Connection) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT d.id, d.repo_path, d.file_path, d.title, v.version, sd.session_id,
+                (SELECT count(*) FROM doc_proposals p
+                 WHERE p.doc_id = d.id AND p.committed IS NULL
+                 AND p.id NOT IN (SELECT proposal_id FROM doc_dismissed)) AS pending,
+                (v.is_repo_revision OR EXISTS(SELECT 1 FROM doc_proposals p
+                 WHERE p.doc_id = d.id AND p.committed = v.version)) AS committed
+         FROM session_documents sd
+         JOIN session_catalog sc ON sc.session = sd.session_id
+         LEFT JOIN bindings b ON b.session = sc.session
+         JOIN documents d ON d.id = sd.doc_id AND d.repo_path = coalesce(b.folder, sc.folder)
+         JOIN doc_versions v ON v.doc_id = d.id AND v.version =
+            (SELECT max(version) FROM doc_versions WHERE doc_id = d.id)
+         LEFT JOIN doc_review_state rs ON rs.session_id = sd.session_id AND rs.doc_id = d.id
+         LEFT JOIN session_management sm ON sm.session = sd.session_id
+         WHERE sm.deleted_at IS NULL AND d.repo_path <> ''
+           AND (committed OR pending > 0)
+         ORDER BY max(sd.last_opened_at, coalesce(rs.updated_at, 0)) DESC, sd.rowid DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "folder": row.get::<_, String>(1)?,
+            "path": row.get::<_, Option<String>>(2)?,
+            "title": row.get::<_, String>(3)?,
+            "version": row.get::<_, i64>(4)?,
+            "sessionId": row.get::<_, String>(5)?,
+            "pendingCount": row.get::<_, i64>(6)?,
+            "committed": row.get::<_, bool>(7)?,
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+#[test]
+fn sidebar_excludes_empty_baselines_and_drafts_from_another_folder() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = open(dir.path())?;
+    upsert_session(&db, "review", &json!({"folder":"/east"}))?;
+    set_active_doc(&db, "review", "design")?;
+    store::ensure_document(&db, "design", "/east", "")?;
+    let receipt = store::create_legacy_document_draft(
+        &mut db,
+        "design",
+        "codex",
+        "create",
+        "Worker",
+        "Draft body",
+    )?;
+    let entries = design_associations(&db)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["title"], "Worker");
+    assert_eq!(entries[0]["committed"], false);
+    assert_eq!(entries[0]["pendingCount"], 1);
+
+    upsert_session(&db, "review", &json!({"folder":"/west"}))?;
+    assert!(design_associations(&db)?.is_empty());
+    upsert_session(&db, "review", &json!({"folder":"/east"}))?;
+    store::dismiss_in(&db, "design", receipt["proposal_id"].as_i64().unwrap())?;
+    assert!(design_associations(&db)?.is_empty());
+    Ok(())
+}
+
 pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
     backfill_catalog_from_chats(db, root)?;
     let mut stmt = db.prepare(
@@ -1863,6 +1943,7 @@ pub fn list_sessions(db: &Connection, root: &Path) -> Result<Value> {
         .is_some_and(|v| v == "true");
     Ok(json!({
         "sessions": sessions,
+        "designs": design_associations(db)?,
         "agentDefaults": agent_defaults(db)?,
         "activeSession": active_session,
         "sidebarCollapsed": sidebar_collapsed,
@@ -2225,7 +2306,14 @@ pub fn consume_pending_submission(
     run_id: &str,
 ) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String, String)> = tx
+    let result = pending_submission(&tx, session_id, run_id)?;
+    delete_pending_submission(&tx, session_id, run_id)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub fn pending_submission(db: &Connection, session_id: &str, run_id: &str) -> Result<Value> {
+    let row: Option<(String, String, String)> = db
         .query_row(
             "SELECT text, text_id, references_json FROM pending_submissions WHERE run_id = ? AND session_id = ?",
             params![run_id, session_id],
@@ -2234,10 +2322,6 @@ pub fn consume_pending_submission(
         .optional()?;
     let result = match row {
         Some((text, text_id, refs_raw)) => {
-            tx.execute(
-                "DELETE FROM pending_submissions WHERE run_id = ? AND session_id = ?",
-                params![run_id, session_id],
-            )?;
             let references: Value = serde_json::from_str(&refs_raw).unwrap_or_else(|_| json!([]));
             json!({
                 "text": text,
@@ -2247,7 +2331,6 @@ pub fn consume_pending_submission(
         }
         None => Value::Null,
     };
-    tx.commit()?;
     Ok(result)
 }
 
@@ -2268,11 +2351,12 @@ pub fn read_doc_review_state(db: &Connection, session_id: &str, doc_id: &str) ->
         String,
         String,
         Option<String>,
+        Option<String>,
     );
     let stored: Option<Row> = db
         .query_row(
             "SELECT review_format, review_head, review_accepted_json, previewed_proposal,
-                    feedback_previews_json, field_drafts_json, panel_state
+                    feedback_previews_json, field_drafts_json, panel_state, position_json
              FROM doc_review_state WHERE session_id = ? AND doc_id = ?",
             params![session_id, doc_id],
             |row| {
@@ -2284,11 +2368,13 @@ pub fn read_doc_review_state(db: &Connection, session_id: &str, doc_id: &str) ->
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((format, head, accepted_raw, previewed, feedback_raw, drafts_raw, panel)) = stored
+    let Some((format, head, accepted_raw, previewed, feedback_raw, drafts_raw, panel, position)) =
+        stored
     else {
         return Ok(json!({
             "docId": doc_id,
@@ -2310,6 +2396,7 @@ pub fn read_doc_review_state(db: &Connection, session_id: &str, doc_id: &str) ->
         "feedbackPreviews": serde_json::from_str::<Value>(&feedback_raw).unwrap_or_else(|_| json!([])),
         "fieldDrafts": serde_json::from_str::<Value>(&drafts_raw).unwrap_or_else(|_| json!({})),
         "panelState": panel,
+        "position": position.and_then(|value| serde_json::from_str::<Value>(&value).ok()),
     }))
 }
 
@@ -2325,7 +2412,7 @@ pub fn save_doc_review_state(
         for (key, value) in obj {
             match key.as_str() {
                 "reviewFormat" | "reviewHead" | "reviewAccepted" | "previewedProposal"
-                | "feedbackPreviews" | "fieldDrafts" | "panelState" => {
+                | "feedbackPreviews" | "fieldDrafts" | "panelState" | "position" => {
                     current[key] = value.clone();
                 }
                 _ => {}
@@ -2336,8 +2423,8 @@ pub fn save_doc_review_state(
     tx.execute(
         "INSERT INTO doc_review_state(
             session_id, doc_id, review_format, review_head, review_accepted_json,
-            previewed_proposal, feedback_previews_json, field_drafts_json, panel_state, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            previewed_proposal, feedback_previews_json, field_drafts_json, panel_state, position_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id, doc_id) DO UPDATE SET
             review_format = excluded.review_format,
             review_head = excluded.review_head,
@@ -2346,6 +2433,7 @@ pub fn save_doc_review_state(
             feedback_previews_json = excluded.feedback_previews_json,
             field_drafts_json = excluded.field_drafts_json,
             panel_state = excluded.panel_state,
+            position_json = excluded.position_json,
             updated_at = excluded.updated_at",
         params![
             session_id,
@@ -2357,6 +2445,7 @@ pub fn save_doc_review_state(
             serde_json::to_string(&current["feedbackPreviews"])?,
             serde_json::to_string(&current["fieldDrafts"])?,
             current["panelState"].as_str(),
+            current["position"].as_object().map(serde_json::to_string).transpose()?,
             now,
         ],
     )?;
@@ -3181,6 +3270,7 @@ pub fn claim(
         error: None,
         settings: None,
         requested_settings: intent.submission.settings.clone(),
+        model_retry: None,
         provisional_identity: None,
     };
     let mut stored_intent = serde_json::to_value(intent)?;
@@ -3306,6 +3396,70 @@ pub fn update_with_output(
     Ok(())
 }
 
+// Attach a durable result to this turn, even when the provider stops without
+// an answer. Keep full provider output in the original activity.
+fn capture_result(db: &Connection, session: &str, snapshot: &mut Snapshot) -> Result<()> {
+    let turn = snapshot.turn.as_ref().context("Missing turn")?;
+    let prefix = format!("{}:", turn.run_id);
+    let items = snapshot.chat["items"]
+        .as_array_mut()
+        .context("Missing chat items")?;
+    let mut later_captures = HashSet::new();
+    let mut failed = Vec::new();
+    for item in items.iter().rev().filter(|item| {
+        item["kind"] == "activity"
+            && item["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&prefix))
+            && ((item["title"] == "capture_code_evidence"
+                && item["detail"] == "workspace_artifacts")
+                || item["title"] == "mcp__workspace_artifacts__capture_code_evidence")
+    }) {
+        let path = item["capturePath"].as_str();
+        match item["state"].as_str() {
+            Some("Done") => later_captures.extend(path),
+            Some("Declined" | "Failed") => {
+                let reason = item["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .find_map(|part| part["text"].as_str())
+                    .or_else(|| item["output"].as_str())
+                    .map(|text| text.trim().chars().take(241).collect::<String>());
+                // The same file can be captured later with a different range.
+                // Never infer that the original claim has been verified.
+                let later = path.is_some_and(|path| later_captures.contains(path));
+                failed.push(json!({"path":path,"reason":reason,"later":later}));
+            }
+            _ => {}
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    failed.reverse();
+    let document = match turn_doc_id(db, session, &turn.run_id)? {
+        Some(id) => !store::can_create_artifact_in(db, &id)?,
+        None => false,
+    };
+    let preview: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM preview_receipts WHERE session=? AND run=?)",
+        params![session, turn.run_id],
+        |row| row.get(0),
+    )?;
+    items.push(json!({
+        "id":format!("{prefix}capture-result:{}", new_id(db)?),"kind":"notice","turnRunId":turn.run_id,
+        "captureFailure":{"calls":failed,"document":document,"preview":preview}
+    }));
+    crate::session_followup::pause(
+        db,
+        session,
+        "A source capture failed. Review your queued messages before resuming.",
+    )?;
+    Ok(())
+}
+
 fn update_turn(
     tx: &rusqlite::Transaction<'_>,
     session: &str,
@@ -3334,6 +3488,9 @@ fn update_turn(
     // also covers a host closing between the MCP write and provider delivery.
     if !snapshot.active() {
         crate::chat_visuals::attach(tx, session, snapshot)?;
+        if previous.active() {
+            capture_result(tx, session, snapshot)?;
+        }
     }
     let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
     if !turn.state.active() {

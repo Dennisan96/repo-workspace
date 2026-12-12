@@ -13,13 +13,20 @@ import { graphIcon } from './icons.js'
 import { readImageFile, renderDraftImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
 import { mountToolHistory, settleToolActivity } from './tool-history.js'
-import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, renumberReferences, tokenFor } from './references.js'
+import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, referenceSource, renumberReferences, tokenFor } from './references.js'
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
 const activeTurn=turn=>['starting','running','awaiting_input'].includes(turn?.state)
 const requiresDeliveryReview=turn=>turn?.state==='uncertain' && !turn.uncertainAcknowledged
 const sameValue=(a,b)=>a===b || JSON.stringify(a)===JSON.stringify(b)
 const messageFor=error=>String(error?.message || error)
+// Preserve the request across reloads and edits while each text revision keeps
+// its own identity for draft consumption and cross-window synchronization.
+const designId=textId=>textId.startsWith('design:') ? textId.split(':')[1] : null
+const nextTextId=requestId=>(requestId ? 'design:'+requestId+':' : '')+crypto.randomUUID()
+const attachedContext=reference=>reference.codeEvidenceId || reference.answerId
+const reviewSource=(reference,others)=>isReviewItem(reference) ? referenceSource(reference,others) : ''
+const previewReference=(reference,source)=>[source,formatReference(reference)].filter(Boolean).join('\n')
 
 export const chatDraftKey=sessionId=>'workspace.draft.'+sessionId
 
@@ -28,10 +35,11 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
   const kind=codeEvidenceId ? 'Code evidence for ' : replyToCommentId ? 'Follow-up on ' :
     comment ? 'Comment on ' : suggestion ? 'Suggestion for ' : 'Reference to '
   const detail=comment || suggestion?.detail
-  const docContext=includeId && includeDoc && !codeEvidenceId ? (docPath ? ' · Document: '+docPath : docTitle ? ' · Document: '+docTitle : '') : ''
+  const docContext=includeId && !codeEvidenceId && (includeDoc || comment || suggestion)
+    ? (docId?' · doc_id: '+docId:'')+(docTitle?' · Document: '+docTitle:'')+(docPath?' · Path: '+docPath:'') : ''
   const ids=includeId?(comment?' · Comment ID: '+(replyToCommentId || id):'')+(baseProposalId?' · base_proposal_id: '+baseProposalId:'')+
     (codeEvidenceId?' · Code evidence ID: '+codeEvidenceId:'')+
-    (replyToCommentId && docId?' · doc_id: '+docId:'')+docContext:''
+    docContext:''
   const group=includeId && anchor?.members ? '\n\nSelected diagram group members:\n'+anchor.members.map(member=>
     '- '+member.kind+' '+member.id+' '+JSON.stringify(member.label)+
     (member.from && member.to?' (from '+member.from+' to '+member.to+')':'')
@@ -43,6 +51,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
+  const reviewRetry=$('review-model-retry'), retryDialog=$('model-retry')
+  const retryChoice=$('model-retry-choice'), retrySend=$('model-retry-send')
   const agentSettings=mountAgentSettings(root,record,call,syncChannel,changed,agentOptions)
   const readImage=id=>call('read_session_image',{id})
   const output=mountChatOutput(root,readImage)
@@ -79,7 +89,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   record.draft=restoredDraft.value
   prompt.value=record.draft
   const draftReferences=()=>record.references
-  const pendingFeedback=()=>draftReferences().filter(item=>isReviewItem(item) && !item.reused)
+  const pendingFeedback=(docId=undefined)=>draftReferences().filter(item=>isReviewItem(item) && !item.reused &&
+    (docId===undefined || item.docId===docId))
   const sending=id=>submission && (submission.id!==turn?.runId || !turn.accepted) &&
     submission.references.some(reference=>reference.id===id) ||
     activeTurn(turn) && !turn.accepted && turn.userItem?.references?.some(reference=>reference.id===id)
@@ -480,15 +491,23 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   }
   function renderReferences() {
     referenceList.hidden=!record.references?.length
-    referenceList.setAttribute('aria-label',record.references.some(item=>item.codeEvidenceId) ? 'Chat references' : 'Document references')
+    referenceList.setAttribute('aria-label',record.references.some(attachedContext) ? 'Chat references' : 'Document references')
     const pending=pendingFeedback()
-    const counts=[[pending.filter(item=>item.comment).length,'comment'],[pending.filter(item=>item.suggestion).length,'suggestion']]
-    const summary=counts.filter(([count])=>count).map(([count,name])=>count+' '+name+(count===1?'':'s')).join(' and ')
+    const counts=[
+      [pending.filter(item=>item.comment && !item.replyToCommentId).length,'comment','comments'],
+      [pending.filter(item=>item.replyToCommentId).length,'reply','replies'],
+      [pending.filter(item=>item.suggestion).length,'suggestion','suggestions'],
+    ]
+    const summary=new Intl.ListFormat('en').format(counts.filter(([count])=>count)
+      .map(([count,one,many])=>count+' '+(count===1?one:many)))
+    const documents=new Set(pending.map(item=>item.docId).filter(Boolean))
+    const scope=documents.size>1?' across '+documents.size+' documents':''
     reviewQueue.hidden=!summary
-    reviewQueue.textContent=summary ? 'Unsent · '+summary+' · Sends with your message' : ''
+    reviewQueue.textContent=summary ? 'Unsent · '+summary+scope+' · Sends with your message' : ''
     const chips=[]
     for (const reference of record.references || []) {
-      const fingerprint=JSON.stringify([reference,pending.includes(reference),Boolean(sending(reference.id)),
+      const source=reviewSource(reference,record.references)
+      const fingerprint=JSON.stringify([reference,source,pending.includes(reference),Boolean(sending(reference.id)),
         record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
       const previous=referenceChips.get(reference.id)
       if (previous?.fingerprint===fingerprint) {
@@ -497,8 +516,9 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       }
       const item=previous?.item || node('li','chat-reference')
       referenceChips.set(reference.id,{item,fingerprint})
-      const label=referenceLabel(reference)
-      item.title=formatReference(reference)
+      const label=reference.answerPreview || referenceLabel(reference)
+      item.title=previewReference(reference,source)
+      item.dataset.referenceId=reference.id
       const insert=node('button','reference-insert')
       insert.type='button'
       const draft=pending.includes(reference)
@@ -507,18 +527,26 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       insert.setAttribute('aria-label',canEdit
         ? 'Edit unsent '+kind+': '+label
         : 'Insert '+tokenFor(reference.number)+' for '+label+' at the cursor')
-      const icon=reference.codeEvidenceId ? 'code' : reference.comment ? 'chat' : reference.suggestion ? 'cursor' : 'file'
+      const icon=reference.codeEvidenceId ? 'code' : reference.answerId || reference.comment ? 'chat' : reference.suggestion ? 'cursor' : 'file'
       const badge=node('button','reference-token reference-locate',tokenFor(reference.number))
       badge.type='button'
-      badge.setAttribute('aria-label',reference.codeEvidenceId ? 'Open code for '+tokenFor(reference.number) : 'Find '+tokenFor(reference.number)+' in document')
-      badge.disabled=!(reference.codeEvidenceId || reference.replyToCommentId || referenceAnchor(reference))
-      badge.onclick=()=>locateReference(reference)
-      insert.append(graphIcon(icon),node('span','reference-label',label))
+      badge.setAttribute('aria-label',reference.answerId ? 'Find '+tokenFor(reference.number)+' in chat' :
+        reference.codeEvidenceId ? 'Open code for '+tokenFor(reference.number) : 'Find '+tokenFor(reference.number)+' in document')
+      badge.disabled=!(attachedContext(reference) || reference.docId || reference.replyToCommentId || referenceAnchor(reference))
+      badge.onclick=()=>reference.answerId ? locateTurn(reference.answerId) : locateReference(reference)
+      const text=node('span','reference-text')
+      if (source) {
+        text.append(node('span','reference-source',source))
+        for (const button of [badge,insert]) button.setAttribute('aria-description',source)
+      }
+      text.append(node('span','reference-label',label))
+      insert.append(graphIcon(icon),text)
       insert.disabled=Boolean(canEdit && sending(reference.id))
       insert.onclick=()=>canEdit ? editFeedback(reference) : insertReference(prompt,reference.number)
       const remove=node('button','reference-remove')
       remove.type='button'
       remove.setAttribute('aria-label','Remove reference to '+label)
+      if (source) remove.setAttribute('aria-description',source)
       remove.append(graphIcon('close'))
       const linked=record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))
       remove.disabled=linked || Boolean(sending(reference.id))
@@ -551,7 +579,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const pending=pendingFeedback()
     const previous=previousId
       ? pending.find(item=>item.id===previousId)
-      : reference.suggestion && pending.find(item=>item.suggestion?.id===reference.suggestion.id)
+      : reference.suggestion && pending.find(item=>item.docId===reference.docId && item.suggestion?.id===reference.suggestion.id)
     if (previousId && (!previous || sending(previousId))) throw new Error('This feedback is no longer available to edit.')
     if (previous && !previousId) return previous
     if (!previous) return addFeedbackBatch([reference])[0]
@@ -587,22 +615,22 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     saveDraft()
     referencesChanged(numbers)
   }
-  function useReference(id,editor=prompt,range) {
-    function importReference(id) {
-      const existing=draftReferences().find(item=>item.id===id)
-      if (existing) return existing
-      const old=sentReferences().find(item=>item.id===id) || sharedDocumentCommentReferences().find(item=>item.id===id)
-      if (!old) return null
-      const item={...old,number:draftReferences().length+1,reused:true}
-      record.references.push(item)
-      const numbers=new Map()
-      for (const [number,linkedId] of Object.entries(old.links || {})) {
-        const linked=importReference(linkedId)
-        if (linked) numbers.set(Number(number),linked.number)
-      }
-      if (item.comment) item.comment=renumberReferences(item.comment,numbers)
-      return item
+  function importReference(id) {
+    const existing=draftReferences().find(item=>item.id===id)
+    if (existing) return existing
+    const old=sentReferences().find(item=>item.id===id) || sharedDocumentCommentReferences().find(item=>item.id===id)
+    if (!old) return null
+    const item={...old,number:draftReferences().length+1,reused:true}
+    record.references.push(item)
+    const numbers=new Map()
+    for (const [number,linkedId] of Object.entries(old.links || {})) {
+      const linked=importReference(linkedId)
+      if (linked) numbers.set(Number(number),linked.number)
     }
+    if (item.comment) item.comment=renumberReferences(item.comment,numbers)
+    return item
+  }
+  function useReference(id,editor=prompt,range) {
     const reference=importReference(id)
     if (!reference) return
     renderReferences()
@@ -610,6 +638,129 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     referencesChanged()
     insertReference(editor,reference.number,range)
   }
+  function prepareDesign(text,requestId=crypto.randomUUID()) {
+    if (!designId(draft.textId)) {
+      prompt.value=text+'\n\n'+prompt.value
+      draft.textId=nextTextId(requestId)
+      renderReferences()
+      referencesChanged()
+      prompt.dispatchEvent(new Event('input',{bubbles:true}))
+    }
+    prompt.focus()
+  }
+  function startDesign() {
+    prepareDesign('Draft a new design in the Document panel. Explain the proposed approach, alternatives and open questions.')
+  }
+  function answerText(item) {
+    return item.text?.trim() || item.parts?.filter(part=>part.type==='text').map(part=>part.text).join('\n').trim()
+  }
+  function syncDecisionActions() {
+    // Only offer the final answer to each ordinary request. Exclude progress
+    // updates, answers already used, and confirmations of document creation.
+    const candidates=new Map()
+    const used=new Set()
+    let request
+    for (const item of entries.values()) {
+      if (item.kind==='user') {
+        request=item
+        if (request.designRequestId) {
+          for (const reference of request.references || []) if (reference.answerId) used.add(reference.answerId)
+        }
+      } else if (item.kind==='assistant' && !request?.designRequestId && answerText(item)) {
+        candidates.set(request?.id,item.id)
+      }
+    }
+    if (turn && turn.state!=='completed') candidates.delete(turn.runId)
+    const answers=new Set([...candidates.values()].filter(id=>!used.has(id)))
+    for (const [id,card] of cards) {
+      if (entries.get(id)?.kind!=='assistant') continue
+      const action=card.querySelector('.draft-decision')
+      if (!answers.has(id)) action?.remove()
+      else if (!action) {
+        const button=node('button','quiet draft-decision','Draft a decision record')
+        button.type='button'
+        button.prepend(graphIcon('file'))
+        button.onclick=()=>draftDecision(entries.get(id))
+        card.append(button)
+      }
+    }
+  }
+  function draftDecision(answer) {
+    if (designId(draft.textId)) {prompt.focus();return}
+    const excerpt=answerText(answer)
+    let source=record.references.find(reference=>reference.answerId===answer.id)
+    if (!source) {
+      const preview=cards.get(answer.id).querySelector('.message-body').innerText.trim().split('\n')[0]
+      source={id:crypto.randomUUID(),answerId:answer.id,answerPreview:preview.slice(0,160) || 'Selected answer',
+        label:'the selected chat answer',excerpt,number:record.references.length+1}
+      record.references.push(source)
+    }
+    prepareDesign('Draft a short decision record from '+tokenFor(source.number)+' in a new document. Include the decision and rationale, a rejected alternative and one open question. Leave existing documents unchanged.')
+  }
+  const reviseDesign=$('revise-design')
+  reviseDesign.onclick=()=>{
+    if (designId(draft.textId)) {prompt.focus();return}
+    const request=turn.userItem
+    const numbers=new Map()
+    for (const reference of request.references || []) {
+      const imported=importReference(reference.id)
+      if (imported) numbers.set(reference.number,imported.number)
+    }
+    prepareDesign(renumberReferences(request.displayText ?? request.text,numbers),request.designRequestId)
+  }
+  function captureResult(item) {
+    const {calls,document:hasDocument,preview}=item.captureFailure
+    const card=node('section','chat-item capture-result')
+    card.dataset.chatItem=item.id
+    card.dataset.run=item.turnRunId
+    card.setAttribute('aria-label','Citation capture')
+    const heading=node('strong','',calls.some(call=>call.later) ? 'Review source captures' : 'Citation unavailable')
+    heading.prepend(graphIcon('alert'))
+    card.append(heading)
+    for (const {path,reason,later} of calls) {
+      const line=node('div','capture-reason')
+      const detail=reason?.trim().replace(/\s+/g,' ')
+      line.append(node('code','',path || 'Source unknown'),' · ',
+        !detail ? 'No reason provided.' : detail.length>240 ? detail.slice(0,240)+'…' : detail)
+      if (later) line.append(' A later capture of this file succeeded. Check the cited lines.')
+      card.append(line)
+    }
+    const result=hasDocument ? 'A saved draft was available in Document.' : 'No editable draft was saved.'
+    card.append(node('div','',(preview ? 'Diagram preview generated. ' : '')+result+
+      ' Treat claims without supporting evidence as unverified.'))
+    const actions=node('div','capture-actions')
+    const message=node('div','capture-next','Review your follow-up before sending.')
+    message.setAttribute('role','status')
+    const revise=node('button','secondary','Revise request')
+    const skip=node('button','secondary','Continue without citation')
+    const stop=node('button','quiet','Stop here')
+    const continuation='Continue without the missing citation. Do not retry capture or use other sources. Preserve existing work and leave repository files unchanged. Omit unsupported claims or mark them as unverified.'
+    function edit(text) {
+      if (prompt.readOnly || item.turnRunId!==turn?.runId || activeTurn(turn)) return
+      if (text && !prompt.value.includes(text)) {
+        prompt.value+=(prompt.value ? '\n\n' : '')+text
+        updatePrompt()
+      }
+      prompt.focus()
+      message.textContent='Review your draft, then choose Send message.'
+    }
+    revise.onclick=()=>{
+      const request=entries.get(item.turnRunId)
+      // Never transplant attachment numbers into a different draft.
+      const original=request?.references?.length ? 'Revise my previous request as follows. ' : request?.displayText ?? request?.text
+      edit(prompt.value ? '' : original)
+    }
+    skip.onclick=()=>edit(continuation)
+    stop.onclick=()=>{
+      actions.hidden=true
+      message.textContent='Stopped here. No follow-up sent.'
+      prompt.focus()
+    }
+    actions.append(revise,skip,stop)
+    card.append(actions,message)
+    return card
+  }
+
   const items=()=>Array.from(entries.values())
   function paint(frameTime=undefined) {
     if (paintFrame) cancelAnimationFrame(paintFrame)
@@ -635,6 +786,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     toolHistory.reconcile(visible,item=>{
       const {id}=item
       let card=cards.get(id)
+      if (item.captureFailure) {
+        if (!card) {
+          card=captureResult(item)
+          cards.set(id,card)
+        }
+        return card
+      }
       if (item.kind==='visual') {
         if (!card) {
           card=visuals.create(item)
@@ -674,11 +832,11 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
         body.append(...referenceFragments(item.displayText,item.references))
         const details=node('details','sent-references')
         const count=item.references.length
-        const hasCode=item.references.some(reference=>reference.codeEvidenceId)
+        const hasAttachment=item.references.some(attachedContext)
         const wasOpen=card.querySelector('.sent-references')?.hasAttribute('open')
         details.open=wasOpen ?? (document.documentElement.dataset.theme==='manuscript' &&
           item.references.some(reference=>referenceAnchor(reference)))
-        details.append(node('summary','',count+(hasCode?' attached ':' document ')+(count===1?'reference':'references')))
+        details.append(node('summary','',count+(hasAttachment?' attached ':' document ')+(count===1?'reference':'references')))
         for (const reference of item.references) {
           const row=node('div','sent-reference')
           const reuse=node('button','reference-token',tokenFor(reference.number))
@@ -686,13 +844,19 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
           reuse.setAttribute('aria-label','Insert '+tokenFor(reference.number)+' into your draft')
           reuse.onclick=()=>useReference(reference.id)
           row.append(reuse)
-          if (reference.codeEvidenceId) {
+          if (reference.answerId) {
+            const source=node('button','sent-reference-source',reference.answerPreview || reference.excerpt)
+            source.type='button'
+            source.title='Find the selected answer in chat'
+            source.onclick=()=>locateTurn(reference.answerId)
+            row.append(source)
+          } else if (reference.codeEvidenceId) {
             const source=node('button','code-evidence-chat-source',referenceLabel(reference))
             source.type='button'
             source.setAttribute('aria-label','Open code evidence '+referenceLabel(reference))
             source.onclick=()=>locateReference(reference)
             row.append(source)
-          } else if (reference.replyToCommentId || referenceAnchor(reference)) {
+          } else if (reference.docId || referenceAnchor(reference)) {
             const label=reference.replyToCommentId ? referenceLabel(reference) : reference.excerpt || referenceLabel(reference)
             const source=node('button','sent-reference-source',label)
             source.type='button'
@@ -917,7 +1081,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const {chat,turn:nextTurn}=snapshot
     const firstSnapshot=revision===undefined
     const beforeHandoff=nativeHandoff, beforeDocument=documentOnly, beforeRemote=remote
-    const parentItems=chat.items.filter(item=>item.kind!=='subagent' && !item.childId)
+    const parentItems=chat.items.filter((item,index)=>{
+      if (item.kind==='subagent' || item.childId) return false
+      // The capture result explains this stop in place of the generic notice.
+      return !(item.kind==='notice' && item.text==='Turn stopped.' &&
+        chat.items[index+1]?.captureFailure && item.id===chat.items[index+1].turnRunId+':error')
+    })
     revision=snapshot.revision
     nativeHandoff=snapshot.nativeHandoff===true
     const previous=turn
@@ -983,6 +1152,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     }
     if (!activeTurn(turn) || previous?.accepted!==turn?.accepted || revision===0) paint()
     else if (transcriptChanged || previous?.state!==turn?.state || optimistic) schedulePaint()
+    if (!activeTurn(turn) && (turnChanged || transcriptChanged)) syncDecisionActions()
     if (previous?.state!==turn?.state || previous?.runId!==turn?.runId || previous?.accepted!==turn?.accepted) {
       renderReferences()
       if (turn && !activeTurn(turn)) trace('chat.finish',{state:turn.state,accepted:turn.accepted},turn.runId)
@@ -1078,6 +1248,40 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     return snapshot
   }
 
+  reviewRetry.onclick=async()=>{
+    if (reviewRetry.disabled || retryDialog.open) return
+    const {runId,userItem,modelRetry,error,settings,requestedSettings}=turn
+    const rejected=settings?.model || requestedSettings?.model
+    retryDialog.dataset.run=runId
+    $('model-retry-reason').textContent=error
+    $('model-retry-note').hidden=!draftHasContent() || modelRetry.draft?.textId===draft.textId
+    const references=userItem.references || []
+    $('model-retry-preview').textContent=[userItem.displayText ?? userItem.text,
+      ...references.map(reference=>previewReference(reference,reviewSource(reference,references)))].filter(Boolean).join('\n\n')
+    const attachments=$('model-retry-images')
+    attachments.hidden=!userItem.images?.length
+    if (!attachments.hidden) output.renderSent(attachments,userItem)
+    $('model-retry-skills').textContent=modelRetry.skills.map(skill=>'$'+skill.name).join(' · ')
+    retryChoice.replaceChildren(new Option('Loading models…',''))
+    retrySend.disabled=true
+    retryDialog.showModal()
+    const models=await agentSettings.models()
+    if (!retryDialog.open || retryDialog.dataset.run!==runId) return
+    const available=models.filter(model=>model.value!==rejected)
+    retryChoice.replaceChildren(new Option(available.length ? 'Choose another model' : 'No other models available',''),
+      ...available.map(model=>new Option(model.label,model.value)))
+    const selected=agentSettings.preferences.model
+    if (available.some(model=>model.value===selected)) retryChoice.value=selected
+    retrySend.disabled=!retryChoice.value
+  }
+  retryChoice.onchange=()=>{retrySend.disabled=!retryChoice.value}
+  $('model-retry-cancel').onclick=()=>retryDialog.close()
+  retryDialog.onclose=()=>{
+    const attachments=$('model-retry-images')
+    output.clear(attachments)
+    attachments.replaceChildren()
+  }
+
   function renderState(reviewReady,{binding,enabled,settingsEnabled,canChooseAgent,restoring}) {
     const state=turn?.state
     const reviewDelivery=requiresDeliveryReview(turn)
@@ -1086,7 +1290,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const label=nativeHandoff ? 'Terminal handoff active' : stopping ? 'Stopping…' : sending ? 'Starting…' : ({
       starting:'Starting…',running:'Working…',awaiting_input:'Waiting for your input',
       completed:reviewReady ? 'Ready for document review' : 'Response complete',
-      failed:'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
+      failed:turn?.modelRetry ? 'Codex model unavailable' : 'Turn failed',interrupted,uncertain:reviewDelivery ? 'Delivery uncertain' : 'Ready to continue',
     })[state]
     turnStatus.hidden=restoring || !label
     turnStatus.toggleAttribute('data-chat-live',!stopping && !nativeHandoff && !connectionProblem && (state==='starting' || state==='running'))
@@ -1107,11 +1311,33 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const recovery=$('review-uncertain-delivery')
     recovery.parentElement.hidden=!reviewDelivery
     recovery.disabled=Boolean(connectionProblem || submission)
+    const retry=state==='failed' && record.harness==='codex' && turn.modelRetry
+    reviewRetry.parentElement.hidden=!retry || record.archivedAt || !binding ||
+      retry.folder!==binding.folder || retry.identity!==binding.identity
+    reviewRetry.disabled=Boolean(!enabled || nativeHandoff || connectionProblem || preparingSubmit || submission || queueMutation || imagePending)
+    if (retryDialog.open && (reviewRetry.parentElement.hidden || retryDialog.dataset.run!==turn.runId || reviewRetry.disabled)) {
+      retryDialog.close()
+    }
 
     $('attach-image').disabled=prompt.readOnly || imagePending || !findHarness(record.harness)
     for (const remove of attachmentList.querySelectorAll('button')) remove.disabled=prompt.readOnly || imagePending
     queueBinding=binding
     const locked=queueMutation || imagePending || !enabled
+    for (const button of list.querySelectorAll('.draft-decision')) {
+      const otherRequest=designId(draft.textId) && !record.references.some(item=>item.answerId===button.parentElement.dataset.chatItem)
+      button.disabled=locked || prompt.readOnly || activeTurn(turn) || reviewDelivery || Boolean(connectionProblem || submission || otherRequest)
+    }
+    reviseDesign.parentElement.hidden=!turn?.userItem?.designRequestId || !turn.accepted || retry ||
+      !['failed','interrupted'].includes(state) || Boolean(record.archivedAt)
+    reviseDesign.disabled=locked || prompt.readOnly || Boolean(connectionProblem || submission) ||
+      Boolean(designId(draft.textId) && designId(draft.textId)!==turn?.userItem?.designRequestId)
+    for (const result of list.querySelectorAll('.capture-result')) {
+      const current=result.dataset.run===turn?.runId && !activeTurn(turn) && !reviewDelivery
+      result.toggleAttribute('data-current',current)
+      for (const button of result.querySelectorAll('button')) {
+        button.disabled=locked || prompt.readOnly || Boolean(connectionProblem || submission)
+      }
+    }
     for (const control of queueItems.querySelectorAll('button,textarea')) control.disabled=locked
     for (const steer of queueItems.querySelectorAll('[data-queue-action="steer"]')) {
       const item=queue.find(item=>item.id===steer.closest('.queue-item').dataset.id)
@@ -1136,7 +1362,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   }
 
   function updatePrompt(selectedSkill=undefined) {
-    if (record.draft!==prompt.value) draft.textId=crypto.randomUUID()
+    if (record.draft!==prompt.value) draft.textId=nextTextId(prompt.value.trim() && designId(draft.textId))
     record.draft=prompt.value
     layout.size()
     saveDraft(selectedSkill,prompt.selectionStart)
@@ -1161,13 +1387,15 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     )}))
     const distinctDocs=new Set(contextItems.map(item=>item.docId).filter(Boolean))
     const includeDoc=distinctDocs.size>1 || contextItems.some(item=>item.docPath)
-    const contextTitle=contextItems.some(item=>item.codeEvidenceId) ? 'Attached context' : 'Document context'
+    const contextTitle=contextItems.some(attachedContext) ? 'Attached context' : 'Document context'
     const context=contextItems.length ? contextTitle+' (reference numbers apply to this message)\n\n'+
       contextItems.map(item=>formatReference(item,true,includeDoc)).join('\n\n') : ''
     const value=[instruction,context].filter(Boolean).join('\n\n')
     const expectedRevision=revision
     const title=!record.started && !documentOnly ? draftText || references[0]?.label || images[0]?.name : undefined
+    const designRequestId=designId(draft.textId)
     const userItem={id,kind:'user',text:value,...(title!==undefined ? {title} : {}),
+      ...(designRequestId ? {designRequestId} : {}),
       ...(contextItems.length ? {displayText:instruction,references:contextItems,hasCommentIds:true} : {}),
       ...(images.length ? {images:[...images]} : {}),
       ...(images.length && !draftText && !contextItems.length ? {displayText:''} : {})}
@@ -1185,7 +1413,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
 
   async function submit(binding,action,targetRunId,prepareContext=Promise.resolve()) {
     if (!binding || preparingSubmit || imagePending || queueMutation || submission || nativeHandoff || requiresDeliveryReview(turn) || revision===undefined) return
-    if (commandPicker.openSkillShortcut(draft.skills)) return
+    const retry=action==='retry'
+    if (retry) {
+      if (!retryDialog.open || retryDialog.dataset.run!==turn?.runId || reviewRetry.disabled || !retryChoice.value) return
+      retryDialog.close()
+      action='send'
+    } else if (commandPicker.openSkillShortcut(draft.skills)) return
     if (action!=='send' && (!activeTurn(turn) || turn.runId!==targetRunId)) {
       operationError='The current turn ended. Your draft is ready to send.'
       changed()
@@ -1193,12 +1426,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     }
     if (action==='queue' && composerQueueBlock() || action==='steer' && composerSteerBlock() ||
       action==='send' && activeTurn(turn)) return
-    if (!draftReady()) return
+    if (!retry && !draftReady()) return
     const id=crypto.randomUUID()
     preparingSubmit=true
     if (action==='send') {
       layout.prepare()
-      optimistic={id,kind:'user',text:prompt.value.trim(),images:[...images],pending:'Preparing…'}
+      optimistic=retry ? {...turn.userItem,id,pending:'Preparing…'} :
+        {id,kind:'user',text:prompt.value.trim(),images:[...images],pending:'Preparing…'}
       if (!optimistic.text && !images.length) optimistic.text='Review the queued items below.'
       operationError=''
       scroll.pin()
@@ -1206,7 +1440,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       changed()
     }
     try {
-      await submitDraft(binding,action,targetRunId,id,prepareContext)
+      if (retry) await retryMessage(binding,id,prepareContext)
+      else await submitDraft(binding,action,targetRunId,id,prepareContext)
     } catch (error) {
       operationError=error.staleFolder ? '' : 'Could not prepare your message. Send again to retry. '+messageFor(error)
       changed()
@@ -1219,6 +1454,20 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       changed()
     }
   }
+  async function retryMessage(binding,id,prepareContext) {
+    // Use the failed turn's exact inputs and revision. A newer draft belongs to a separate message.
+    const {runId,userItem,modelRetry}=turn
+    const expectedRevision=revision, model=retryChoice.value
+    agentSettings.selectModel(model)
+    await prepareContext
+    const {settings,error}=await agentSettings.read()
+    if (error || settings.model!==model) {agentSettings.open();return}
+    if (disposed || turn?.runId!==runId || revision!==expectedRevision || nativeHandoff) return
+    await deliver({runId:id,harness:record.harness,resume:remote,external:record.external===true,
+      prompt:userItem.text,userItem:{...userItem,id},binding,settings,expectedRevision,
+      commands:commandPicker.commands,skills:modelRetry.skills},modelRetry.draft)
+  }
+
   async function submitDraft(binding,action,targetRunId,id,prepareContext) {
     await saveDraftPromise
     if (draftSaveError || !draft.version) {
@@ -1271,12 +1520,18 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       }
       return
     }
-    const sent={text:raw,textId:draft.textId,references}
-    await call('save_pending_submission',{runId:id,...sent})
-    submission={id,references}
-    localSubmissions.set(id,sent)
+    await deliver(payload,{text:raw,textId:draft.textId,references})
+  }
+
+  async function deliver(payload,sent) {
+    const id=payload.runId
+    if (sent) {
+      await call('save_pending_submission',{runId:id,...sent})
+      localSubmissions.set(id,sent)
+      commandPicker.submitted()
+    }
+    submission={id,references:sent?.references || []}
     if (optimistic) optimistic={...payload.userItem,pending:'Preparing…'}
-    commandPicker.submitted()
     operationError=''
     renderReferences()
     trace('chat.submit',{harness:record.harness,characters:payload.prompt.length},id)
@@ -1340,6 +1595,8 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   return {
     get busy(){return Boolean(optimistic || submission || activeTurn(turn))},
     get documentOnly(){return documentOnly},
+    startDesign,
+    get requestedDesign(){return Boolean(turn?.userItem?.designRequestId)},
     get hasConversationIdentity(){return Boolean(remote)},
     get nativeHandoff(){return nativeHandoff},
     get canStop(){return activeTurn(turn) && !stopping},
@@ -1365,6 +1622,18 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     draftReferences,pickerReferences,visibleReferences,useReference,commentThreads,locateTurn,
     pendingFeedback,saveFeedback,addFeedbackBatch,reconcileSuggestions,commentReferences,
     revealFeedback(id){referenceChips.get(id)?.item.scrollIntoView({block:'nearest',inline:'nearest'})},
+    clearReferenceProblem(reference) {
+      referenceChips.get(reference.id)?.item.querySelector('.reference-problem')?.remove()
+    },
+    showReferenceProblem(reference,message) {
+      const item=referenceChips.get(reference.id)?.item
+      if (!item) return
+      const problem=node('span','reference-problem',message+' Select '+tokenFor(reference.number)+' to retry or × to remove.')
+      problem.setAttribute('role','status')
+      if (reference.excerpt) problem.append(node('span','reference-quote','“'+reference.excerpt+'”'))
+      item.querySelector('.reference-text').append(problem)
+      item.scrollIntoView({block:'nearest'})
+    },
     canEditFeedback(id){return !sending(id) && pendingFeedback().some(item=>item.id===id)},
     renderHighlights,
     addReference(reference,editor=prompt) {
@@ -1390,7 +1659,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       return reference
     },
     setLayout:layout.setLayout,
-    hide(){visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
+    hide(){retryDialog.close();visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
     show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,
     flushAgentSettings:agentSettings.flush,

@@ -12,11 +12,16 @@ const optionFor=(choices,value)=>value && choices?.find(option=>option.value===v
 export const providerIcon=harness=>graphIcon(['codex','claude'].includes(harness) ? harness : 'cpu')
 const folderKey=binding=>JSON.stringify(binding ? [binding.folder,binding.identity] : null)
 export const modelOptions=(agent,catalog)=> (catalog?.modelOptions ?? agent?.fallbackModels ?? []).filter(option=>modelValue(option.value))
-export const defaultModel=(agent,catalog)=>catalog?.defaultModel ||
+export const defaultModel=(agent,catalog)=>agent?.id==='codex' ? modelValue(catalog?.defaultModel) : catalog?.defaultModel ||
   catalog?.modelOptions?.find(option=>option.isDefault)?.value || (!catalog?.modelOptions && agent?.fallbackModels?.[0]?.value) || null
 export const modelOption=(agent,catalog,value)=>optionFor(catalog?.modelOptions,value) || optionFor(agent?.fallbackModels,value)
 const cleanModel=value=>value?.split('/').at(-1) || 'Default'
 export const modelLabel=(agent,catalog,value)=>modelOption(agent,catalog,value)?.label || cleanModel(value)
+
+export const nativeModelLabel=(agent,catalog)=>catalog?.defaultModelLabel ||
+  (modelValue(catalog?.defaultModel) && modelLabel(agent,catalog,catalog.defaultModel))
+export const defaultEffort=(agent,catalog,model)=>agent?.id==='codex' ?
+  (model?.supportedEffortLevels?.includes(catalog?.defaultEffort) ? catalog.defaultEffort : null) : model?.defaultEffort
 
 export async function discoverAgentSettings(call,harness,binding=null,force=false) {
   const now=Date.now()
@@ -131,16 +136,16 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
 
   async function load(state,force=false) {
     if (state.loading) return
-    state.loading=true
+    state.loading=discoverAgentSettings(call,state.harness,state.binding,force)
     state.discoveryError=''
     if (active(state)) paint()
     try {
-      state.catalog=await discoverAgentSettings(call,state.harness,state.binding,force)
+      state.catalog=await state.loading
       if (!Array.isArray(state.catalog?.modelOptions)) state.discoveryError='Live model options are unavailable.'
     } catch {
       state.discoveryError='Could not load live model options.'
     } finally {
-      state.loading=false
+      state.loading=null
       if (active(state)) paint()
     }
   }
@@ -245,7 +250,7 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
 
   function activeModel() {
     const agent=findHarness(record.harness), catalog=scope?.catalog
-    const value=selected().model || (record.started && view.effective?.model) || defaultModel(agent,catalog)
+    const value=selected().model || (record.harness!=='codex' && record.started && view.effective?.model) || defaultModel(agent,catalog)
     return modelOption(agent,catalog,value)
   }
 
@@ -254,9 +259,10 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
     const effective=view.effective || {}
     const preferences=selected()
     const current=record.started && effective.model && modelLabel(agent,catalog,effective.model)
-    const nativeLabel=catalog?.defaultModelLabel || (catalog?.defaultModel && modelLabel(agent,catalog,catalog.defaultModel))
+    const nativeLabel=nativeModelLabel(agent,catalog)
+    const defaultLabel=harness==='codex' ? 'Codex default' : 'Default'
     const label=preferences.model ? modelLabel(agent,catalog,preferences.model) :
-      (record.started && current) || nativeLabel || 'Default'
+      (harness!=='codex' && current) || nativeLabel || defaultLabel
     $('agent-settings-label').textContent=label
     if (iconHarness!==harness) {
       iconHarness=harness
@@ -264,22 +270,24 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
       provider.replaceChildren(providerIcon(harness))
     }
     const name=labelForHarness(harness)
-    trigger.title=name+' · '+label+(current && label!==current ? '\nCurrent turn · '+current : '')
-    trigger.setAttribute('aria-label','Agent settings, '+name+', '+label)
+    const selection=harness==='codex' && !preferences.model ? defaultLabel+(nativeLabel ? ' · '+nativeLabel : '') : name+' · '+label
+    trigger.title=selection+(current ? '\nCurrent turn · '+current : '')
+    trigger.setAttribute('aria-label','Agent settings, '+selection)
     trigger.disabled=!view.enabled && Boolean(agent)
     const model=activeModel()
     const levels=model?.supportedEffortLevels || []
     const effort=levels.includes(preferences.effort) ? preferences.effort : null
-    $('effort-picker-label').textContent=effortLabel(effort || model?.defaultEffort) || 'Default'
+    const inheritedEffort=defaultEffort(agent,catalog,model)
+    $('effort-picker-label').textContent=effortLabel(effort || inheritedEffort) || 'Default'
     effortTrigger.setAttribute('aria-label','Effort, '+$('effort-picker-label').textContent)
     effortTrigger.disabled=!view.enabled
     effortTrigger.hidden=!levels.length
     if (opened?.panel===effortPanel && !levels.length) close(true)
     if (opened?.panel===effortPanel) {
-      const key=JSON.stringify([levels,effort,model?.defaultEffort,view.enabled])
+      const key=JSON.stringify([levels,effort,inheritedEffort,view.enabled])
       if (key!==renderedEfforts) {
         renderedEfforts=key
-        effortPanel.replaceChildren(optionButton(null,'Default',effortLabel(model?.defaultEffort),!effort),
+        effortPanel.replaceChildren(optionButton(null,'Default',effortLabel(inheritedEffort),!effort),
           ...levels.map(level=>optionButton(level,effortLabel(level),null,level===effort)))
         for (const option of effortPanel.children) option.disabled=!view.enabled
       }
@@ -315,13 +323,13 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
     if (preferences.model && !options.some(option=>option.value===preferences.model) && match(label,preferences.model)) {
       rows.unshift({value:preferences.model,label,description:'Selected model'})
     }
-    const showDefault=match('Default',nativeLabel)
+    const showDefault=match(defaultLabel,nativeLabel)
     const modelKey=JSON.stringify([harness,rows,showDefault,nativeLabel,preferences.model,view.enabled])
     if (modelKey!==renderedModels) {
       const focus=modelList.contains(document.activeElement) ? document.activeElement.closest('button')?.dataset.value : undefined
       renderedModels=modelKey
       const buttons=rows.map(option=>optionButton(option.value,option.label,option.description,option.value===preferences.model))
-      if (showDefault) buttons.unshift(optionButton(null,'Default',nativeLabel,!preferences.model))
+      if (showDefault) buttons.unshift(optionButton(null,defaultLabel,nativeLabel,!preferences.model))
       for (const button of buttons) button.disabled=!view.enabled
       modelList.replaceChildren(...buttons)
       if (focus!==undefined) (buttons.find(button=>button.dataset.value===focus) || panel).focus({preventScroll:true})
@@ -354,7 +362,7 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
   function submissionSettings() {
     const result=Object.fromEntries(fields.filter(field=>selected()[field]).map(field=>[field,selected()[field]]))
     const model=activeModel()
-    if (model && !model.supportedEffortLevels?.includes(result.effort)) delete result.effort
+    if (model ? !model.supportedEffortLevels?.includes(result.effort) : record.harness==='codex' && !result.model) delete result.effort
     return result
   }
 
@@ -370,6 +378,11 @@ export function mountAgentSettings(root,record,call,syncChannel,preferencesChang
 
   return {
     open,close,
+    async models() {
+      await scope?.loading?.catch(()=>{})
+      return modelOptions(findHarness(record.harness),scope?.catalog)
+    },
+    selectModel:value=>choose('model',value),
     get preferences(){return submissionSettings()},
     async flush() {
       if (!scope) return
