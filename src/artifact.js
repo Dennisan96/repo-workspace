@@ -238,16 +238,16 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       ({key,node:null,top:top+Math.min(offset,height*0.7)}))
     restoreReading({blocks,top:0,stages:new Map()},{rematch:true})
   }
-  function resumeReading(review) {
+  function resumeReading(review,focusTarget) {
     if (historical) showVersion(null)
     comments.closePeek()
     comments.close(false)
-    if (changeQueue.open && (!review || !doc?.pending.length)) closeChanges()
+    if (changeQueue.open && (!review || !doc?.pending.length)) closeChanges(focusTarget)
     if (!changeQueue.open) restorePosition()
-    if (review && doc?.pending.length) openChanges()
+    if (review && doc?.pending.length) openChanges({focusTarget})
     else {
       if (review) setDocumentStatus('There are no pending changes on this design.')
-      $('body').focus({preventScroll:true})
+      if (!focusTarget) $('body').focus({preventScroll:true})
     }
   }
   scroll.addEventListener('scrollend',rememberReading,{signal})
@@ -416,8 +416,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     while (oldEnd>start && newEnd>start && previous[oldEnd-1]===next[newEnd-1]) {oldEnd--;newEnd--}
     return {start,before:previous.slice(start,oldEnd).join('\n'),after:next.slice(start,newEnd).join('\n')}
   }
-  /** @param {{proposals?:number[]}} options */
-  function openChanges({proposals}={}) {
+  /** @param {{proposals?:number[],focusTarget?:HTMLElement}} options */
+  function openChanges({proposals,focusTarget}={}) {
     if (editingRequests || legacy.dragging || !doc) return
     cancelMarquee()
     nodeMove.cancel()
@@ -430,7 +430,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     rememberReading()
     closedReading ??= captureReading()
     root.classList.add('reviewing-changes')
-    changeQueue.show(proposals)
+    changeQueue.show(proposals,focusTarget)
     animateIn($('change-queue'))
     controls()
     trace('artifact.changes_opened',{version:doc.version})

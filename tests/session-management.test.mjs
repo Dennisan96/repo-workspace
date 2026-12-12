@@ -251,7 +251,10 @@ test('design search isolates same-named workspaces through rename, archive and r
   assert.equal(await designs.count(),1)
   assert.match(await designs.innerText(),/East planning/)
   await designs.press('Enter')
-  await button('Restore session').press('Enter')
+  await page.locator('#body').getByText('East rollout.').waitFor()
+  // Opening the design must leave the archived session's action focused.
+  assert.ok(await button('Restore session').evaluate(el=>el===document.activeElement))
+  await page.keyboard.press('Enter')
   await east.waitFor()
   assert.equal(await designs.count(),2)
   assert.equal(await prompt.inputValue(),'East only')

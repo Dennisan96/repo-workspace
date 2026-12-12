@@ -534,7 +534,7 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
     dispose:()=>observer.disconnect(),
     get open(){return !panel.hidden},
     get busy(){return busy},
-    show(proposals){
+    show(proposals,focusTarget){
       if (panel.hidden) feedback.textContent='Loading changes…'
       reviewProposals=proposals?.length ? new Set(proposals) : null
       if (scopedReview || reviewProposals || stateDocId!==currentDocId() || state?.head!==getDocument()?.version) {
@@ -545,7 +545,8 @@ export function mountChangeQueue(panel,{invoke,discardProposal,getDocument,onClo
       scopedReview=Boolean(reviewProposals)
       panel.hidden=false
       render()
-      heading.focus({preventScroll:true})
+      const focus=focusTarget || heading
+      focus.focus({preventScroll:true})
       void load()
     },
     hide(){

@@ -1506,6 +1506,7 @@ function makeView(record) {
     updateControls:controls,
     get settingsScope() {return folderStale ? null : settingsScope},
     async openDesign(design,review) {
+      const initialFocus=document.activeElement
       await restored
       // A mounted chat may have changed documents in another window. Wait for
       // show() to finish refreshing it before deciding whether to switch.
@@ -1524,7 +1525,11 @@ function makeView(record) {
       if (!(await showReferenceDocument({docId:design.id})) || !root.isConnected) return
       panel(true,'user')
       controls()
-      artifact.resumeReading(review)
+      // Keep Restore session or a control the user reached while loading.
+      const focused=document.activeElement
+      const preserveFocus=focused instanceof HTMLElement && focused!==document.body &&
+        (record.archivedAt || focused!==initialFocus)
+      artifact.resumeReading(review,preserveFocus ? focused : null)
       void refreshCatalog()
     },
     hide() {
