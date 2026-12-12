@@ -396,6 +396,13 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
     await newDesign.waitFor()
     await review.waitFor()
+    await page.setViewportSize({width:320,height:568})
+    const [workspaceBounds,sendBounds]=await Promise.all([button('Select workspace').boundingBox(),button('Send message').boundingBox()])
+    assert.ok(workspaceBounds && sendBounds && Math.abs(workspaceBounds.y-sendBounds.y)<=2,
+      'Workspace and send belong to the same composer row at 320px')
+    assert.ok(sendBounds.x+sendBounds.width<=320)
+    assert.ok(await page.locator('.folder-compact-label').evaluate(label=>label.scrollWidth<=label.clientWidth))
+    await page.setViewportSize({width:1280,height:840})
     await prompt.fill('Import a CSV in chunks.')
     const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Zgn0AAAAASUVORK5CYII='
     await page.locator('#image-file').setInputFiles({name:'batch.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')})
@@ -432,6 +439,8 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await page.locator('#body').getByText('Keep this file intact.').waitFor()
     await shot('review-markdown-compact')
     await button('Close document').click()
+    assert.equal(await newDesign.isHidden(),true)
+    assert.equal(await review.isHidden(),true)
     assert.equal(await prompt.inputValue(),'Check this guide.')
     await send('Should a million-row CSV import stream results or return a job ID?')
     await draft.waitFor()
