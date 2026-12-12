@@ -429,8 +429,10 @@ test('design starters preserve drafts through folder recovery and turn a selecte
       if (width<=430) {
         const model=page.locator('#agent-settings-label')
         assert.ok(await model.evaluate(el=>el.clientWidth>=el.scrollWidth),'the model has room beside the chat actions')
-        const [folder,git]=await Promise.all([page.locator('#open').boundingBox(),page.locator('#repository-git-status').boundingBox()])
-        assert.ok(folder.x+folder.width<=git.x && Math.abs(folder.y+folder.height/2-git.y-git.height/2)<2)
+        const [folder,git]=await page.locator('#open, #repository-git-status').evaluateAll(
+          buttons=>buttons.map(el=>el.getBoundingClientRect().toJSON()))
+        assert.ok(folder.right<=git.x && Math.abs(folder.y+folder.height/2-git.y-git.height/2)<2,
+          `workspace and branch share a row at ${width}px ${JSON.stringify({folder,git})}`)
       }
     }
     await page.setViewportSize({width:1280,height:840})
@@ -503,8 +505,9 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     assert.equal(await page.locator('.assistant').last().locator('.draft-decision').count(),0)
     assert.equal(await answer.locator('.draft-decision').count(),0)
     await shot('decision-desktop')
-    await page.locator('.sent-references summary').last().click()
-    await page.locator('.sent-reference-source').last().filter({hasText:'Return a job ID'}).click()
+    const sentAnswer=page.locator('.sent-references').filter({hasText:'Return a job ID'}).last()
+    if (!await sentAnswer.evaluate(details=>details.open)) await sentAnswer.locator('summary').press('Enter')
+    await sentAnswer.locator('.sent-reference-source').filter({hasText:'Return a job ID'}).click()
     assert.ok(await answer.evaluate(item=>item===document.activeElement))
     await button('Edit Markdown').click()
     const editor=page.locator('#document-source-body')
