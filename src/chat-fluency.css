@@ -92,7 +92,7 @@
 .composer-actions-row {display:contents}
 
 @container conversation (max-width: 440px) {
-  .workspace-view:is(.has-history,.has-document,[data-compact-document-chat]) {
+  .workspace-view:is(.has-history,.has-document,[data-compact-document-chat],:has(.folder-trigger:not([data-unbound]))) {
     .composer-footer {--repository-status-width:52%}
     .composer-tools {
       display:grid;
@@ -108,7 +108,7 @@
     .composer-tools .folder-trigger {justify-content:flex-start;min-height:30px}
     .composer-footer #repository-git-status {
       position:absolute;
-      inset-block-start:0;
+      inset-block-start:var(--repository-offset,0px);
       inset-inline-end:0;
       max-width:var(--repository-status-width);
       min-height:30px;

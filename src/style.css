@@ -212,6 +212,9 @@ h1,h2,h3,p,figure {margin:0}
   padding:var(--space-pad) var(--space-pad) var(--space-row);
   border-radius:var(--radius-md);
 }
+.workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) .composer-footer {
+  --repository-offset:calc(var(--space-row) + 1px);
+}
 .workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) .composer-tools {
   min-height:42px;
   padding-top:var(--space-row);
@@ -386,7 +389,7 @@ h1,h2,h3,p,figure {margin:0}
 .agent-settings-feedback:has(> :not([hidden])) {display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap;padding:5px 4px 0;color:var(--ink-soft);font-size:11px;overflow-wrap:anywhere}
 .agent-settings-feedback button {padding:2px 5px;background:var(--wash);font-weight:560}
 #effort-picker {--agent-menu-width:152px;padding:5px}
-.existing-session-trigger {min-width:28px;white-space:nowrap}
+.existing-session-trigger {flex:none;min-width:28px;white-space:nowrap}
 .existing-session-trigger:hover:not(:disabled) {background:var(--wash)}
 .existing-session-trigger svg {width:14px;height:14px}
 .has-document .existing-session-trigger > span:last-child {display:none}
@@ -944,12 +947,13 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 
 }
 
+@container conversation (max-width: 640px) {
+  .existing-session-trigger > span:last-child {display:none}
+}
 @container conversation (max-width: 420px) {
   .workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) .composer-tools {flex-wrap:nowrap}
-  .workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) .composer-tools .folder-wrap {max-width:47%}
   .workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) .agent-pills {flex:0 1 auto}
-  .workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) #effort-picker-label {display:none}
-  .workspace-view:not(.has-document,.has-history,[data-compact-document-chat]) .folder-trigger:not([data-unbound]) #repo {display:inline}
+  .composer-tools:has(.folder-trigger[data-unbound]) #effort-picker-label {display:none}
   .composer-tools {flex-wrap:wrap}
   .composer-tools .folder-wrap {max-width:20%}
   .composer-tools .folder-wrap:has(.folder-trigger[data-unbound]) {max-width:100%}
@@ -958,7 +962,6 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
   .agent-pill {gap:4px;padding-inline:6px}
   .agent-pills {flex:none;max-width:100%}
   #agent-settings-trigger {max-width:47cqw}
-  .existing-session-trigger > span:last-child {display:none}
   .composer-actions-row > .icon-button {width:26px;flex:none}
 }
 @container conversation (max-width: 345px) {

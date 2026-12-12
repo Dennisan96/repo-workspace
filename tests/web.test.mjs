@@ -360,7 +360,7 @@ test('unified picker preserves model and effort through real browser bridge sess
 
 test('design starters preserve drafts through folder recovery and turn a selected chat answer into one new document', {timeout:90_000}, async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workspace-design-start-'))
-  const repo=join(dir,'csv-import'), oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const repo=join(dir,'csv-import-and-validation-service'), oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
   const screenshots=process.env.DESIGN_START_SCREENSHOT_DIR
   let browser,server
   try {
@@ -420,6 +420,20 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await field.press('Enter')
     await button('Choose folder').click()
     await page.locator('#prompt:focus').waitFor()
+    await page.locator('#repository-git-status').waitFor()
+    for (const width of [320,430,550]) {
+      await page.setViewportSize({width,height:740})
+      const controls=page.locator('#agent-settings-trigger, #open-existing-session, #attach-image, #start')
+      const fits=await controls.evaluateAll(buttons=>buttons.map(button=>button.clientWidth>0 && button.scrollWidth<=button.clientWidth))
+      assert.deepEqual(fits,[true,true,true,true],`composer controls fit with a long workspace at ${width}px`)
+      if (width<=430) {
+        const model=page.locator('#agent-settings-label')
+        assert.ok(await model.evaluate(el=>el.clientWidth>=el.scrollWidth),'the model has room beside the chat actions')
+        const [folder,git]=await Promise.all([page.locator('#open').boundingBox(),page.locator('#repository-git-status').boundingBox()])
+        assert.ok(folder.x+folder.width<=git.x && Math.abs(folder.y+folder.height/2-git.y-git.height/2)<2)
+      }
+    }
+    await page.setViewportSize({width:1280,height:840})
     const request=await prompt.inputValue()
     assert.match(request,/^Draft a new design[\s\S]+Import a CSV in chunks\.$/)
     await newDesign.click()
