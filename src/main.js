@@ -1291,6 +1291,7 @@ function makeView(record) {
       panel(true,'artifact_available')
     }
     previousDocId=artifact.docId
+    docPane.toggleAttribute('data-matches-session',!!record.title && el('artifact-title').textContent===record.title)
     if (docPane.hidden) root.classList.remove('review-focus')
     const expanded=root.classList.contains('review-focus')
     const expand=el('expand-doc')

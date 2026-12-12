@@ -216,6 +216,7 @@ export function mountArtifactRenderer(root,{
           const harness=labelForHarness(entry.harness)
           const label=entry.title || 'New session'
           chip.setAttribute('aria-current',String(entry.id===sessionId))
+          chip.toggleAttribute('data-matches-title',attached.length===1 && entry.id===sessionId && label===title)
           chip.title=[entry.title,harness].filter(Boolean).join(' · ')
           if (chip.firstElementChild.textContent!==label) chip.firstElementChild.textContent=label
           if (chip.lastElementChild.textContent!==harness) chip.lastElementChild.textContent=harness

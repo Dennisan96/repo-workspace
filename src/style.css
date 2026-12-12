@@ -523,6 +523,7 @@ article h1 {
 }
 .metadata { color: var(--muted); font-family: var(--mono); font-size: 11px; gap: 6px; flex-wrap: wrap }
 .metadata svg { width: 13px; height: 13px }
+.document-version { display: inline-flex; align-items: center; gap: 6px }
 .document-path { color: var(--ink-soft); padding: 1px 6px; border-radius:var(--radius-sm); background: var(--wash); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .document-context { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px }
 .document-chats { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0 }

@@ -561,7 +561,7 @@
           <div class="doc-view-actions">
             <button id="apply-preview" class="secondary" type="button" hidden>Review update</button>
             <button id="expand-doc" class="quiet" type="button" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button>
-            <button id="document-chat" class="quiet" type="button"><span data-icon="chat"></span>Show chat</button>
+            <button id="document-chat" class="quiet" type="button" aria-label="Show chat"><span data-icon="chat"></span>Chat</button>
             <button type="button" class="quiet" id="save-repository-document" aria-haspopup="dialog" aria-label="Save to repository" title="Save to repository" hidden>Save</button>
             <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button>
             <div class="history-control">
@@ -739,12 +739,17 @@
         </section>
         <div class="scroll">      <article>
         <header id="doc-title" tabindex="-1">
-
           <h1 id="artifact-title">Event delivery</h1>
-          <div class="metadata"><span data-icon="history"></span><span id="version"></span><button type="button" class="quiet citation-action" id="check-citations" aria-haspopup="dialog" aria-expanded="false" aria-controls="citation-check" hidden></button><span id="document-path" class="document-path" hidden></span></div>
-          <div id="document-context" class="document-context" hidden>
-            <div id="document-chats" class="document-chats" aria-label="Attached chats"></div>
-            <button id="new-chat-on-document" class="quiet document-context-action" type="button" aria-label="New chat on this document" title="Start another chat on this document"><span data-icon="plus"></span><span>New chat</span></button>
+          <div class="document-header-details">
+            <div class="metadata">
+              <span class="document-version"><span data-icon="history"></span><span id="version"></span></span>
+              <button type="button" class="quiet citation-action" id="check-citations" aria-haspopup="dialog" aria-expanded="false" aria-controls="citation-check" hidden></button>
+              <span id="document-path" class="document-path" hidden></span>
+            </div>
+            <div id="document-context" class="document-context" hidden>
+              <div id="document-chats" class="document-chats" role="group" aria-label="Attached chats"></div>
+              <button id="new-chat-on-document" class="quiet document-context-action" type="button" aria-label="New chat on this document" title="Start another chat on this document"><span data-icon="plus"></span><span>New chat</span></button>
+            </div>
           </div>
         </header>
         <section id="overview" tabindex="-1">
