@@ -64,8 +64,7 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
   closePicker.onclick=()=>picker.close()
   picker.addEventListener('cancel',event=>{if (pickerBusy) event.preventDefault()})
   picker.addEventListener('close',()=>{
-    if (picker.open) return
-    button.focus({preventScroll:true})
+    if (!picker.open && document.activeElement===document.body) button.focus({preventScroll:true})
   })
   function drawResults() {
     const query=search.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
@@ -284,7 +283,7 @@ export function mountRepoMarkdown(root,{call,folder,harness,getTitle,getDocument
     if (saveDialog.open) return
     saveRequest++
     git.resetDiff()
-    saveButton.focus({preventScroll:true})
+    if (document.activeElement===document.body) saveButton.focus({preventScroll:true})
   })
   pathInput.oninput=git.resetDiff
 

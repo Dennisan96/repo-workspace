@@ -1193,7 +1193,10 @@ function makeView(record) {
       panel(true,'user')
       await artifact.refresh(true)
       controls()
-      artifactButton.focus({preventScroll:true})
+      // Loading can finish after the reader has tabbed into the sidebar or composer.
+      if (document.activeElement===repository.button || document.activeElement===document.body) {
+        artifactButton.focus({preventScroll:true})
+      }
     },
     reconciled:()=>artifact.refresh(),
   })
@@ -1210,7 +1213,11 @@ function makeView(record) {
   const macKeyboard=/Mac|iPhone|iPad/.test(navigator.platform)
   const primaryBusyAction=()=>appearance.busySubmitBehavior
   const secondaryBusyAction=()=>primaryBusyAction()==='queue' ? 'steer' : 'queue'
+  function syncCompactDocumentChat() {
+    root.toggleAttribute('data-compact-document-chat',compactDocument.matches && artifact.exists && !folderStale)
+  }
   function controls() {
+    syncCompactDocumentChat()
     const agent=findHarness(record.harness)
     const sessionArchived=Boolean(record.archivedAt)
     el('archived-session').hidden=!sessionArchived
@@ -1291,6 +1298,7 @@ function makeView(record) {
       panel(true,'artifact_available')
     }
     previousDocId=artifact.docId
+    docPane.toggleAttribute('data-matches-session',!!record.title && el('artifact-title').textContent===record.title)
     if (docPane.hidden) root.classList.remove('review-focus')
     const expanded=root.classList.contains('review-focus')
     const expand=el('expand-doc')
@@ -1496,6 +1504,7 @@ function makeView(record) {
       }
     }
   })
+  compactDocument.addEventListener('change',syncCompactDocumentChat)
   controls()
   return {
     root,
@@ -1550,6 +1559,7 @@ function makeView(record) {
       endSplitDrag()
       clearTimeout(splitSettleTimer)
       previewObserver.disconnect()
+      compactDocument.removeEventListener('change',syncCompactDocumentChat)
       if (previewWidthFrame) cancelAnimationFrame(previewWidthFrame)
       artifact.dispose()
       repository.dispose()

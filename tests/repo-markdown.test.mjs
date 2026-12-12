@@ -212,6 +212,11 @@ else {
     await choose(page,repo)
     await page.locator('#repository-git-status').getByText(/ · Clean$/).waitFor()
     await open(page,'Retry worker design')
+    assert.equal(await page.locator('#session-title').isVisible(),false)
+    const initialChat=getButton(page,'Retry worker design Codex')
+    assert.equal(await initialChat.getAttribute('aria-current'),'true')
+    assert.equal(await initialChat.locator('small').textContent(),'Codex')
+    assert.equal(await page.locator('#document-path').textContent(),relative)
     assert.equal(await page.locator('[data-diagram-element="worker"]').getAttribute('data-diagram-label'),'Retry worker')
     assert.equal(await page.getByRole('link',{name:'Captured source'}).getAttribute('href'),href)
     await getButton(page,'Version history').click()
@@ -266,12 +271,33 @@ else {
     await locate.click()
     if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-desktop.png')})
 
+    await page.setViewportSize({width:820,height:860})
+    const controls=await margin.locator('.composer-tools').evaluate(toolbar=>{
+      const workspace=toolbar.querySelector('#repo')
+      const actions=toolbar.querySelector('.composer-actions-row')
+      const repository=toolbar.parentElement.querySelector('#repository-git-label')
+      return {workspaceFits:workspace.clientWidth>=workspace.scrollWidth,
+        repositoryFits:repository.clientWidth>0 && repository.clientWidth>=repository.scrollWidth,
+        actionsFit:actions.clientWidth>=actions.scrollWidth}
+    })
+    assert.deepEqual(controls,{workspaceFits:true,repositoryFits:true,actionsFit:true})
+    if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-narrow-split.png')})
+
     await prompt.fill('What should happen after the last retry?')
     await page.setViewportSize({width:390,height:844})
+    await scroller.evaluate(node=>{node.scrollTop=0})
+    const compactToolbar=await paper.locator('.doc-toolbar').boundingBox()
+    const firstParagraph=await passage.boundingBox()
+    assert.ok(compactToolbar.height<=44,'compact document actions fit a single row')
+    assert.ok(firstParagraph.y<245,'the opening paragraph is visible near the title')
+    if(screenshots) await page.screenshot({path:join(screenshots,'manuscript-narrow-opening.png')})
     await paper.getByRole('heading',{name:'Rollout',exact:true}).scrollIntoViewIfNeeded()
     const scrollPosition=await scroller.evaluate(node=>node.scrollTop)
     assert.ok(scrollPosition>0)
     await getButton(paper,'Show chat').click()
+    assert.equal(await page.locator('#session-title').isVisible(),true)
+    await margin.getByRole('heading',{name:'Margin notes'}).waitFor()
+    assert.equal(await prompt.evaluate(node=>node===document.activeElement),true)
     assert.equal(await prompt.inputValue(),'What should happen after the last retry?')
     await getButton(page,'Document').click()
     assert.equal(await scroller.evaluate(node=>node.scrollTop),scrollPosition)
@@ -295,6 +321,30 @@ else {
     await getButton(second,'New agent session').click()
     await choose(second,repo)
     await open(second,'retry-worker.md')
+    const attachedChats=second.getByRole('group',{name:'Attached chats'})
+    const firstChat=getButton(attachedChats,'Retry worker design Codex 1')
+    const secondChat=getButton(attachedChats,'Retry worker design Codex 2')
+    await firstChat.waitFor()
+    await secondChat.waitFor()
+    const originalId=await firstChat.getAttribute('data-session-id')
+    const activeChat=await firstChat.getAttribute('aria-current')==='true' ? firstChat : secondChat
+    const otherChat=activeChat===firstChat ? secondChat : firstChat
+    await second.setViewportSize({width:390,height:844})
+    const [firstChip,secondChip,version]=await Promise.all([
+      firstChat.boundingBox(), secondChat.boundingBox(), second.locator('#version').boundingBox(),
+    ])
+    const midline=box=>box.y+box.height/2
+    assert.equal(firstChip.y,secondChip.y)
+    assert.ok(Math.abs(midline(firstChip)-midline(version))<2,'chat controls share the version row')
+    const activeId=await activeChat.getAttribute('data-session-id')
+    const otherId=await otherChat.getAttribute('data-session-id')
+    const activeSession=async id=>second.waitForFunction(expected=>sessionStorage.getItem('workspace.activeSession')===expected,id)
+    await otherChat.click()
+    await activeSession(otherId)
+    await activeChat.click()
+    await activeSession(activeId)
+    assert.equal(await firstChat.getAttribute('data-session-id'),originalId)
+    await second.setViewportSize({width:1080,height:750})
     await submit(page,'Propose a retry limit.','Proposed the retry limit.')
     assert.equal(await content(),original)
     await commit(page)
@@ -532,6 +582,8 @@ test('sidebar returns to a long workspace design, draft reference and pending re
   await page.locator('#session-name').fill('Retry timing')
   await page.locator('#session-name').press('Enter')
   await getButton(sidebar,'Retry timing').waitFor()
+  const namedChat=getButton(page.getByRole('group',{name:'Attached chats'}),'Retry timing Codex')
+  assert.equal(await namedChat.getAttribute('data-matches-title'),null)
   await prompt.fill('Check the queue before rollout.')
   await anchor.click()
   await getButton(page.getByRole('group',{name:'Document review actions'}),'Add to chat').click()
@@ -858,7 +910,9 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
 
     // Attach Chat 2 (Claude Code!) to the SAME Document via "New chat on this document".
+    const originalSession=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
     await page.getByRole('button',{name:'New chat on this document',exact:true}).click()
+    await page.waitForFunction(id=>sessionStorage.getItem('workspace.activeSession')!==id,originalSession)
     await setHarness(page,'claude')
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
 

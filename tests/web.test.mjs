@@ -360,7 +360,7 @@ test('unified picker preserves model and effort through real browser bridge sess
 
 test('design starters preserve drafts through folder recovery and turn a selected chat answer into one new document', {timeout:90_000}, async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workspace-design-start-'))
-  const repo=join(dir,'csv-import'), oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  const repo=join(dir,'csv-import-and-validation-service'), oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
   const screenshots=process.env.DESIGN_START_SCREENSHOT_DIR
   let browser,server
   try {
@@ -396,6 +396,13 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
     await newDesign.waitFor()
     await review.waitFor()
+    await page.setViewportSize({width:320,height:568})
+    const [workspaceBounds,sendBounds]=await Promise.all([button('Select workspace').boundingBox(),button('Send message').boundingBox()])
+    assert.ok(workspaceBounds && sendBounds && Math.abs(workspaceBounds.y-sendBounds.y)<=2,
+      'Workspace and send belong to the same composer row at 320px')
+    assert.ok(sendBounds.x+sendBounds.width<=320)
+    assert.ok(await page.locator('.folder-compact-label').evaluate(label=>label.scrollWidth<=label.clientWidth))
+    await page.setViewportSize({width:1280,height:840})
     await prompt.fill('Import a CSV in chunks.')
     const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Zgn0AAAAASUVORK5CYII='
     await page.locator('#image-file').setInputFiles({name:'batch.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')})
@@ -413,6 +420,22 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await field.press('Enter')
     await button('Choose folder').click()
     await page.locator('#prompt:focus').waitFor()
+    await page.locator('#repository-git-status').waitFor()
+    for (const width of [320,430,550]) {
+      await page.setViewportSize({width,height:740})
+      const controls=page.locator('#agent-settings-trigger, #open-existing-session, #attach-image, #start')
+      const fits=await controls.evaluateAll(buttons=>buttons.map(button=>button.clientWidth>0 && button.scrollWidth<=button.clientWidth))
+      assert.deepEqual(fits,[true,true,true,true],`composer controls fit with a long workspace at ${width}px`)
+      if (width<=430) {
+        const model=page.locator('#agent-settings-label')
+        assert.ok(await model.evaluate(el=>el.clientWidth>=el.scrollWidth),'the model has room beside the chat actions')
+        const [folder,git]=await page.locator('#open, #repository-git-status').evaluateAll(
+          buttons=>buttons.map(el=>el.getBoundingClientRect().toJSON()))
+        assert.ok(folder.right<=git.x && Math.abs(folder.y+folder.height/2-git.y-git.height/2)<2,
+          `workspace and branch share a row at ${width}px ${JSON.stringify({folder,git})}`)
+      }
+    }
+    await page.setViewportSize({width:1280,height:840})
     const request=await prompt.inputValue()
     assert.match(request,/^Draft a new design[\s\S]+Import a CSV in chunks\.$/)
     await newDesign.click()
@@ -432,6 +455,8 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await page.locator('#body').getByText('Keep this file intact.').waitFor()
     await shot('review-markdown-compact')
     await button('Close document').click()
+    assert.equal(await newDesign.isHidden(),true)
+    assert.equal(await review.isHidden(),true)
     assert.equal(await prompt.inputValue(),'Check this guide.')
     await send('Should a million-row CSV import stream results or return a job ID?')
     await draft.waitFor()
@@ -480,8 +505,9 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     assert.equal(await page.locator('.assistant').last().locator('.draft-decision').count(),0)
     assert.equal(await answer.locator('.draft-decision').count(),0)
     await shot('decision-desktop')
-    await page.locator('.sent-references summary').last().click()
-    await page.locator('.sent-reference-source').last().filter({hasText:'Return a job ID'}).click()
+    const sentAnswer=page.locator('.sent-references').filter({hasText:'Return a job ID'}).last()
+    if (!await sentAnswer.evaluate(details=>details.open)) await sentAnswer.locator('summary').press('Enter')
+    await sentAnswer.locator('.sent-reference-source').filter({hasText:'Return a job ID'}).click()
     assert.ok(await answer.evaluate(item=>item===document.activeElement))
     await button('Edit Markdown').click()
     const editor=page.locator('#document-source-body')

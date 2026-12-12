@@ -10,10 +10,10 @@
 <body>
   <div class="sidebar-slot">
     <aside class="sidebar" id="sidebar" aria-label="Agent sessions">
-      <div class="side-brand"><span class="brand-glyph" aria-hidden="true">▰</span><strong>Workspace</strong><button id="close-sidebar" type="button" class="icon-button" aria-label="Close sessions" hidden><span data-icon="close"></span></button></div>
-      <div class="list-heading"><h2>Sessions</h2><button id="new-session" class="icon-button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span></button></div>
+      <div class="side-brand"><span class="brand-glyph" aria-hidden="true"></span><strong>Workspace</strong><button id="close-sidebar" type="button" class="icon-button" aria-label="Close sessions" hidden><span data-icon="close"></span></button></div>
+      <div class="list-heading"><h2>Sessions</h2><button id="new-session" type="button" aria-label="New agent session" title="New agent session"><span data-icon="plus"></span>New</button></div>
       <div class="session-filters">
-        <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search chats and designs" title="Search chats, workspaces and designs by title or path" disabled></label>
+        <label class="session-search-field"><span data-icon="search"></span><input id="session-search" type="search" aria-label="Search sessions" placeholder="Search sessions" title="Search chats, workspaces and designs by title or path" disabled></label>
         <div class="session-filter-row">
           <div class="session-repository-field"><select id="session-repository" aria-label="Filter sessions by repository"><option value="">All workspaces</option></select><span data-icon="down"></span></div>
           <button id="session-archives" type="button" aria-pressed="false" title="Archived sessions">Archived</button>
@@ -181,11 +181,7 @@
         <h2 class="margin-heading">Margin notes</h2>
         <div class="chat-center">
           <div class="greeting">
-            <h1>What are we working on?</h1>
-            <div class="design-starts">
-              <button type="button" class="secondary" id="new-design"><span data-icon="square-plus"></span>New design</button>
-              <button type="button" class="secondary" id="review-markdown" aria-haspopup="dialog"><span data-icon="file"></span>Review Markdown</button>
-            </div>
+            <h1>What are we <em>working on?</em></h1>
           </div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
           <div class="conversation-status">
@@ -234,47 +230,63 @@
               <div class="reference-backdrop" aria-hidden="true"></div>
               <textarea id="prompt" rows="2" aria-label="Message" aria-autocomplete="list" aria-controls="comment-mention-options" placeholder="Ask a question, or describe a task…"></textarea>
             </div>
-            <div class="composer-tools">
-              <div class="folder-wrap">
-                <button type="button" class="folder-trigger" id="open" aria-haspopup="dialog" aria-expanded="false" title="Select workspace"><span data-icon="folder"></span><span id="repo">Select workspace</span><span class="folder-compact-label" aria-hidden="true">Workspace</span><span data-icon="down"></span></button>
-                <div id="folder-menu" class="folder-menu" role="dialog" aria-labelledby="recent-workspaces-heading" hidden>
-                  <h2 id="recent-workspaces-heading">Recent workspaces</h2>
-                  <div id="recent-folders"></div>
-                  <p id="recent-folder-feedback" class="folder-feedback" role="status"></p>
-                  <button id="browse" type="button"><span data-icon="folder-open"></span>Open folder…</button>
+            <div class="composer-footer">
+              <div class="composer-tools">
+                <div class="folder-wrap">
+                  <button type="button" class="folder-trigger" id="open" aria-haspopup="dialog" aria-expanded="false" title="Select workspace"><span data-icon="folder"></span><span id="repo">Select workspace</span><span class="folder-compact-label" aria-hidden="true">Workspace</span><span data-icon="down"></span></button>
+                  <div id="folder-menu" class="folder-menu" role="dialog" aria-labelledby="recent-workspaces-heading" hidden>
+                    <h2 id="recent-workspaces-heading">Recent workspaces</h2>
+                    <div id="recent-folders"></div>
+                    <p id="recent-folder-feedback" class="folder-feedback" role="status"></p>
+                    <button id="browse" type="button"><span data-icon="folder-open"></span>Open folder…</button>
+                  </div>
+                </div>
+                <div class="composer-actions-row">
+                  <div class="agent-pills">
+                    <button id="agent-settings-trigger" class="agent-pill" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agent-settings"><span id="agent-settings-provider" aria-hidden="true"></span><span id="agent-settings-label">Default</span><span data-icon="down"></span></button>
+                    <button id="effort-picker-trigger" class="agent-pill" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="effort-picker" hidden><span data-icon="effort"></span><span id="effort-picker-label"></span><span data-icon="down"></span></button>
+                  </div>
+                  <div id="agent-settings" class="agent-settings" role="dialog" aria-label="Agent settings" tabindex="-1" hidden>
+                    <div id="agent-harnesses" role="group" aria-label="Coding agent"></div>
+                    <p id="agent-harness-hint" class="agent-setting-note" hidden>Start a new session to switch agent</p>
+                    <label class="agent-search" hidden><span data-icon="search"></span><input id="agent-model-search" type="search" placeholder="Search models" aria-label="Search models"></label>
+                    <div id="model-choice" class="agent-options" role="listbox" aria-label="Model for next turn"></div>
+                    <p id="agent-model-empty" class="agent-setting-note" hidden>No matching models</p>
+                    <p id="effective-model" class="agent-setting-note" hidden></p>
+                    <label class="agent-setting">
+                      <span class="agent-setting-label">Permissions <small id="effective-permission" hidden></small></span>
+                      <select id="permission-mode" aria-label="Permission mode for next turn"></select>
+                    </label>
+                    <div class="agent-settings-feedback">
+                      <p id="agent-settings-status" role="status" hidden></p>
+                      <button id="retry-agent-settings" type="button" class="quiet" hidden>Retry</button>
+                    </div>
+                  </div>
+                  <div id="effort-picker" class="agent-settings agent-options" role="listbox" aria-label="Effort for next turn" tabindex="-1" hidden></div>
+                  <button id="open-existing-session" type="button" class="quiet existing-session-trigger" aria-label="Open existing session" title="Open existing session" aria-haspopup="dialog" hidden><span data-icon="history"></span><span>Open existing session</span></button>
+                  <input id="image-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+                  <button id="attach-image" type="button" class="quiet icon-button" aria-label="Attach image" title="Attach image"><span data-icon="paperclip"></span></button>
+                  <div id="composer-actions">
+                    <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
+                    <button id="stop" type="button" class="secondary" aria-label="Stop response" title="Stop response" hidden>■</button>
+                  </div>
                 </div>
               </div>
-              <div class="agent-pills">
-                <button id="agent-settings-trigger" class="agent-pill" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agent-settings"><span id="agent-settings-provider" aria-hidden="true"></span><span id="agent-settings-label">Default</span><span data-icon="down"></span></button>
-                <button id="effort-picker-trigger" class="agent-pill" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="effort-picker" hidden><span data-icon="effort"></span><span id="effort-picker-label"></span><span data-icon="down"></span></button>
-              </div>
-              <div id="agent-settings" class="agent-settings" role="dialog" aria-label="Agent settings" tabindex="-1" hidden>
-                <div id="agent-harnesses" role="group" aria-label="Coding agent"></div>
-                <p id="agent-harness-hint" class="agent-setting-note" hidden>Start a new session to switch agent</p>
-                <label class="agent-search" hidden><span data-icon="search"></span><input id="agent-model-search" type="search" placeholder="Search models" aria-label="Search models"></label>
-                <div id="model-choice" class="agent-options" role="listbox" aria-label="Model for next turn"></div>
-                <p id="agent-model-empty" class="agent-setting-note" hidden>No matching models</p>
-                <p id="effective-model" class="agent-setting-note" hidden></p>
-                <label class="agent-setting">
-                  <span class="agent-setting-label">Permissions <small id="effective-permission" hidden></small></span>
-                  <select id="permission-mode" aria-label="Permission mode for next turn"></select>
-                </label>
-                <div class="agent-settings-feedback">
-                  <p id="agent-settings-status" role="status" hidden></p>
-                  <button id="retry-agent-settings" type="button" class="quiet" hidden>Retry</button>
-                </div>
-              </div>
-              <div id="effort-picker" class="agent-settings agent-options" role="listbox" aria-label="Effort for next turn" tabindex="-1" hidden></div>
-              <button id="open-existing-session" type="button" class="quiet existing-session-trigger" aria-label="Open existing session" title="Open existing session" aria-haspopup="dialog" hidden><span data-icon="history"></span><span>Open existing session</span></button>
-              <input id="image-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
-              <button id="attach-image" type="button" class="quiet icon-button" aria-label="Attach image" title="Attach image"><span data-icon="paperclip"></span></button>
-              <div id="composer-actions">
-                <button id="start" class="send" type="submit" aria-label="Send message" title="Send message"><span data-icon="send"></span></button>
-                <button id="stop" type="button" class="secondary" aria-label="Stop response" title="Stop response" hidden>■</button>
-              </div>
+              <button id="repository-git-status" class="repository-git-status" type="button" hidden><span data-icon="router"></span><span id="repository-git-label"></span></button>
             </div>
-            <button id="repository-git-status" class="repository-git-status" type="button" hidden><span data-icon="router"></span><span id="repository-git-label"></span></button>
           </form>
+          <div class="design-starts" role="group" aria-label="Document starters">
+            <button type="button" id="new-design">
+              <span class="starter-icon" data-icon="square-plus"></span>
+              <span>New design</span>
+              <span class="starter-arrow" data-icon="arrow"></span>
+            </button>
+            <button type="button" id="review-markdown" aria-haspopup="dialog">
+              <span class="starter-icon" data-icon="file"></span>
+              <span>Review Markdown</span>
+              <span class="starter-arrow" data-icon="arrow"></span>
+            </button>
+          </div>
           <div id="status" role="status"></div>
           <div id="folder-recovery" hidden><button id="refresh-folder" class="secondary" type="button">Refresh folder</button></div>
         </div>
@@ -561,7 +573,7 @@
           <div class="doc-view-actions">
             <button id="apply-preview" class="secondary" type="button" hidden>Review update</button>
             <button id="expand-doc" class="quiet" type="button" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button>
-            <button id="document-chat" class="quiet" type="button"><span data-icon="chat"></span>Show chat</button>
+            <button id="document-chat" class="quiet" type="button" aria-label="Show chat"><span data-icon="chat"></span>Chat</button>
             <button type="button" class="quiet" id="save-repository-document" aria-haspopup="dialog" aria-label="Save to repository" title="Save to repository" hidden>Save</button>
             <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button>
             <div class="history-control">
@@ -739,12 +751,17 @@
         </section>
         <div class="scroll">      <article>
         <header id="doc-title" tabindex="-1">
-
           <h1 id="artifact-title">Event delivery</h1>
-          <div class="metadata"><span data-icon="history"></span><span id="version"></span><button type="button" class="quiet citation-action" id="check-citations" aria-haspopup="dialog" aria-expanded="false" aria-controls="citation-check" hidden></button><span id="document-path" class="document-path" hidden></span></div>
-          <div id="document-context" class="document-context" hidden>
-            <div id="document-chats" class="document-chats" aria-label="Attached chats"></div>
-            <button id="new-chat-on-document" class="quiet document-context-action" type="button" aria-label="New chat on this document" title="Start another chat on this document"><span data-icon="plus"></span><span>New chat</span></button>
+          <div class="document-header-details">
+            <div class="metadata">
+              <span class="document-version"><span data-icon="history"></span><span id="version"></span></span>
+              <button type="button" class="quiet citation-action" id="check-citations" aria-haspopup="dialog" aria-expanded="false" aria-controls="citation-check" hidden></button>
+              <span id="document-path" class="document-path" hidden></span>
+            </div>
+            <div id="document-context" class="document-context" hidden>
+              <div id="document-chats" class="document-chats" role="group" aria-label="Attached chats"></div>
+              <button id="new-chat-on-document" class="quiet document-context-action" type="button" aria-label="New chat on this document" title="Start another chat on this document"><span data-icon="plus"></span><span>New chat</span></button>
+            </div>
           </div>
         </header>
         <section id="overview" tabindex="-1">
