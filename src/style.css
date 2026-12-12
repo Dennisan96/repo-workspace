@@ -774,19 +774,26 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 #comment-panel .change-heading-actions {margin-left:auto}
 #import-review-notes {color:var(--ref-ink)}
 .review-import-content {padding:14px 16px;font-size:13px}
-#review-import-paste label,.review-import-location {display:block;font-weight:560}
-#review-import-format,#review-import-version,.review-import-context {margin:5px 0 10px;color:var(--muted);font-size:12px}
-#review-import-format code {font:12px var(--mono);color:var(--ink)}
-#review-import-input {width:100%;padding:8px;border:1px solid var(--line);border-radius:var(--radius-md);resize:vertical}
-#review-import-items {display:grid;gap:8px}
-.review-import-card {padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-md);overflow-wrap:anywhere}
-.review-import-card h3 {margin:0 0 5px;font-size:12px;color:var(--muted)}
-.review-import-text,.review-import-quote {margin:0 0 8px;white-space:pre-wrap}
-.review-import-quote {padding-left:8px;border-left:2px solid var(--ref-border);color:var(--muted);font-size:12px}
-.review-import-location {font-size:12px}
-.review-import-location + select {display:block;width:100%;min-height:32px;margin-top:4px;padding:4px 6px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-elevated);color:var(--ink);font-size:12px}
-.review-import-match {margin:6px 0 0}
+#review-import-paste > label,.review-import-row label {font-weight:560}
+#review-import-paste p,#review-import-paste details,.review-import-context {margin-top:5px;color:var(--muted);font-size:12px}
+#review-import-paste summary {cursor:pointer}
+#review-import-paste code {font:12px var(--mono);color:var(--ink)}
+#review-import-paste details label {display:flex;align-items:center;gap:5px;margin-top:6px;color:var(--ink)}
+#review-import-items {display:grid;gap:12px}
+.review-import-card {min-width:0;padding:8px 12px 12px;border:1px solid var(--line);border-radius:var(--radius-md);overflow-wrap:anywhere}
+.review-import-row {display:flex;align-items:center;flex-wrap:wrap;gap:0 4px;font-size:12px}
+.review-import-row label {margin-right:auto}
+.review-import-card .quiet {color:var(--ref-ink)}
+.review-import-card .quiet:hover {background:var(--surface-subtle)}
+.review-import-card textarea {margin:2px 0 6px;background:var(--surface-doc);field-sizing:content;max-height:160px}
+.review-import-card textarea[id] {min-height:58px}
+.review-import-picker input {width:100%;margin:0 0 4px;font-size:12px}
+.review-import-card select {display:block;width:100%;min-height:32px;font-size:12px}
+.review-import-passages {margin-bottom:6px;max-height:min(180px,27dvh);overflow:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:var(--radius-sm);padding:4px}
+.review-import-passages .quiet {display:block;text-align:left;width:100%;color:var(--ink)}
 #review-import .existing-session-footer {flex-wrap:wrap;justify-content:flex-end}
+#review-import-add {background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+#review-import-add:hover:enabled {background:var(--accent-hover)}
 #review-import-status:not(:empty) {flex-basis:100%}
 #comment-threads {flex:1;min-height:0;overflow:auto;padding:14px 16px}
 .comment-group + .comment-group {margin-top:20px}
