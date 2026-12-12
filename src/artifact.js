@@ -31,7 +31,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let repo, doc, target='body', selected=new Set(), base, scopeGeneration=0
   let refreshQueue=Promise.resolve(), refreshPending=false, pushingRefresh=false
   let loaded=false
-  let reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
+  let reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null,position:null}
   let reviewStateDocId=null
   let historical=null, liveReading, closedReading, readingUpdate=false
   let diagramEditor
@@ -169,6 +169,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       feedbackPreviews:Array.isArray(stored?.feedbackPreviews) ? stored.feedbackPreviews : [],
       fieldDrafts:stored?.fieldDrafts && typeof stored.fieldDrafts==='object' ? {...stored.fieldDrafts} : {},
       panelState:stored?.panelState ?? null,
+      position:stored?.position ?? null,
     }
   }
   function getFieldDraft(key=target) { return reviewState.fieldDrafts?.[key] || null }
@@ -207,7 +208,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     for (const block of blocks) {
       const candidates=rematch ? documentRenderer.blocks.filter(({key})=>key===block.key) : []
-      const node=block.node.isConnected ? block.node : candidates.length===1 ? candidates[0].node : null
+      const node=block.node?.isConnected ? block.node : candidates.length===1 ? candidates[0].node : null
       if (node) {
         scroll.scrollTop+=node.getBoundingClientRect().top-block.top
         return
@@ -215,6 +216,42 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     if (scroll.scrollTop!==top) scroll.scrollTop=top
   }
+  // Persist a few visible blocks, not absolute pixels. Match only unique
+  // passages so a repeated or deleted paragraph cannot send us elsewhere.
+  function rememberReading() {
+    if (!doc?.doc_id || historical || !scroll.clientHeight || changeQueue.open || !comments.panel.hidden) return
+    const reading=captureReading()
+    if (!reading) return
+    const {top,height}=scroll.getBoundingClientRect()
+    const blocks=reading.blocks.filter(block=>block.key.length<=2048 &&
+      documentRenderer.blocks.filter(entry=>entry.key===block.key).length===1)
+      .sort((a,b)=>Math.abs(a.top-top-height/3)-Math.abs(b.top-top-height/3))
+      .slice(0,3).map(block=>({key:block.key,offset:block.top-top}))
+    const position=blocks.length ? {blocks} : null
+    if (JSON.stringify(position)!==JSON.stringify(reviewState.position)) saveReviewState({position})
+  }
+  function restorePosition() {
+    const saved=reviewState.position?.blocks
+    if (!Array.isArray(saved) || !scroll.clientHeight) return
+    const {top,height}=scroll.getBoundingClientRect()
+    const blocks=saved.filter(block=>Number.isFinite(block?.offset)).map(({key,offset})=>
+      ({key,node:null,top:top+Math.min(offset,height*0.7)}))
+    restoreReading({blocks,top:0,stages:new Map()},{rematch:true})
+  }
+  function resumeReading(review) {
+    if (historical) showVersion(null)
+    comments.closePeek()
+    comments.close(false)
+    if (changeQueue.open && (!review || !doc?.pending.length)) closeChanges()
+    if (!changeQueue.open) restorePosition()
+    if (review && doc?.pending.length) openChanges()
+    else {
+      if (review) setDocumentStatus('There are no pending changes on this design.')
+      $('body').focus({preventScroll:true})
+    }
+  }
+  scroll.addEventListener('scrollend',rememberReading,{signal})
+  window.addEventListener('pagehide',rememberReading,{signal})
   function keepReading(update) {
     if (readingUpdate) return update()
     const reading=captureReading()
@@ -390,6 +427,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (historical) showVersion(null)
     hideToolbar()
     review.hidden=true
+    rememberReading()
     closedReading ??= captureReading()
     root.classList.add('reviewing-changes')
     changeQueue.show(proposals)
@@ -586,6 +624,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!canApply()) return
     const switchedDoc=Boolean(result?.doc_id && doc?.doc_id && result.doc_id!==doc.doc_id)
     if (result?.doc_id && (switchedDoc || forceSwitch || reviewStateDocId!==result.doc_id)) {
+      if (switchedDoc) rememberReading()
       await loadReviewState(result.doc_id,canApply)
       if (!canApply()) return
     }
@@ -631,6 +670,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!selected.size && doc.initial_proposal_id) selected.add(doc.initial_proposal_id)
     if (firstSnapshot || !getFieldDraft(target)) selectField(target)
     render()
+    if (firstSnapshot) restorePosition()
     changeQueue.sync()
   }
   function draftProposalId() {
@@ -1691,7 +1731,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     get agentReviewReady(){return doc?.pending.some(proposal=>proposal.author &&
       proposal.author!=='You' && proposal.author!=='citation-upkeep') || false},
     get reviewingChanges(){return changeQueue.open},
-    openChanges,
+    openChanges,rememberReading,resumeReading,
     updateReferences(numbers) {
       const edited=reviewDraft?.feedbackId
       if (edited && !chat.pendingFeedback().some(item=>item.id===edited)) closeReview()
@@ -1718,6 +1758,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       return locateAnchor(referenceAnchor(reference))
     },
     get loaded(){return loaded},
+    get refreshed(){return refreshQueue},
     get exists() {return Boolean(doc)},
     get docId() {return doc?.doc_id || null},
     get viewedCitation() {return citationCheck.target},
@@ -1746,7 +1787,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); scopeGeneration++
       citationCheck.sync(null)
       refreshQueue=Promise.resolve()
-      reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null}
+      reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null,position:null}
       reviewStateDocId=null
       documentRenderer.reset()
       changeQueue.reset()
