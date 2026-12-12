@@ -721,23 +721,30 @@
         </section>
         <dialog id="review-import" class="existing-session-dialog" aria-labelledby="review-import-heading">
           <header class="existing-session-header">
-            <h2 id="review-import-heading" tabindex="-1">Import review notes</h2>
+            <div>
+              <h2 id="review-import-heading" tabindex="-1">Import review notes</h2>
+              <p id="review-import-version"></p>
+            </div>
             <button type="button" class="icon-button" id="review-import-close" aria-label="Close review import"><span data-icon="close"></span></button>
           </header>
           <div class="existing-session-content review-import-content">
             <section id="review-import-paste">
               <label for="review-import-input">Review notes</label>
-              <p id="review-import-format">Paste the excerpt after <code>Quote:</code> and the feedback after <code>Comment:</code> on a new line. Put <code>---</code> on its own line between notes. Omit <code>Quote:</code> for a whole-document comment.</p>
-              <textarea id="review-import-input" rows="8" aria-describedby="review-import-format" placeholder="Quote: Keep the dispatch record.&#10;Comment: Who owns the record?&#10;---&#10;Comment: Please include the rollout date."></textarea>
+              <p id="review-import-format">Paste feedback as written. You can edit, split and match comments to passages before queuing them in chat.</p>
+              <textarea id="review-import-input" rows="8" aria-describedby="review-import-format" placeholder="Priya: What backoff do we use between attempts?&#10;Leo: Please define a rollback trigger before we pilot."></textarea>
+              <details>
+                <summary>Using quotes or structured notes</summary>
+                <p>Put <code>Quote:</code> before an exact passage and <code>Comment:</code> before the feedback on a new line. Separate notes with <code>---</code> on its own line.</p>
+                <label><input type="checkbox" id="review-import-plain"> Keep field names as plain text</label>
+              </details>
             </section>
             <section id="review-import-triage" hidden>
-              <p id="review-import-version"></p>
               <div id="review-import-items"></div>
             </section>
           </div>
           <footer class="existing-session-footer">
             <p id="review-import-status" role="status"></p>
-            <button type="button" class="quiet" id="review-import-edit" hidden>Edit notes</button>
+            <button type="button" class="quiet" id="review-import-edit" hidden>Edit original</button>
             <button type="button" class="secondary" id="review-import-preview">Preview matches</button>
             <button type="button" class="secondary" id="review-import-add" hidden>Queue comments</button>
           </footer>

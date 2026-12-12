@@ -53,6 +53,30 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (prompt==='Draft the review proposal.') {
       tool('create_document',{operation_id:'review-import-first',title:'Delivery review',markdown:documentBody})
       reply='Created the document for teammate review.'
+    } else if (prompt==='Draft the retry policy.') {
+      const sections=Array.from({length:24},(_,i)=>'## Stage '+(i+1)+'\n\nRecord the result of stage '+(i+1)+'.')
+      const markdown=[...sections,'## Retries','A failed attempt is retried three times.','## Pilot','Run the check.','## Rollout','Run the check.'].join('\n\n')
+      tool('create_document',{operation_id:'policy',title:'Retry policy',markdown})
+      reply='Created the retry policy.'
+    } else if (prompt==='Revise the retry policy.') {
+      tool('suggest_changes',{operation_id:'revise',base_version_id:1,edits:[{target:'body',value:'## Retries\n\nDo not retry.'}]})
+      reply='Staged a revised policy.'
+    } else if (prompt.includes('Answer the policy questions.')) {
+      const ids=[...prompt.matchAll(/Comment ID: ([\w-]+)/g)].map(match=>match[1])
+      assert.equal(ids.length,2)
+      assert.notEqual(ids[0],ids[1])
+      const {comments}=tool('list_comments',{})
+      assert.equal(comments.length,2)
+      const [first,second]=ids.map(id=>comments.find(item=>item.comment_id===id).reference)
+      assert.equal(first.comment,'Priya: What backoff do we use between attempts?')
+      assert.equal(first.anchor.text,'A failed attempt is retried three times.')
+      assert.equal(first.anchor.review.version,1)
+      assert.equal(second.comment,'Leo: Please define a rollback trigger before we pilot.')
+      assert.equal(second.version,1)
+      assert.ok(!second.anchor)
+      tool('reply_to_comment',{operation_id:'backoff',comment_id:ids[0],reply:'Use exponential backoff.'})
+      tool('reply_to_comment',{operation_id:'rollback',comment_id:ids[1],reply:'Roll back if the pilot fails.'})
+      reply='Answered both policy questions.'
     } else if (prompt==='Answer the two follow-up questions in their threads.') {
       const {doc_id,comments}=tool('list_comments',{})
       const [resolved,reopened]=notes.slice(0,2).map(note=>comments.find(item=>item.reference.comment.startsWith(note)))
