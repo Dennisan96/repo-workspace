@@ -1502,6 +1502,82 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
 })
 
+test('rendered flow references preview and stage the same label as a full diagram in Chrome',{timeout:120_000},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-label-edit-')),repo=join(dir,'delivery')
+  const oldPath=process.env.PATH, oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser,server
+  try {
+    await mkdir(repo)
+    const harness=await readFile(new URL('./fixtures/diagram-operations.cjs',import.meta.url))
+    await writeFile(join(dir,'codex'),harness,{mode:0o700})
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=join(dir,'data')
+    server=await createServer({configFile:'vite.web.config.js',server:{port:0,strictPort:false,hmr:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const page=await browser.newPage({viewport:{width:1360,height:940},reducedMotion:'reduce'})
+    const errors=[]
+    page.on('pageerror',error=>errors.push(error.message))
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    await chooseWorkspacePath(page,repo)
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+    const button=(name,scope=page)=>scope.getByRole('button',{name,exact:true})
+    const send=async reply=>{
+      await button('Send message').click()
+      await page.getByText(reply,{exact:true}).waitFor()
+      await page.locator('#stop').waitFor({state:'hidden'})
+    }
+    const queue=page.getByRole('region',{name:'Review changes'})
+    const body=page.locator('#body')
+    const part=(id,scope=body)=>scope.locator('[data-diagram-element="'+id+'"]')
+    const labels=scope=>scope.locator('[data-diagram-element]').evaluateAll(parts=>
+      Object.fromEntries(parts.map(({dataset})=>[dataset.diagramElement,dataset.diagramLabel])))
+    await prompt.fill('Draft the delivery API flow.')
+    await send('Created the delivery API flow.')
+    await part('reply').waitFor()
+    const original=await labels(body)
+    assert.equal(original.reply,original.enqueue)
+    for (const [mode,id,label] of [
+      ['edge','reply','202 Accepted'],['full diagram','reply','202 Accepted'],['node','api','Delivery service'],
+    ]) {
+      await prompt.fill('Rename this to '+label+' using the '+mode+' path. ')
+      await part(id).locator('[data-diagram-anchor]').click()
+      await button('Add to chat').click()
+      assert.match(await prompt.inputValue(),/\[@\d+\]/)
+      await send('Staged '+mode+' for review.')
+      await button('Changes').click()
+      await part(id,queue.locator('.added')).waitFor()
+      assert.equal(await queue.getByRole('article').count(),1)
+      assert.deepEqual(await labels(queue.locator('.removed')),original)
+      assert.deepEqual(await labels(queue.locator('.added')),{...original,[id]:label})
+      const screenshots=process.env.DIAGRAM_OPERATIONS_SCREENSHOT_DIR
+      if (screenshots) {
+        await part(id,queue.locator('.added')).scrollIntoViewIfNeeded()
+        await page.screenshot({path:join(screenshots,'rename-'+mode+'.png')})
+      }
+      if (mode==='node') {
+        await button('Accept all',queue).click()
+        await button('Commit version',queue).click()
+        await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
+        await page.reload()
+        await part(id).waitFor()
+        assert.deepEqual(await labels(body),{...original,[id]:label})
+      } else {
+        await queue.getByRole('button',{name:/^Discard suggestion \d+$/}).click()
+        await queue.waitFor({state:'hidden'})
+      }
+    }
+    assert.deepEqual(errors,[])
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if (oldData===undefined) delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
 test('targeted diagram proposals survive a direct human canvas commit in Chrome', {timeout:120_000}, async () => {
   const dir=await mkdtemp(join(tmpdir(),'workspace-diagram-operations-'))
   const realClick=process.env.DIAGRAM_OPERATIONS_CLICK_REPO
