@@ -3361,11 +3361,16 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
       await page.waitForFunction(()=>window.chatFixtureFrames.some(({frame})=>
         frame.kind==='invalidate'&&frame.scope==='snapshot'))
     }
-    const durableDeadline=Date.now()+5_000
-    while (!(await read(peer)).chat.items.some(item=>item.text?.length>288*1024)) {
-      assert.ok(Date.now()<durableDeadline,'The overflowed frame never became durable.')
-      await new Promise(resolve=>setTimeout(resolve,50))
-    }
+    // A large delta triggers a snapshot notice before its SQLite write.
+    // Wait for the checkpoint covering that exact delta before reading it.
+    await peer.waitForFunction(()=>{
+      const frames=window.chatFixtureFrames
+      const notice=frames.find(({frame})=>frame.kind==='invalidate'&&frame.scope==='snapshot').frame
+      return frames.some(({frame})=>frame.kind==='checkpoint'&&frame.runId===notice.runId&&
+        frame.throughSeq>=notice.seq)
+    })
+    const hasLargeFrame=snapshot=>snapshot.chat.items.some(item=>item.text?.startsWith('Large frame ')&&item.text.length>288*1024)
+    assert.ok(hasLargeFrame(await read(peer)),'The checkpoint did not persist the overflowed frame.')
     assert.ok(await isolated.evaluate(()=>window.chatFixtureFrames.every(({frame})=>frame.scope==='catalog')))
 
     const hostPid=Number(await readFile(join(dir,'host-pid'),'utf8'))
@@ -3380,6 +3385,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit()).on('line',
     assert.equal(recovered.turn.state,'interrupted')
     assert.equal(recovered.turn.runId,before.turn.runId)
     assert.ok(recovered.chat.items.some(item=>item.text?.startsWith('Live partial.')))
+    assert.ok(hasLargeFrame(recovered),'The overflowed frame was lost after restart.')
     const duplicate=await peer.evaluate(async ({sessionId,request})=>{
       const {invoke}=await import('/src/transport.js')
       return invoke(request.command,{sessionId,...request.args})
