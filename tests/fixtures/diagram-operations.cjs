@@ -55,6 +55,57 @@ function call(name,args={},expectedError) {
 const parsed=body=>JSON.parse(body.split('```workspace-diagram\n')[1].split('\n')[0])
 const request=(version,op)=>({base_version_id:version,operation_id:op,operations})
 
+const delivery={id:'delivery',title:'Delivery API',nodes:[
+  {id:'caller',label:'Caller',kind:'external',position:[185,55]},
+  {id:'api',label:'API',kind:'service',position:[185,205]},
+  {id:'queue',label:'Queue',kind:'queue',position:[185,335]},
+],edges:[
+  {id:'request',from:'caller',to:'api',label:'POST'},
+  {id:'reply',from:'api',to:'caller',label:'Result',style:'dashed'},
+  {id:'enqueue',from:'api',to:'queue',label:'Result'},
+],groups:[{id:'service',label:'Internal',nodes:['api','queue']}],
+layout:{main_path:['request','enqueue'],return_edges:['reply']}}
+const deliveryBody=graph=>['Return a status after enqueue.','','```workspace-diagram',JSON.stringify(graph),'```'].join('\n')
+
+function renameReference(prompt) {
+  const doc=call('read_artifact')
+  const node=prompt.includes('Delivery service')
+  const full=prompt.includes('full diagram')
+  const kind=node?'node':'edge', id=node?'api':'reply', label=node?'Delivery service':'202 Accepted'
+  assert.ok(prompt.includes('diagram delivery, '+kind+' '+id))
+  assert.ok(prompt.includes('version 1'))
+  assert.equal(doc.fields.body,deliveryBody(delivery))
+  const expected=structuredClone(delivery)
+  expected[kind+'s'].find(item=>item.id===id).label=label
+  const args={doc_id:doc.doc_id,base_version_id:doc.version}
+  const edit={diagram_id:delivery.id,element_kind:kind,element_id:id,label}
+  const change=full?{diagram:expected}:{label_edit:edit}
+  const preview=full?{doc_id:doc.doc_id,...change}:{...args,...change}
+  const render=mcp('tools/call',{name:'preview_diagram',arguments:preview})
+  if (render.isError) throw Error(render.content[0].text)
+  assert.equal(render.content[1].mimeType,'image/png')
+  if (!full) {
+    const reference=mcp('tools/call',{name:'preview_diagram',arguments:{doc_id:doc.doc_id,diagram:expected}})
+    assert.ok(render.content[1].data===reference.content[1].data,'Targeted preview differs from full diagram')
+    call('preview_diagram',{...preview,label_edit:{...edit,element_kind:null}},/label_edit.element_kind/)
+    call('suggest_diagram',{...args,operation_id:'invalid',operations:{
+      diagram_id:delivery.id,edits:[{op:'update_edge',id:'reply',label}]
+    }},/update_edge.*label_edit/)
+  }
+  assert.deepEqual(call('read_artifact').pending,[])
+  const suggestion={...args,...change,operation_id:full?'rename-full':'rename-'+id}
+  const staged=call('suggest_diagram',suggestion)
+  assert.equal(staged.status,'pending')
+  assert.deepEqual(call('suggest_diagram',suggestion),staged)
+  const after=call('read_artifact')
+  assert.equal(after.fields.body,doc.fields.body)
+  assert.equal(after.pending.length,1)
+  const body=after.pending[0].edits[0].value
+  assert.deepEqual(parsed(body),expected)
+  if (!full) assert.equal(body,deliveryBody(expected))
+  return 'Staged '+(full?'full diagram':kind)+' for review.'
+}
+
 createInterface({input:process.stdin}).on('line',line=>{
   const {id,method,params}=JSON.parse(line)
   if (method==='initialize') send({id,result:{}})
@@ -64,7 +115,12 @@ createInterface({input:process.stdin}).on('line',line=>{
   try {
     const prompt=params.input[0].text
     let reply
-    if (prompt==='Draft Click’s shell completion flow.') {
+    if (prompt==='Draft the delivery API flow.') {
+      call('create_document',{title:'Delivery flow',operation_id:'draft-api',markdown:deliveryBody(delivery)})
+      reply='Created the delivery API flow.'
+    } else if (prompt.includes('Rename this to')) {
+      reply=renameReference(prompt)
+    } else if (prompt==='Draft Click’s shell completion flow.') {
       const tool=mcp('tools/list').tools.find(tool=>tool.name==='suggest_diagram')
       const variants=tool.inputSchema.properties.operations.properties.edits.items.oneOf
       assert.deepEqual(variants.map(variant=>variant.properties.op.const),
@@ -82,7 +138,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(render.content[1].mimeType,'image/png')
       assert.deepEqual(call('read_artifact',{doc_id:doc.doc_id}).pending,[])
       call('preview_diagram',{...previewArgs,base_version_id:2},/version changed/)
-      call('preview_diagram',{...previewArgs,diagram:graph},/either diagram or operations/)
+      call('preview_diagram',{...previewArgs,diagram:graph},/exactly one of diagram, label_edit, or operations/)
       call('suggest_diagram',{...args,operations:{...operations,edits:[
         ...operations.edits,{op:'reconnect_edge',id:'formatting',from:'absent',to:'format'},
       ]}},/unknown node/)
