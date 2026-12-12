@@ -400,6 +400,16 @@ fn call(
             let markdown = a["markdown"].as_str().unwrap_or("");
             if let Some((sid, run)) = session_run {
                 store::proposal_transaction(db, |tx| {
+                    // A retry may arrive on a different turn with a different tool
+                    // operation ID, even after the first creation committed.
+                    let request: Option<String> = tx.query_row(
+                        "SELECT json_extract(intent, '$.submission.userItem.designRequestId')
+                         FROM turn_runs WHERE session=? AND run=?",
+                        (sid, run),
+                        |row| row.get(0),
+                    )?;
+                    let design_op = request.map(|id| format!("design:{id}"));
+                    let op = design_op.as_deref().unwrap_or(op);
                     let doc_ids = session_store::session_doc_ids(tx, sid)?;
                     if let Some(existing) = store::find_proposal_doc(tx, author, op, &doc_ids)? {
                         return store::create_document_tx(
@@ -1325,6 +1335,34 @@ mod tests {
         let committed = super::call(&mut db, "codex", &request, TURN)?;
         assert!(committed["source"]["base_proposal_id"].is_null());
         assert_eq!(committed["source"]["base_version_id"], version);
+        Ok(())
+    }
+
+    #[test]
+    fn design_retries_reuse_one_document_across_turns() -> Result<()> {
+        let mut db = store::open(Path::new(":memory:"))?;
+        session_store::ensure_schema(&db)?;
+        let mut create = |run: &str, request: &str, body: &str| {
+            let intent = json!({"submission":{"userItem":{"designRequestId":request}}});
+            db.execute(
+                "INSERT INTO turn_runs VALUES (?, 'chat', ?, '{}', 0)",
+                (run, intent.to_string()),
+            )?;
+            super::call(
+                &mut db,
+                "codex",
+                &json!({"name":"create_document","arguments":{
+                    "operation_id":run,"title":"Delivery","markdown":body
+                }}),
+                Some(("chat", run)),
+            )
+        };
+        let first = create("first", "request", "Retry once.")?;
+        assert_eq!(create("retry", "request", "Retry once.")?, first);
+        assert!(create("conflict", "request", "Retry twice.").is_err());
+        let separate = create("next", "another", "Retry once.")?;
+        assert_ne!(separate["doc_id"], first["doc_id"]);
+        assert_eq!(session_store::session_doc_ids(&db, "chat")?.len(), 2);
         Ok(())
     }
 

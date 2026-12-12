@@ -16,7 +16,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
   const target=el('folder-target')
   const home=el('folder-home'), working=el('folder-working'), parent=el('folder-parent'), cancel=el('cancel-folder')
   const pathHint=path.placeholder
-  let listing, locationText='', loading=false, selecting=false, request=0
+  let listing, locationText='', loading=false, selecting=false, request=0, afterSelection
 
   function showMenu(open) {
     if (menu.hidden===open) trace('ui.folder_menu',{open})
@@ -24,6 +24,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
   }
 
   function close() {
+    afterSelection=null
     showMenu(false)
     request++
     if (dialog.open) dialog.close()
@@ -45,15 +46,17 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
       syncChooser()
     }
     if (selected) {
+      const resume=afterSelection
       close()
-      focusComposer()
+      if (root.isConnected) resume?.()
     } else if (root.isConnected) {
       returnFocus.focus()
     }
   }
 
-  function open() {
+  function open(resume=focusComposer) {
     if (trigger.disabled || dialog.open) return
+    afterSelection=resume
     const seen=new Set()
     const choices=[]
     for (const {id,folder} of records()) {
@@ -145,7 +148,7 @@ export function mountWorkspacePicker(root,{call,choose,currentFolder,records,foc
   }
 
   async function showChooser() {
-    close()
+    showMenu(false)
     if (!browserMode) return select({},el('status'),trigger)
     listing=undefined
     entries.replaceChildren()

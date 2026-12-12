@@ -180,7 +180,13 @@
       <section class="conversation" id="conversation-pane" aria-label="Agent chat">
         <h2 class="margin-heading">Margin notes</h2>
         <div class="chat-center">
-          <div class="greeting"><h1>What are we working on?</h1></div>
+          <div class="greeting">
+            <h1>What are we working on?</h1>
+            <div class="design-starts">
+              <button type="button" class="secondary" id="new-design"><span data-icon="square-plus"></span>New design</button>
+              <button type="button" class="secondary" id="review-markdown" aria-haspopup="dialog"><span data-icon="file"></span>Review Markdown</button>
+            </div>
+          </div>
           <div id="messages" aria-label="Conversation history" tabindex="0"></div>
           <div class="conversation-status">
             <div id="turn-state" role="status" hidden></div>
@@ -193,6 +199,9 @@
           </div>
           <div class="turn-recovery" hidden>
             <button id="review-model-retry" type="button" class="secondary" aria-haspopup="dialog">Choose model and retry…</button>
+          </div>
+          <div class="turn-recovery" hidden>
+            <button id="revise-design" type="button" class="secondary">Revise design request</button>
           </div>
           <div id="requests" aria-live="polite"></div>
           <div class="archived-session" id="archived-session" hidden>
