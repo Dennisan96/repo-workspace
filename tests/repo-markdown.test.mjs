@@ -612,6 +612,9 @@ test('sidebar returns to a long workspace design, draft reference and pending re
   await button('New agent session').click()
   await page.reload()
   await search.fill('Worker Proposal')
+  // A chat may still match the original name independently of the design.
+  assert.equal(await design.count(),0)
+  await search.fill('no such design or chat')
   await button('Clear search and filters').waitFor()
   await search.fill('regional dispatch')
   await design.waitFor()

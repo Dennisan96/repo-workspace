@@ -1607,7 +1607,7 @@ async function openWorkspace() {
     serverRecords.clear()
     for (const item of stored?.sessions || []) {records.push(item);serverRecords.add(item.id)}
     restoreSidebar(stored, requestedSidebarRevision)
-    newSession.disabled=compactNew.disabled=false
+    newSession.disabled=compactNew.disabled=searchSessions.disabled=false
     const preferredId=sessionStorage.getItem(activeSessionKey) || stored?.activeSession
     const active=records.find(record=>record.id===preferredId) || records.find(record=>!record.archivedAt)
     if (active) activate(active)
