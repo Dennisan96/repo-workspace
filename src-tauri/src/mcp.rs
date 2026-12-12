@@ -263,7 +263,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
             }));
             list.as_array_mut().unwrap().push(json!({
                 "name":"capture_code_evidence",
-                "description":"Capture Git-verified or working-copy code evidence from a file relative to the bound repository folder. Stores an immutable snapshot in the bound repository and returns its lines, provenance, and Markdown citations ready to embed in the document. Pass a short distinguishing summary whenever citing code so co-anchored references are identifiable at a glance.",
+                "description":"Read an authorized file relative to the session folder and compare it with Git HEAD. The app stores the entire file text, revision and selected range in its local SQLite database (workspace.sqlite), even for a one-line citation. Capture does not write repository files. Returns an evidence ID, a page of selected lines, commit or working-copy provenance, Markdown citations and a permalink when available. Include a short distinguishing summary. Use inspect_code_evidence for more lines.",
                 "annotations":{"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false},
                 "inputSchema":{"type":"object","required":["path"],"additionalProperties":false,"properties":{
                     "path":{"type":"string","minLength":1,"maxLength":1024,"description":"File path relative to the bound session folder (no leading slash, '..', or symlinks)."},
@@ -276,7 +276,7 @@ fn tools(workspace_available: bool, capture_available: bool) -> Value {
         }
         list.as_array_mut().unwrap().push(json!({
             "name":"inspect_code_evidence",
-            "description":"Inspect an immutable snapshot captured in the bound repository and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
+            "description":"Inspect the selected range of a snapshot in the app’s local SQLite database for the bound repository and obtain Markdown citations for the observed source or a proposal that uses it as context. For a continuation, pass nextLine as from_line.",
             "annotations":{"readOnlyHint":true,"openWorldHint":false},
             "inputSchema":{"type":"object","required":["id"],"additionalProperties":false,"properties":{
                 "id":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"The exact Code evidence ID from the user's reference."},

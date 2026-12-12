@@ -610,6 +610,59 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     referencesChanged()
     insertReference(editor,reference.number,range)
   }
+  function captureResult(item) {
+    const {calls,document:hasDocument,preview}=item.captureFailure
+    const card=node('section','chat-item capture-result')
+    card.dataset.chatItem=item.id
+    card.dataset.run=item.turnRunId
+    card.setAttribute('aria-label','Citation capture')
+    const heading=node('strong','',calls.some(call=>call.later) ? 'Review source captures' : 'Citation unavailable')
+    heading.prepend(graphIcon('alert'))
+    card.append(heading)
+    for (const {path,reason,later} of calls) {
+      const line=node('div','capture-reason')
+      const detail=reason?.trim().replace(/\s+/g,' ')
+      line.append(node('code','',path || 'Source unknown'),' · ',
+        !detail ? 'No reason provided.' : detail.length>240 ? detail.slice(0,240)+'…' : detail)
+      if (later) line.append(' A later capture of this file succeeded. Check the cited lines.')
+      card.append(line)
+    }
+    const result=hasDocument ? 'A saved draft was available in Document.' : 'No editable draft was saved.'
+    card.append(node('div','',(preview ? 'Diagram preview generated. ' : '')+result+
+      ' Treat claims without supporting evidence as unverified.'))
+    const actions=node('div','capture-actions')
+    const message=node('div','capture-next','Review your follow-up before sending.')
+    message.setAttribute('role','status')
+    const revise=node('button','secondary','Revise request')
+    const skip=node('button','secondary','Continue without citation')
+    const stop=node('button','quiet','Stop here')
+    const continuation='Continue without the missing citation. Do not retry capture or use other sources. Preserve existing work and leave repository files unchanged. Omit unsupported claims or mark them as unverified.'
+    function edit(text) {
+      if (prompt.readOnly || item.turnRunId!==turn?.runId || activeTurn(turn)) return
+      if (text && !prompt.value.includes(text)) {
+        prompt.value+=(prompt.value ? '\n\n' : '')+text
+        updatePrompt()
+      }
+      prompt.focus()
+      message.textContent='Review your draft, then choose Send message.'
+    }
+    revise.onclick=()=>{
+      const request=entries.get(item.turnRunId)
+      // Never transplant attachment numbers into a different draft.
+      const original=request?.references?.length ? 'Revise my previous request as follows. ' : request?.displayText ?? request?.text
+      edit(prompt.value ? '' : original)
+    }
+    skip.onclick=()=>edit(continuation)
+    stop.onclick=()=>{
+      actions.hidden=true
+      message.textContent='Stopped here. No follow-up sent.'
+      prompt.focus()
+    }
+    actions.append(revise,skip,stop)
+    card.append(actions,message)
+    return card
+  }
+
   const items=()=>Array.from(entries.values())
   function paint(frameTime=undefined) {
     if (paintFrame) cancelAnimationFrame(paintFrame)
@@ -635,6 +688,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     toolHistory.reconcile(visible,item=>{
       const {id}=item
       let card=cards.get(id)
+      if (item.captureFailure) {
+        if (!card) {
+          card=captureResult(item)
+          cards.set(id,card)
+        }
+        return card
+      }
       if (item.kind==='visual') {
         if (!card) {
           card=visuals.create(item)
@@ -917,7 +977,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const {chat,turn:nextTurn}=snapshot
     const firstSnapshot=revision===undefined
     const beforeHandoff=nativeHandoff, beforeDocument=documentOnly, beforeRemote=remote
-    const parentItems=chat.items.filter(item=>item.kind!=='subagent' && !item.childId)
+    const parentItems=chat.items.filter((item,index)=>{
+      if (item.kind==='subagent' || item.childId) return false
+      // The capture result explains this stop in place of the generic notice.
+      return !(item.kind==='notice' && item.text==='Turn stopped.' &&
+        chat.items[index+1]?.captureFailure && item.id===chat.items[index+1].turnRunId+':error')
+    })
     revision=snapshot.revision
     nativeHandoff=snapshot.nativeHandoff===true
     const previous=turn
@@ -1112,6 +1177,13 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     for (const remove of attachmentList.querySelectorAll('button')) remove.disabled=prompt.readOnly || imagePending
     queueBinding=binding
     const locked=queueMutation || imagePending || !enabled
+    for (const result of list.querySelectorAll('.capture-result')) {
+      const current=result.dataset.run===turn?.runId && !activeTurn(turn) && !reviewDelivery
+      result.toggleAttribute('data-current',current)
+      for (const button of result.querySelectorAll('button')) {
+        button.disabled=locked || prompt.readOnly || Boolean(connectionProblem || submission)
+      }
+    }
     for (const control of queueItems.querySelectorAll('button,textarea')) control.disabled=locked
     for (const steer of queueItems.querySelectorAll('[data-queue-action="steer"]')) {
       const item=queue.find(item=>item.id===steer.closest('.queue-item').dataset.id)

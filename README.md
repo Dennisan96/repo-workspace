@@ -121,9 +121,15 @@ After sharing a comment, open its marker or find it in **Comments**. Choose **Re
 
 ## Cite repository code
 
-After selecting the session folder, choose **Attach code evidence** in the composer and inspect a file by its path relative to that folder. Leave the line fields empty to attach the whole file, enter a line range, or choose a matching line for a symbol. **Add to question** inserts an attachment at the cursor. Ask the agent to cite that evidence in the document.
+Select the session folder and ask in chat, for example, “Draft a delivery design in Document. Cite only lines 3–6 of `src/delivery.js` for the current handler. Leave repository files unchanged.” Use a path relative to that folder. You can also name a symbol or ask for the whole file.
 
-The agent can inspect the captured lines with `inspect_code_evidence` and copy its Markdown citation into a draft. The citation records the inspected Git commit when the file matches it, or identifies a working-copy snapshot. A proposed change can link to the existing source it would affect. Select a source number to see the captured lines, then choose **Check source** to compare them with the working tree. Choose **Open code evidence** for the full passage and its provenance. The saved capture stays available if the original file, Git revision, or session folder becomes unavailable.
+**A range citation retains the entire source file locally.** `capture_code_evidence` reads the working file and compares its bytes with Git `HEAD`. Repo Workspace saves the full text, revision, selected range and any symbol or summary in `workspace.sqlite` in the app’s data directory, associated with the selected folder. Capture leaves repository files unchanged. Only request capture for files you’re comfortable retaining in full.
+
+The tool returns an evidence ID, a page of the selected lines, revision and provenance, Markdown citations and a permalink when available. The agent can request additional pages within the range with `inspect_code_evidence`. A match with `HEAD` pins the citation to that commit. **Working copy** identifies a snapshot whose bytes could not be verified against that commit, including uncommitted edits.
+
+A proposed change can cite existing source as context. Select a source number to see the captured lines, then choose **Check source** to compare them with the working tree. Choose **Open code evidence** for the full passage and its provenance. The saved capture stays available if the original file, Git revision, or session folder becomes unavailable.
+
+If capture fails, the turn shows the affected source and any reported reason. A diagram preview alone leaves no editable document. **Stop here** leaves your work in place. **Revise request** and **Continue without citation** prepare a message for you to review before sending. Without that citation, omit or flag any unsupported claims as unverified.
 
 Choose the source count beside the version to compare that committed version’s citations with the working tree. Older documents with portable citation links may show **Check sources**. Expand the results for individual statuses and excerpts. Exact matches at new locations are marked **Moved**. Review the surrounding code to validate a claim, and choose **Check again** after editing the source.
 

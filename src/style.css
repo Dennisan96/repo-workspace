@@ -409,6 +409,14 @@ h1,h2,h3,p,figure {margin:0}
 .tool-history-row-status {flex:none;font:11px/1.4 var(--mono)}
 .tool-history-row-status svg {width:14px;height:14px;vertical-align:-.2em}
 .tool-history-output {max-height:180px;overflow:auto;margin:2px 0 5px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-subtle);font:11px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.chat-item.capture-result {padding:12px 14px;border:1px solid var(--rim);border-radius:var(--radius-md);background:var(--surface-subtle);font-size:13px}
+.capture-result strong {display:flex;align-items:center;gap:7px;color:var(--status-warn)}
+.capture-result strong svg {width:15px;height:15px}
+.capture-reason {margin:4px 0;color:var(--ink-soft)}
+.capture-reason code {font:12px/1.5 var(--mono);color:var(--ink)}
+.capture-actions {display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}
+.capture-next {font-size:12px;color:var(--muted)}
+.capture-result:not([data-current]) :is(.capture-actions,.capture-next) {display:none}
 .approval pre {white-space:pre-wrap}
 #turn-state,#turn-message,#requests {width:min(100%,730px);flex:none}
 #turn-state,#turn-message {padding:3px 8px 7px;color:var(--muted);font-size:12px}

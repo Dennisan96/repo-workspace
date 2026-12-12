@@ -719,6 +719,17 @@ fn stream(items: &mut Items, current: &mut MessageStream, event: &Value, out: &m
                         .as_deref()
                         .and_then(|text| serde_json::from_str::<Value>(text).ok())
                     {
+                        if block.name == "mcp__workspace_artifacts__capture_code_evidence" {
+                            items.update_activity(
+                                &block.id,
+                                "Working",
+                                ActivityDetails {
+                                    capture_path: string(&input["path"]),
+                                    ..Default::default()
+                                },
+                                out,
+                            );
+                        }
                         items.refine_activity_label(
                             &block.id,
                             tool_activity_label(&block.name, &input),
@@ -937,6 +948,9 @@ fn assistant(items: &mut Items, message: &Value, out: &mut Vec<Action>) {
                             detail: &detail,
                             output: has_input.then_some(""),
                             label: Some(tool_activity_label(name, input)),
+                            capture_path: string(&input["path"]).filter(|_| {
+                                name == "mcp__workspace_artifacts__capture_code_evidence"
+                            }),
                         },
                         out,
                     );

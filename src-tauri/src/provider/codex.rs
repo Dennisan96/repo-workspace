@@ -1456,7 +1456,12 @@ fn web_activity_label(item: &Value) -> ActivityLabel {
 
 fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
     let Some(id) = string(&i["id"]) else { return };
+    let capture = i["type"] == "mcpToolCall"
+        && i["server"] == "workspace_artifacts"
+        && i["tool"] == "capture_code_evidence";
     let state = match i["status"].as_str() {
+        _ if capture && (i["result"]["isError"] == true || !i["error"].is_null()) => "Failed",
+        Some("denied" | "rejected") if capture => "Declined",
         Some("inProgress" | "in_progress" | "generating") => "Working",
         _ if i["success"] == false => "Failed",
         Some("failed" | "errored") => "Failed",
@@ -1519,6 +1524,7 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
                     detail: &detail,
                     output: i["aggregatedOutput"].as_str(),
                     label: Some(label),
+                    ..Default::default()
                 },
                 out,
             );
@@ -1590,6 +1596,7 @@ fn item(items: &mut Items, i: &Value, completed: bool, out: &mut Vec<Action>) {
             title: title.as_deref(),
             detail: &detail,
             label: Some(label),
+            capture_path: string(&i["arguments"]["path"]).filter(|_| capture),
             ..Default::default()
         },
         out,

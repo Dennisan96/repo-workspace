@@ -3306,6 +3306,70 @@ pub fn update_with_output(
     Ok(())
 }
 
+// Attach a durable result to this turn, even when the provider stops without
+// an answer. Keep full provider output in the original activity.
+fn capture_result(db: &Connection, session: &str, snapshot: &mut Snapshot) -> Result<()> {
+    let turn = snapshot.turn.as_ref().context("Missing turn")?;
+    let prefix = format!("{}:", turn.run_id);
+    let items = snapshot.chat["items"]
+        .as_array_mut()
+        .context("Missing chat items")?;
+    let mut later_captures = HashSet::new();
+    let mut failed = Vec::new();
+    for item in items.iter().rev().filter(|item| {
+        item["kind"] == "activity"
+            && item["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&prefix))
+            && ((item["title"] == "capture_code_evidence"
+                && item["detail"] == "workspace_artifacts")
+                || item["title"] == "mcp__workspace_artifacts__capture_code_evidence")
+    }) {
+        let path = item["capturePath"].as_str();
+        match item["state"].as_str() {
+            Some("Done") => later_captures.extend(path),
+            Some("Declined" | "Failed") => {
+                let reason = item["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .find_map(|part| part["text"].as_str())
+                    .or_else(|| item["output"].as_str())
+                    .map(|text| text.trim().chars().take(241).collect::<String>());
+                // The same file can be captured later with a different range.
+                // Never infer that the original claim has been verified.
+                let later = path.is_some_and(|path| later_captures.contains(path));
+                failed.push(json!({"path":path,"reason":reason,"later":later}));
+            }
+            _ => {}
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    failed.reverse();
+    let document = match turn_doc_id(db, session, &turn.run_id)? {
+        Some(id) => !store::can_create_artifact_in(db, &id)?,
+        None => false,
+    };
+    let preview: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM preview_receipts WHERE session=? AND run=?)",
+        params![session, turn.run_id],
+        |row| row.get(0),
+    )?;
+    items.push(json!({
+        "id":format!("{prefix}capture-result:{}", new_id(db)?),"kind":"notice","turnRunId":turn.run_id,
+        "captureFailure":{"calls":failed,"document":document,"preview":preview}
+    }));
+    crate::session_followup::pause(
+        db,
+        session,
+        "A source capture failed. Review your queued messages before resuming.",
+    )?;
+    Ok(())
+}
+
 fn update_turn(
     tx: &rusqlite::Transaction<'_>,
     session: &str,
@@ -3334,6 +3398,9 @@ fn update_turn(
     // also covers a host closing between the MCP write and provider delivery.
     if !snapshot.active() {
         crate::chat_visuals::attach(tx, session, snapshot)?;
+        if previous.active() {
+            capture_result(tx, session, snapshot)?;
+        }
     }
     let turn = snapshot.turn.as_ref().context("No agent turn to update.")?;
     if !turn.state.active() {

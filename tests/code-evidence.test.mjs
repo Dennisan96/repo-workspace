@@ -167,6 +167,7 @@ test('a question and document keep captured code when Git advances or the source
 
     await openFromPreview(page,dirty)
     await modal.getByText('Showing the code captured for this citation.',{exact:false}).waitFor()
+    await modal.getByText(/Working copy · Snapshot/).waitFor()
     await modal.getByText('const RETRY_LIMIT = 5',{exact:true}).waitFor()
     await modal.getByRole('button',{name:'Close code evidence'}).click()
     await page.getByText('3 attached references',{exact:true}).click()
@@ -225,7 +226,7 @@ test('a question and document keep captured code when Git advances or the source
   }
 })
 
-const autonomousHarness=String.raw`#!/usr/bin/env node
+const agentSetup=String.raw`#!/usr/bin/env node
 const assert=require('node:assert/strict')
 const {createInterface}=require('node:readline')
 const {spawnSync}=require('node:child_process')
@@ -246,7 +247,9 @@ function call(name,args){
   if(result.isError) throw Error(result.content[0].text)
   return JSON.parse(result.content[0].text)
 }
+`
 
+const autonomousHarness=agentSetup+String.raw`
 createInterface({input:process.stdin}).on('line',line=>{
   const {id,method}=JSON.parse(line)
   if(method==='initialize')send({id,result:{}})
@@ -255,7 +258,10 @@ createInterface({input:process.stdin}).on('line',line=>{
   if(method==='turn/start'){
     try {
       const tools=mcp('tools/list',{}).tools
-      assert.ok(tools.some(tool=>tool.name==='capture_code_evidence'))
+      const tool=tools.find(tool=>tool.name==='capture_code_evidence')
+      assert.match(tool.description,/entire file text.*local SQLite/)
+      assert.match(tool.description,/does not write repository files/)
+      assert.equal(tool.annotations.readOnlyHint,false)
       assert.equal(mcp('tools/call',{name:'capture_code_evidence',arguments:{path:'../../outside.txt'}}).isError,true)
       assert.equal(mcp('tools/call',{name:'capture_code_evidence',arguments:{path:'external.js'}}).isError,true)
       const committed=call('capture_code_evidence',{
@@ -463,6 +469,214 @@ test('agents capture code evidence autonomously and export portable citations to
     await modal.getByText('src/local-draft.js:1–3',{exact:false}).waitFor()
     await modal.locator('.code-evidence-row.selected').getByText(/Math\.min\(30_000, attempt \* 1000\)/).waitFor()
     await modal.getByRole('button',{name:'Close code evidence'}).click()
+  } finally {
+    await browser?.close()
+    await server?.close()
+    process.env.PATH=oldPath
+    if(oldData===undefined)delete process.env.REPO_WORKSPACE_WEB_DATA
+    else process.env.REPO_WORKSPACE_WEB_DATA=oldData
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+const recoveryHarness=agentSetup+String.raw`
+const file='src/delivery.js'
+createInterface({input:process.stdin}).on('line',line=>{
+  const {id,method,params}=JSON.parse(line)
+  if(method==='initialize')send({id,result:{}})
+  if(method==='skills/list')send({id,result:{data:[]}})
+  if(method==='thread/start'||method==='thread/resume')send({id,result:{thread:{id:thread}}})
+  if(method!=='turn/start')return
+  const prompt=params.input[0].text
+  const turnId='capture-turn'
+  const emit=(method,item)=>send({method,params:{threadId:thread,turnId,item}})
+  const tool=(id,tool,args,completion)=>{
+    const data={id,type:'mcpToolCall',server:'workspace_artifacts',tool}
+    emit('item/started',{...data,status:'inProgress',arguments:args})
+    emit('item/completed',{...data,...completion})
+  }
+  const finish=status=>send({method:'turn/completed',params:{threadId:thread,turn:{id:turnId,status}}})
+  send({id,result:{turn:{id:turnId}}})
+  try {
+    const capture=()=>{
+      const args={path:file,start_line:2,end_line:4}
+      const result=mcp('tools/call',{name:'capture_code_evidence',arguments:args})
+      assert.ok(!result.isError)
+      tool('captured','capture_code_evidence',args,{status:'completed',result})
+      return JSON.parse(result.content[0].text)
+    }
+    if(prompt.includes('Continue without the missing citation.')){
+      assert.match(prompt,/Do not retry capture or use other sources/)
+      assert.match(prompt,/mark them as unverified/)
+      call('create_document',{title:'Proposed delivery',operation_id:'no-citations',
+        markdown:'Propose bounded retries. **Unverified** — current retry behavior needs review.'})
+      emit('item/completed',{id:'reply',type:'agentMessage',text:'Saved the proposal without a citation.'})
+      return finish('completed')
+    }
+    if(prompt.includes('Corrected range')){
+      const args={path:file,start_line:12,end_line:15}
+      const result=mcp('tools/call',{name:'capture_code_evidence',arguments:args})
+      assert.equal(result.isError,true)
+      tool('range','capture_code_evidence',args,{status:'failed',result})
+      capture()
+      return finish('completed')
+    }
+    if(prompt.includes('Authorized')){
+      const evidence=capture()
+      assert.equal(evidence.provenance,'verified_at_capture')
+      assert.equal(evidence.lines.length,3)
+      assert.ok(!JSON.stringify(evidence).includes('outside-range'))
+      call('create_document',{title:'Delivery',operation_id:'delivery',
+        markdown:'The handler schedules a delivery. '+evidence.citation})
+      return finish('completed')
+    }
+    if(prompt.includes('additional')){
+      const args={path:'../outside.js'}
+      const result=mcp('tools/call',{name:'capture_code_evidence',arguments:args})
+      assert.equal(result.isError,true)
+      tool('denied','capture_code_evidence',args,{status:'completed',result})
+      return finish('completed')
+    }
+    if(prompt.includes('Partial')){
+      const evidence=capture()
+      call('create_document',{title:'Partial design',operation_id:'partial',
+        markdown:'A delivery is scheduled. '+evidence.citation})
+      tool('blocked','capture_code_evidence',{path:'notes.md'},{status:'declined'})
+      return finish('interrupted')
+    }
+    const args={diagram:{id:'delivery',title:'Delivery flow',nodes:[{id:'send',label:'Send delivery'}],edges:[]}}
+    const result=mcp('tools/call',{name:'preview_diagram',arguments:args})
+    assert.ok(!result.isError,result.content[0].text)
+    tool('preview','preview_diagram',args,{status:'completed',result})
+    tool('blocked','capture_code_evidence',{path:file},{status:'failed',error:{message:'Automatic review declined this capture.'}})
+    finish('interrupted')
+  } catch(error){
+    emit('item/completed',{id:'error-message',type:'agentMessage',text:error.message})
+    finish('failed')
+  }
+})
+`
+
+test('citation capture keeps a clean tree and offers explicit recovery after a blocked preview or partial draft',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'workspace-citation-'))
+  const repo=join(dir,'repo'),data=join(dir,'data'),file='src/delivery.js'
+  const git=(...args)=>execFileSync('git',['-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null',...args],{cwd:repo,encoding:'utf8'}).trim()
+  const sql=query=>execFileSync('sqlite3',['-cmd','.timeout 5000',join(data,'workspace.sqlite'),query],{encoding:'utf8'}).trim()
+  const screenshots=process.env.REPO_WORKSPACE_CODE_EVIDENCE_SCREENSHOTS
+  const oldPath=process.env.PATH,oldData=process.env.REPO_WORKSPACE_WEB_DATA
+  let browser,server
+  try {
+    const source="// outside-range\nexport function deliver() {\n  return 'scheduled'\n}\n"
+    await mkdir(join(repo,'src'),{recursive:true})
+    await writeFile(join(repo,file),source)
+    await writeFile(join(repo,'notes.md'),'Separate document.\n')
+    await writeFile(join(dir,'outside.js'),'Outside the session.\n')
+    await writeFile(join(dir,'codex'),recoveryHarness,{mode:0o700})
+    git('init','--quiet')
+    git('add','.')
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--quiet','-m','Delivery')
+    const commit=git('rev-parse','HEAD')
+    const checkTree=()=>{
+      assert.equal(git('status','--porcelain'),'')
+      assert.equal(git('diff','HEAD'),'')
+      assert.equal(git('rev-parse','HEAD'),commit)
+    }
+    process.env.PATH=dir+':'+oldPath
+    process.env.REPO_WORKSPACE_WEB_DATA=data
+    server=await createServer({configFile:'vite.web.config.js',server:{port:5197,strictPort:false},logLevel:'error'})
+    await server.listen()
+    browser=await chromium.launch({channel:'chrome'})
+    const desktop={width:1400,height:900}
+    const page=await browser.newPage({viewport:desktop})
+    page.setDefaultTimeout(18000)
+    await page.goto('http://127.0.0.1:'+server.httpServer.address().port)
+    const message=page.getByRole('textbox',{name:'Message'})
+    const submit=page.getByRole('button',{name:'Send message'})
+    const ask=async text=>{await message.fill(text);await submit.click()}
+    const notice=page.locator('.capture-result[data-current]')
+    await chooseWorkspacePath(page,repo)
+    const initial='Preview a delivery design. Cite only src/delivery.js and leave files unchanged.'
+    await ask(initial)
+    await notice.getByText('Automatic review declined this capture.',{exact:false}).waitFor()
+    await notice.getByText(file,{exact:true}).waitFor()
+    assert.match(await notice.innerText(),/Diagram preview generated.*No editable draft/)
+    await page.locator('.tool-image-shortcut button').waitFor()
+    assert.equal(sql('SELECT count(*) FROM code_evidence'),'0')
+    assert.equal(sql('SELECT count(*) FROM doc_versions'),'0')
+    checkTree()
+    for(const [label,size] of [['desktop',desktop],['compact',{width:420,height:740}]]){
+      await page.setViewportSize(size)
+      await notice.scrollIntoViewIfNeeded()
+      const box=await notice.boundingBox()
+      assert.ok(box.x>=0 && box.x+box.width<=size.width)
+      assert.ok(await notice.evaluate(el=>el.scrollWidth<=el.clientWidth))
+      if(screenshots)await page.screenshot({path:join(screenshots,'capture-'+label+'.png')})
+    }
+    await notice.getByRole('button',{name:'Stop here'}).click()
+    await notice.getByText('Stopped here. No follow-up sent.').waitFor()
+    assert.equal(await message.inputValue(),'')
+    await page.reload()
+    await notice.getByRole('button',{name:'Revise request'}).click()
+    assert.equal(await message.inputValue(),initial)
+    await message.fill('Preserve my draft.')
+    await notice.getByRole('button',{name:'Revise request'}).click()
+    assert.equal(await message.inputValue(),'Preserve my draft.')
+    await notice.getByRole('button',{name:'Continue without citation'}).click()
+    assert.match(await message.inputValue(),/^Preserve my draft\.\n\nContinue without.*unverified\.$/)
+    assert.equal(sql('SELECT count(*) FROM turn_runs'),'1')
+    await page.setViewportSize(desktop)
+    await submit.click()
+    await page.getByRole('heading',{name:'Proposed delivery'}).waitFor()
+    await page.locator('#body').getByText('Unverified',{exact:true}).waitFor()
+    await page.reload()
+    await page.getByText('Saved the proposal without a citation.').waitFor()
+    await page.locator('.capture-result').getByText(file,{exact:true}).waitFor()
+    assert.equal(await notice.count(),0)
+    assert.equal(sql('SELECT count(*) FROM code_evidence'),'0')
+    checkTree()
+
+    await ask('Check an additional file outside the workspace.')
+    await notice.getByText('../outside.js',{exact:true}).waitFor()
+    assert.match(await notice.innerText(),/relative to the session folder/)
+    await page.getByRole('heading',{name:'Proposed delivery'}).waitFor()
+    assert.match(await notice.innerText(),/saved draft was available in Document/)
+    assert.equal(sql('SELECT count(*) FROM code_evidence'),'0')
+    checkTree()
+
+    await page.getByRole('button',{name:'New agent session'}).click()
+    await chooseWorkspacePath(page,repo)
+    await ask('Authorized capture of src/delivery.js lines 2–4.')
+    await page.getByRole('heading',{name:'Delivery',exact:true}).waitFor()
+    const saved=JSON.parse(sql('SELECT snapshot FROM code_evidence'))
+    assert.equal(saved.source.path,file)
+    assert.equal(saved.source.text,source)
+    assert.equal(saved.source.revision.commit,commit)
+    assert.deepEqual([saved.startLine,saved.endLine],[2,4])
+    assert.equal(await notice.count(),0)
+    const link=page.getByRole('button',{name:/Source 1, src\/delivery\.js:2–4/})
+    await openFromPreview(page,link)
+    const modal=page.getByRole('dialog',{name:'Code evidence',exact:true})
+    await modal.getByText('Git commit '+commit,{exact:false}).waitFor()
+    assert.equal(await modal.locator('.code-evidence-row.selected').count(),3)
+    await modal.getByRole('button',{name:'Close code evidence'}).click()
+    checkTree()
+
+    await page.getByRole('button',{name:'New agent session'}).click()
+    await chooseWorkspacePath(page,repo)
+    await ask('Partial design. Capture only src/delivery.js.')
+    await notice.getByText('notes.md',{exact:true}).waitFor()
+    assert.match(await notice.innerText(),/No reason provided\./)
+    assert.match(await notice.innerText(),/draft.*Document/)
+    await page.getByRole('heading',{name:'Partial design'}).waitFor()
+    await link.waitFor()
+    assert.doesNotMatch(await notice.innerText(),/later capture/)
+    if(screenshots)await page.screenshot({path:join(screenshots,'capture-partial.png')})
+    await ask('Corrected range for delivery.js after a line number error.')
+    await notice.getByText(/later capture of this file succeeded/).waitFor()
+    assert.match(await notice.innerText(),/Check the cited lines/)
+    await link.waitFor()
+    assert.equal(sql('SELECT count(*) FROM code_evidence'),'1')
+    checkTree()
   } finally {
     await browser?.close()
     await server?.close()
