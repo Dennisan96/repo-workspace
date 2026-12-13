@@ -1,3 +1,4 @@
+import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
@@ -203,7 +204,7 @@ else {
       await queue.waitFor({state:'hidden'})
     }
     const save=async page=>{
-      await getButton(page,'Save to repository').click()
+      await openDocumentAction(page,'Save to repository')
       return page.locator('#repository-save')
     }
     const closeSave=page=>getButton(page,'Close repository save').click()
@@ -216,13 +217,13 @@ else {
     const initialChat=getButton(page,'Retry worker design Codex')
     assert.equal(await initialChat.getAttribute('aria-current'),'true')
     assert.equal(await initialChat.locator('small').textContent(),'Codex')
-    assert.equal(await page.locator('#document-path').textContent(),relative)
+    assert.equal(await page.locator('#document-path').getAttribute('title'),relative)
     assert.equal(await page.locator('[data-diagram-element="worker"]').getAttribute('data-diagram-label'),'Retry worker')
     assert.equal(await page.getByRole('link',{name:'Captured source'}).getAttribute('href'),href)
     await getButton(page,'Version history').click()
     await page.getByRole('button',{name:/^Version 1/}).waitFor()
     await getButton(page,'Version history').click()
-    await getButton(page,'Export to Google Docs').click()
+    await openDocumentAction(page,'Export to Google Docs')
     await page.getByText('Retry worker design · Version 1',{exact:true}).waitFor()
     await getButton(page,'Close copy dialog').click()
     let dialog=await save(page)
@@ -652,7 +653,7 @@ test('sidebar returns to a long workspace design, draft reference and pending re
   await getButton(queue,'Accept all').click()
   await getButton(queue,'Commit version').click()
   await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
-  await button('Edit Markdown').click()
+  await openDocumentAction(page,'Edit Markdown')
   const editor=page.getByRole('dialog',{name:'Edit Markdown',exact:true})
   await editor.getByLabel('Document title').fill('Regional dispatch plan')
   await editor.getByLabel('Markdown source').fill(Array.from({length:50},(_,i)=>
@@ -1086,7 +1087,7 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     assert.equal(await readFile(path,'utf8'),source('three'))
 
     await page.setViewportSize({width:390,height:780})
-    await getButton(page,'Save to repository').click()
+    await openDocumentAction(page,'Save to repository')
     const save=page.getByRole('dialog',{name:'Save to repository'})
     await getButton(save,'Review diff').click()
     const diff=save.getByRole('region',{name:'Markdown diff'})
@@ -1152,7 +1153,7 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     await picker.getByLabel('Find by title or path').fill('Untracked rollout')
     await rows.getByText('Untracked rollout',{exact:true}).click()
     await page.getByRole('heading',{name:'Untracked rollout',exact:true}).waitFor()
-    await getButton(page,'Save to repository').click()
+    await openDocumentAction(page,'Save to repository')
     await getButton(save,'Review diff').click()
     await save.getByText('No differences from Working tree.',{exact:true}).waitFor()
     await getButton(save,'HEAD').click()
@@ -1167,7 +1168,7 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     await getButton(page,'Send message').click()
     await page.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
     await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
-    await getButton(page,'Save to repository').click()
+    await openDocumentAction(page,'Save to repository')
     const newPath=save.getByLabel('New Markdown path')
     await newPath.waitFor()
     assert.equal(await newPath.inputValue(),'RFC drafts/backfill-plan.md')
@@ -1190,7 +1191,7 @@ test('Git review scopes Markdown discovery, comparison and terminal handoff to t
     await rows.getByText('Plain Markdown',{exact:true}).click()
     await page.getByRole('heading',{name:'Plain Markdown',exact:true}).waitFor()
     assert.equal(await indicator.isVisible(),false)
-    await getButton(page,'Save to repository').click()
+    await openDocumentAction(page,'Save to repository')
     await getButton(save,'Review diff').click()
     await save.getByText('No differences from Working tree.',{exact:true}).waitFor()
     assert.equal(await getButton(save,'HEAD').isVisible(),false)
@@ -1296,7 +1297,7 @@ test('canvas diagram edits commit together and survive history, reload, and a po
     await editor().waitFor({state:'hidden'})
   }
   const save=async()=>{
-    await getButton(page,'Save to repository').click()
+    await openDocumentAction(page,'Save to repository')
     const dialog=page.getByRole('dialog',{name:'Save to repository'})
     await getButton(dialog,'Save Markdown').click()
     await dialog.getByText(/Saved version .* delivery\.md/).waitFor()
@@ -1651,7 +1652,7 @@ test('document history compares, stages restore and source changes, and navigate
     const comparison=page.getByRole('dialog',{name:'Compare versions',exact:true})
     const compareChanges=comparison.locator('#version-compare-changes')
     const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
-    const openSource=()=>getButton(page,'Edit Markdown').click()
+    const openSource=()=>openDocumentAction(page,'Edit Markdown')
     const review=async(text,note,number)=>{
       await queue.waitFor()
       await queue.getByText(text,{exact:true}).waitFor()
@@ -1700,13 +1701,15 @@ test('document history compares, stages restore and source changes, and navigate
     await getButton(outline,'Rollout risk').press('Enter')
     await page.locator('#body h2:focus').getByText('Rollout risk',{exact:true}).waitFor()
     assert.ok(await page.locator('.document .scroll').evaluate(el=>el.scrollTop)>0)
-    await getButton(page,'Outline').click()
+    await outline.waitFor({state:'hidden'})
 
     await page.setViewportSize({width:390,height:844})
     await getButton(page,'Version history').click()
     await getButton(history,'Version 1').click()
     await page.getByText('Viewing version 1 · Read-only',{exact:true}).waitFor()
+    await getButton(page,'Document actions').click()
     assert.equal(await getButton(page,'Edit Markdown').isVisible(),false)
+    await page.keyboard.press('Escape')
     await page.keyboard.press('Control+f')
     const find=page.getByRole('searchbox',{name:'Find in document'})
     await find.fill('queue backlog')
@@ -1938,7 +1941,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await chip(attached).waitFor()
   assert.equal(await chip(attachedBeforeEdit).count(),0)
 
-  await button('Edit Markdown').click()
+  await openDocumentAction(page,'Edit Markdown')
   const editor=page.getByRole('dialog',{name:'Edit Markdown',exact:true})
   const markdown=editor.getByLabel('Markdown source')
   await markdown.fill((await markdown.inputValue()).replace(passage+'\n\n',''))

@@ -188,13 +188,14 @@ export function mountArtifactRenderer(root,{
       $('body').textContent=fields.body
     }
     $('version').textContent='Version '+snapshot.version+annotation
+    $('version').parentElement.toggleAttribute('data-version-note',Boolean(annotation))
     $('history-version-label').textContent='v'+snapshot.version
     $('document-changes').dataset.count=doc.pending.length || ''
     const docPath=$('document-path')
     if (docPath) {
       const path=doc?.file_path || ''
       docPath.hidden=!path
-      docPath.textContent=path
+      docPath.textContent=path.split('/').pop()
       docPath.title=path
     }
     const docContext=$('document-context')

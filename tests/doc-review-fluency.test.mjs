@@ -1,3 +1,4 @@
+import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
@@ -111,7 +112,7 @@ test('Changes compares a reply label at desktop and compact widths and commits o
   await page.emulateMedia({reducedMotion:'reduce'})
   await open()
   const sourceField=page.getByRole('textbox',{name:'Markdown source',exact:true})
-  await button(page,'Edit Markdown').click()
+  await openDocumentAction(page,'Edit Markdown')
   const original=await sourceField.inputValue()
   await sourceField.press('Escape')
   const draft='Check the retry policy before the pilot.'
@@ -162,7 +163,7 @@ test('Changes compares a reply label at desktop and compact widths and commits o
   await button(queue,'Commit version').click()
   await version(2)
   assert.equal(await prompt.inputValue(),draft)
-  await button(page,'Edit Markdown').click()
+  await openDocumentAction(page,'Edit Markdown')
   assert.equal(await sourceField.inputValue(),original.replace(oldLabel,newLabel))
   assert.deepEqual(errors,[])
 })
@@ -197,7 +198,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   const toolbar=page.locator('#selection-actions')
   const viewDocument=()=>button(queue,'View document').click()
   const edit=async update=>{
-    await button(page,'Edit Markdown').click()
+    await openDocumentAction(page,'Edit Markdown')
     const markdown=editor.getByLabel('Markdown source')
     await markdown.fill(update(await markdown.inputValue()))
     await button(editor,'Review changes').click()
@@ -262,7 +263,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   await addComment('First rollout note.')
   await addComment('Second rollout note.')
   const find=page.getByRole('searchbox',{name:'Find in document'})
-  await button(page,'Find').click()
+  await openDocumentAction(page,'Find')
   await stage.evaluate(node=>{node.scrollLeft=0})
   await find.fill('rollout')
   await page.locator('.document-find-match').first().waitFor()
@@ -400,7 +401,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   const outline=page.getByRole('navigation',{name:'Document outline'})
   await button(outline,'Rollout').click()
   assert.equal(await rollout.evaluate(node=>node===document.activeElement),true)
-  await button(page,'Find').click()
+  await openDocumentAction(page,'Find')
   await find.fill('revised rollout gate 27')
   await page.getByText('1 of 1',{exact:true}).waitFor()
   assert.equal(await find.evaluate(node=>node===document.activeElement),true)
