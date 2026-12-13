@@ -1,0 +1,74 @@
+.composer[data-document-feedback] > :not(.document-feedback) {
+  display: none;
+}
+
+.feedback-target {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 5px;
+  padding: 0 2px 0 7px;
+  border-radius: var(--radius-sm);
+  background: var(--ref-bg);
+  color: var(--ref-ink);
+  font-size: 12px;
+}
+
+.feedback-target-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#document-feedback-text {
+  width: 100%;
+  min-height: 49px;
+  max-height: 8em;
+  field-sizing: content;
+  padding: 1px 4px;
+  border: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  font-size: 15px;
+  line-height: 1.5;
+  resize: none;
+}
+
+#document-feedback-text::placeholder {
+  color: var(--muted);
+}
+
+.feedback-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.feedback-actions > button {
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+.feedback-references {
+  min-width: 0;
+  max-width: 70%;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--ref-ink);
+  font-size: 12px;
+}
+
+.feedback-status:not(:empty) {
+  margin: 7px 4px 0;
+  color: var(--danger, var(--ink));
+  font-size: 12px;
+}
+
+:root[data-theme="manuscript"] .composer #document-feedback-text {
+  min-height: 44px;
+  font-size: 14px;
+}

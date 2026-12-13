@@ -12,15 +12,16 @@ import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
 import { mountCitationCheck } from './citation-check.js'
 import { preserveCitationCopy } from './document-citations.js'
-import { referenceAnchor, referenceNumbers, referenceVersion, renumberReferences, tokenFor } from './references.js'
+import { referenceAnchor, referenceNumbers, referenceVersion, tokenFor } from './references.js'
 import { part } from './dom.js'
+import { mountArtifactFeedback } from './artifact-feedback.js'
 import { isAddressedCommentReply, mountArtifactComments } from './artifact-comments.js'
 import { materializeSelectionEdit, mountSelectionEditor, prepareInlineEdit, selectionEditOffset } from './artifact-inline-edit.js'
 import { mountArtifactRenderer } from './artifact-render.js'
 import { legacyArtifactKind, mountLegacyDiagram } from './legacy-artifact.js'
 import { anchorRect, diagramStage, highlightKey, mountArtifactTargetLookup, readProseSelection, targetRect, targetRects } from './artifact-selection.js'
 
-/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showUnsentFeedback?:(feedbackId:string)=>void,showCodeEvidence?:{openDocumentSource?:Function,syncDocument?:Function}}} callbacks */
+/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showUnsentFeedback?:(feedbackId:string)=>void,showFeedbackComposer?:()=>void,showCodeEvidence?:{openDocumentSource?:Function,syncDocument?:Function}}} callbacks */
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,callbacks={}) {
   const {onNewChatForDocument,onSwitchChat}=callbacks
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})
@@ -72,7 +73,19 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
   })
   const referenceTarget=anchorTargets.find
-  const selectionEditor=mountSelectionEditor(root,{review,reviewText,scroll,chat,referenceTarget})
+  const selectionEditor=mountSelectionEditor(root,{review,reviewText,scroll,referenceTarget})
+  const composer=root.closest('.workspace-view').querySelector('.composer')
+  const feedback=mountArtifactFeedback(composer,{
+    chat,keepReading,showComposer:callbacks.showFeedbackComposer,save:saveCommentFeedback,
+    onSave(saved) {
+      window.getSelection().removeAllRanges()
+      if (saved.replyToCommentId) callbacks.showUnsentFeedback?.(saved.id)
+    },
+    changed() {
+      syncDiagramSelection()
+      controls()
+    },
+  })
   const legacy=mountLegacyDiagram($('graph'),{
     getDocument:()=>doc,getHistorical:()=>historical,getSelectedField:()=>target,
     getLiveFields:()=>Object.fromEntries(Object.keys(doc.fields).map(key=>[key,previewValue(key)])),
@@ -126,7 +139,18 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       setDocumentStatus(count===1?'Comment queued in chat.':count+' comments queued in chat.')
       $('document-unsent').focus({preventScroll:true})
     },
-    saveReply:saveCommentFeedback,revealDraft:feedbackId=>callbacks.showUnsentFeedback?.(feedbackId),
+    reply(reference,docId) {
+      if (suggestionEditDirty()) {focusFeedbackEdit();return}
+      const {id,label,comment,excerpt,anchor,version,docPath,docTitle}=reference
+      feedback.open('reply:'+id,{label:label || comment,excerpt,anchor,version,docId,docPath,docTitle,replyToCommentId:id},
+        {targetLabel:comment})
+    },
+    focusReply:id=>{
+      if (feedback.active?.context.replyToCommentId!==id) return false
+      feedback.focus()
+      return true
+    },
+    composingFeedback:()=>Boolean(feedback.active),
   })
   const documentRenderer=mountArtifactRenderer(root,{
     sessionId,onNewChatForDocument,onSwitchChat,hideToolbar,
@@ -509,6 +533,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
 
   function showVersion(snapshot) {
+    if (snapshot) feedback.close()
     if (changeQueue.open) closeChanges()
     citationCheck.close()
     comments.closePeek()
@@ -617,10 +642,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const unchanged=!forceSwitch && !switchedDoc && loaded && JSON.stringify(result)===JSON.stringify(doc)
     const firstSnapshot=!doc || switchedDoc || forceSwitch
     if (!unchanged) doc=result
-    chat.reconcileSuggestions(new Set(doc?.pending.map(item=>item.id)),reviewDraft?.mode==='comment'?reviewText.value:'',doc?.doc_id || null)
+    chat.reconcileSuggestions(new Set(doc?.pending.map(item=>item.id)),feedback.text,doc?.doc_id || null)
     if (unchanged) return
     loaded=true
     if (switchedDoc) {
+      feedback.close()
       diagramEditor?.close()
       nodeMove.cancel()
       documentSource.close()
@@ -642,7 +668,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       setDocumentStatus('')
     }
     trace('artifact.snapshot',{artifact:result?.artifact_id || null,docId:result?.doc_id || null,version:result?.version,pending:result?.pending.map(p=>p.id)})
-    if (!doc) { citationCheck.sync(null); selected.clear(); closeHistoryMenu(); hideToolbar(); closeReview(); changed(); return }
+    if (!doc) { feedback.close(); citationCheck.sync(null); selected.clear(); closeHistoryMenu(); hideToolbar(); closeReview(); changed(); return }
     selected = new Set([...selected].filter(id => doc.pending.some(p => p.id === id)))
     if (firstSnapshot) {
       const previewed=Number(reviewState.previewedProposal || 0)
@@ -894,8 +920,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       else if (target) parts.add(target)
     }
     if (anchor?.diagram && anchor.element.isConnected) add(anchor.parts || anchor.element)
-    const draftAnchor=reviewDraft?.context.anchor
-    if (!review.hidden && !changeQueue.open && comments.panel.hidden && draftAnchor?.diagramId) {
+    const draftAnchor=feedback.active?.context.anchor || (!review.hidden && reviewDraft?.context.anchor)
+    if (!changeQueue.open && comments.panel.hidden && draftAnchor?.diagramId) {
       add(referenceTarget(draftAnchor))
     }
     if (!historical && comments.anchor?.diagramId) add(referenceTarget(comments.anchor))
@@ -941,7 +967,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     $('selection-add').hidden=!!members && !reviewOnly
     $('selection-suggest').hidden=!!members || reviewOnly
     $('selection-move').hidden=reviewOnly || item.diagram?.elementKind!=='node' || !canEditDiagram()
-    $('selection-add').lastChild.textContent=reviewDraft?.mode==='comment'?'Add to comment':'Add to chat'
+    $('selection-add').lastChild.textContent=feedback.active?'Add to comment':'Add to chat'
     const wasHidden=toolbar.hidden
     positionToolbar()
     if (wasHidden && !toolbar.hidden) animateIn(toolbar)
@@ -962,10 +988,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!anchor) return
     const context=reference(anchor)
     hideToolbar()
-    if (reviewDraft?.mode==='comment') {
-      attachReference(context,reviewText)
-      selectionEditor.showReferencePicker(reviewDraft)
-    } else attachReference(context)
+    if (feedback.active) attachReference(context,feedback.input)
+    else attachReference(context)
   }
   document.addEventListener('selectionchange',()=>{
     if (readingPointer!==undefined || historical || root.hidden || !root.isConnected || reviewDraft?.inline || doc?.artifact_id!=='document') return
@@ -991,7 +1015,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   document.addEventListener('pointerup',finishReadingPointer,{signal})
   document.addEventListener('pointercancel',finishReadingPointer,{signal})
   document.addEventListener('pointerdown',event=>{
-    if (comments.anchor && event.target instanceof Element && !comments.peek.contains(event.target) && !event.target.closest('.document-comment-marker')) comments.closePeek()
+    if (comments.anchor && event.target instanceof Element && !comments.peek.contains(event.target) &&
+      !feedback.panel.contains(event.target) && !event.target.closest('.document-comment-marker')) comments.closePeek()
   },{signal})
   function positionReviewControls() {
     positionToolbar()
@@ -1216,14 +1241,21 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     positionReviewControls()
   },{capture:true,signal})
   toolbar.addEventListener('mousedown',event=>event.preventDefault())
-  function feedbackEditDirty() {
+  function suggestionEditDirty() {
     if (!reviewDraft?.feedbackId) return false
     const pending=chat.pendingFeedback().find(item=>item.id===reviewDraft.feedbackId)
     if (!pending) return false
-    return reviewDraft.mode==='comment' ? reviewText.value.trim()!==pending.comment
-      : reviewText.value!==reviewDraft.originalValue
+    return reviewText.value!==reviewDraft.originalValue
+  }
+  function feedbackEditDirty() {
+    return feedback.editingSaved || suggestionEditDirty()
   }
   function focusFeedbackEdit() {
+    if (feedback.editingSaved) {
+      keepReading(()=>callbacks.showFeedbackComposer?.())
+      feedback.focus()
+      return
+    }
     if (!reviewDraft?.feedbackId) return
     comments.closePeek()
     if (changeQueue.open) closeChanges()
@@ -1238,7 +1270,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     reviewDraft=null
     review.hidden=true
     syncDiagramSelection()
-    $('selection-add').lastChild.textContent='Add to chat'
     if (editingFeedback) changed()
   }
   /** @param {{keyPressed?:string,text?:string,inline?:boolean,reportFailure?:boolean}} options */
@@ -1305,7 +1336,18 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function editFeedback(reference) {
     if (!doc || (reference.docId && reference.docId!==doc.doc_id) || savingReview || !chat.canEditFeedback(reference.id)) return
-    if (feedbackEditDirty()) {focusFeedbackEdit();return}
+    if (suggestionEditDirty()) {focusFeedbackEdit();return}
+    if (reference.comment) {
+      const thread=reference.replyToCommentId && comments.thread(reference.replyToCommentId)
+      const version=referenceVersion(reference)
+      const warning=referenceAnchor(reference) && !feedbackTarget(reference)
+        ? 'The passage changed. This note keeps its original quote and version.'
+        : version && version!==(historical?.version ?? doc.version) ? 'On Version '+version : ''
+      feedback.open('feedback:'+reference.id,reference,{feedbackId:reference.id,text:reference.comment,
+        targetLabel:thread?.reference.comment,warning})
+      return
+    }
+    feedback.close()
     comments.closePeek()
     if (changeQueue.open) closeChanges()
     comments.close(false)
@@ -1326,16 +1368,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (rect.bottom>panel.bottom || rect.top<panel.top) scroll.scrollTop+=rect.top-panel.top-panel.height/3
     }
     const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range,parts},context:reference}
-    if (reference.comment) {
-      showReview({...common,mode:'comment',key},reference.comment)
-      const version=referenceVersion(reference)
-      if (referenceAnchor(reference) && !resolved) {
-        $('selection-feedback').textContent='The passage changed. This note keeps its original quote and version.'
-      } else if (version && version!==doc.version) {
-        $('selection-feedback').textContent='This note stays on Version '+version+'. You are viewing Version '+doc.version+'.'
-      }
-      return
-    }
     const {suggestion}=reference
     const previous=doc.pending.find(proposal=>proposal.id===suggestion?.id && proposal.author==='You')
     const edit=suggestion?.editable
@@ -1349,17 +1381,20 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     showReview({...common,mode,key:edit.key,start,source,previous,version:previous.base,inlineText,
       replaceLength:sourceLength ?? replacement?.length},mode==='suggest' || mode==='diagram'?replacement:source)
   }
-  $('selection-comment').onclick=()=>openReview('comment')
+  $('selection-comment').onclick=()=>{
+    if (!anchor || savingReview) return
+    if (suggestionEditDirty()) {focusFeedbackEdit();return}
+    const context=anchor.context || reference(anchor)
+    const key=JSON.stringify([context.docId,context.version,context.anchor])
+    hideToolbar()
+    feedback.open(key,context)
+  }
   $('selection-suggest').onclick=()=>openReview('suggest')
   reviewText.oninput=()=>{
     if (!reviewDraft) return
     const {mode,key,version,feedbackId}=reviewDraft
     if (reviewDraft.inline || mode==='diagram') {
       $('selection-save').disabled=(mode==='diagram'?reviewText.value.trim():reviewText.value)===reviewDraft.originalValue
-      $('selection-feedback').textContent=''
-    }
-    if (mode==='comment') {
-      $('selection-save').disabled=!reviewText.value.trim()
       $('selection-feedback').textContent=''
     }
     if (mode==='field' && !feedbackId) {
@@ -1387,6 +1422,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   })
   function saveCommentFeedback(context,value,feedbackId=undefined) {
     const comment=value.trim()
+    if (context.replyToCommentId && !feedbackId) {
+      const thread=comments.thread(context.replyToCommentId)
+      if (!thread?.shared || thread.resolution || historical) throw new Error('This comment is no longer open for replies.')
+    }
     if (context.replyToCommentId && encoder.encode(comment).length>4000) {
       throw new Error('Reply is too long. Shorten it and try again.')
     }
@@ -1401,17 +1440,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const draft=reviewDraft
     const {mode,key,quote,version,initial,context,feedbackId,previous}=draft
     const value=mode==='diagram' ? reviewText.value.trim() : reviewText.value
-    if (mode==='comment') {
-      if (!value.trim()) {reviewText.focus();return}
-      try {
-        const saved=saveCommentFeedback(context,value,feedbackId)
-        closeReview()
-        window.getSelection().removeAllRanges()
-        if (context.replyToCommentId) callbacks.showUnsentFeedback?.(saved.id)
-        else draft.anchor.element.closest('[tabindex]')?.focus({preventScroll:true})
-      } catch(error) { $('selection-feedback').textContent=error.message || String(error) }
-      return
-    }
     savingReview=true
     reviewText.disabled=$('selection-save').disabled=$('selection-cancel').disabled=true
     const scrollTop=scroll.scrollTop
@@ -1714,7 +1742,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       navigation.dispose()
       documentHistory.dispose()
       changeQueue.dispose()
-      selectionEditor.dispose()
+      feedback.dispose()
       if (referenceFrame!=null) cancelAnimationFrame(referenceFrame)
       if (anchorOriginFrame!=null) cancelAnimationFrame(anchorOriginFrame)
     },
@@ -1726,12 +1754,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     updateReferences(numbers) {
       const edited=reviewDraft?.feedbackId
       if (edited && !chat.pendingFeedback().some(item=>item.id===edited)) closeReview()
-      if (reviewDraft?.mode==='comment') {
-        if (numbers) reviewText.value=renumberReferences(reviewText.value,numbers)
-        reviewText.oninput()
-        selectionEditor.showReferencePicker(reviewDraft)
-        selectionEditor.highlightReferences()
-      }
+      feedback.updateReferences(numbers)
       if (doc) {
         comments.render()
         comments.renderPeek()
@@ -1785,9 +1808,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     get busy() {return editingRequests>0 || changeQueue.busy},
     get savingFeedback(){return feedbackRequests>0 || savingReview || savingText},
     get feedbackEditDirty(){return feedbackEditDirty()},
+    get feedbackDraftText(){return feedback.text},
     focusFeedbackEdit,
     editFeedback,
     async bind(path) {
+      feedback.close()
       diagramEditor?.close()
       documentSource.close()
       nodeMove.cancel()
