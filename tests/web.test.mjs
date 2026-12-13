@@ -1,3 +1,4 @@
+import {showTranscript,showSessions,showComposerTools} from './fixtures/folio.mjs'
 import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {ganttFixture,barFixture} from './fixtures/gantt-chart.mjs'
@@ -164,7 +165,7 @@ test('unified picker preserves model and effort through real browser bridge sess
     const tab=harness=>panel.locator('[data-harness="'+harness+'"]')
     const assertLayout=async()=>{
       const [bar,model,level,menu]=await Promise.all(
-        ['.composer-tools','#agent-settings-label','#effort-picker-trigger','#agent-settings'].map(selector=>page.locator(selector).boundingBox()))
+        ['.folio-stage .composer, .workspace-view:not(.folio-stage) .composer-tools','#agent-settings-label','#effort-picker-trigger','#agent-settings'].map(selector=>page.locator(selector).boundingBox()))
       assert.ok(model.width>=24 && model.x>=bar.x && model.x+model.width<=level.x,JSON.stringify({bar,model,level}))
       assert.ok(level.x+level.width<=bar.x+bar.width)
       assert.ok(Math.abs(model.y+model.height/2-level.y-level.height/2)<=2)
@@ -321,6 +322,8 @@ test('unified picker preserves model and effort through real browser bridge sess
     await page.getByRole('button',{name:'Repository documents',exact:true}).click()
     await page.getByRole('button',{name:/docs\/delivery\.md/}).click()
     await page.getByRole('heading',{name:'Delivery service',exact:true}).waitFor()
+    await showTranscript(page)
+    await showComposerTools(page)
     await page.locator('.pane-separator').press('Home')
     await trigger.click()
     await assertLayout()
@@ -447,6 +450,7 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await prompt.press('Enter')
     await page.getByRole('heading',{name:'Upload design'}).waitFor()
     await page.locator('#stop').waitFor({state:'hidden'})
+    await showSessions(page)
     await button('New agent session').click()
     await page.setViewportSize({width:390,height:844})
     await prompt.fill('Check this guide.')
@@ -502,6 +506,7 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     await shot('decision-compact')
     await page.setViewportSize({width:1280,height:840})
     await page.locator('#stop').waitFor({state:'hidden'})
+    await showTranscript(page)
     await page.getByText('Saved the decision record.',{exact:true}).waitFor()
     assert.equal(await page.locator('.assistant').last().locator('.draft-decision').count(),0)
     assert.equal(await answer.locator('.draft-decision').count(),0)
@@ -1237,14 +1242,14 @@ createInterface({input:process.stdin}).on('line',line=>{
     assert.equal(await page.locator('#document-changes').isVisible(),false)
     const body=page.locator('#body')
     const draftWidth=await body.evaluate(element=>element.clientWidth)
-    await page.getByText('Previewed the draft at '+draftWidth+' px.',{exact:true}).waitFor()
+    await page.getByText('Previewed the draft at '+draftWidth+' px.',{exact:true}).waitFor({state:'attached'})
     await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
-    await page.setViewportSize({width:1000,height:800})
+    await page.setViewportSize({width:660,height:800})
     const narrowWidth=await body.evaluate(element=>element.clientWidth)
     assert.ok(narrowWidth<draftWidth)
     await page.locator('#prompt').fill('Check the layout at this width.')
     await page.locator('#start').click()
-    await page.getByText('Previewed the open document at '+narrowWidth+' px.',{exact:true}).waitFor()
+    await page.getByText('Previewed the open document at '+narrowWidth+' px.',{exact:true}).waitFor({state:'attached'})
 
     const peer=await browser.newPage()
     let peerSocket,peerOffline=false,peerSnapshots=0,peerUpdates=0
@@ -1278,7 +1283,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.bringToFront()
     await page.locator('#prompt').fill('Clarify the delivery arrow.')
     await page.locator('#start').click()
-    await page.getByText('The new arrow label is ready to review.').waitFor()
+    await page.getByText('The new arrow label is ready to review.').waitFor({state:'attached'})
     await page.getByRole('button',{name:'Changes',exact:true}).waitFor()
     assert.equal(await copyTrigger.isVisible(),false)
     const versionHistory=page.getByRole('button',{name:'Version history',exact:true})
@@ -1440,7 +1445,11 @@ createInterface({input:process.stdin}).on('line',line=>{
     const fresh=await browser.newPage()
     fresh.setDefaultTimeout(30000)
     await fresh.goto('http://127.0.0.1:' + server.httpServer.address().port)
+    await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
+    await showSessions(fresh)
     await fresh.locator('#sessions').getByRole('button',{name:'Review delivery retries.',exact:true}).waitFor()
+    await fresh.locator('#close-sidebar').click()
+    await showTranscript(fresh)
     await fresh.getByText('Create a design document.',{exact:true}).waitFor()
     await fresh.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     await fresh.locator('#version').getByText('Version 2',{exact:true}).waitFor()
@@ -1451,7 +1460,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     const rememberedWidth=await page.locator('#body').evaluate(node=>node.clientWidth)
     await page.locator('#prompt').fill('Preview after the last view closes.')
     await page.getByRole('button',{name:'Send message',exact:true}).click()
-    await page.getByText('Waiting for the preview.',{exact:true}).waitFor()
+    await page.getByText('Waiting for the preview.',{exact:true}).waitFor({state:'attached'})
     await page.close()
     const events = watch(dir, {signal:AbortSignal.timeout(30_000)})
     try {
@@ -1518,7 +1527,7 @@ test('Claude approval expires on host restart and the resumed turn reuses the co
     await server.close()
     server = await startServer(port)
     await page.goto('http://127.0.0.1:'+port)
-    await page.getByText('Created the delivery decision.',{exact:true}).waitFor()
+    await page.getByText('Created the delivery decision.',{exact:true}).waitFor({state:'attached'})
     await page.getByRole('heading',{name:'Delivery decision'}).waitFor()
     await page.getByRole('button',{name:'Send message',exact:true}).waitFor()
     assert.equal(await decline.count(),0)
@@ -1535,7 +1544,7 @@ test('Claude approval expires on host restart and the resumed turn reuses the co
     assert.equal(late.isError,true)
     assert.match(late.content[0].text,/turn has ended/)
     await decline.click()
-    await page.getByText('Read was deny.',{exact:true}).waitFor()
+    await page.getByText('Read was deny.',{exact:true}).waitFor({state:'attached'})
     await page.locator('#stop').waitFor({state:'hidden'})
 
     const receipts = (await readFile(join(dir,'staged'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
@@ -1754,7 +1763,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     // Turn 1: committed creation followed by a reviewable patch
     await page.locator('#prompt').fill('Draft and refine the delivery spec.')
     await page.locator('#start').click()
-    await page.getByText('Draft spec refined with patch_document.',{exact:true}).waitFor()
+    await page.getByText('Draft spec refined with patch_document.',{exact:true}).waitFor({state:'attached'})
     await page.locator('#stop').waitFor({state:'hidden'})
     await page.locator('#document-changes').click()
     await page.getByRole('button',{name:'Accept all',exact:true}).click()
@@ -1769,7 +1778,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByRole('button',{name:'Save comment',exact:true}).click()
     await page.locator('#prompt').fill('Apply targeted multi-hunk revisions.')
     await page.locator('#start').click()
-    await page.getByText('Staged three targeted hunks for review.',{exact:true}).waitFor()
+    await page.getByText('Staged three targeted hunks for review.',{exact:true}).waitFor({state:'attached'})
     await page.locator('#stop').waitFor({state:'hidden'})
     await page.locator('#document-changes').click()
     const queue = page.locator('#change-queue')
@@ -1821,7 +1830,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     // Turn 3: verify read_artifact, published comment reply, idempotent retry, and stale anchor rejection
     await page.locator('#prompt').fill('Verify committed patches and retries.')
     await page.locator('#start').click()
-    await page.getByText('Verified committed patches, retries, and stale anchor rejection.',{exact:true}).waitFor()
+    await page.getByText('Verified committed patches, retries, and stale anchor rejection.',{exact:true}).waitFor({state:'attached'})
     await page.locator('#stop').waitFor({state:'hidden'})
     await page.locator('#document-comments').click()
     const threadCard=page.locator('#comment-panel .comment-card').filter({hasText:'Who owns the retry budget?'})
@@ -1875,7 +1884,7 @@ test('rendered flow references preview and stage the same label as a full diagra
     const button=(name,scope=page)=>scope.getByRole('button',{name,exact:true})
     const send=async reply=>{
       await button('Send message').click()
-      await page.getByText(reply,{exact:true}).waitFor()
+      await page.getByText(reply,{exact:true}).waitFor({state:'attached'})
       await page.locator('#stop').waitFor({state:'hidden'})
     }
     const queue=page.getByRole('region',{name:'Review changes'})
@@ -1961,7 +1970,7 @@ test('targeted diagram proposals survive a direct human canvas commit in Chrome'
     const send=async (message,reply)=>{
       await page.getByRole('textbox',{name:'Message',exact:true}).fill(message)
       await page.getByRole('button',{name:'Send message',exact:true}).click()
-      await page.getByText(reply,{exact:true}).waitFor()
+      await page.getByText(reply,{exact:true}).waitFor({state:'attached'})
       await page.locator('#stop').waitFor({state:'hidden'})
     }
     const version=number=>page.locator('#version').getByText('Version '+number,{exact:true}).waitFor()
@@ -2115,7 +2124,7 @@ test('document diagram shortcuts commit through the canvas while agent proposals
     const send=async (message,reply)=>{
       await page.getByRole('textbox',{name:'Message',exact:true}).fill(message)
       await page.getByRole('button',{name:'Send message',exact:true}).click()
-      await page.getByText(reply,{exact:true}).waitFor()
+      await page.getByText(reply,{exact:true}).waitFor({state:'attached'})
       await page.locator('#stop').waitFor({state:'hidden'})
     }
     await send('Draft the delivery diagram.','Staged the delivery diagram.')
@@ -2894,7 +2903,9 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       await setHarness(page,provider)
       await prompt.fill('Create a delivery design.')
       await prompt.press('Enter')
-      await page.getByText('Proposed the delivery design.',{exact:true}).waitFor()
+      await page.getByText('Proposed the delivery design.',{exact:true}).waitFor({state:'attached'})
+      await page.locator('#artifact-title').waitFor()
+      await showComposerTools(page)
       const trigger=button(page,'Continue in terminal')
       if (provider==='codex') {
         await page.getByText('Waiting for your input',{exact:true}).waitFor()
@@ -3008,6 +3019,8 @@ test('terminal handoff keeps the saved provider conversation, document and draft
         await rm(mark(provider,'active-writer'))
       }
       await button(dialog,'Return to chat').click()
+      await showTranscript(page)
+      await showTranscript(second)
       await page.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
       await second.getByText('Read the repository design in '+provider+' terminal.',{exact:true}).waitFor()
       await second.close()
@@ -3027,6 +3040,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
       child=null
 
       if (provider==='claude') await page.setViewportSize({width:1320,height:820})
+      await showComposerTools(page)
       await trigger.click()
       await prepare.click()
       await copy.waitFor()
@@ -3057,6 +3071,7 @@ test('terminal handoff keeps the saved provider conversation, document and draft
         await dialog.waitFor({state:'hidden'})
         await page.getByText('Terminal handoff ended. The saved conversation ID is unchanged.',{exact:true}).waitFor()
         await rm(mark(provider,'missing'))
+        await showSessions(page)
         await button(page,'New agent session').click()
       }
     }
@@ -3100,7 +3115,7 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
     const send=async(prompt,reply)=>{
       await page.getByRole('textbox',{name:'Message',exact:true}).fill(prompt)
       await button(page,'Send message').click()
-      await page.getByText(reply,{exact:true}).waitFor()
+      await page.getByText(reply,{exact:true}).waitFor({state:'attached'})
       await page.locator('#stop').waitFor({state:'hidden'})
     }
     const queue=page.getByRole('region',{name:'Review changes'})
@@ -3113,7 +3128,10 @@ test('Changes commits adjacent agent prose proposed before or after a direct nod
       return [x+width/2,y+height/2]
     })
     for (const [index,proseFirst,ending] of [[0,false,'without trailing newline'],[1,true,'without trailing newline'],[2,true,'with trailing newline']]) {
-      if (index) await button(page,'New agent session').click()
+      if (index) {
+        await showSessions(page)
+        await button(page,'New agent session').click()
+      }
       const repo=join(dir,'rollout-'+index)
       await mkdir(repo)
       await chooseWorkspacePath(page,repo)

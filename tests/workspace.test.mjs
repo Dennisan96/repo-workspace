@@ -875,7 +875,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   const toolbar=page.locator('.doc-toolbar')
   await button('Changes').waitFor()
   await button('Comments').waitFor()
-  await page.locator('#chat-references').getByText('Unsent · 1 comment',{exact:true}).waitFor()
+  await page.locator('#chat-review-queue').getByText('Unsent · 1 comment',{exact:true}).waitFor()
 
   const ids=['document-outline','document-changes','document-comments',
     'document-chat','document-history','actions','close-doc']
@@ -2650,7 +2650,7 @@ test('a diagram edge can be added to the chat composer from its toolbar',{timeou
   await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat'}).click()
   const references=page.getByRole('list',{name:'Document references'})
   await references.getByText('Email queued',{exact:true}).waitFor()
-  await page.getByText('Unsent · 1 suggestion · Sends with your message',{exact:true}).waitFor()
+  await page.getByText('Unsent · 1 suggestion',{exact:true}).waitFor()
   assert.equal(await page.locator('.document').isVisible(),false)
   await page.keyboard.type('Rename this edge.')
   await page.getByRole('button',{name:'Send message'}).click()
@@ -4719,7 +4719,7 @@ test('a committed suggestion linked in chat becomes a reference and leaves other
   await references.getByRole('button',{name:/Insert \[@1\] for/}).waitFor()
   assert.equal(await page.getByRole('button',{name:/Edit unsent suggestion/}).count(),0)
   assert.equal(await prompt.inputValue(),'Keep [@1] as context for the next question.')
-  assert.match(await page.locator('#chat-review-queue').textContent(),/Unsent · 1 comment ·/)
+  assert.match(await page.locator('#chat-review-queue').textContent(),/Unsent · 1 comment/)
   await page.reload()
   await references.getByRole('button',{name:/Edit unsent comment: Check the frequency/}).click()
   assert.equal(await editor.getByRole('textbox').inputValue(),'Check the frequency after applying [@1].')
