@@ -47,7 +47,7 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
   return tokenFor(number)+' '+kind+label+ids+quote+group+(detail ? '\n\n'+detail : '')
 }
 
-export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,getFeedbackText=()=>'',syncChannel,agentOptions}) {
+export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,revealChatTurn,editFeedback,getDocumentComments,getFeedbackText=()=>'',syncChannel,agentOptions}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
@@ -536,7 +536,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       badge.setAttribute('aria-label',reference.answerId ? 'Find '+tokenFor(reference.number)+' in chat' :
         reference.codeEvidenceId ? 'Open code for '+tokenFor(reference.number) : 'Find '+tokenFor(reference.number)+' in document')
       badge.disabled=!(attachedContext(reference) || reference.docId || reference.replyToCommentId || referenceAnchor(reference))
-      badge.onclick=()=>reference.answerId ? locateTurn(reference.answerId) : locateReference(reference)
+      badge.onclick=()=>reference.answerId ? revealChatTurn(reference.answerId) : locateReference(reference)
       const text=node('span','reference-text')
       if (source) {
         if (!local) text.append(node('span','reference-source',source))

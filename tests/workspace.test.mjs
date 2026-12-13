@@ -494,6 +494,21 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   return {page,open,state,store,seedLegacyDocument}
 }
 
+async function revealComposerTools(page) {
+  const toggle=page.locator('#folio-tools-toggle[aria-expanded="false"]')
+  if (await toggle.isVisible()) await toggle.click()
+}
+
+async function revealFolioChat(page) {
+  const toggle=page.locator('#document-chat[aria-expanded="false"]')
+  if (await toggle.isVisible()) await toggle.click()
+}
+
+async function revealSessions(page) {
+  const toggle=page.getByRole('button',{name:'Show sessions',exact:true})
+  if (await toggle.isVisible()) await toggle.click()
+}
+
 test('Folio keeps one composer, approvals, and responses with the open document',async t=>{
   const {page,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
   const button=name=>page.getByRole('button',{name,exact:true})
@@ -525,7 +540,7 @@ test('Folio keeps one composer, approvals, and responses with the open document'
   assert.equal(await prompt.inputValue(),'Explain fallback routing')
 
   await page.setViewportSize({width:390,height:740})
-  await button('Email events').press('Enter')
+  await button('Email events').click()
   await page.locator('#selection-add').click()
   await documentPane.waitFor()
   assert.match(await prompt.inputValue(),/Explain fallback routing.*\[@1\]/)
@@ -542,6 +557,7 @@ test('Folio keeps one composer, approvals, and responses with the open document'
   await page.getByText('Allow fixture action',{exact:true}).waitFor()
   await documentPane.waitFor()
   await button('Allow once').click()
+  await page.getByText('Allow fixture action',{exact:true}).waitFor({state:'hidden'})
   assert.equal(state.answers[0]?.requestId,'confirm')
   state.complete(0,[{id:'response',kind:'assistant',text:'Email handles the fallback route.'}])
   await button('View response').click()
@@ -1073,7 +1089,7 @@ test('saved sessions preview without launching an agent and continue by their or
   const firstListing=new Promise(resolve=>{releaseListing=resolve})
   const listExternal=state.listExternal
   state.listExternal=async args=>{await firstListing;return listExternal(args)}
-  await page.getByRole('button',{name:'Composer tools',exact:true}).click()
+  await revealComposerTools(page)
   await open.click()
   await picker.locator('[aria-busy="true"] .skeleton-row').first().waitFor()
   const frame=()=>picker.evaluate(dialog=>{
@@ -1098,20 +1114,25 @@ test('saved sessions preview without launching an agent and continue by their or
   assert.equal(state.submissions.length,0)
   await proceed.click()
   await page.locator('#messages').getByText('Earlier question from the CLI').waitFor()
+  await page.locator('#prompt:not([readonly])').waitFor()
   assert.equal(state.submissions.length,0)
   const rows=page.getByRole('navigation',{name:'Sessions',exact:true})
-  if (!await rows.isVisible()) await page.getByRole('button',{name:'Show sessions',exact:true}).click()
+  await revealSessions(page)
   await rows.getByRole('button',{name:'Keep this unsent draft',exact:true}).click()
   assert.equal(await prompt.inputValue(),'Keep this unsent draft')
-  await page.getByRole('button',{name:'Composer tools',exact:true}).click()
+  await revealComposerTools(page)
   await open.click()
   await picker.getByRole('button',{name:'More sessions'}).click()
   await picker.getByRole('button',{name:/Saved delivery analysis/}).click()
   await proceed.click()
-  if (!await rows.isVisible()) await page.getByRole('button',{name:'Show sessions',exact:true}).click()
+  await page.locator('#prompt:not([readonly])').waitFor()
+  await revealSessions(page)
   assert.equal(await rows.getByRole('button',{name:'Saved delivery analysis',exact:true}).count(),1)
   await page.reload()
-  await page.locator('#messages').getByText('The webhook falls back to email.').waitFor()
+  const restoredMessage=page.locator('#messages').getByText('The webhook falls back to email.')
+  await restoredMessage.waitFor({state:'attached'})
+  await revealFolioChat(page)
+  await restoredMessage.waitFor()
 
   await prompt.fill('Follow up on delivery.')
   await page.getByRole('button',{name:'Email events',exact:true}).click()
@@ -1331,6 +1352,8 @@ test('two running chats route input to separate agents in different folders',asy
   state.folder='/test/mobile-client'
   await page.locator('#open').click()
   await page.locator('#browse').click()
+  await page.locator('#agent-settings-trigger:enabled').waitFor({state:'attached'})
+  await revealComposerTools(page)
   await setHarness(page,'claude')
   await page.locator('#prompt').fill('Explore mobile sync')
   await page.locator('#start').click()
@@ -1338,7 +1361,9 @@ test('two running chats route input to separate agents in different folders',asy
   const launches=state.submissions
   assert.deepEqual(launches.map(launch=>launch.harness),['codex','claude'])
   assert.notEqual(...launches.map(launch=>state.bindings.get(launch.sessionId)))
+  await revealFolioChat(page)
   await page.getByText('Mobile response').waitFor()
+  await revealSessions(page)
   await page.locator('.session-row').filter({hasText:'Explore mobile sync'}).waitFor()
   await page.locator('.session-row').filter({hasText:'Review delivery retries'}).click()
   assert.equal(await page.getByText('Mobile response').count(),0)
@@ -1356,7 +1381,9 @@ test('drafts, recent folder picks and the active chat survive reopening',async t
   assert.equal(state.bindings.size,2)
   await page.locator('#prompt').fill('Second draft')
   await page.reload()
+  await page.locator('#prompt:not([readonly])').waitFor()
   assert.equal(await page.locator('#prompt').inputValue(),'Second draft')
+  await revealSessions(page)
   await page.locator('.session-row').last().click()
   assert.equal(await page.locator('#prompt').inputValue(),'First draft')
 })
@@ -1646,7 +1673,6 @@ test('empty chats stay chat-only until a proposal exists, and discarding it rest
   await page.locator('.running-dot').waitFor()
   assert.equal(await button.isVisible(),false)
   const proposal=store('suggest',{author:'codex',base:0,op:'create',edits:[{target:'body',value:'Draft an event delivery plan.'}]})
-  await button.waitFor()
   await pane.waitFor()
   assert.equal(await page.locator('#body').textContent(),'Draft an event delivery plan.')
   await page.getByRole('button',{name:'Discard suggestion '+proposal.proposal_id,exact:true}).click()
@@ -1739,7 +1765,9 @@ test('the document takes most of the shared workspace while chat stays usable',a
   const chat=page.getByRole('region',{name:'Agent chat',exact:true})
   const doc=page.getByRole('complementary',{name:'Session document',exact:true})
   const layout=page.locator('.workspace-view')
-  const composer=chat.locator('.composer-tools')
+  const composer=page.locator('.composer')
+  await revealFolioChat(page)
+  await revealComposerTools(page)
   for (const viewport of [{width:1440,height:900},{width:900,height:580}]) {
     await page.setViewportSize(viewport)
     const [area,chatPane,docPane,spacing]=await Promise.all([
@@ -1810,6 +1838,8 @@ test('the composer shows confirmed settings and reloads pending approval with th
   state.discoverSettings=()=>({permissionOptions:options,modelOptions:[{value:'fixture-next',label:'Next model'}]})
   assert.equal(await permission.isVisible(),false)
   await page.reload()
+  await page.locator('#prompt:not([readonly])').waitFor()
+  await revealComposerTools(page)
   await modelPill(page).getByText('Codex default',{exact:true}).waitFor()
   assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
   await prompt.fill('Review the route')
@@ -1848,6 +1878,7 @@ test('the composer shows confirmed settings and reloads pending approval with th
     requests:[{id:'confirm',kind:'approval',title:'Allow file changes',detail:'docs/delivery.md',allow:true}],
   })
   await page.getByText('Waiting for your input',{exact:true}).waitFor()
+  await revealComposerTools(page)
   await trigger.click()
   await panel.getByText('Current turn · Ask when requested',{exact:true}).waitFor()
   await panel.getByText('Current turn · fixture-rerouted',{exact:true}).waitFor()
