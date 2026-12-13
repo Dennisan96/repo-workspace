@@ -929,7 +929,8 @@ function makeView(record) {
   closeChatButton.onclick=()=>setTranscript(false)
   el('view-folio-reply').onclick=()=>setTranscript(true)
   transcript.onkeydown=event=>{
-    if (event.key!=='Escape' || event.defaultPrevented) return
+    if (event.key!=='Escape' || event.defaultPrevented || !folio() || !root.classList.contains('chat-open') ||
+      document.querySelector('dialog:modal')) return
     event.preventDefault()
     setTranscript(false)
   }
@@ -946,6 +947,7 @@ function makeView(record) {
       transcript.removeAttribute('aria-label')
     }
     separator.setAttribute('aria-controls',staged ? 'folio-transcript' : 'conversation-pane')
+    chat.setDraftDocument(staged ? artifact.docId : null,staged)
     if (root.isConnected && changed) {
       if (!drawerSidebar()) setDrawerOpen(false,false)
       syncSidebar()
@@ -1254,7 +1256,8 @@ function makeView(record) {
       controls()
       // Loading can finish after the reader has tabbed into the sidebar or composer.
       if (document.activeElement===repository.button || document.activeElement===document.body) {
-        ;(folio() ? showChatButton : artifactButton).focus({preventScroll:true})
+        const target=folio() ? showChatButton : artifactButton
+        target.focus({preventScroll:true})
       }
     },
     reconciled:()=>artifact.refresh(),
