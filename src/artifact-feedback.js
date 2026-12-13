@@ -58,6 +58,11 @@ export function mountArtifactFeedback(composer,{chat,keepReading,showComposer,sa
     picker.hidden=!options.length
     highlights.render()
   }
+  /**
+   * @param {string} key
+   * @param {any} context
+   * @param {{feedbackId?:string,text?:string,targetLabel?:string,warning?:string}} [options]
+   */
   function open(key,context,{feedbackId,text='',targetLabel,warning=''}={}) {
     if (active?.key!==key) {
       if (active) active.selection=selection()
