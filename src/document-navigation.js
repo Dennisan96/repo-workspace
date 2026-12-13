@@ -65,6 +65,7 @@ function rangeRects(range) {
 export function mountDocumentNavigation(root,signal) {
   const $=id=>root.querySelector('#'+id)
   const tools=$('document-tools'), body=$('body'), title=$('artifact-title')
+  const actions=$('document-actions'), actionToggle=actions.querySelector('summary')
   const outline=$('document-outline'), outlinePanel=$('document-outline-panel')
   const outlineItems=$('document-outline-items')
   const find=$('document-find'), panel=$('document-find-panel'), input=$('document-find-query')
@@ -138,11 +139,9 @@ export function mountDocumentNavigation(root,signal) {
       }
     }
     const pane=scroll.getBoundingClientRect()
-    const toolBox=tools.getBoundingClientRect()
-    const expanding=panel.hidden ? 0 : Math.max(0,panel.scrollHeight-panel.clientHeight)
-    const bottom=toolBox.height ? Math.min(pane.bottom,toolBox.top-expanding-6) : pane.bottom
-    if (!horizontalOnly && (align!=='nearest' || rect.top<pane.top || rect.bottom>bottom)) {
-      const offset=align==='start' ? 8 : (bottom-pane.top)/3
+    const top=panel.hidden ? pane.top : Math.max(pane.top,panel.getBoundingClientRect().bottom+6)
+    if (!horizontalOnly && (align!=='nearest' || rect.top<top || rect.bottom>pane.bottom)) {
+      const offset=top-pane.top+(align==='start' ? 8 : (pane.bottom-top)/3)
       moves.push([scroll,{top:scroll.scrollTop+rect.top-pane.top-offset}])
     }
     const simple=immediate || prefersReducedMotion()
@@ -228,6 +227,7 @@ export function mountDocumentNavigation(root,signal) {
       jump.type='button'
       jump.textContent=heading.textContent
       jump.onclick=event=>{
+        showOutline(false)
         heading.tabIndex=-1
         heading.focus({preventScroll:true})
         revealTarget(heading,{align:'start',immediate:event.detail===0})
@@ -247,6 +247,7 @@ export function mountDocumentNavigation(root,signal) {
     panel.hidden=!show
     find.setAttribute('aria-expanded',String(show))
     if (show) {
+      actions.open=false
       showOutline(false)
       search(false)
       if (focus) { input.focus();input.select() }
@@ -255,7 +256,7 @@ export function mountDocumentNavigation(root,signal) {
       cancelReveal()
       marks.clear()
       highlights.replaceChildren()
-      if (focus) find.focus({preventScroll:true})
+      if (focus) actionToggle.focus({preventScroll:true})
     }
   }
 
@@ -264,6 +265,28 @@ export function mountDocumentNavigation(root,signal) {
     if (show) showFind(false,{focus:false})
     showOutline(show)
   }
+  actions.addEventListener('click',event=>{
+    const action=event.target.closest('button')
+    if (action && action!==find) {
+      actions.open=false
+      actionToggle.focus({preventScroll:true})
+    }
+  },{capture:true,signal})
+  actions.addEventListener('keydown',event=>{
+    if (event.key==='Escape' && actions.open) {
+      event.preventDefault()
+      event.stopPropagation()
+      actions.open=false
+      actionToggle.focus({preventScroll:true})
+    }
+  },{signal})
+  actions.addEventListener('toggle',()=>{
+    if (actions.open) showOutline(false)
+  },{signal})
+  document.addEventListener('pointerdown',event=>{
+    if (actions.open && !actions.contains(event.target)) actions.open=false
+    if (!outlinePanel.hidden && !tools.contains(event.target)) showOutline(false)
+  },{signal})
   find.onclick=()=>showFind(panel.hidden)
   $('document-find-close').onclick=()=>showFind(false)
   input.oninput=()=>{active=0;search(true)}
@@ -279,8 +302,8 @@ export function mountDocumentNavigation(root,signal) {
       navigate(-1)
     }
   })
-  outlinePanel.addEventListener('keydown',event=>{
-    if (event.key==='Escape') {
+  tools.addEventListener('keydown',event=>{
+    if (event.key==='Escape' && !outlinePanel.hidden) {
       event.stopPropagation()
       showOutline(false)
       outline.focus({preventScroll:true})
@@ -288,7 +311,7 @@ export function mountDocumentNavigation(root,signal) {
   })
   document.addEventListener('keydown',event=>{
     if (event.key.toLowerCase()!=='f' || (!event.metaKey && !event.ctrlKey) || event.altKey ||
-      event.shiftKey || event.defaultPrevented || !find.getClientRects().length ||
+      event.shiftKey || event.defaultPrevented || !outline.getClientRects().length ||
       document.querySelector('dialog:modal')) return
     const focus=document.activeElement
     const selection=focus===document.body && document.getSelection()
@@ -314,6 +337,7 @@ export function mountDocumentNavigation(root,signal) {
     },
     render({visible,editable,contentChanged}) {
       tools.hidden=!visible
+      find.hidden=!visible
       $('document-edit-source').hidden=!editable
       if (!visible) {
         showOutline(false)

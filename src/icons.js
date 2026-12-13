@@ -41,9 +41,15 @@ import codex from 'lucide-static/icons/braces.svg?raw'
 import claude from 'lucide-static/icons/asterisk.svg?raw'
 import effort from 'lucide-static/icons/gauge.svg?raw'
 import palette from 'lucide-static/icons/palette.svg?raw'
+import list from 'lucide-static/icons/list-tree.svg?raw'
+import more from 'lucide-static/icons/ellipsis.svg?raw'
+import messages from 'lucide-static/icons/messages-square.svg?raw'
+import pencil from 'lucide-static/icons/pencil.svg?raw'
+import share from 'lucide-static/icons/square-arrow-out-up-right.svg?raw'
 
 const icons = {plus, sidebar, close, send, chat, folder, 'folder-open':folderOpen, home, file, book, panel, switch:toggle, alert, info, drive, history, workflow,
-  move, cursor, 'square-plus':squarePlus, at, check, loader, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette, settings, 'arrow-left':arrowLeft, cpu, keyboard, expand, codex, claude, effort}
+  move, cursor, 'square-plus':squarePlus, at, check, loader, reopen, terminal, down, arrow, email:mail, webhook, router, code, paperclip, search, palette, settings, 'arrow-left':arrowLeft, cpu, keyboard, expand, codex, claude, effort,
+  list, more, messages, pencil, export:share}
 export function paintIcons(root) {
  for (const slot of root.querySelectorAll('[data-icon]')) {
   slot.innerHTML = icons[slot.dataset.icon]
