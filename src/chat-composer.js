@@ -63,7 +63,8 @@ export function mountChatComposer(root,prompt,changed) {
       const style=getComputedStyle(prompt)
       const line=parseFloat(style.lineHeight)
       const padding=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom)
-      const min=Math.max(parseFloat(style.minHeight) || 0,line*2+padding)
+      const lines=root.classList.contains('folio-stage') ? 1 : 2
+      const min=Math.max(parseFloat(style.minHeight) || 0,line*lines+padding)
       const max=Math.max(min,Math.min(line*8+padding,window.innerHeight*.30))
       const top=prompt.scrollTop
       measure.style.width=prompt.clientWidth+'px'
