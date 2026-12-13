@@ -6,6 +6,7 @@
   <title>Repo Workspace</title>
   <script src="/sidebar-bootstrap.js"></script>
   <link rel="stylesheet" href="/src/style.css">
+  <link rel="stylesheet" href="/src/folio-page.css">
 </head>
 <body>
   <div class="sidebar-slot">
@@ -564,20 +565,30 @@
       <div class="pane-separator" role="separator" aria-label="Chat width" aria-orientation="vertical" aria-controls="conversation-pane" tabindex="0"></div>
       <aside class="document" aria-label="Session document" hidden>
         <header class="doc-toolbar">
-          <strong><span data-icon="file"></span>Document</strong>
+          <div id="document-tools" hidden>
+            <button type="button" class="icon-button" id="document-outline" aria-label="Outline" title="Outline" aria-expanded="false" aria-controls="document-outline-panel"><span data-icon="list"></span></button>
+            <nav id="document-outline-panel" aria-label="Document outline" hidden>
+              <ol id="document-outline-items"></ol>
+            </nav>
+            <form id="document-find-panel" role="search" aria-label="Find in document" hidden>
+              <input id="document-find-query" type="search" aria-label="Find in document" placeholder="Find in document" autocomplete="off">
+              <span id="document-find-count" role="status"></span>
+              <button type="button" class="quiet" id="document-find-previous" aria-label="Previous match">‹</button>
+              <button type="submit" class="quiet" id="document-find-next" aria-label="Next match">›</button>
+              <button type="button" class="icon-button" id="document-find-close" aria-label="Close find"><span data-icon="close"></span></button>
+            </form>
+          </div>
           <div class="doc-feedback-actions">
             <button id="document-unsent" type="button" class="quiet" hidden></button>
-            <button id="document-changes" class="quiet" type="button" aria-expanded="false" aria-controls="change-queue" hidden>Changes</button>
-            <button id="document-comments" class="quiet" type="button" aria-label="Comments" title="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="chat"></span><span>Comments</span></button>
+            <button id="document-changes" class="quiet" type="button" aria-label="Changes" aria-expanded="false" aria-controls="change-queue" hidden>Changes</button>
+            <button id="document-comments" class="icon-button" type="button" aria-label="Comments" title="Comments" aria-expanded="false" aria-controls="comment-panel" hidden><span data-icon="messages"></span></button>
           </div>
           <div class="doc-view-actions">
             <button id="apply-preview" class="secondary" type="button" hidden>Review update</button>
             <button id="expand-doc" class="quiet" type="button" aria-pressed="false"><span data-icon="panel"></span><span>Expand review</span></button>
-            <button id="document-chat" class="quiet" type="button" aria-label="Show chat"><span data-icon="chat"></span>Chat</button>
-            <button type="button" class="quiet" id="save-repository-document" aria-haspopup="dialog" aria-label="Save to repository" title="Save to repository" hidden>Save</button>
-            <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" aria-label="Export to Google Docs" title="Export to Google Docs" hidden>Export</button>
+            <button id="document-chat" class="icon-button" type="button" aria-label="Show chat" title="Show chat"><span data-icon="chat"></span></button>
             <div class="history-control">
-              <button type="button" class="icon-button" id="document-history" aria-label="Version history" title="Version history" aria-expanded="false" aria-controls="history-menu"><span data-icon="history"></span></button>
+              <button type="button" class="icon-button" id="document-history" aria-label="Version history" title="Version history" aria-expanded="false" aria-controls="history-menu"><span data-icon="history"></span><span id="history-version-label" aria-hidden="true"></span></button>
               <section id="history-menu" aria-labelledby="history-heading" hidden>
                 <h2 id="history-heading">Version history</h2>
                 <ul id="history-versions"></ul>
@@ -585,6 +596,15 @@
                 <p id="history-feedback" role="status"></p>
               </section>
             </div>
+            <details id="document-actions">
+              <summary class="icon-button" role="button" aria-label="Document actions" title="Document actions" aria-controls="document-action-list"><span data-icon="more"></span></summary>
+              <div id="document-action-list" role="group" aria-label="Document actions">
+                <button type="button" class="quiet" id="document-find" aria-expanded="false" aria-controls="document-find-panel" aria-keyshortcuts="Meta+F Control+F"><span data-icon="search"></span>Find</button>
+                <button type="button" class="quiet" id="document-edit-source" aria-haspopup="dialog"><span data-icon="code"></span>Edit Markdown</button>
+                <button type="button" class="quiet" id="save-repository-document" aria-haspopup="dialog" hidden><span data-icon="drive"></span>Save to repository</button>
+                <button type="button" class="quiet" id="document-copy" aria-haspopup="dialog" hidden><span data-icon="export"></span>Export to Google Docs</button>
+              </div>
+            </details>
             <button type="button" class="icon-button" id="close-doc" aria-label="Close document" title="Close document"><span data-icon="close"></span></button>
           </div>
         </header>
@@ -598,23 +618,6 @@
             <button type="button" class="quiet" id="history-restore">Restore as suggestion</button>
             <button type="button" class="quiet" id="history-latest">Back to latest</button>
           </div>
-        </div>
-        <div id="document-tools" hidden>
-          <div class="document-tool-actions" role="group" aria-label="Document tools">
-            <button type="button" class="quiet" id="document-outline" aria-expanded="false" aria-controls="document-outline-panel">Outline</button>
-            <button type="button" class="quiet" id="document-find" aria-expanded="false" aria-controls="document-find-panel" aria-keyshortcuts="Meta+F Control+F">Find</button>
-            <button type="button" class="quiet" id="document-edit-source" aria-haspopup="dialog">Edit Markdown</button>
-          </div>
-          <nav id="document-outline-panel" aria-label="Document outline" hidden>
-            <ol id="document-outline-items"></ol>
-          </nav>
-          <form id="document-find-panel" role="search" aria-label="Find in document" hidden>
-            <input id="document-find-query" type="search" aria-label="Find in document" placeholder="Find in document" autocomplete="off">
-            <span id="document-find-count" role="status"></span>
-            <button type="button" class="quiet" id="document-find-previous" aria-label="Previous match">‹</button>
-            <button type="submit" class="quiet" id="document-find-next" aria-label="Next match">›</button>
-            <button type="button" class="icon-button" id="document-find-close" aria-label="Close find"><span data-icon="close"></span></button>
-          </form>
         </div>
         <section id="citation-check" class="citation-popover" role="dialog" aria-labelledby="citation-check-heading" hidden>
           <header>
@@ -749,7 +752,7 @@
           </div>
           <p id="comment-status" role="status"></p>
         </section>
-        <div class="scroll">      <article>
+        <div class="scroll"><article>
         <header id="doc-title" tabindex="-1">
           <h1 id="artifact-title">Event delivery</h1>
           <div class="document-header-details">
@@ -781,8 +784,8 @@
           <div class="editor-actions"><button id="point" class="quiet"><span data-icon="at"></span>Reference in chat</button><button id="suggest" class="secondary">Save suggestion</button></div>
         </section>
         </article>
-        <div class="document-find-highlights" aria-hidden="true"></div>
-        <div class="document-reference-layer"></div>
+          <div class="document-find-highlights" aria-hidden="true"></div>
+          <div class="document-reference-layer"></div>
         </div>
         <section id="comment-peek" role="dialog" aria-labelledby="comment-peek-title" hidden>
           <header class="comment-peek-heading">
@@ -812,7 +815,7 @@
         <div id="selection-actions" role="group" aria-label="Document review actions" hidden>
           <span id="selection-context" hidden></span>
           <button type="button" id="selection-comment"><span data-icon="chat"></span>Comment</button>
-          <button type="button" id="selection-suggest"><span data-icon="cursor"></span>Suggest edit</button>
+          <button type="button" id="selection-suggest"><span data-icon="pencil"></span>Suggest edit</button>
           <button type="button" id="selection-move" hidden><span data-icon="move"></span>Move node</button>
           <button type="button" id="selection-add"><span data-icon="at"></span>Add to chat</button>
         </div>
