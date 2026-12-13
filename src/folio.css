@@ -28,6 +28,9 @@
   }
 
   .topbar .document-button[aria-expanded="true"]:not(:has(.document-updates:not([hidden]))) { display: none; }
+  .topbar #header-actions { margin-inline-start: 0; }
+  .topbar .repository-open-button { width: 32px; padding-inline: 0; background: transparent; }
+  .topbar .repository-open-button > span { display: none; }
 }
 
 :root[data-theme="manuscript"] .workspace-view.folio-stage {
@@ -55,7 +58,8 @@
   > .conversation,
   .chat-center { display: contents; }
 
-  :is(.margin-heading, .greeting, .design-starts) { display: none; }
+  :is(.margin-heading, .greeting, .design-starts, #expand-doc, #document-unsent) { display: none; }
+  #document-chat { display: inline-flex; }
 
   .folio-transcript {
     display: none;
@@ -160,6 +164,7 @@
       width: min(400px, 55vw);
       min-height: var(--topbar-height);
       margin-block-start: calc(-1 * var(--topbar-height));
+      border-block-end: 0;
     }
   }
 

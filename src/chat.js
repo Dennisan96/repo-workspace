@@ -84,6 +84,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   let latestAssistant,paintFrame=0
   const referenceList=$('chat-references')
   const reviewQueue=$('chat-review-queue')
+  let draftDocument, documentFirst=false
   const restoredDraft=compactDraft(draft.references,draft.text)
   record.references=restoredDraft.items
   record.draft=restoredDraft.value
@@ -503,12 +504,14 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const documents=new Set(pending.map(item=>item.docId).filter(Boolean))
     const scope=documents.size>1?' across '+documents.size+' documents':''
     reviewQueue.hidden=!summary
-    reviewQueue.textContent=summary ? 'Unsent · '+summary+scope+' · Sends with your message' : ''
+    const queueText=summary ? 'Unsent · '+summary+scope : ''
+    reviewQueue.textContent=queueText && !documentFirst ? queueText+' · Sends with your message' : queueText
     const chips=[]
     for (const reference of record.references || []) {
       const source=reviewSource(reference,record.references)
+      const local=Boolean(documentFirst && draftDocument && draftDocument===reference.docId && documents.size===1)
       const fingerprint=JSON.stringify([reference,source,pending.includes(reference),Boolean(sending(reference.id)),
-        record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
+        local,record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
       const previous=referenceChips.get(reference.id)
       if (previous?.fingerprint===fingerprint) {
         chips.push(previous.item)
@@ -536,7 +539,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       badge.onclick=()=>reference.answerId ? locateTurn(reference.answerId) : locateReference(reference)
       const text=node('span','reference-text')
       if (source) {
-        text.append(node('span','reference-source',source))
+        if (!local) text.append(node('span','reference-source',source))
         for (const button of [badge,insert]) button.setAttribute('aria-description',source)
       }
       text.append(node('span','reference-label',label))
@@ -1662,6 +1665,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       return reference
     },
     setLayout:layout.setLayout,
+    setDraftDocument(docId,staged) {
+      if (draftDocument===docId && documentFirst===staged) return
+      draftDocument=docId
+      documentFirst=staged
+      renderReferences()
+    },
     hide(){retryDialog.close();visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
     show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,

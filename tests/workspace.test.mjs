@@ -484,7 +484,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       await page.locator('#repo').getByText(state.folder.split('/').pop(),{exact:true}).waitFor()
     }
     if (withArtifact) {
-      await page.locator('.document-button').waitFor()
+      await page.locator('.document:visible, .document-button:visible').first().waitFor()
       if(await page.locator('.document').isHidden())await page.locator('.document-button').click()
       await page.getByRole('button',{name:'Email events',exact:true}).waitFor()
     }
@@ -493,10 +493,71 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   return {page,open,state,store,seedLegacyDocument}
 }
 
+test('Folio keeps one composer, approvals, and responses with the open document',async t=>{
+  const {page,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
+  const button=name=>page.getByRole('button',{name,exact:true})
+  const documentPane=page.getByRole('complementary',{name:'Session document'})
+  const chat=page.getByRole('region',{name:'Agent chat'})
+  const composer=page.locator('.composer')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const shots=process.env.FOLIO_LAYOUT_SCREENSHOTS
+  const capture=async name=>{if (shots) await page.screenshot({path:join(shots,name+'.png')})}
+  const documentWidth=await documentPane.evaluate(element=>element.clientWidth)
+  assert.equal(documentWidth,1320)
+  assert.equal(await chat.isVisible(),false)
+  assert.equal(await page.locator('#sidebar').isVisible(),false)
+  assert.equal(await button('Attach image').isVisible(),false)
+  assert.equal(await prompt.getAttribute('placeholder'),'Message…')
+  await capture('folio-document-wide')
+
+  await button('Show sessions').click()
+  await page.getByRole('dialog',{name:'Agent sessions'}).waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(await button('Show sessions').evaluate(element=>element===document.activeElement),true)
+
+  await prompt.fill('Explain fallback routing')
+  const wideComposer=await composer.boundingBox()
+  await button('Show chat').click()
+  await chat.waitFor()
+  assert.deepEqual(await composer.boundingBox(),wideComposer)
+  await button('Close chat').click()
+  assert.equal(await prompt.inputValue(),'Explain fallback routing')
+
+  await page.setViewportSize({width:390,height:740})
+  await button('Email events').press('Enter')
+  await page.locator('#selection-add').click()
+  await documentPane.waitFor()
+  assert.match(await prompt.inputValue(),/Explain fallback routing.*\[@1\]/)
+  assert.equal(await page.locator('#chat-references .reference-token').innerText(),'[@1]')
+  await button('Composer tools').click()
+  await button('Attach image').waitFor()
+  await button('Composer tools').click()
+  assert.equal(await button('Attach image').isVisible(),false)
+  assert.equal(await page.evaluate(()=>document.body.scrollWidth),390)
+  await capture('folio-reference-compact')
+
+  await button('Send message').click()
+  await state.accept(0,{state:'awaiting_input',requests:[{id:'confirm',kind:'approval',title:'Allow fixture action',allow:true}]})
+  await page.getByText('Allow fixture action',{exact:true}).waitFor()
+  await documentPane.waitFor()
+  await button('Allow once').click()
+  assert.equal(state.answers[0]?.requestId,'confirm')
+  state.complete(0,[{id:'response',kind:'assistant',text:'Email handles the fallback route.'}])
+  await button('View response').click()
+  await chat.getByText('Email handles the fallback route.',{exact:true}).waitFor()
+  await prompt.waitFor()
+  await capture('folio-transcript-compact')
+  await button('Close chat').press('Escape')
+  await documentPane.waitFor()
+  assert.equal(await chat.isVisible(),false)
+  assert.equal(await button('Show chat').evaluate(element=>element===document.activeElement),true)
+})
+
 for (const theme of ['manuscript','editorial']) {
   test(`the split pane resizes and restores both panes in ${theme}`,async t=>{
     const {page,open,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
     if (theme==='editorial') {
+      await page.locator('#sidebar-toggle').click()
       await page.locator('#settings-trigger').click()
       await page.locator('[data-theme-option="editorial"]').click()
       await page.getByRole('button',{name:'Back to workspace'}).click()
@@ -507,6 +568,7 @@ for (const theme of ['manuscript','editorial']) {
     const doc=page.getByRole('complementary',{name:'Session document'})
     const graph=page.locator('#graph')
     const button=name=>page.getByRole('button',{name,exact:true})
+    if (theme==='manuscript') await button('Show chat').click()
     await page.exposeFunction('lastSplitPreview',()=>state.previewWidths?.at(-1))
     const waitForWidth=(width,source)=>page.waitForFunction(async expected=>{
       const measured=await window.lastSplitPreview()
@@ -552,6 +614,7 @@ for (const theme of ['manuscript','editorial']) {
     await waitForWidth(openWidth,'expected_panel')
     await button('Document').click()
     await open()
+    if (theme==='manuscript') await button('Show chat').click()
     assert.ok(Math.abs((await center()).x-dragged.x)<1)
     await separator.press('ArrowRight')
     assert.ok(Math.abs((await center()).x-dragged.x-24)<1)
@@ -577,14 +640,14 @@ for (const theme of ['manuscript','editorial']) {
     await separator.press('Enter')
     assert.equal((await chat.boundingBox()).width,originalChatWidth)
 
-    await button('Expand review').click()
+    await button(theme==='manuscript' ? 'Close chat' : 'Expand review').click()
     await separator.waitFor({state:'hidden'})
     await button('Show chat').click()
     await separator.waitFor()
     for (const width of [800,390]) {
       await page.setViewportSize({width,height:860})
       await separator.waitFor({state:'hidden'})
-      await doc.waitFor()
+      await doc.waitFor({state:theme==='manuscript' ? 'hidden' : 'visible'})
     }
     await page.setViewportSize({width:900,height:860})
     await separator.waitFor()
@@ -1003,6 +1066,7 @@ test('saved sessions preview without launching an agent and continue by their or
   const firstListing=new Promise(resolve=>{releaseListing=resolve})
   const listExternal=state.listExternal
   state.listExternal=async args=>{await firstListing;return listExternal(args)}
+  await page.getByRole('button',{name:'Composer tools',exact:true}).click()
   await open.click()
   await picker.locator('[aria-busy="true"] .skeleton-row').first().waitFor()
   const frame=()=>picker.evaluate(dialog=>{
@@ -1029,12 +1093,15 @@ test('saved sessions preview without launching an agent and continue by their or
   await page.locator('#messages').getByText('Earlier question from the CLI').waitFor()
   assert.equal(state.submissions.length,0)
   const rows=page.getByRole('navigation',{name:'Sessions',exact:true})
+  if (!await rows.isVisible()) await page.getByRole('button',{name:'Show sessions',exact:true}).click()
   await rows.getByRole('button',{name:'Keep this unsent draft',exact:true}).click()
   assert.equal(await prompt.inputValue(),'Keep this unsent draft')
+  await page.getByRole('button',{name:'Composer tools',exact:true}).click()
   await open.click()
   await picker.getByRole('button',{name:'More sessions'}).click()
   await picker.getByRole('button',{name:/Saved delivery analysis/}).click()
   await proceed.click()
+  if (!await rows.isVisible()) await page.getByRole('button',{name:'Show sessions',exact:true}).click()
   assert.equal(await rows.getByRole('button',{name:'Saved delivery analysis',exact:true}).count(),1)
   await page.reload()
   await page.locator('#messages').getByText('The webhook falls back to email.').waitFor()

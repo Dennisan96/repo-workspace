@@ -561,7 +561,7 @@ h1,h2,h3,p,figure {margin:0}
 .doc-feedback-actions:not(:has(> button:not([hidden]))) {display:none}
 .doc-feedback-actions > button,.doc-view-actions > button,#document-history {min-width:32px;min-height:32px;border-radius:999px;white-space:nowrap}
 @container document-toolbar (max-width: 440px) {
-  #expand-doc span:last-child,#document-comments span:last-child {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  #expand-doc span:last-child,#document-comments span:not([data-icon]) {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 }
 .doc-toolbar strong,.metadata,figcaption span,.editor-heading,.editor-actions {display:flex;align-items:center;gap:7px}
 .doc-toolbar strong {margin-right:auto;color:var(--ink-soft);font-size:12px;font-weight:570;white-space:nowrap}
