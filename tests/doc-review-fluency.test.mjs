@@ -257,8 +257,9 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
     await body.getByText('Review the second preflight.',{exact:true}).evaluate(node=>getSelection().selectAllChildren(node))
     await toolbar.waitFor()
     await button(toolbar,'Comment').click()
-    await input.fill(text)
-    await button(review,'Save comment').click()
+    const feedback=page.locator('#document-feedback')
+    await feedback.getByRole('textbox').fill(text)
+    await button(feedback,'Save comment').click()
   }
   await addComment('First rollout note.')
   await addComment('Second rollout note.')
@@ -296,7 +297,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   await prompt.fill('Answer the two notes.')
   await button(page,'Send message').click()
-  await page.getByText('Both notes reviewed.',{exact:true}).waitFor()
+  await page.getByText('Both notes reviewed.',{exact:true}).waitFor({state:'attached'})
   await showRollout()
   const groupMarker=page.getByRole('button',{name:/Read 2 addressed comments/})
   await groupMarker.click()
@@ -304,7 +305,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   const first=peek.locator('.comment-card').filter({hasText:'First rollout note.'})
   const second=peek.locator('.comment-card').filter({hasText:'Second rollout note.'})
   const followUp='Who owns this preflight check?'
-  const reply=second.getByRole('textbox',{name:'Reply to comment'})
+  const reply=page.locator('.composer').getByRole('textbox',{name:'Reply to comment'})
   await button(second,'Reply').click()
   await reply.fill(followUp)
   const offsetPassage=distance=>body.getByText('Review the second preflight.',{exact:true}).evaluate((node,distance)=>{
@@ -325,7 +326,7 @@ test('document review preserves reading, overlays, queue diagrams, comment sibli
   await first.waitFor({state:'detached'})
   assert.equal(await reply.evaluate(node=>node===window.replyDraftNode),true)
   assert.equal(await reply.inputValue(),followUp)
-  await button(second,'Save reply').click()
+  await button(page.locator('.composer'),'Save reply').click()
   await reply.waitFor({state:'hidden'})
   await button(page,'Edit unsent reply: '+followUp).waitFor()
   assert.equal(await second.locator('.comment-reply-human').count(),0)
