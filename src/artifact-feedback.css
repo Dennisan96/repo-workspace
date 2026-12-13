@@ -1,4 +1,4 @@
-.composer[data-document-feedback] > :not(.document-feedback) {
+.composer[data-document-feedback] > :not(#document-feedback) {
   display: none;
 }
 

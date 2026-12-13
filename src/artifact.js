@@ -21,7 +21,7 @@ import { mountArtifactRenderer } from './artifact-render.js'
 import { legacyArtifactKind, mountLegacyDiagram } from './legacy-artifact.js'
 import { anchorRect, diagramStage, highlightKey, mountArtifactTargetLookup, readProseSelection, targetRect, targetRects } from './artifact-selection.js'
 
-/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showUnsentFeedback?:(feedbackId:string)=>void,showFeedbackComposer?:()=>void,showCodeEvidence?:{openDocumentSource?:Function,syncDocument?:Function}}} callbacks */
+/** @param {{onNewChatForDocument?:(docId:string)=>unknown,onSwitchChat?:(sessionId:string)=>unknown,showUnsentFeedback?:(feedbackId?:string)=>void,showFeedbackComposer?:()=>void,showCodeEvidence?:{openDocumentSource?:Function,syncDocument?:Function}}} callbacks */
 export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed,trace,showChatTurn,callbacks={}) {
   const {onNewChatForDocument,onSwitchChat}=callbacks
   const callDocument=(name,args={})=>invoke(name,{docId:doc?.doc_id || undefined,...args})
@@ -137,7 +137,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (historical) showVersion(null)
       else comments.close(false)
       setDocumentStatus(count===1?'Comment queued in chat.':count+' comments queued in chat.')
-      $('document-unsent').focus({preventScroll:true})
+      const unsent=$('document-unsent')
+      if (unsent.getClientRects().length) unsent.focus({preventScroll:true})
+      else callbacks.showUnsentFeedback?.()
     },
     reply(reference,docId) {
       if (suggestionEditDirty()) {focusFeedbackEdit();return}
