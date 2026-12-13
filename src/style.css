@@ -1,6 +1,7 @@
 @import './themes.css';
 @import './settings.css';
 @import './manuscript.css';
+@import './folio.css';
 @import './motion.css';
 
 @font-face {

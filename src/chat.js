@@ -47,7 +47,7 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
   return tokenFor(number)+' '+kind+label+ids+quote+group+(detail ? '\n\n'+detail : '')
 }
 
-export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,syncChannel,agentOptions}) {
+export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,getFeedbackText=()=>'',syncChannel,agentOptions}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
@@ -1036,6 +1036,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       }
     }
     retainLinks(text)
+    retainLinks(getFeedbackText())
     for (const reference of retained) retainLinks(reference.comment || '')
     const compacted=compactDraft(before.filter(reference=>retained.has(reference)).map(reference=>
       original(reference) ? {...reference,reused:true} : reference),text)
@@ -1178,7 +1179,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const target=reply || (completedStatus ? turnStatus : cards.get(runId))
     if (!target?.getClientRects().length) return false
     const rect=target.getBoundingClientRect()
-    const clip=(target===turnStatus ? list.closest('.conversation') : list).getBoundingClientRect()
+    const clip=(target===turnStatus ? turnStatus.parentElement : list).getBoundingClientRect()
     const top=Math.max(rect.top,clip.top,0), bottom=Math.min(rect.bottom,clip.bottom,window.innerHeight)
     const left=Math.max(rect.left,clip.left,0), right=Math.min(rect.right,clip.right,window.innerWidth)
     // At narrow widths the document pane can cover a chat that still has layout bounds.
@@ -1298,9 +1299,11 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     root.toggleAttribute('data-tool-stopping',Boolean(stopping))
     turnStatus.dataset.state=nativeHandoff ? 'native_handoff' : sending ? 'starting' : state || ''
     const archivedError=entries.get(turn?.runId+':error')?.text
+    const transcriptClosed=root.classList.contains('folio-stage') && !root.classList.contains('chat-open')
+    $('view-folio-reply').hidden=restoring || !transcriptClosed || state!=='completed' || reviewReady || sending
     const headline=label===archivedError ? label?.replace(/\.$/,'') : label
     if (turnStatus.textContent!==(headline || '')) turnStatus.textContent=headline || ''
-    const turnError=!sending && !archivedError && turn?.error!==label ? turn?.error : ''
+    const turnError=!sending && (!archivedError || transcriptClosed) && turn?.error!==label ? turn?.error || archivedError : ''
     const uncertain=!sending && reviewDelivery
       ? ' Review delivery before sending another message.' : ''
     const unavailable=!findHarness(record.harness) ?
