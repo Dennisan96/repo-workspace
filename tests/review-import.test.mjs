@@ -1,3 +1,4 @@
+import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises'
@@ -412,7 +413,8 @@ test('mixed feedback keeps the reviewed document, revision and thread across swi
   const open=async path=>{
     await button('Repository documents').click()
     await page.locator('#repository-document-results button').filter({hasText:path}).click()
-    await page.locator('#document-path').getByText(path,{exact:true}).waitFor()
+    await page.locator('#document-path').getByText(path.split('/').pop(),{exact:true}).waitFor()
+    assert.equal(await page.locator('#document-path').getAttribute('title'),path)
   }
   const direct=async (target,text)=>{
     await target.click({position:{x:20,y:10}})
@@ -509,7 +511,7 @@ test('mixed feedback keeps the reviewed document, revision and thread across swi
   await page.setViewportSize(desktop)
 
   // A title edit and deleted passage must not move the existing note to the new revision.
-  await button('Edit Markdown').click()
+  await openDocumentAction(page,'Edit Markdown')
   const editor=page.getByRole('dialog',{name:'Edit Markdown'})
   await editor.getByLabel('Document title').fill('Revised pilot')
   const markdown=editor.getByLabel('Markdown source')

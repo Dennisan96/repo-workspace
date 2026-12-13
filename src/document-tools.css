@@ -90,7 +90,9 @@
 }
 
 .reviewing-changes #document-tools,
-.reviewing-comments #document-tools {
+.reviewing-comments #document-tools,
+:is(.reviewing-changes, .reviewing-comments) #document-action-list :is(#document-find, #document-edit-source),
+:is(.reviewing-changes, .reviewing-comments) #document-actions:not(:has(:is(#save-repository-document, #document-copy):not([hidden]))) {
   display: none;
 }
 

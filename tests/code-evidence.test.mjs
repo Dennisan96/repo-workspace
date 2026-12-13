@@ -1,3 +1,4 @@
+import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
@@ -383,7 +384,7 @@ test('agents capture code evidence autonomously and export portable citations to
     await receiver.goto('https://doc07-paste.test/')
 
     await page.bringToFront()
-    await page.getByRole('button',{name:'Export to Google Docs'}).click()
+    await openDocumentAction(page,'Export to Google Docs')
     const copyDialog=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copyDialog.getByText('Autonomous retry audit · Version 1',{exact:true}).waitFor()
     const appendixBox=copyDialog.getByRole('checkbox',{name:/Include source evidence appendix \(1 local capture\)/})
@@ -420,7 +421,7 @@ test('agents capture code evidence autonomously and export portable citations to
     await copyDialog.getByRole('button',{name:'Close copy dialog'}).click()
 
     // Save to repository Markdown and verify portable citations on disk.
-    await page.getByRole('button',{name:'Save to repository'}).click()
+    await openDocumentAction(page,'Save to repository')
     const saveDialog=page.locator('#repository-save')
     await saveDialog.getByLabel('New Markdown path').fill('docs/retry-audit.md')
     await saveDialog.getByRole('button',{name:'Save Markdown',exact:true}).click()
@@ -433,7 +434,7 @@ test('agents capture code evidence autonomously and export portable citations to
     assert.ok(savedMarkdown.includes('(../src/local-draft.js#L1-L3)'))
 
     // Re-checking save status reports exact match.
-    await page.getByRole('button',{name:'Save to repository'}).click()
+    await openDocumentAction(page,'Save to repository')
     await saveDialog.getByText('Version 1 matches the repository file.').waitFor()
     await saveDialog.getByRole('button',{name:'Close repository save'}).click()
 

@@ -1,3 +1,4 @@
+import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {ganttFixture,barFixture,lineFixture} from './fixtures/gantt-chart.mjs'
 import recordDiagrams from './fixtures/er-class.json' with {type:'json'}
@@ -754,7 +755,7 @@ test('the desktop document action copies the committed delivery board and its po
   state.copyReview=content=>{received.push(content)}
   const pending='Pending route outside the export'
   store('suggest',{base:2,op:'pending-route',edits:[{target:'email_path',value:pending}]})
-  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByText('Event delivery · Version 2',{exact:true}).waitFor()
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
@@ -772,7 +773,7 @@ test('the desktop document action copies the committed delivery board and its po
   assert.equal(png.readUInt32BE(16),1120)
   await page.keyboard.press('Escape')
   await copy.waitFor({state:'hidden'})
-  assert.equal(await page.locator('#document-copy').evaluate(button=>button===document.activeElement),true)
+  assert.equal(await page.locator('#document-actions summary').evaluate(button=>button===document.activeElement),true)
 })
 
 test('a crowded document toolbar keeps all controls and review overlays reachable', async t=>{
@@ -807,32 +808,34 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   const pending=store('suggest',{base:2,op:'pending-toolbar-proposal',author:'codex',
     edits:[{target:'body',value:markdown.replace('the fallback','the fallback and its result')+'\n\nReview on Fridays.'}]})
   const button=(name)=>page.getByRole('button',{name,exact:true})
-  const history=button('Version history'), exportButton=button('Export to Google Docs')
+  const history=button('Version history'), actions=button('Document actions')
   const toolbar=page.locator('.doc-toolbar')
   await button('Changes').waitFor()
   await button('Comments').waitFor()
-  await button('Show 1 unsent feedback item in chat').waitFor()
+  await page.locator('#chat-references').getByText('Unsent · 1 comment',{exact:true}).waitFor()
 
-  const ids=['document-unsent','document-changes','document-comments','expand-doc',
-    'save-repository-document','document-copy','document-history','close-doc']
+  const ids=['document-outline','document-changes','document-comments',
+    'document-chat','document-history','actions','close-doc']
   const assertToolbarFits=async (width,expectedIds)=>{
     await page.setViewportSize({width,height:740})
     // Measure before any click or focus can scroll an offscreen target into view.
     const layout=await toolbar.evaluate(toolbar=>{
       const bounds=toolbar.getBoundingClientRect()
-      const buttons=[...toolbar.querySelectorAll('button:not(#history-menu button)')].filter(button=>button.offsetWidth)
-      return {scroll:scrollX,ids:buttons.map(button=>button.id),labels:buttons.map(button=>button.innerText),
+      const buttons=[...toolbar.querySelectorAll('button,summary')].filter(button=>
+        button.offsetWidth && !button.closest('#history-menu,#document-action-list,#document-outline-panel,#document-find-panel'))
+      const commentIcon=toolbar.querySelector('#document-comments svg').getBoundingClientRect()
+      return {scroll:scrollX,ids:buttons.map(button=>button.id || 'actions'),commentIconWidth:commentIcon.width,
         fit:buttons.every(button=>{
           const box=button.getBoundingClientRect()
-          const hit=ratio=>document.elementFromPoint(box.left+ratio*box.width,box.top+box.height/2)?.closest('button')
+          const hit=ratio=>document.elementFromPoint(box.left+ratio*box.width,box.top+box.height/2)?.closest('button,summary')
           return box.left>=Math.max(0,bounds.left) && box.right<=Math.min(innerWidth,bounds.right)
             && box.top>=bounds.top && box.bottom<=bounds.bottom && box.width>=32 && box.height>=32
             && [.1,.5,.9].every(ratio=>hit(ratio)===button)
         })}
     })
     assert.equal(layout.scroll,0,'horizontal scroll at '+width)
-    assert.deepEqual(layout.ids,width<=800 ? expectedIds.map(id=>id==='expand-doc'?'document-chat':id) : expectedIds)
-    assert.equal(layout.labels[layout.ids.indexOf('document-copy')],'Export')
+    assert.deepEqual(layout.ids,expectedIds)
+    assert.ok(layout.commentIconWidth>=12,'the Comments icon is visible at '+width)
     assert.ok(layout.fit,'all targets fit at viewport '+width)
   }
   for (const width of [1280,900,390,360,320]) await assertToolbarFits(width,ids)
@@ -843,13 +846,19 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   for (const width of [900,320]) await assertToolbarFits(width,previewIds)
 
   await page.setViewportSize({width:900,height:740})
-  await exportButton.click()
+  assert.equal(await button('Export to Google Docs').isVisible(),false)
+  await actions.press('Enter')
+  await page.keyboard.press('Tab')
+  assert.equal(await button('Find').evaluate(button=>button===document.activeElement),true)
+  await page.keyboard.press('Escape')
+  assert.equal(await button('Find').isVisible(),false)
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByText('Delivery retry design · Version 2',{exact:true}).waitFor()
   await page.keyboard.press('Escape')
   await copy.waitFor({state:'hidden'})
-  assert.equal(await exportButton.evaluate(button=>button===document.activeElement),true)
-  await page.keyboard.press('Tab')
+  assert.equal(await actions.evaluate(button=>button===document.activeElement),true)
+  await page.keyboard.press('Shift+Tab')
   assert.equal(await history.evaluate(button=>button===document.activeElement),true)
   await history.press('Enter')
   const older=button('Version 1')
@@ -860,8 +869,8 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await older.click()
   await page.getByText('Viewing version 1',{exact:false}).waitFor()
   await button('Back to latest').click()
-  await button('Expand review').click()
   await button('Show chat').click()
+  await button('Close chat').click()
 
   await page.setViewportSize({width:390,height:740})
   const marker=button('Read addressed comment on Shared review anchor')
@@ -873,11 +882,9 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   assert.ok(peekBounds.x>=scrollBounds.x && peekBounds.y>=scrollBounds.y)
   assert.ok(peekBounds.x+peekBounds.width<=390)
   await button('Close comment preview').tap()
-  await button('Show 1 unsent feedback item in chat').tap()
-  await page.locator('.document').waitFor({state:'hidden'})
-  await page.locator('.document-button').tap()
+  await prompt.tap()
+  assert.equal(await page.locator('.document').isVisible(),true)
   const changes=page.getByRole('region',{name:'Review changes'})
-  await changes.getByRole('button',{name:'View document'}).tap()
 
   await page.setViewportSize({width:320,height:650})
   await button('Changes').tap()
@@ -1587,9 +1594,8 @@ test('discard agent suggestions from the preview and Changes, preserving drafts 
   const body=page.locator('#body')
   await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
   const storedDraft='My unsaved routing notes.'
-  const editMarkdown=page.getByRole('button',{name:'Edit Markdown',exact:true})
   const editor=page.getByRole('textbox',{name:'Markdown source',exact:true})
-  await editMarkdown.click()
+  await openDocumentAction(page,'Edit Markdown')
   await editor.fill(storedDraft)
   await editor.press('Escape')
   await editor.waitFor({state:'hidden'})
@@ -1633,7 +1639,7 @@ test('discard agent suggestions from the preview and Changes, preserving drafts 
   await page.reload()
   await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
   assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).count(),0)
-  await editMarkdown.click()
+  await openDocumentAction(page,'Edit Markdown')
   assert.equal(await editor.inputValue(),storedDraft)
   assert.deepEqual(store('read_version',{version:1}),documentBefore)
   assert.deepEqual(store('snapshot').pending,[])
@@ -3316,7 +3322,7 @@ test('Document sources preview captured lines, check committed versions on deman
   await preview.waitFor({state:'hidden'})
   assert.equal(await sources.first().evaluate(element=>element===document.activeElement),true)
   assert.deepEqual(requests,[])
-  await button('Find').click()
+  await openDocumentAction(page,'Find')
   await page.getByRole('searchbox',{name:'Find in document'}).fill('index.js')
   const findMark=page.locator('.document-find-match.active')
   await findMark.waitFor()
@@ -3995,7 +4001,7 @@ test('flowchart shapes and styles survive canvas edits and document export',asyn
 
   let exported
   state.copyReview=content=>{exported=content}
-  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
   await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
@@ -4056,7 +4062,7 @@ for (const [diagram,edgeId,groupIds] of [
 
     let exported
     state.copyReview=content=>{exported=content}
-    await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+    await openDocumentAction(page,'Export to Google Docs')
     const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copy.getByRole('button',{name:'Copy version',exact:true}).click()
     await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
@@ -4131,7 +4137,7 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
 
     let exported
     state.copyReview=content=>{exported=content}
-    await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+    await openDocumentAction(page,'Export to Google Docs')
     const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copy.getByRole('button',{name:'Copy version',exact:true}).click()
     await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
@@ -5364,7 +5370,7 @@ test('timeline and chart components stay reviewable through chat, comments and G
 
   let exported
   state.copyReview=content=>{exported=content}
-  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
   await copy.getByText('Version 1 copied.',{exact:true}).waitFor()

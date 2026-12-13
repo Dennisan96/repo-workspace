@@ -1,3 +1,4 @@
+import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {ganttFixture,barFixture} from './fixtures/gantt-chart.mjs'
 import {flowExtensions} from './fixtures/flow-extensions.mjs'
@@ -509,7 +510,7 @@ test('design starters preserve drafts through folder recovery and turn a selecte
     if (!await sentAnswer.evaluate(details=>details.open)) await sentAnswer.locator('summary').press('Enter')
     await sentAnswer.locator('.sent-reference-source').filter({hasText:'Return a job ID'}).click()
     assert.ok(await answer.evaluate(item=>item===document.activeElement))
-    await button('Edit Markdown').click()
+    await openDocumentAction(page,'Edit Markdown')
     const editor=page.locator('#document-source-body')
     assert.ok(await editor.isEditable())
     assert.match(await editor.inputValue(),/## Decision[\s\S]+## Rejected alternative[\s\S]+## Open question/)
@@ -1229,7 +1230,10 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#start').click()
     await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     const copyTrigger=page.getByRole('button',{name:'Export to Google Docs',exact:true})
+    await page.getByRole('button',{name:'Document actions',exact:true}).click()
     assert.equal(await copyTrigger.isVisible(),true)
+    assert.equal(await page.getByRole('button',{name:'Save to repository',exact:true}).isVisible(),true)
+    await page.keyboard.press('Escape')
     assert.equal(await page.locator('#document-changes').isVisible(),false)
     const body=page.locator('#body')
     const draftWidth=await body.evaluate(element=>element.clientWidth)
@@ -1276,20 +1280,20 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.locator('#start').click()
     await page.getByText('The new arrow label is ready to review.').waitFor()
     await page.getByRole('button',{name:'Changes',exact:true}).waitFor()
-    assert.equal(await copyTrigger.innerText(),'Export')
+    assert.equal(await copyTrigger.isVisible(),false)
     const versionHistory=page.getByRole('button',{name:'Version history',exact:true})
     for (const [width,height,size] of [[1280,830,'normal'],[900,650,'narrow'],[390,740,'compact-browser']]) {
       await page.setViewportSize({width,height})
       await versionHistory.click()
       await page.getByRole('button',{name:/^Version 1/}).waitFor()
-      assert.ok(await page.getByRole('button',{name:'Save to repository',exact:true}).isVisible())
+      assert.equal(await page.getByRole('button',{name:'Save to repository',exact:true}).isVisible(),false)
       const layout=await page.locator('.doc-toolbar').evaluate(toolbar=>{
         const measure=node=>{const {left,right,top,bottom}=node.getBoundingClientRect();return {left,right,top,bottom}}
         const menu=toolbar.querySelector('#history-menu')
         const version=menu.querySelector('button')
         const {left,right,top,bottom}=measure(version)
-        return {toolbar:measure(toolbar),buttons:[...toolbar.querySelectorAll('button')]
-          .filter(button=>button.offsetWidth && !button.closest('#history-menu')).map(measure),
+        return {toolbar:measure(toolbar),buttons:[...toolbar.querySelectorAll('button,summary')]
+          .filter(button=>button.offsetWidth && !button.closest('#history-menu,#document-action-list')).map(measure),
           menu:measure(menu),historyReachable:version.contains(document.elementFromPoint((left+right)/2,(top+bottom)/2))}
       })
       assert.ok(layout.buttons.length>=5)
@@ -1322,7 +1326,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     const copyVersion=copy.getByRole('button',{name:'Copy version',exact:true})
     const openCopy=async version=>{
       await page.bringToFront()
-      await copyTrigger.click()
+      await openDocumentAction(page,'Export to Google Docs')
       await copy.getByText('Delivery retry design · Version '+version,{exact:true}).waitFor()
     }
     async function pasteRevision(version,expectedLabel) {
