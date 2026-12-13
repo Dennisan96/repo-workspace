@@ -730,6 +730,7 @@ async function attachExistingSession(scope,session,pages) {
       syncChannel?.postMessage({type:'sessions'})
     }
     activate(record)
+    views.get(record.id)?.showTranscript()
   }
 }
 const narrowSidebar=matchMedia('(max-width: 460px)')
@@ -1044,6 +1045,7 @@ function makeView(record) {
     },
     getDocumentComments:()=>artifact?.documentComments || [],
     getFeedbackText:()=>artifact?.feedbackDraftText || '',
+    revealChatTurn:locateChatTurn,
     changed(){
       if (disposed) return
       if (chat.parentAttention && !hadAttention && root.isConnected) exposeRequest()
@@ -1465,8 +1467,9 @@ function makeView(record) {
   }
   function showFeedbackComposer(reason='feedback_ready') {
     root.classList.remove('review-focus')
-    if (folio()) setTranscript(false,false)
-    else if (compactDocument.matches && !docPane.hidden) panel(false,reason)
+    if (folio()) {
+      if (compactDocument.matches) setTranscript(false,false)
+    } else if (compactDocument.matches && !docPane.hidden) panel(false,reason)
     controls()
   }
   function showUnsentFeedback(feedbackId=undefined) {
@@ -1612,13 +1615,10 @@ function makeView(record) {
       artifact.rememberReading()
       endSplitDrag()
       chat.hide()
-      chat.closeAgentSettings()
       setComposerTools(false)
-      folderPicker.close()
       repository.close()
       existingSessions.close()
       handoff.close()
-      chat.closeAgentSettings()
       artifact.closeCitationCheck()
     },
     dispose() {
@@ -1634,6 +1634,7 @@ function makeView(record) {
       chat.dispose()
     },
     locateTurn:locateChatTurn,
+    showTranscript() {if (manuscript()) setTranscript(true,false)},
     pollChat() {
       if (!initializing && !disposed) void chat.poll().then(()=>chat.acknowledgeVisibleCompletion()).catch(()=>{})
     },
