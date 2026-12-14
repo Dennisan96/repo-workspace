@@ -167,6 +167,7 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       await dialog.getByText('Retry coverage matches the policy.',{exact:true}).waitFor()
       assert.equal(await dialog.getByText('Unattributed stale child text.').count(),0)
       await exact(dialog,'Close subagents').click()
+      await exact(page,'Show sessions').click()
       await exact(page,'New agent session').click()
       assert.equal(await subagents.count(),0)
     } finally {

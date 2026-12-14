@@ -216,7 +216,7 @@ else {
     await choose(page,repo)
     await page.locator('#repository-git-status').getByText(/ · Clean$/).waitFor()
     await open(page,'Retry worker design')
-    assert.equal(await page.locator('#session-title').isVisible(),false)
+    await page.locator('#session-title').waitFor({state:'hidden'})
     const initialChat=page.locator('#document-chats button[aria-current=true]')
     await initialChat.waitFor({state:'attached'})
     assert.equal(await initialChat.isVisible(),false)
