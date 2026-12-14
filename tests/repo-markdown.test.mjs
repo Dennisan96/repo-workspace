@@ -505,7 +505,7 @@ else {
     await fresh.getByText('No Markdown files found in this workspace.').waitFor()
     await getButton(fresh,'Close repository documents').click()
     await submit(fresh,'Create a new design.','Proposed the backfill plan.')
-    if (!await fresh.locator('.document').isVisible()) await getButton(fresh,'Document').click()
+    await getButton(fresh,'Close chat').click()
     await fresh.getByRole('heading',{name:'Backfill plan',exact:true}).waitFor()
     await fresh.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const appSave=await save(fresh)

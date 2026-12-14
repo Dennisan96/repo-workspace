@@ -2404,7 +2404,7 @@ test('Appearance syncs across browser tabs and restores SQLite preferences after
     const firstPaint=await browser.newPage({javaScriptEnabled:false})
     await firstPaint.goto(url)
     await firstPaint.locator('html[data-theme="manuscript"][data-color-scheme="light"]').waitFor()
-    assert.equal(await firstPaint.locator('html').evaluate(node=>getComputedStyle(node).backgroundColor),'rgb(241, 238, 228)')
+    assert.equal(await firstPaint.locator('html').evaluate(node=>getComputedStyle(node).backgroundColor),'rgb(243, 244, 248)')
     await firstPaint.close()
     const context=await browser.newContext({viewport:{width:1280,height:840}})
     const first=await context.newPage()

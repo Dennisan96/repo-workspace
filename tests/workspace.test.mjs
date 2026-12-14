@@ -4489,6 +4489,7 @@ test('invoice diagram benchmark preserves the review loop and remains selectable
       .map(other=>label+' / '+other.label))
   })
   assert.deepEqual(overlaps,[],'Diagram boxes and edge labels have distinct space')
+  await edge.scrollIntoViewIfNeeded()
   const shaft=await edge.locator('.workspace-diagram-edge-hit').evaluate(path=>{
     const matrix=path.getScreenCTM(), length=path.getTotalLength()
     for (let distance=12;distance<length-12;distance+=4) {
