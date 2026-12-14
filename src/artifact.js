@@ -82,6 +82,11 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (saved.replyToCommentId) callbacks.showUnsentFeedback?.(saved.id)
     },
     changed() {
+      if (feedback.active) review.hidden=true
+      else if (reviewDraft && !historical && !changeQueue.open && comments.panel.hidden && !comments.anchor) {
+        review.hidden=false
+        positionEditor()
+      }
       syncDiagramSelection()
       controls()
     },
@@ -128,7 +133,8 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         closedReading=undefined
         animateIn(scroll)
       }
-      review.hidden=!!historical || !reviewDraft || (peek && (!comments.panel.hidden || changeQueue.open))
+      review.hidden=!!historical || !reviewDraft || Boolean(feedback.active) ||
+        (peek && (!comments.panel.hidden || changeQueue.open))
     },
     referenceTarget,locateAnchor,showChatTurn,openLink:url=>invoke('open_link',{url}),
     callDocument,refresh,trace,scheduleReferenceHighlights,setDocumentStatus,
@@ -455,7 +461,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     closedReading=undefined
     showBlockUpdates()
     animateIn(scroll)
-    review.hidden=!!historical || !reviewDraft
+    review.hidden=!!historical || !reviewDraft || Boolean(feedback.active)
     controls()
     const focus=focusTarget || (changesButton.hidden ? historyButton : changesButton)
     focus.focus({preventScroll:true})
@@ -1328,6 +1334,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     else if (field && !markdown) reviewText.select()
   }
   function showReview(draft,value) {
+    feedback.close()
     draft.anchorOffset=selectionEditOffset(draft.anchor,scroll)
     hideToolbar()
     reviewDraft={...draft,originalValue:value}
@@ -1349,7 +1356,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         targetLabel:thread?.reference.comment,warning})
       return
     }
-    feedback.close()
     comments.closePeek()
     if (changeQueue.open) closeChanges()
     comments.close(false)
