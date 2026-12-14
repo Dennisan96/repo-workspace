@@ -1,21 +1,10 @@
 import { animateIn } from './motion.js'
-import { isDiagramEditable } from './diagram.js'
-import { diagramElement, documentDiagram, inlineMarkdownText, markdownTextSelection, replaceDiagramLabel } from './markdown.js'
+import { inlineMarkdownText, markdownTextSelection } from './markdown.js'
 import { anchorRect, placeAnchoredCard, targetRect } from './artifact-selection.js'
 
-export function prepareInlineEdit(item,{source,displayed,references,context,initial,version,inline,matchingSourceLine}) {
-  const {key,quote,range,diagram}=item
-  const draft={key,quote,source,version,initial,context,anchor:item,inline}
-  if (diagram) {
-    const definition=documentDiagram(source,diagram.diagramId)?.diagram
-    if (item.element?.closest('.workspace-diagram[data-diagram-editable="false"]') ||
-      (definition && !isDiagramEditable(definition))) return {error:'This diagram is available for review.'}
-    if (!diagramElement(definition,diagram.elementKind,diagram.elementId)) {
-      return {error:'This diagram element can be edited after its draft is committed.'}
-    }
-    return {draft:{...draft,mode:'diagram'},value:diagram.value}
-  }
-
+export function prepareInlineEdit(item,{source,displayed,references,context,initial,version,matchingSourceLine}) {
+  const {key,quote,range}=item
+  const draft={key,quote,source,version,initial,context,anchor:item,inline:true}
   const prefix=range.cloneRange()
   prefix.selectNodeContents(item.element)
   prefix.setEnd(range.startContainer,range.startOffset)
@@ -46,12 +35,11 @@ export function prepareInlineEdit(item,{source,displayed,references,context,init
 }
 
 export function materializeSelectionEdit(draft,value) {
-  const {mode,key,quote,source,start,context}=draft
+  const {mode,key,quote,source,start}=draft
   const text=draft.inlineText ? inlineMarkdownText(value,source.slice(0,start)) : value
   const editable=mode==='field' ? {key,mode} : {key,mode,start,replacement:value,
     ...(draft.inlineText?{inlineText:true,sourceLength:text.length}:{})}
-  const replacement=mode==='diagram' ? replaceDiagramLabel(source,context.anchor,value)
-    : mode==='suggest' ? source.slice(0,start)+text+source.slice(start+(draft.replaceLength ?? quote.length)) : value
+  const replacement=mode==='suggest' ? source.slice(0,start)+text+source.slice(start+(draft.replaceLength ?? quote.length)) : value
   return {editable,replacement}
 }
 
@@ -61,18 +49,17 @@ export function selectionEditOffset(anchor,scroll) {
   return {x:rect.left-panel.left,y:rect.top-panel.top+scroll.scrollTop,width:rect.width,height:rect.height}
 }
 
-export function mountSelectionEditor(root,{review,reviewText,scroll,referenceTarget}) {
+export function mountSelectionEditor(root,{review,reviewText,scroll}) {
   const $=id=>root.querySelector('#'+id)
 
-  let placement, groupTarget
+  let placement
   function show(draft,value,markdown) {
-    placement=groupTarget=undefined
+    placement=undefined
     const wasHidden=review.hidden
     const {mode,key,quote,feedbackId}=draft
     const field=mode==='field'
     review.classList.toggle('inline-selection-review',!!draft.inline)
-    $('selection-review-label').textContent=mode==='diagram' ? 'Edit '+draft.context.anchor.elementKind+' label'
-      : field ? (markdown?'Edit Markdown':key==='title'?'Edit title':key==='body'?'Edit overview':'Edit label') : 'Replacement text'
+    $('selection-review-label').textContent=field ? (markdown?'Edit Markdown':key==='title'?'Edit title':key==='body'?'Edit overview':'Edit label') : 'Replacement text'
     $('selection-save').textContent=feedbackId?'Save changes':'Save suggestion'
     $('selection-cancel').textContent='Cancel'
     $('selection-quote').textContent=quote || ''
@@ -81,22 +68,20 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,referenceTar
     reviewText.rows=draft.inline?1:field && markdown?5:2
     reviewText.value=value
     $('selection-review-input').hidden=false
-    $('selection-save').disabled=draft.inline || mode==='diagram'
+    $('selection-save').disabled=Boolean(draft.inline)
     review.hidden=false
     if (wasHidden) animateIn(review)
   }
 
   function position(reviewDraft) {
     const panel=scroll.getBoundingClientRect()
-    const {element,range,area}=reviewDraft.anchor
-    const source=reviewDraft.context.anchor
+    const {element,range}=reviewDraft.anchor
     const saved=reviewDraft.anchorOffset
     const validAnchor=element.isConnected && (!range || !range.collapsed)
-    const rect=(source?.members ? area?.() || targetRect((groupTarget ??= referenceTarget(source) || false) || null)
-      : validAnchor && anchorRect(reviewDraft.anchor)) ||
+    const rect=(validAnchor && anchorRect(reviewDraft.anchor)) ||
       new DOMRect(panel.left+saved.x,panel.top+saved.y-scroll.scrollTop,saved.width,saved.height)
     if (reviewDraft.inline) {
-      const preferred=Math.max(reviewDraft.mode==='diagram'?208:238,rect.width+12)
+      const preferred=Math.max(238,rect.width+12)
       review.style.setProperty('--inline-editor-width',Math.max(0,Math.min(panel.width-16,preferred))+'px')
       const x=Math.max(panel.left+8,Math.min(rect.left-6,panel.right-review.offsetWidth-8))
       const y=Math.max(panel.top+8,Math.min(rect.top-6,panel.bottom-review.offsetHeight-8))
@@ -105,5 +90,5 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,referenceTar
     } else placement=placeAnchoredCard(review,rect,panel,placement)
   }
 
-  return {show,position,invalidateTarget(){groupTarget=undefined}}
+  return {show,position}
 }

@@ -68,7 +68,7 @@ export function readProseSelection(body,title) {
   return null
 }
 
-export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarget,isExactVersion,isHistorical,readVersion,onOriginLoaded}) {
+export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarget,isExactVersion,readVersion,onOriginLoaded}) {
   const indexes=new Map()
   let originDoc, origins=new Map()
   const indexFor=key=>{
@@ -85,7 +85,7 @@ export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarg
     return identity
   }
 
-  function originIndex(version,key,interactive) {
+  function originIndex(version,key,legacyDiagramControls=false) {
     const identity=syncOriginScope()
     if (!origins.has(version)) {
       // Many old comments can share an origin. Read and index each revision once.
@@ -100,10 +100,10 @@ export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarg
     }
     const origin=origins.get(version)
     if (typeof origin.fields?.[key]!=='string') return null
-    const layout=key==='title' ? key : interactive ? 'interactive body' : 'read-only body'
+    const layout=key==='title' ? key : legacyDiagramControls ? 'body with legacy diagram controls' : key
     if (!origin.indexes.has(layout)) {
       const value=key==='title' ? origin.fields.title || 'Untitled document' : origin.fields.body
-      origin.indexes.set(layout,indexReviewField(value,key==='body' && getDocument().artifact_id==='document',interactive))
+      origin.indexes.set(layout,indexReviewField(value,key==='body' && getDocument().artifact_id==='document',legacyDiagramControls))
     }
     return origin.indexes.get(layout)
   }
@@ -116,18 +116,20 @@ export function mountArtifactTargetLookup({body,title,getDocument,findLegacyTarg
     const preview=anchor.review?.preview ?? anchor.offsetPreview
     const sameVersion=isExactVersion(version,key,preview)
     const oldImport=anchor.review && anchor.review.position===undefined
-    const sameLayout=!index.includesDiagram || Boolean(oldImport)===isHistorical()
     const oldOffset=!anchor.review && version
-    if ((!sameVersion || !sameLayout) && (oldOffset || oldImport && anchor.review.multiple)) {
+    if ((oldOffset && (!sameVersion || index.includesDiagram)) || (oldImport && anchor.review.multiple)) {
       if (!version || preview || !matchReviewPassages(index,anchor.text,1).length) return null
-      const original=originIndex(version,key,!oldImport)
+      const original=originIndex(version,key)
       if (!original) return null
-      const review=captureReviewPassage(original,anchor.start,anchor.text,version,undefined)
-      if (!review) return null
-      anchor={...anchor,review}
+      const capture=layout=>captureReviewPassage(layout,anchor.start,anchor.text,version,undefined)
+      const review=capture(original)
+      const legacy=oldOffset && original.includesDiagram && capture(originIndex(version,key,true))
+      if (review && legacy && review.position!==legacy.position) return null
+      if (!review && !legacy) return null
+      anchor={...anchor,review:review || legacy}
     }
     if (anchor.review) {
-      const match=resolveReviewPassage(index,anchor,sameVersion && (anchor.review.position!==undefined || sameLayout))
+      const match=resolveReviewPassage(index,anchor,sameVersion)
       return match && reviewPassageRange(index,match.start,match.start+match.text.length)
     }
 

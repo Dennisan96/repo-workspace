@@ -53,7 +53,7 @@ export function indexReviewText(body,retainNodes=true) {
       if (!text.length || text.at(-1)===' ') continue
       text.push(' ')
     } else {
-      // A diagram is a boundary. Its controls can add text in the live view.
+      // Diagram text divides the adjacent passages.
       if (character==='\0' && text.at(-1)==='\0') continue
       text.push(character)
     }
@@ -62,11 +62,17 @@ export function indexReviewText(body,retainNodes=true) {
   return {raw,searchable,text:text.join(''),offsets,headings,nodes,includesDiagram,matchesByQuote:new Map()}
 }
 
-export function indexReviewField(value,markdown,interactive=false) {
+export function indexReviewField(value,markdown,legacyDiagramControls=false) {
   const template=document.createElement('template')
   if (markdown) {
     template.innerHTML=renderDocumentMarkdown(value)
-    hydrateDocumentDiagrams(template.content,{interactive})
+    hydrateDocumentDiagrams(template.content,{interactive:false})
+    if (legacyDiagramControls) {
+      // Older flow diagrams included this caption text in offsets saved for surrounding prose.
+      for (const figure of template.content.querySelectorAll('.workspace-diagram[data-diagram-type="flow"]')) {
+        figure.prepend('Edit diagram')
+      }
+    }
   } else template.content.textContent=value
   return indexReviewText(template.content,false)
 }
