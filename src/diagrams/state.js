@@ -326,7 +326,7 @@ function describeState(diagram) {
 
 /** @type {import('./registry.js').DiagramHandler<StateDiagram>} */
 export const stateHandler={
-  type:'state',editable:false,parse:parseState,render:renderState,describe:describeState,
+  type:'state',parse:parseState,render:renderState,describe:describeState,
   elementInfo(diagram,kind,id) {
     if (kind==='state') {
       const state=diagram.states.find(item=>item.id===id)

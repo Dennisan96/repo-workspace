@@ -13,7 +13,7 @@ import { graphIcon } from './icons.js'
 import { readImageFile, renderDraftImages } from './chat-images.js'
 import { mountSubagents } from './subagents.js'
 import { mountToolHistory, settleToolActivity } from './tool-history.js'
-import { compactDraft, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, referenceSource, renumberReferences, tokenFor } from './references.js'
+import { compactDraft, editableSuggestion, insertReference, isReviewItem, mountReferenceHighlights, referenceAnchor, referenceFragments, referenceLabel, referenceNumbers, referenceSource, renumberReferences, tokenFor } from './references.js'
 
 const node=(tag,cls,value='')=>Object.assign(document.createElement(tag),{className:cls,textContent:value})
 const activeTurn=turn=>['starting','running','awaiting_input'].includes(turn?.state)
@@ -525,7 +525,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       const insert=node('button','reference-insert')
       insert.type='button'
       const draft=pending.includes(reference)
-      const canEdit=draft && (reference.comment || reference.suggestion?.editable)
+      const canEdit=draft && (reference.comment || editableSuggestion(reference))
       const kind=reference.replyToCommentId ? 'reply' : reference.comment ? 'comment' : 'suggestion'
       insert.setAttribute('aria-label',canEdit
         ? 'Edit unsent '+kind+': '+label

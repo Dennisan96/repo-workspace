@@ -55,7 +55,7 @@ export function drawLabel(element,lines,x,y,lineHeight,klass) {
   element.append(text)
 }
 
-export function target(kind,id,label,name,interactive,description='',editable=false) {
+export function target(kind,id,label,name,interactive,description='') {
   const attrs={
     class:`workspace-diagram-part workspace-diagram-${kind}`,
     'data-diagram-kind':kind,
@@ -63,17 +63,16 @@ export function target(kind,id,label,name,interactive,description='',editable=fa
     'data-diagram-label':label,
   }
   if (interactive) Object.assign(attrs,{role:'button',tabindex:0,'aria-label':name,'aria-pressed':'false'})
-  if (interactive && editable) attrs['aria-keyshortcuts']='F2'
   if (interactive && description) attrs['aria-description']=description
   const element=svgElement('g',attrs)
   element.append(svgElement('title',{},description?name+' · '+description:name))
   return element
 }
 
-export function setDiagramFrame(svg,left,top,width,height,scale=1) {
+export function setDiagramFrame(svg,left,top,width,height) {
   svg.setAttribute('viewBox',`${left} ${top} ${width} ${height}`)
   svg.setAttribute('width',width)
   svg.setAttribute('height',height)
-  svg.style.setProperty('--diagram-width',width*scale+'px')
+  svg.style.setProperty('--diagram-width',width+'px')
   svg.style.setProperty('--diagram-readable-width',Math.round(width*.8)+'px')
 }

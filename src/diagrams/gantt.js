@@ -183,4 +183,4 @@ function render(svg,diagram,interactive) {
 }
 
 /** @type {import('./registry.js').DiagramHandler<import('./registry.js').WorkspaceDiagram>} */
-export const ganttHandler={type:'gantt',editable:false,parse,render,describe,elementInfo}
+export const ganttHandler={type:'gantt',parse,render,describe,elementInfo}

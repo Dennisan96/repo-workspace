@@ -1,6 +1,12 @@
 import { legacyReferenceAnchor } from './legacy-artifact.js'
 
 export const tokenFor=number=>'[@'+number+']'
+// Saved diagram suggestions can still be sent and reviewed in Changes.
+export function editableSuggestion(reference) {
+  const edit=reference.suggestion?.editable
+  return edit?.mode==='field' || edit?.mode==='suggest' ? edit : undefined
+}
+
 export const isReviewItem=reference=>Boolean(reference.comment || reference.suggestion)
 export const referenceLabel=reference=>reference.codeEvidenceId ? reference.label : reference.comment || reference.suggestion?.label || reference.excerpt || reference.label
 

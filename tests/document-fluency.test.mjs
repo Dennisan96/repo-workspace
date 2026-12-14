@@ -53,8 +53,7 @@ async function fixture(t,compact) {
     const {mountCodeEvidence}=await import('/src/code-evidence.js')
     const {markDocumentCitations}=await import('/src/document-citations.js')
     const {paintIcons}=await import('/src/icons.js')
-    const {renderDiagram,mountDiagramNodeMove,mountDiagramMarquee,fitDocumentDiagrams}=await import('/src/diagram.js')
-    const {openDiagramCanvasEditor}=await import('/src/diagram-editor.js')
+    const {renderDiagram,mountDiagramMarquee,fitDocumentDiagrams}=await import('/src/diagram.js')
     const template=document.querySelector('#session-template')
     const workspace=template.content.firstElementChild.cloneNode(true)
     const documentPane=workspace.querySelector('.document')
@@ -90,12 +89,6 @@ async function fixture(t,compact) {
         if (part.getAttribute('aria-pressed')!==pressed) part.setAttribute('aria-pressed',pressed)
       }
     }
-    const openEditor=entry=>openDiagramCanvasEditor(documentPane,flow,{entry,onClose:()=>{},save:async()=>{}})
-    figure.querySelector('[data-diagram-edit]').onclick=()=>openEditor()
-    mountDiagramNodeMove(body,{
-      prepare:node=>node.dataset.diagramElement,started:()=>{},ended:()=>{},preview:()=>{},signal:controller.signal,
-      commit:(id,position)=>openEditor({kind:'node',id,position}),
-    })
     mountDiagramMarquee(body,{
       allowed:()=>true,preview(parts){previewed=parts || [];showSelection()},
       commit(parts){committed=parts;showSelection()},
@@ -252,69 +245,38 @@ for (const compact of [false,true]) {
 
 for (const compact of [false,true]) {
   const size=compact?'390-reduced':'desktop'
-  test('reading and canvas gestures keep their geometry, selection and SVG identity in '+size,async t=>{
+  test('diagram reading preserves saved geometry and marquee selection in '+size,async t=>{
     const page=await fixture(t,compact)
     const reading=page.locator('#body [data-diagram-id="delivery"]')
-    const editor=page.locator('.diagram-canvas-editor')
     const readSvg=reading.locator('svg.workspace-diagram-svg')
     const accept=reading.getByRole('button',{name:'Accept event',exact:true})
-    const original=await accept.locator('[data-diagram-anchor]').getAttribute('x')
+    const shape=accept.locator('[data-diagram-anchor]')
     const shapeBox=async part=>part.locator('[data-diagram-anchor]').boundingBox()
+    assert.equal(await reading.locator('figcaption').textContent(),'Delivery routing')
+    assert.equal(await reading.getAttribute('data-diagram-editable'),null)
+    assert.equal(await reading.getByRole('button',{name:/Edit diagram/}).count(),0)
+    assert.equal(await accept.getAttribute('tabindex'),'0')
+    assert.equal(await accept.getAttribute('aria-keyshortcuts'),null)
+    assert.equal(await shape.getAttribute('x'),'31')
+    assert.equal(await shape.getAttribute('y'),'34')
     await accept.scrollIntoViewIfNeeded()
-    const box=await shapeBox(accept)
-    await page.evaluate(()=>{
-      const svg=document.querySelector('#body [data-diagram-id="delivery"] svg')
-      const selector='defs, clipPath, .workspace-diagram-group, [data-diagram-element], .workspace-diagram-wire'
-      const shells=[...svg.querySelectorAll(selector)]
-      const node=svg.querySelector('[data-diagram-element="accept"] rect')
-      const x=()=>Number(node.getAttribute('x'))
-      const samples=[]
-      let recording=true
-      const tick=()=>{
-        if (!recording) return
-        samples.push(x())
-        requestAnimationFrame(tick)
-      }
-      requestAnimationFrame(tick)
-      window.fixture.drag={
-        samples,stop(){recording=false},
-        sameShells:()=>shells.every((element,index)=>svg.querySelectorAll(selector)[index]===element),
-      }
-    })
     const initialFrame=await readSvg.getAttribute('viewBox')
+    const box=await shape.boundingBox()
     const x=box.x+box.width/2, y=box.y+box.height/2
     await page.mouse.move(x,y)
     await page.mouse.down()
-    await page.mouse.move(x+24,y+12,{steps:3})
-    await page.waitForFunction(previous=>{
-      const shape=document.querySelector('.moving-node-target rect')
-      return shape && shape.getAttribute('x')!==previous
-    },original)
-    assert.equal(await page.evaluate(()=>window.fixture.drag.sameShells()),true)
-    assert.equal(await readSvg.getAttribute('viewBox'),initialFrame)
-    assert.equal(await accept.locator('rect').evaluate(el=>getComputedStyle(el).transitionProperty),'none')
-    await shot(page,'reading-drag-'+size)
-    const releaseX=x+37, releaseY=y+15
-    await page.mouse.move(releaseX,releaseY)
-    await page.mouse.up()
-    await editor.waitFor()
+    await page.mouse.move(x+37,y+15,{steps:4})
     await nextPaint(page)
-    const released=await accept.locator('rect').getAttribute('x')
-    assert.ok(Number(released)>Number(original))
-    assert.equal(await editor.getByRole('button',{name:'Accept event',exact:true}).locator('rect').getAttribute('x'),released)
-    const frames=await page.evaluate(()=>{
-      const {samples,stop}=window.fixture.drag
-      stop()
-      return samples
-    })
-    const firstMove=frames.findIndex(x=>x!==Number(original))
-    assert.ok(firstMove>=0)
-    assert.ok(frames.slice(firstMove).every(x=>x!==Number(original)),'The reading SVG must hold release geometry until the editor closes')
-    assert.equal(await page.evaluate(()=>window.fixture.drag.sameShells()),true)
-    await shot(page,'reading-drop-'+size)
-    await editor.getByRole('button',{name:'Cancel',exact:true}).click()
-    await editor.waitFor({state:'hidden'})
-    await page.waitForFunction(previous=>document.querySelector('#body [data-diagram-element="accept"] rect').getAttribute('x')===previous,original)
+    assert.equal(await shape.getAttribute('x'),'31')
+    assert.equal(await shape.getAttribute('y'),'34')
+    await page.mouse.up()
+    await accept.focus()
+    assert.equal(await accept.evaluate(node=>document.activeElement===node),true)
+    await accept.press('F2')
+    await accept.press('ArrowRight')
+    assert.equal(await shape.getAttribute('x'),'31')
+    assert.equal(await readSvg.getAttribute('viewBox'),initialFrame)
+    assert.equal(await page.locator('.diagram-canvas-editor').count(),0)
 
     const anchor=await shapeBox(accept)
     await page.mouse.move(anchor.x-8,anchor.y-7)
@@ -332,39 +294,6 @@ for (const compact of [false,true]) {
     await nextPaint(page)
     assert.equal(await accept.getAttribute('aria-pressed'),'true')
     assert.deepEqual(await page.evaluate(()=>window.fixture.marqueeValues),[])
-
-    await reading.getByRole('button',{name:'Edit diagram Delivery routing'}).click()
-    await editor.waitFor()
-    await nextPaint(page)
-    const stage=editor.locator('.workspace-diagram-stage')
-    const footer=editor.locator(':scope > footer')
-    const stable=await Promise.all([frame(stage),frame(footer)])
-    const checkEditorFrame=async()=>assert.deepEqual(await Promise.all([frame(stage),frame(footer)]),stable)
-    const editorNode=editor.getByRole('button',{name:'Accept event',exact:true})
-    await editorNode.locator('rect').click()
-    await editor.getByRole('group',{name:'Selection actions'}).getByText('Accept event',{exact:true}).waitFor()
-    await checkEditorFrame()
-    await shot(page,'canvas-node-'+size)
-    const edge=editor.getByRole('button',{name:'Queue event',exact:true})
-    await edge.locator('[data-diagram-anchor]').hover()
-    await edge.locator('[data-diagram-anchor]').click()
-    await editor.getByRole('button',{name:'Change source'}).waitFor()
-    await checkEditorFrame()
-    await shot(page,'canvas-edge-'+size)
-    await stage.click({position:{x:8,y:8}})
-    await editor.getByText('Selection actions appear here.').waitFor()
-    await checkEditorFrame()
-
-    const node=await shapeBox(editorNode)
-    await page.mouse.move(node.x+node.width/2,node.y+node.height/2)
-    await page.mouse.down()
-    await page.mouse.move(node.x+node.width/2+28,node.y+node.height/2+12,{steps:4})
-    await editor.locator('.moving-node-target').waitFor()
-    await page.mouse.up()
-    assert.ok(Number(await editorNode.locator('rect').getAttribute('x'))>Number(original))
-    await editor.getByRole('button',{name:'Commit version'}).waitFor()
-    await shot(page,'canvas-drag-'+size)
-    await editor.getByRole('button',{name:'Cancel',exact:true}).click()
 
     const chart=page.locator('#body .workspace-diagram[data-diagram-type="chart"]')
     const series=chart.locator('.workspace-diagram-series').first()

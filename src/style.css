@@ -698,9 +698,6 @@ textarea { display: block; margin: 10px 0; width: 100%; min-height: 36px; paddin
 .agent-suggestion-preview-row + .agent-suggestion-preview-row {border-top:1px solid var(--line)}
 .agent-preview-actions {display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}
 .agent-suggestion-preview-row button {min-height:30px}
-#diagram-move-preview {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 16px;border-bottom:1px solid var(--line);color:var(--ref-ink);background:var(--ref-bg);font-size:12px}
-#diagram-move-preview p {margin:0}
-#diagram-move-undo {flex:none}
 #document-update-status:not(:empty) {padding:5px 16px;border-bottom:1px solid var(--line);color:var(--ref-ink);background:var(--ref-bg);font-size:12px}
 .document article {padding:20px 20px 78px}
 .document h2 {font-size:17px}

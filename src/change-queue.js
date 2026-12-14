@@ -110,8 +110,8 @@ export function appendDiff(panel,value,kind,label,html) {
 // resolved fences, since the proposal body can also contain other changes.
 function appendLabelComparison(diff,item,title) {
   const {diagram_id,kind,element_id}=item.label_target
-  const before=documentDiagram(item.before,diagram_id)?.diagram
-  const after=documentDiagram(item.after,diagram_id)?.diagram
+  const before=documentDiagram(item.before,diagram_id)
+  const after=documentDiagram(item.after,diagram_id)
   if (!isFlowDiagram(before) || !isFlowDiagram(after)) return false
   const previous=diagramElement(before,kind,element_id)
   const proposed=diagramElement(after,kind,element_id)

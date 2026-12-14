@@ -239,4 +239,4 @@ function render(svg,diagram,interactive) {
 }
 
 /** @type {import('./registry.js').DiagramHandler<import('./registry.js').WorkspaceDiagram>} */
-export const chartHandler={type:'chart',editable:false,parse,render,describe,elementInfo}
+export const chartHandler={type:'chart',parse,render,describe,elementInfo}

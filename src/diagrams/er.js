@@ -71,7 +71,6 @@ function drawCardinality(marker,relation,start) {
 /** @type {import('./registry.js').DiagramHandler<ErDiagram>} */
 export const erHandler={
   type:'er',
-  editable:false,
   parse:parseEr,
   render(svg,{entities,relations},interactive) {
     const cards=entities.map(entity=>({...entity,headerHeight:HEADER_HEIGHT,
