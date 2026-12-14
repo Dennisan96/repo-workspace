@@ -4092,7 +4092,7 @@ test('version history renders old diagram labels without interactive editing con
 
 const diagramFence=graph=>['```workspace-diagram',JSON.stringify(graph),'```'].join('\n')
 
-test('flowchart shapes and styles survive canvas edits and document export',async t=>{
+test('flowchart shapes and styles survive agent revisions and document export',async t=>{
   const {page,store,state}=await workspace(t,false,{viewport:{width:1440,height:900}})
   store('create_document',{title:'Flow extensions',markdown:diagramFence(flowExtensions),op:'flow-extensions'})
   await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
@@ -4101,45 +4101,26 @@ test('flowchart shapes and styles survive canvas edits and document export',asyn
   const anchor=(scope,id)=>part(scope,id).locator('[data-diagram-anchor]')
   const wire=(scope,id)=>part(scope,id).locator('.workspace-diagram-wire')
   assert.equal(await figure.getAttribute('data-diagram-type'),'flow')
-  assert.equal(await figure.getAttribute('data-diagram-editable'),'true')
   assert.equal(await anchor(figure,'check').evaluate(shape=>shape.tagName),'polygon')
   assert.equal(await anchor(figure,'start').getAttribute('rx'),'28')
   assert.equal(await wire(figure,'accepted').evaluate(el=>getComputedStyle(el).strokeDasharray),'5px, 4px')
   assert.equal(await wire(figure,'sync').getAttribute('marker-start'),await wire(figure,'sync').getAttribute('marker-end'))
 
-  await figure.getByRole('button',{name:'Edit diagram Request validation'}).click()
-  const editor=page.getByRole('dialog',{name:'Edit diagram · Request validation'})
-  const nodeKind=editor.getByLabel('Node kind')
-  const edgeStyle=editor.getByLabel('Edge style')
-  await anchor(editor,'start').click()
-  assert.equal(await nodeKind.inputValue(),'terminal')
-  const diamond=anchor(editor,'check')
-  const before=await diamond.getAttribute('points')
-  const box=await diamond.boundingBox()
-  const x=box.x+box.width/2,y=box.y+box.height/2
-  await page.mouse.move(x,y)
-  await page.mouse.down()
-  await page.mouse.move(x+28,y+10,{steps:5})
-  assert.notEqual(await diamond.getAttribute('points'),before)
-  await page.mouse.up()
-  await diamond.click()
-  assert.equal(await nodeKind.inputValue(),'decision')
-  await nodeKind.selectOption('service')
-  assert.equal(await anchor(editor,'check').evaluate(shape=>shape.tagName),'rect')
-  await nodeKind.selectOption('decision')
-  await anchor(editor,'accepted').click()
-  assert.equal(await edgeStyle.inputValue(),'dashed')
-  await edgeStyle.selectOption('solid')
-  assert.equal(await wire(editor,'accepted').evaluate(el=>getComputedStyle(el).strokeDasharray),'none')
-  await edgeStyle.selectOption('bidirectional')
-  assert.ok(await wire(editor,'accepted').getAttribute('marker-start'))
-  await editor.getByRole('button',{name:'Commit version',exact:true}).click()
+  assert.equal(await figure.getByRole('button',{name:/^Edit diagram/}).count(),0)
+  const {type,...revised}=structuredClone(flowExtensions)
+  revised.nodes[1].position=[270,162]
+  revised.edges[1].style='bidirectional'
+  store('suggest',{base:1,op:'revise-flow-extensions',author:'codex',
+    edits:[{target:'body',value:diagramFence(revised)}]})
+  const queue=await openChanges(page)
+  await queue.locator('.added').getByRole('img',{name:'Request validation',exact:true}).waitFor()
+  await acceptAllChanges(page)
   await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
   const saved=JSON.parse(store('snapshot').fields.body.split('\n')[1])
-  assert.equal(saved.nodes[1].kind,'decision')
-  assert.notDeepEqual(saved.nodes[1].position,flowExtensions.nodes[1].position)
-  assert.equal(saved.edges[1].style,'bidirectional')
+  assert.deepEqual(saved,revised)
   assert.ok(!Object.hasOwn(saved,'type'))
+  assert.equal(await anchor(figure,'check').evaluate(shape=>shape.tagName),'polygon')
+  assert.ok(await wire(figure,'accepted').getAttribute('marker-start'))
 
   let exported
   state.copyReview=content=>{exported=content}
@@ -4162,8 +4143,7 @@ for (const [diagram,edgeId,groupIds] of [
     await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const figure=page.locator('#body [data-diagram-id="'+diagram.id+'"]')
     await figure.waitFor()
-    assert.equal(await figure.getAttribute('data-diagram-editable'),'false')
-    assert.equal(await figure.locator('[data-diagram-edit]').count(),0)
+    assert.equal(await figure.getByRole('button',{name:/^Edit diagram/}).count(),0)
     const part=id=>figure.locator('[data-diagram-element="'+id+'"]')
     const anchor=id=>part(id).locator('[data-diagram-anchor]')
     const actions=page.getByRole('group',{name:'Document review actions'})
@@ -4240,8 +4220,7 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
     const expectedKinds=kind==='er'?['entity','field','relation']:['class','member','relation']
     const part=id=>figure.locator('[data-diagram-element="'+id+'"]')
     const shape=id=>part(id).locator('[data-diagram-anchor]')
-    assert.equal(await figure.getAttribute('data-diagram-editable'),'false')
-    assert.equal(await figure.locator('[data-diagram-edit]').count(),0)
+    assert.equal(await figure.getByRole('button',{name:/^Edit diagram/}).count(),0)
 
     for (const [index,id] of ids.entries()) {
       await shape(id).click()
@@ -4372,22 +4351,26 @@ for (const compact of [false,true]) {
     await drag({x:shaft.x-20,y:shaft.y-4},{x:shaft.x+20,y:shaft.y+4})
     assert.deepEqual(await selected(),['edge:router'])
     await page.mouse.up()
-    await actions.getByRole('button',{name:'Suggest edit',exact:true}).waitFor()
+    await actions.getByRole('button',{name:'Comment',exact:true}).waitFor()
     await page.keyboard.press('Escape')
 
+    const originalShape=await shape('node','router').evaluate(element=>[element.getAttribute('x'),element.getAttribute('y')])
     await drag({x:first.x+15,y:first.y+15},end)
     assert.equal(await frame.count(),0)
-    await figure.locator('.moving-node-target').waitFor()
-    await page.keyboard.press('Escape')
     await page.mouse.up()
-    assert.deepEqual(store('snapshot'),before)
-    await shape('node','router').click()
-    await actions.getByRole('button',{name:'Suggest edit',exact:true}).waitFor()
-    assert.deepEqual(await selected(),['node:router'])
+    await shape('node','router').dblclick()
     await member('node','router').press('F2')
-    const canvas=page.getByRole('dialog',{name:/^Edit diagram/})
-    await canvas.getByRole('textbox',{name:'Node label',exact:true}).locator(':scope:focus').waitFor()
-    await canvas.getByRole('button',{name:'Cancel',exact:true}).click()
+    await member('node','router').press('ArrowRight')
+    await member('node','router').press('Enter')
+    await actions.getByRole('button',{name:'Comment',exact:true}).waitFor()
+    assert.deepEqual(await selected(),['node:router'])
+    assert.equal(await actions.getByRole('button',{name:/^(Suggest edit|Move node)$/}).count(),0)
+    assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
+    assert.equal(await page.locator('#selection-review').isVisible(),false)
+    assert.deepEqual(await shape('node','router').evaluate(element=>[element.getAttribute('x'),element.getAttribute('y')]),originalShape)
+    assert.deepEqual(store('snapshot'),before)
+    await page.keyboard.press('Escape')
+    if (compact) await stage.evaluate(element=>{element.scrollLeft=0})
 
     await drag(...(compact ? [end,start] : [start,end]))
     await frame.waitFor()
@@ -4400,6 +4383,20 @@ for (const compact of [false,true]) {
     await actions.getByText('3 components selected',{exact:true}).waitFor()
     assert.deepEqual(await selected(),expected)
     assert.equal(await actions.getByRole('button',{name:'Suggest edit',exact:true}).count(),0)
+    await actions.getByRole('button',{name:'Add to chat',exact:true}).waitFor()
+    if (process.env.DOC12_SCREENSHOT_DIR) {
+      await page.screenshot({path:join(process.env.DOC12_SCREENSHOT_DIR,'diagram-group-'+width+'-actions.png')})
+    }
+    if (!compact) {
+      await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+      const groupReference=references.getByText('3 diagram components · Dispatch, Worker, Worker',{exact:true})
+      await groupReference.waitFor()
+      await references.getByRole('button',{name:/^Remove reference to 3 diagram components/}).click()
+      await groupReference.waitFor({state:'detached'})
+      await drag(start,end)
+      await page.mouse.up()
+      await actions.getByText('3 components selected',{exact:true}).waitFor()
+    }
     await actions.getByRole('button',{name:'Comment',exact:true}).click()
     await editor.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain how these components share delivery ownership.')
     assert.deepEqual(await selected(),expected)
@@ -4598,7 +4595,6 @@ test('inline diagram references retain their exact node and edge across review, 
   const clickPart=element=>element.locator('[data-diagram-anchor]').click()
   const actions=page.getByRole('group',{name:'Document review actions'})
   const references=page.getByRole('list',{name:'Document references'})
-  const editor=page.locator('#selection-review')
   const feedback=page.locator('#document-feedback')
 
   await figure('delivery').waitFor()
@@ -4630,33 +4626,26 @@ test('inline diagram references retain their exact node and edge across review, 
   await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
   assert.equal(await prompt.inputValue(),'Compare [@3] both paths using the notes.')
   await clickPart(edge('delivery'))
-  await actions.getByRole('button',{name:'Suggest edit',exact:true}).click()
-  const label=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
-  assert.equal(await label.inputValue(),'Deliver')
-  await label.fill('Dispatch email')
-  assert.equal(await edge('delivery').getAttribute('aria-pressed'),'true')
-  await editor.getByRole('button',{name:'Save suggestion',exact:true}).click()
-  await page.waitForFunction(()=>document.querySelector('[data-diagram-id="delivery"] [data-diagram-element="route"]')?.dataset.diagramLabel==='Dispatch email')
+  await actions.getByRole('button',{name:'Add to chat',exact:true}).click()
+  const updated={...delivery,edges:[{...delivery.edges[0],label:'Queue email'},delivery.edges[1]]}
+  const revised=before.replace(diagramFence(delivery),diagramFence(updated))
+  const staged=store('suggest',{base:1,op:'relabel-delivery-route',author:'codex',
+    edits:[{target:'body',value:revised}]})
+  await previewSuggestion(page,staged.proposal_id)
+  await edge('delivery').getByText('Queue email',{exact:true}).waitFor()
 
   await page.reload()
-  const queued=references.getByRole('button',{name:/Edit unsent suggestion: Suggestion \d+ · Edge label/})
-  await queued.click()
-  assert.equal(await label.inputValue(),'Dispatch email')
-  assert.equal(await edge('delivery').getAttribute('aria-pressed'),'true')
-  await label.fill('Queue email')
-  await editor.getByRole('button',{name:'Save changes',exact:true}).click()
   await edge('delivery').getByText('Queue email',{exact:true}).waitFor()
+  await references.getByRole('button',{name:'Find [@4] in document',exact:true}).click()
+  assert.equal(await edge('delivery').evaluate(el=>el===document.activeElement),true)
   assert.equal(await edge('recovery').getAttribute('data-diagram-label'),'Deliver')
-  const staged=store('snapshot').pending.find(item=>item.author==='You')
-  const updated={...delivery,edges:[{...delivery.edges[0],label:'Queue email'},delivery.edges[1]]}
-  assert.equal(staged.edits[0].value,before.replace(diagramFence(delivery),diagramFence(updated)))
 
   await page.getByRole('button',{name:'Send message',exact:true}).click()
   const {prompt:sent}=await state.accept(0,{remote:'thread'})
   const outgoing=sent
   assert.match(outgoing,/Comment on Document \(diagram delivery, node router, version 1\) · Comment ID:/)
   assert.match(outgoing,/Reference to Document \(diagram recovery, edge route \(router → email\), version 1\)\n> Deliver/)
-  assert.match(outgoing,/Suggestion for Document \(diagram delivery, edge route, suggestion \d+, base version 1\)[\s\S]*Change the edge label to "Queue email"\./)
+  assert.match(outgoing,/Reference to Document \(diagram delivery, edge route \(router → email\), version 1\)\n> Deliver/)
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
 
@@ -4673,7 +4662,7 @@ test('inline diagram references retain their exact node and edge across review, 
   await queue.getByRole('button',{name:'Accept',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
   await page.getByText('Version 2 saved.',{exact:true}).waitFor()
-  assert.equal(store('snapshot').fields.body,staged.edits[0].value)
+  assert.equal(store('snapshot').fields.body,revised)
 
   const versionHistory=page.getByRole('button',{name:'Version history',exact:true})
   await versionHistory.click()
@@ -4689,7 +4678,7 @@ test('inline diagram references retain their exact node and edge across review, 
   const after={...updated,nodes:[{...updated.nodes[0],label:'Dispatch router'},...updated.nodes.slice(1)]}
   const commentId=outgoing.match(/Comment ID: ([a-f0-9-]{36})/)[1]
   store('suggest',{base:2,op:'rename-graph-node',author:'codex',edits:[
-    {target:'body',value:staged.edits[0].value.replace(diagramFence(updated),diagramFence(after))}
+    {target:'body',value:revised.replace(diagramFence(updated),diagramFence(after))}
   ],comment_replies:[{comment_id:commentId,reply:'Clarified dispatch ownership.'}]})
   await changes.click()
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
@@ -4740,32 +4729,44 @@ test('inline diagram references retain their exact node and edge across review, 
   assert.equal(await comments.getByRole('button',{name:'Show in document',exact:true}).count(),0)
 })
 
-test('an unnamed edge can be labeled in the first document preview',{timeout:10000},async t=>{
-  const {page,store,seedLegacyDocument}=await workspace(t,false)
+test('a saved diagram label suggestion can still be reviewed from a draft',{timeout:10000},async t=>{
+  const {page,store,state,seedLegacyDocument}=await workspace(t,false)
   const graph={id:'initial',nodes:[{id:'start',label:'Start'},{id:'end',label:'End'}],
     edges:[{id:'next',from:'start',to:'end'}]}
-  seedLegacyDocument({title:'Untitled edge',markdown:diagramFence(graph).replaceAll('\n',' \t\r\n')+' \t',op:'initial-structured-diagram'})
+  const title='Untitled edge'
+  const initial=seedLegacyDocument({title,markdown:diagramFence(graph),op:'initial-structured-diagram'}).proposal_id
   const edge=page.locator('#body [data-diagram-kind="edge"][data-diagram-element="next"]')
-  await edge.press('Enter')
-  await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Suggest edit',exact:true}).click()
-  const editor=page.locator('#selection-review')
-  const label=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
-  assert.equal(await label.inputValue(),'')
-  await label.fill('Continue')
-  await editor.getByRole('button',{name:'Save suggestion',exact:true}).click()
-  await edge.getByText('Continue',{exact:true}).waitFor()
-  await page.getByRole('button',{name:'Changes',exact:true}).click()
-  const queue=page.getByRole('region',{name:'Review changes'})
-  const edited=queue.getByRole('article').filter({has:page.getByText('Continue',{exact:true})})
-  await edited.getByRole('button',{name:'Accept',exact:true}).click()
-  await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
+  await edge.waitFor()
   const expected=diagramFence({...graph,edges:[{...graph.edges[0],label:'Continue'}]})
-    .replace('\n',' \t\r\n').replace('\n```','\r\n``` \t')
+  const proposal=store('suggest',{base:1,draft:initial,op:'legacy-diagram-suggestion',
+    edits:[{target:'body',value:expected}]}).proposal_id
+  const draft=state.drafts.get(state.prefs.activeSession)
+  state.drafts.set(state.prefs.activeSession,{...draft,text:'Review [@1] before sending.',textId:crypto.randomUUID(),
+    version:crypto.randomUUID(),references:[{
+      id:crypto.randomUUID(),number:1,label:'Document (diagram initial, edge next, suggestion '+proposal+', base version 1)',
+      docId:store('snapshot').doc_id,docTitle:title,excerpt:'start → end',version:1,
+      anchor:{artifact:'document',key:'body',diagramId:'initial',elementKind:'edge',elementId:'next'},
+      suggestion:{id:proposal,label:'Suggestion '+proposal+' · Edge label',detail:'Change the edge label to "Continue".',
+        editable:{key:'body',mode:'diagram',replacement:'Continue'}},
+    }]})
+  await page.reload()
+  const references=page.getByRole('list',{name:'Document references'})
+  await references.getByRole('button',{name:/Insert \[@1\] for Suggestion \d+ · Edge label/}).waitFor()
+  assert.equal(await page.getByRole('button',{name:/Edit unsent suggestion/}).count(),0)
+  await edge.press('Enter')
+  assert.equal(await page.locator('#selection-review').isVisible(),false)
+  const queue=await openChanges(page)
+  const revised=queue.locator('.change-group').filter({hasText:'Revised draft'})
+  await revised.locator('.added [data-diagram-element="next"][data-diagram-label="Continue"]').waitFor()
+  await acceptAllChanges(page)
+  await page.getByText('Version 2 saved.',{exact:true}).waitFor()
+  await edge.getByText('Continue',{exact:true}).waitFor()
   assert.equal(store('snapshot').fields.body,expected)
   assert.deepEqual(store('snapshot').pending,[])
+  assert.equal(await page.getByRole('textbox',{name:'Message',exact:true}).inputValue(),'Review [@1] before sending.')
   assert.equal(await page.getByText(/Unsent.*suggestion/).count(),0)
-  assert.equal(await page.getByRole('button',{name:/Edit unsent suggestion/}).count(),0)
+  await references.getByRole('button',{name:'Find [@1] in document',exact:true}).click()
+  assert.equal(await edge.evaluate(element=>element===document.activeElement),true)
 })
 
 test('a committed suggestion linked in chat becomes a reference and leaves other feedback intact',async t=>{
@@ -4803,107 +4804,6 @@ test('a committed suggestion linked in chat becomes a reference and leaves other
   await references.getByRole('button',{name:/Edit unsent comment: Check the frequency/}).click()
   assert.equal(await feedback.getByRole('textbox').inputValue(),'Check the frequency after applying [@1].')
 })
-
-for (const touch of [false,true]) {
-  test('first diagram box stays at its '+(touch?'touch':'pointer')+' placement in the editor',async t=>{
-    const {page,store}=await workspace(t,false,{
-      viewport:{width:touch?390:1360,height:900},
-      hasTouch:touch,
-    })
-    const graph={id:'delivery',title:'Delivery path',nodes:[{id:'api',label:'Delivery API',kind:'service'}],edges:[]}
-    const slightOverflow={...graph,id:'minor-overflow',title:'Minor overflow',nodes:[{...graph.nodes[0],position:[295,58]}]}
-    const markdown=touch ? diagramFence(graph)+'\n\n'+diagramFence(slightOverflow) : diagramFence(graph)
-    store('create_document',{title:'Delivery flow',markdown,op:'first-box-placement'})
-    const figure=page.locator('#body [data-diagram-id="delivery"]')
-    const editor=page.getByRole('dialog',{name:'Edit diagram · Delivery path'})
-    const button=(label,scope=editor)=>scope.getByRole('button',{name:label,exact:true})
-    const stage=editor.locator('.workspace-diagram-stage')
-    const label=editor.getByRole('textbox',{name:'Node label'})
-    const shots=process.env.DIAGRAM_PLACEMENT_SCREENSHOTS
-    const capture=async name=>{
-      if (shots) await page.screenshot({path:join(shots,(touch?'touch-':'desktop-')+name+'.png')})
-    }
-    const near=(actual,expected)=>
-      assert.ok(Math.abs(actual.x-expected.x)<=1 && Math.abs(actual.y-expected.y)<=1,
-        JSON.stringify({actual,expected}))
-    const center=async locator=>{
-      const {x,y,width,height}=await locator.boundingBox()
-      return {x:x+width/2,y:y+height/2}
-    }
-
-    for (const gesture of touch ? ['tap'] : ['click','drag','edge','collision']) {
-      await button('Edit diagram Delivery path',figure).click()
-      if (touch) {
-        await button('Connect').tap()
-        await button('Delivery API').tap()
-        await editor.getByText('Choose a destination box, or use Select to cancel.',{exact:true}).waitFor()
-        await capture('cancel-connection')
-        await button('Select').tap()
-        assert.equal(await editor.locator('[data-diagram-kind="edge"]').count(),0)
-        await button('Add box').tap()
-        await editor.getByText('Tap or drag on empty canvas to place a box.',{exact:true}).waitFor()
-      } else await button('Add box').click()
-      const bounds=await stage.evaluate(el=>{
-        const {left,top}=el.getBoundingClientRect()
-        return {left,top,right:left+el.clientWidth,bottom:top+el.clientHeight}
-      })
-      const point={x:bounds.right-240,y:bounds.top+168}
-      if (touch || gesture==='collision') point.x=(bounds.left+bounds.right)/2
-      if (gesture==='collision') point.y=bounds.top+90
-      if (gesture==='edge') {
-        point.x=bounds.left+5
-        point.y=bounds.bottom-5
-      }
-      let placed=point
-      if (touch) {
-        await page.touchscreen.tap(point.x,point.y)
-      } else {
-        const drag=gesture==='drag'
-        await page.mouse.move(point.x-(drag?22:0),point.y-(drag?15:0))
-        await page.mouse.down()
-        if (drag) await page.mouse.move(point.x+22,point.y+15,{steps:5})
-        const outline=editor.locator('.diagram-draw-box')
-        placed=await center(outline)
-        if (gesture==='collision') assert.ok(placed.y>point.y)
-        else if (gesture!=='edge') near(placed,point)
-        const fullOutline=await outline.boundingBox()
-        assert.ok(fullOutline.x>=bounds.left && fullOutline.x+fullOutline.width<=bounds.right)
-        assert.ok(await outline.evaluate(el=>{
-          const {left,right,top,bottom}=el.getBoundingClientRect()
-          return [left+2,right-2].every(x=>[top+8,bottom-8].every(y=>document.elementFromPoint(x,y)===el.ownerSVGElement))
-        }))
-        await capture(gesture+'-preview')
-        await page.mouse.up()
-      }
-      await label.waitFor()
-      const newBox=editor.locator('[data-diagram-kind="node"][aria-pressed="true"] [data-diagram-anchor]')
-      near(await center(newBox),placed)
-      near(await center(label),placed)
-      if (touch) assert.equal(await button('Scroll diagram right').isVisible(),false)
-      await capture(gesture+'-label')
-      await label.fill('Delivery queue')
-      await label.press('Enter')
-      near(await center(newBox),placed)
-      if (touch) {
-        await editor.getByText('Drag to move the box. Use Rename to edit its label.',{exact:true}).waitFor()
-        await capture('rename')
-        await button('Rename').tap()
-        await label.waitFor()
-        assert.equal(await label.inputValue(),'Delivery queue')
-        await button('Cancel').tap()
-      } else await button('Cancel').click()
-      await editor.waitFor({state:'hidden'})
-    }
-    if (touch) {
-      await button('Edit diagram Minor overflow',page).tap()
-      const narrow=page.getByRole('dialog',{name:'Edit diagram · Minor overflow'})
-      const excess=await narrow.locator('.workspace-diagram-stage').evaluate(el=>el.scrollWidth-el.clientWidth)
-      assert.equal(excess,2,'The fixture must overflow by exactly two CSS pixels')
-      assert.equal(await narrow.getByText('Scroll sideways to see the full diagram').isVisible(),false)
-      await capture('minor-overflow')
-    }
-  })
-}
 
 test('a webhook diagram exposes overflow, clear ports and full selected labels',async t=>{
   const {page,store}=await workspace(t,false)
@@ -5098,7 +4998,7 @@ test('diagram label review disambiguates duplicates and isolates empty and long 
   assert.equal(store('snapshot').fields.body,committed.fields.body)
 })
 
-test('inline prose and explicit diagram suggestions stay reviewable alongside overlapping agent drafts',{timeout:30000},async t=>{
+test('inline prose and diagram proposals stay reviewable alongside overlapping drafts',{timeout:30000},async t=>{
   const {page,store,state}=await workspace(t,false,{viewport:{width:1260,height:920}})
   const graph={id:'receipts',title:'Receipt delivery',nodes:[
     {id:'inbox',label:'Inbox'},{id:'worker',label:'Worker'}
@@ -5176,20 +5076,10 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   assert.equal(store('snapshot').fields.body,combined)
 
   const part=id=>body.locator('[data-diagram-element="'+id+'"]')
-  const suggestLabel=async id=>{
-    await part(id).locator('[data-diagram-anchor]').click()
-    await page.getByRole('button',{name:'Suggest edit',exact:true}).click()
-  }
-  await suggestLabel('inbox')
-  const nodeLabel=editor.getByRole('textbox',{name:'Edit node label',exact:true})
-  await nodeLabel.fill('Abandon this rename')
-  await editor.getByRole('button',{name:'Cancel',exact:true}).click()
-  await editor.waitFor({state:'hidden'})
-  assert.deepEqual(store('snapshot').pending,[])
-  assert.equal(await part('inbox').getAttribute('data-diagram-label'),'Inbox')
-  await suggestLabel('inbox')
-  await nodeLabel.fill('Receipt intake')
-  await save()
+  const nodeProposal=store('suggest',{author:'claude',base:2,op:'agent-node-label',edits:[
+    {target:'body',value:combined.replace('Inbox','Receipt intake')}
+  ]})
+  await previewSuggestion(page,nodeProposal.proposal_id)
   await body.getByRole('button',{name:'Receipt intake',exact:true}).waitFor()
   await openChanges(page)
   const nodeSummary=queue.getByRole('article').filter({hasText:'Node label · inbox'})
@@ -5198,12 +5088,10 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   assert.doesNotMatch(await nodeSummary.innerText(),/"nodes":/)
   await queue.getByRole('button',{name:'View document',exact:true}).click()
 
-  await suggestLabel('send')
-  const edgeLabel=editor.getByRole('textbox',{name:'Edit edge label',exact:true})
-  await edgeLabel.fill('Queue receipt')
-  await save()
-  await body.getByRole('button',{name:'Queue receipt',exact:true}).waitFor()
-
+  // A pending label suggestion from an older reader remains reviewable.
+  store('suggest',{base:2,op:'existing-edge-label',edits:[
+    {target:'body',value:combined.replace('Send receipt','Queue receipt')}
+  ]})
   const agent=store('suggest',{author:'codex',base:2,op:'agent-edge-and-prose',edits:[
     {target:'body',value:combined.replace('Send receipt','Send immediately').replace('Evidence expires monthly.','Evidence expires quarterly.')}
   ]})
@@ -5246,7 +5134,10 @@ test('inline prose and explicit diagram suggestions stay reviewable alongside ov
   await agentEdge.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
   assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),0)
   assert.equal(await queue.getByRole('button',{name:'Commit version',exact:true}).isDisabled(),true)
-  await queue.getByRole('button',{name:'View document',exact:true}).click()
+  for (const proposal of store('snapshot').pending.filter(item=>item.id!==unrelated.proposal_id)) {
+    await preview(proposal.id).check()
+  }
+  await viewDocument()
   await reviewSelected.click()
   await agentEdge.getByText('Overlaps another suggestion. Choose which edit to commit.').waitFor()
   assert.equal(await queue.getByRole('button',{name:'Accepted',exact:true}).count(),2)
@@ -5716,13 +5607,13 @@ test('a shared selection follows its occurrence and detaches when an identical p
   assert.equal(reference.anchor.start,originalOffset)
   const {review,...offsetAnchor}=reference.anchor
   const {before,after,multiple}=review
-  const legacyDuplicate={...reference,comment:'Older offset-only duplicate',id:crypto.randomUUID(),anchor:offsetAnchor}
+  const legacyDuplicate={...reference,comment:'Older offset-only duplicate',id:crypto.randomUUID(),
+    anchor:{...offsetAnchor,start:originalOffset+'Edit diagram'.length}}
   const legacyOffset=await page.locator('#body').evaluate(body=>body.textContent.indexOf('Confirm the final approval.'))
   const legacyUnique={...legacyDuplicate,comment:'Older offset-only unique quote',id:crypto.randomUUID(),excerpt:closing,
     anchor:{...offsetAnchor,text:closing,start:legacyOffset}}
-  const diagramControlSize=await page.locator('#body [data-diagram-edit]').evaluate(button=>button.textContent.length)
   const legacyImport={...legacyDuplicate,comment:'Previously imported duplicate',id:crypto.randomUUID(),
-    anchor:{...offsetAnchor,start:originalOffset-diagramControlSize,review:{version:reference.version,before,after,multiple}}}
+    anchor:{...offsetAnchor,start:originalOffset,review:{version:reference.version,before,after,multiple}}}
   const unknownOrigin={...legacyDuplicate,comment:'Older selection without a source version',id:crypto.randomUUID(),
     version:undefined,label:'Document selection'}
   state.complete(0)

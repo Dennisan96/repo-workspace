@@ -3,16 +3,15 @@ import {animateIn,prefersReducedMotion} from './motion.js'
 import {mountDocumentSource} from './document-source.js'
 import {mountDocumentNavigation} from './document-navigation.js'
 import {mountDocumentHistory} from './document-history.js'
-import { diagramEditSummary, documentDiagram, markdown, replaceDiagramStructure } from './markdown.js'
-import { diagramElementInfo, fitDocumentDiagrams, isDiagramEditable, isFlowDiagram, mountDiagramMarquee, mountDiagramNodeMove } from './diagram.js'
-import { openDiagramCanvasEditor } from './diagram-editor.js'
+import { documentDiagram } from './markdown.js'
+import { diagramElementInfo, fitDocumentDiagrams, mountDiagramMarquee } from './diagram.js'
 import { graphIcon } from './icons.js'
 import { labelForHarness } from './harness-catalog.js'
 import { mountChangeQueue } from './change-queue.js'
 import { mountDocumentCopy } from './document-copy.js'
 import { mountCitationCheck } from './citation-check.js'
 import { preserveCitationCopy } from './document-citations.js'
-import { referenceAnchor, referenceNumbers, referenceVersion, tokenFor } from './references.js'
+import { editableSuggestion, referenceAnchor, referenceNumbers, referenceVersion, tokenFor } from './references.js'
 import { part } from './dom.js'
 import { mountArtifactFeedback } from './artifact-feedback.js'
 import { isAddressedCommentReply, mountArtifactComments } from './artifact-comments.js'
@@ -34,7 +33,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let reviewState={previewedProposal:null,feedbackPreviews:[],fieldDrafts:{},panelState:null,position:null}
   let reviewStateDocId=null
   let historical=null, liveReading, closedReading, readingUpdate=false
-  let diagramEditor
   const historyButton=$('document-history')
   let editingRequests=0, feedbackRequests=0, savingText=false
   const encoder=new TextEncoder()
@@ -53,14 +51,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   let referenceFrame, anchorOriginFrame, highlightChangedBlocks=false
   const changedBlocks=new Set()
   let selectedDiagramParts=new Set()
-  let marqueeParts=[], keyboardMove
+  let marqueeParts=[]
   let anchor, reviewDraft, savingReview=false, readingPointer
   const anchorTargets=mountArtifactTargetLookup({
     body:$('body'),title:$('artifact-title'),getDocument:()=>doc,
     findLegacyTarget:key=>legacy.findTarget(key),
     isExactVersion:(version,key,preview)=>version===(historical?.version ?? doc.version) &&
       preview===passagePreview(key),
-    isHistorical:()=>Boolean(historical),
     readVersion:version=>callDocument('read_version',{version}),
     onOriginLoaded() {
       if (signal.aborted || anchorOriginFrame!=null) return
@@ -73,7 +70,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     },
   })
   const referenceTarget=anchorTargets.find
-  const selectionEditor=mountSelectionEditor(root,{review,reviewText,scroll,referenceTarget})
+  const selectionEditor=mountSelectionEditor(root,{review,reviewText,scroll})
   const composer=root.closest('.workspace-view').querySelector('.composer')
   const feedback=mountArtifactFeedback(composer,{
     chat,keepReading,showComposer:callbacks.showFeedbackComposer,save:saveCommentFeedback,
@@ -113,7 +110,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     beforeOpen() {
       closedReading ??= captureReading()
       cancelMarquee()
-      nodeMove.cancel()
     },
     showPanel() {
       if (changeQueue.open) closeChanges()
@@ -164,7 +160,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     sessionId,onNewChatForDocument,onSwitchChat,hideToolbar,
     beforeBodyRender() {
       cancelMarquee()
-      nodeMove.cancel()
     },
     drawLegacy:legacy.draw,scheduleReferenceHighlights,
   })
@@ -311,36 +306,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     changesButton.disabled=editingRequests>0 || changeQueue.busy
     changesButton.setAttribute('aria-expanded',String(changeQueue.open))
     comments.sync()
-    const move=activeMovePreview()
     const previewAction=$('apply-preview')
     previewAction.hidden=!!historical || changeQueue.open || !selected.size
     previewAction.disabled=editingRequests>0 || changeQueue.busy
-    previewAction.textContent=move?'Review move':selected.size>1?'Review selected':'Review update'
+    previewAction.textContent=selected.size>1?'Review selected':'Review update'
     syncAgentPreview()
-    const moving=keyboardMove || move
-    $('diagram-move-preview').hidden=!moving || !!historical || changeQueue.open || !comments.panel.hidden
-    const moveStatus=keyboardMove ? 'Use arrow keys to move '+keyboardMove.label+'. Enter opens the draft. Escape cancels.'
-      : move ? 'Previewing move for '+move.label+'.' : ''
-    if ($('diagram-move-status').textContent!==moveStatus) $('diagram-move-status').textContent=moveStatus
-    $('diagram-move-undo').hidden=!move || !!keyboardMove
-    $('diagram-move-undo').disabled=editingRequests>0
     changed()
     flushRefresh()
-  }
-  const movePreviews=new WeakMap()
-  function activeMovePreview() {
-    const id=reviewState.previewedProposal
-    const proposal=doc?.pending.find(item=>item.id===id && item.author==='You')
-    if (!proposal || !displayedPreviews().has(id)) return null
-    if (!movePreviews.has(proposal)) {
-      const body=item=>item?.edits.find(edit=>edit.target==='body')?.value
-      const parent=doc.pending.find(item=>item.id===proposal.draft_parent)
-      const before=proposal.draft_parent ? body(parent) : doc.fields.body
-      const after=body(proposal)
-      const change=before && after && diagramEditSummary(before,after,bodyChange(before,after),proposal.base===doc.version)
-      movePreviews.set(proposal,change && 'position' in change && change.position ? {...change,id,parent:parent?.id,proposal} : null)
-    }
-    return movePreviews.get(proposal)
   }
   function rememberFeedbackPreviews() {
     const feedbackPreviews=[...selected].filter(id=>
@@ -426,19 +398,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       }
     }
   }
-  function bodyChange(before,after) {
-    const previous=before.split('\n'), next=after.split('\n')
-    let start=0
-    while (start<next.length && previous[start]===next[start]) start++
-    let oldEnd=previous.length, newEnd=next.length
-    while (oldEnd>start && newEnd>start && previous[oldEnd-1]===next[newEnd-1]) {oldEnd--;newEnd--}
-    return {start,before:previous.slice(start,oldEnd).join('\n'),after:next.slice(start,newEnd).join('\n')}
-  }
   /** @param {{proposals?:number[],focusTarget?:HTMLElement}} options */
   function openChanges({proposals,focusTarget}={}) {
     if (editingRequests || legacy.dragging || !doc) return
     cancelMarquee()
-    nodeMove.cancel()
     comments.closePeek()
     comments.close(false)
     closeHistoryMenu()
@@ -481,7 +444,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   changesButton.onclick=()=>changeQueue.open ? closeChanges() : openChanges()
   const documentHistory=mountDocumentHistory(root,{
     invoke:callDocument,getCurrent:()=>doc,getViewed:()=>historical,
-    busy:()=>Boolean(editingRequests || legacy.dragging || nodeMove.active || changeQueue.busy),
+    busy:()=>Boolean(editingRequests || legacy.dragging || changeQueue.busy),
     beforeOpen:comments.closePeek,view:showVersion,restore:restoreDocument,trace,
     returnToLatest() {
       if (changeQueue.open) closeChanges()
@@ -500,7 +463,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     reviewProposal(id) { if (id) openChanges() },
   })
   $('document-edit-source').onclick=()=>{
-    if (!doc || historical || editingRequests || changeQueue.open || nodeMove.active || !comments.panel.hidden) return
+    if (!doc || historical || editingRequests || changeQueue.open || !comments.panel.hidden) return
     hideToolbar()
     comments.closePeek()
     const initial=draftProposalId()
@@ -615,7 +578,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     flushRefresh()
   }
   function backgroundRefreshBlocked() {
-    return !repo || !root.isConnected || legacy.dragging || nodeMove.active || editingRequests || changeQueue.busy
+    return !repo || !root.isConnected || legacy.dragging || editingRequests || changeQueue.busy
   }
   function flushRefresh() {
     if (signal.aborted || !refreshPending || pushingRefresh || backgroundRefreshBlocked()) return
@@ -638,7 +601,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!canApply()) return
     if (!loaded && reviewStateDocId===null) await loadReviewState(null,canApply)
     if (!canApply()) return
-    const hasLocalDraft=Boolean(diagramEditor?.open) || Object.keys(reviewState.fieldDrafts || {}).length > 0
+    const hasLocalDraft=Object.keys(reviewState.fieldDrafts || {}).length > 0
     const result = await invoke('snapshot',{hasLocalDraft})
     if (!canApply()) return
     const switchedDoc=Boolean(result?.doc_id && doc?.doc_id && result.doc_id!==doc.doc_id)
@@ -655,8 +618,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     loaded=true
     if (switchedDoc) {
       feedback.close()
-      diagramEditor?.close()
-      nodeMove.cancel()
       documentSource.close()
       documentCopy.close()
       citationCheck.close()
@@ -785,10 +746,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const kind=doc?.artifact_id==='document' ? 'Document' : legacyArtifactKind
     const names={body:kind==='Document'?'Document body':'Overview',title:'Title',
       router:'Router',email:'Email worker',webhook:'Webhook worker',email_path:'Email path',webhook_path:'Webhook path'}
-    const diagram=sourceAnchor?.diagramId ? sourceAnchor : null
-    const detail=diagram && replacement!==undefined
-      ? 'Change the '+diagram.elementKind+' label to '+JSON.stringify(replacement)+'.'
-      : replacement!==undefined
+    const detail=replacement!==undefined
       ? (replacement ? 'Replace the quoted text with '+JSON.stringify(replacement) : 'Delete the quoted text.')
       : proposal.edits.map(({target,value})=>{
         const text=typeof value==='string' ? value : JSON.stringify(value)
@@ -801,14 +759,13 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       return (names[field] || field)+(target.endsWith('_pos')?' position':'')
     })
     return {
-      label:kind+' ('+(diagram ? diagramLocation(diagram)+', ' : '')+'suggestion '+proposal.id+', base version '+proposal.base+')',
+      label:kind+' (suggestion '+proposal.id+', base version '+proposal.base+')',
       excerpt,
       anchor,version:proposal.base,
       ...(doc?.doc_id ? {docId:doc.doc_id} : {}),
       ...(doc?.file_path ? {docPath:doc.file_path} : {}),
       ...(doc?.fields?.title ? {docTitle:doc.fields.title} : {}),
-      suggestion:{id:proposal.id,label:'Suggestion '+proposal.id+' · '+(diagram
-        ? (diagram.elementKind==='node'?'Node':'Edge')+' label' : fields.join(', ')),detail,
+      suggestion:{id:proposal.id,label:'Suggestion '+proposal.id+' · '+fields.join(', '),detail,
         ...(editable?{editable}:{})},
     }
   }
@@ -833,69 +790,10 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const {kind:elementKind,id:elementId,label:value,from,to}=diagramMember(element,diagram)
     const endpoints=from && to ? from+' → '+to : undefined
     const label=value || endpoints || element.dataset.diagramLabel
-    return {element,key:'body',quote:label,diagram:{diagramId,elementKind,elementId,label,value,endpoints}}
-  }
-  function canEditDiagram() {
-    return !historical && !root.hidden && !editingRequests && !diagramEditor?.open && review.hidden &&
-      !changeQueue.open && comments.panel.hidden
-  }
-  const nodeMove=mountDiagramNodeMove($('body'),{
-    signal,
-    prepare(node) {
-      if (!canEditDiagram()) return null
-      return diagramSelection(node)
-    },
-    started({diagram},keyboard,node) {
-      cancelMarquee()
-      comments.closePeek()
-      hideToolbar()
-      if (keyboard) {
-        keyboardMove=diagram
-        controls()
-        navigation.revealTarget(node,{horizontalOnly:true,immediate:true})
-      }
-    },
-    preview(node,keyboard) {
-      if (keyboard) navigation.revealTarget(node,{horizontalOnly:true,immediate:true})
-      scheduleReferenceHighlights()
-    },
-    ended() {
-      if (keyboardMove) {
-        keyboardMove=null
-        controls()
-      }
-      scheduleReferenceHighlights()
-      queueMicrotask(flushRefresh)
-    },
-    commit({element,diagram},position) {
-      editDiagramCanvas(element,{kind:'node',id:diagram.elementId,position})
-    },
-  })
-  $('diagram-move-undo').onclick=async()=>{
-    const move=activeMovePreview()
-    if (!move || editingRequests) return
-    editingRequests++
-    controls()
-    try {
-      await callDocument('dismiss',{id:move.id})
-      selected.delete(move.id)
-      if (move.parent) selected.add(move.parent)
-      saveReviewState({previewedProposal:move.parent ?? null})
-      await refresh()
-      setDocumentStatus('Move undone.')
-      referenceTarget({artifact:'document',key:'body',...move})?.focus({preventScroll:true})
-    } catch(error) {
-      setDocumentStatus(error.message || String(error))
-    } finally {
-      editingRequests--
-      controls()
-    }
-  }
-  $('selection-move').onclick=()=>{
-    if (anchor) nodeMove.start(anchor.element)
+    return {element,key:'body',quote:label,diagram:{diagramId,elementKind,elementId,label,endpoints}}
   }
   const cancelMarquee=mountDiagramMarquee($('body'),{
-    allowed:()=>!nodeMove.active && !historical && !root.hidden && review.hidden && !changeQueue.open && comments.panel.hidden,
+    allowed:()=>!historical && !root.hidden && review.hidden && !changeQueue.open && comments.panel.hidden,
     preview(parts) {
       if (parts && anchor) hideToolbar()
       marqueeParts=parts || []
@@ -928,7 +826,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       else if (target) parts.add(target)
     }
     if (anchor?.diagram && anchor.element.isConnected) add(anchor.parts || anchor.element)
-    const draftAnchor=feedback.active?.context.anchor || (!review.hidden && reviewDraft?.context.anchor)
+    const draftAnchor=feedback.active?.context.anchor
     if (!changeQueue.open && comments.panel.hidden && draftAnchor?.diagramId) {
       add(referenceTarget(draftAnchor))
     }
@@ -971,10 +869,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const members=item.diagram?.members
     context.hidden=!members && (!item.diagram || !item.element.hasAttribute('data-diagram-truncated'))
     context.textContent=members?members.length+' components selected':context.hidden?'':item.diagram.label
-    const reviewOnly=item.element.closest('.workspace-diagram[data-diagram-editable="false"]')!==null
-    $('selection-add').hidden=!!members && !reviewOnly
-    $('selection-suggest').hidden=!!members || reviewOnly
-    $('selection-move').hidden=reviewOnly || item.diagram?.elementKind!=='node' || !canEditDiagram()
+    $('selection-suggest').hidden=Boolean(item.diagram)
     $('selection-add').lastChild.textContent=feedback.active?'Add to comment':'Add to chat'
     const wasHidden=toolbar.hidden
     positionToolbar()
@@ -1006,7 +901,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     else if (anchor?.range) hideToolbar()
   },{signal})
   root.addEventListener('pointerdown',event=>{
-    if (keyboardMove) nodeMove.cancel()
     if (event.button===0 && event.target.closest('#body,#artifact-title') &&
       !event.target.closest('.workspace-diagram,button,a,img') && !historical) {
       readingPointer=event.pointerId
@@ -1033,7 +927,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function feedbackTarget(reference) {
     const anchor=referenceAnchor(reference)
-    const edit=reference.suggestion?.editable
+    const edit=editableSuggestion(reference)
     const replacementTarget=()=>{
       const {review,offsetVersion,offsetPreview,...location}=anchor
       return referenceTarget({...location,text:edit.replacement})
@@ -1054,7 +948,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const target=event.target.closest('[data-diagram-element]')
     let group
     const hit=chat.pendingFeedback(doc.doc_id).find(reference=>{
-      if (reference.replyToCommentId || (!reference.comment && !reference.suggestion?.editable)) return false
+      if (reference.replyToCommentId || (!reference.comment && !editableSuggestion(reference))) return false
       const resolved=feedbackTarget(reference)
       if (Array.isArray(resolved)) {
         if (!group && resolved.includes(target)) group=reference
@@ -1090,7 +984,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (reference.comment && !pending.has(reference.id) && markedComments.has(reference.id)) continue
       const anchor=referenceAnchor(reference)
       if (!anchor) continue
-      const draft=pending.has(reference.id) && (reference.comment || reference.suggestion?.editable)
+      const draft=pending.has(reference.id) && (reference.comment || editableSuggestion(reference))
       const key=highlightKey(anchor)
       if (!anchors.has(key)) anchors.set(key,{target:draft?feedbackTarget(reference):referenceTarget(anchor),references:[]})
       const group=anchors.get(key)
@@ -1280,24 +1174,24 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     syncDiagramSelection()
     if (editingFeedback) changed()
   }
-  /** @param {{keyPressed?:string,text?:string,inline?:boolean,reportFailure?:boolean}} options */
+  /** @param {{keyPressed?:string,text?:string,reportFailure?:boolean}} options */
   function openInline(item,options={}) {
-    const {keyPressed,text,inline=true,reportFailure=true}=options
+    const {keyPressed,text,reportFailure=true}=options
     if (historical || savingReview || changeQueue.open || !comments.panel.hidden) return false
     if (reviewDraft && !review.hidden &&
       (feedbackEditDirty() || (reviewDraft.inline && reviewText.value!==reviewDraft.originalValue))) {
       reviewText.focus({preventScroll:true})
       return true
     }
-    const {key,diagram}=item
+    const {key}=item
     const context=reference(item)
     const initial=draftProposalId()
     const displayed=previewValue(key)
     const source=initial ? displayed : doc.fields[key]
     const {draft,value,error}=prepareInlineEdit(item,{source,displayed,references:documentRenderer.references,
-      context,initial,version:doc.version,inline,matchingSourceLine:documentRenderer.matchingSourceLine})
+      context,initial,version:doc.version,matchingSourceLine:documentRenderer.matchingSourceLine})
     if (error) {
-      if (reportFailure || diagram) setDocumentStatus(error)
+      if (reportFailure) setDocumentStatus(error)
       return false
     }
     setDocumentStatus('')
@@ -1307,31 +1201,24 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     else if (text || keyPressed) document.execCommand('insertText',false,text || keyPressed)
     return true
   }
-  function openReview(mode) {
-    if (!anchor || savingReview) return
+  function suggestSelection() {
+    if (!anchor || anchor.diagram || savingReview) return
     if (feedbackEditDirty()) {focusFeedbackEdit();return}
     const reviewAnchor=anchor
-    const {key,quote,range,diagram}=anchor
+    const {key,quote,range}=anchor
     const context=anchor.context || reference(anchor)
     const source=previewValue(key)
     const initial=draftProposalId()
-    if (diagram && mode==='suggest') {
-      openInline(reviewAnchor,{inline:false})
-      return
-    }
     const start=quote ? source.indexOf(quote) : -1
     const markup=range?.commonAncestorContainer.parentElement?.closest('strong,em,s,code,a')
     const unique=start>=0 && source.indexOf(quote,start+1)===-1
-    const replaceable=range && unique && !markup
-    if (mode==='suggest' && replaceable && openInline(reviewAnchor,{reportFailure:false})) return
-    if (mode==='suggest') mode='field'
-    const field=mode==='field'
+    if (range && unique && !markup && openInline(reviewAnchor,{reportFailure:false})) return
     const markdown=key==='body' && doc.artifact_id==='document'
-    if (field) selectField(key)
-    const value=field ? (!initial && !getFieldDraft(key) ? doc.fields[key] : $('value').value) : ''
-    showReview({mode,key,quote,source,start,version:field?base:doc.version,initial,context,anchor:reviewAnchor},value)
-    if (field && markdown && unique && reviewText.value===source) reviewText.setSelectionRange(start,start+quote.length)
-    else if (field && !markdown) reviewText.select()
+    selectField(key)
+    const value=!initial && !getFieldDraft(key) ? doc.fields[key] : $('value').value
+    showReview({mode:'field',key,quote,source,start,version:base,initial,context,anchor:reviewAnchor},value)
+    if (markdown && unique && reviewText.value===source) reviewText.setSelectionRange(start,start+quote.length)
+    else if (!markdown) reviewText.select()
   }
   function showReview(draft,value) {
     feedback.close()
@@ -1345,6 +1232,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function editFeedback(reference) {
     if (!doc || (reference.docId && reference.docId!==doc.doc_id) || savingReview || !chat.canEditFeedback(reference.id)) return
+    if (!reference.comment && !editableSuggestion(reference)) return
     if (suggestionEditDirty()) {focusFeedbackEdit();return}
     if (reference.comment) {
       const thread=reference.replyToCommentId && comments.thread(reference.replyToCommentId)
@@ -1366,19 +1254,17 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
     const resolved=feedbackTarget(reference)
     const range=resolved instanceof Range ? resolved : null
-    const parts=Array.isArray(resolved) ? resolved : undefined
-    if (parts) navigation.revealTarget(parts,{horizontalOnly:true,immediate:true})
-    const element=range ? range.startContainer.parentElement : parts?.[0] || resolved || $('doc-title')
+    const element=range ? range.startContainer.parentElement : resolved || $('doc-title')
     const key=referenceAnchor(reference)?.key || 'body'
     if (resolved) {
-      const rect=anchorRect({element,range,parts}) || targetRect(element)
+      const rect=anchorRect({element,range}) || targetRect(element)
       const panel=scroll.getBoundingClientRect()
       if (rect.bottom>panel.bottom || rect.top<panel.top) scroll.scrollTop+=rect.top-panel.top-panel.height/3
     }
-    const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range,parts},context:reference}
+    const common={feedbackId:reference.id,quote:reference.excerpt,anchor:{element,range},context:reference}
     const {suggestion}=reference
     const previous=doc.pending.find(proposal=>proposal.id===suggestion?.id && proposal.author==='You')
-    const edit=suggestion?.editable
+    const edit=editableSuggestion(reference)
     if (!previous || !edit) {
       setDocumentStatus('This suggestion is no longer available to edit.')
       return
@@ -1387,7 +1273,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (typeof source!=='string') return
     const {mode,start,replacement,inlineText,sourceLength}=edit
     showReview({...common,mode,key:edit.key,start,source,previous,version:previous.base,inlineText,
-      replaceLength:sourceLength ?? replacement?.length},mode==='suggest' || mode==='diagram'?replacement:source)
+      replaceLength:sourceLength ?? replacement?.length},mode==='suggest'?replacement:source)
   }
   $('selection-comment').onclick=()=>{
     if (!anchor || savingReview) return
@@ -1397,12 +1283,12 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     hideToolbar()
     feedback.open(key,context)
   }
-  $('selection-suggest').onclick=()=>openReview('suggest')
+  $('selection-suggest').onclick=suggestSelection
   reviewText.oninput=()=>{
     if (!reviewDraft) return
     const {mode,key,version,feedbackId}=reviewDraft
-    if (reviewDraft.inline || mode==='diagram') {
-      $('selection-save').disabled=(mode==='diagram'?reviewText.value.trim():reviewText.value)===reviewDraft.originalValue
+    if (reviewDraft.inline) {
+      $('selection-save').disabled=reviewText.value===reviewDraft.originalValue
       $('selection-feedback').textContent=''
     }
     if (mode==='field' && !feedbackId) {
@@ -1423,7 +1309,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       event.preventDefault()
       event.stopPropagation()
       $('selection-cancel').click()
-    } else if (event.key==='Enter' && (reviewDraft.mode==='diagram' || event.metaKey || event.ctrlKey) && !event.isComposing) {
+    } else if (event.key==='Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
       event.preventDefault()
       $('selection-save').click()
     }
@@ -1447,7 +1333,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     if (!reviewDraft || savingReview) return
     const draft=reviewDraft
     const {mode,key,quote,version,initial,context,feedbackId,previous}=draft
-    const value=mode==='diagram' ? reviewText.value.trim() : reviewText.value
+    const value=reviewText.value
     savingReview=true
     reviewText.disabled=$('selection-save').disabled=$('selection-cancel').disabled=true
     const scrollTop=scroll.scrollTop
@@ -1455,7 +1341,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       if (draft.request?.value!==value) draft.request={value,op:crypto.randomUUID()}
       const {editable,replacement}=materializeSelectionEdit(draft,value)
       const options={initial,previous,feedbackId,operation:draft.request.op,
-        makeReference:proposal=>suggestionReference(proposal,quote,mode==='suggest' || mode==='diagram'?value:undefined,context.anchor,editable)}
+        makeReference:proposal=>suggestionReference(proposal,quote,mode==='suggest'?value:undefined,context.anchor,editable)}
       if (mode==='field' && !previous) await saveField(key,value,version,options)
       else await stage(key,replacement,version,options)
       trace('artifact.selection_suggestion',{target:key,version,deleted:value===''})
@@ -1463,8 +1349,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
         closeReview()
         window.getSelection().removeAllRanges()
         scroll.scrollTop=scrollTop
-        const focus=mode==='diagram' ? referenceTarget(context.anchor)
-          : key==='body'?$('body'):key==='title'?$('artifact-title'):legacy.findTarget(key)
+        const focus=key==='body'?$('body'):key==='title'?$('artifact-title'):legacy.findTarget(key)
         focus?.focus({preventScroll:true})
       }
     } catch(error) {
@@ -1475,10 +1360,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       controls()
     }
   }
-  $('apply-preview').onclick=()=>{
-    const competingMove=activeMovePreview() && doc.pending.length>1
-    openChanges(competingMove ? {} : {proposals:[...selected]})
-  }
+  $('apply-preview').onclick=()=>openChanges({proposals:[...selected]})
   $('artifact-title').onclick=e=>{
     if (!historical && doc?.artifact_id==='document' && !editFeedbackAt(e)) {
       selectField('title')
@@ -1488,92 +1370,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   $('artifact-title').onkeydown=e=>{
     if(!historical && e.key==='Enter'){$('artifact-title').click();$('selection-comment').focus()}
   }
-  /** @param {import('./diagram-editor.js').DiagramEditorEntry} [entry] */
-  function editDiagramCanvas(trigger,entry) {
-    if (!canEditDiagram() || nodeMove.active) return false
-    const figure=trigger.closest('.workspace-diagram[data-diagram-editable="true"]')
-    if (!figure) return false
-    const {diagramId}=figure.dataset
-    const initial=draftProposalId()
-    const source=initial ? doc.pending.find(item=>item.id===initial)?.edits.find(edit=>edit.target==='body')?.value
-      : doc.fields.body
-    const {diagram}=documentDiagram(source || '',diagramId) || {}
-    if (!diagram) {
-      setDocumentStatus('This diagram is available in a suggestion. Commit it before editing the canvas.')
-      return false
-    }
-    if (!isDiagramEditable(diagram) || !isFlowDiagram(diagram)) return false
-    const displayed=previewValue('body')
-    if (source!==displayed && JSON.stringify(diagram)!==JSON.stringify(documentDiagram(displayed,diagramId)?.diagram)) {
-      setDocumentStatus('Turn off the suggestion preview to edit the saved diagram.')
-      return false
-    }
-    const version=doc.version
-    const documentId=doc.doc_id
-    const generation=scopeGeneration
-    const isCurrent=()=>!signal.aborted && generation===scopeGeneration && doc?.doc_id===documentId
-    const operations=new Map()
-    const stage=figure.querySelector('.workspace-diagram-stage')
-    const scrollLeft=stage.scrollLeft
-    const scrollTop=scroll.scrollTop
-    setDocumentStatus('')
-    cancelMarquee()
-    hideToolbar()
-    comments.closePeek()
-    const editor=openDiagramCanvasEditor(root,diagram,{
-      entry,
-      onClose() {
-        if (diagramEditor!==editor) return
-        diagramEditor=null
-        if (!isCurrent()) return
-        const current=$('body').querySelector('[data-diagram-id="'+diagramId+'"]')
-        const currentStage=current?.querySelector('.workspace-diagram-stage')
-        const target=entry && current?.querySelector(
-          '[data-diagram-kind="'+entry.kind+'"][data-diagram-element="'+entry.id+'"]')
-        scroll.scrollTop=scrollTop
-        if (currentStage) currentStage.scrollLeft=scrollLeft
-        const focus=target || current?.querySelector('[data-diagram-edit]') || historyButton
-        focus.focus({preventScroll:true})
-        if (target && entry.position) navigation.revealTarget(target,{horizontalOnly:true,immediate:true})
-        if (initial && doc.version===version && !doc.pending.some(proposal=>proposal.id===initial)) invalidate()
-      },
-      async save(draft) {
-        if (!isCurrent()) {
-          throw Object.assign(new Error('The active document changed. Reopen the diagram editor.'),{stale:true})
-        }
-        const body=replaceDiagramStructure(source,draft)
-        if (!operations.has(body)) operations.set(body,crypto.randomUUID())
-        editingRequests++
-        controls()
-        try {
-          const committed=await callDocument('commit_diagram_edit',{
-            docId:documentId,base:version,operation:operations.get(body),body,draft:initial,
-          })
-          if (isCurrent() && editor.open) await showCommittedVersion(committed)
-        } catch (error) {
-          if (/Version changed|The draft changed/.test(String(error))) {
-            await refresh().catch(report)
-            throw Object.assign(new Error('The document changed. Close the editor and reopen the latest diagram.'),{stale:true})
-          }
-          throw error
-        } finally {
-          editingRequests--
-          controls()
-        }
-      },
-    })
-    diagramEditor=editor
-    return true
-  }
-  function renameDiagramPart(target) {
-    const element=target.closest('[data-diagram-element]')
-    if (!element) return false
-    const {diagramKind:kind,diagramElement:id}=element.dataset
-    return editDiagramCanvas(element,{kind,id,rename:true})
-  }
   $('body').onclick = e => {
-    const structure=e.target.closest('[data-diagram-edit]')
-    if (structure && !historical) {editDiagramCanvas(structure);return}
     if (!historical && editFeedbackAt(e)) {e.preventDefault();return}
     const link=e.target.closest('a')
     if (link) {
@@ -1590,10 +1387,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     }
   }
   $('body').onkeydown = e => {
-    if (!historical && e.key==='F2') {
-      if (renameDiagramPart(e.target)) e.preventDefault()
-      return
-    }
     if (historical || (e.key!=='Enter' && e.key!==' ') || e.target.closest('a,button')) return
     const diagram=diagramSelection(e.target)
     if (diagram) {
@@ -1608,9 +1401,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       openProseToolbar('body',e.target)
       $('selection-comment').focus()
     }
-  }
-  $('body').ondblclick=e=>{
-    if (renameDiagramPart(e.target)) e.preventDefault()
   }
   root.addEventListener('keydown',e=>{
     if (e.key==='Escape') {
@@ -1682,8 +1472,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
   }
   function updateSuggestionAction(button) {
     const id=Number(button.dataset.feedbackProposal)
-    const suggestion=chat.pendingFeedback(doc.doc_id).find(item=>item.suggestion?.id===id)?.suggestion
-    button.hidden=Boolean(suggestion && !suggestion.editable)
+    const queued=chat.pendingFeedback(doc.doc_id).find(item=>item.suggestion?.id===id)
+    const suggestion=queued?.suggestion
+    button.hidden=Boolean(suggestion && !editableSuggestion(queued))
     button.textContent=suggestion?'Edit unsent suggestion':'Reference in chat'
     button.setAttribute('aria-label',suggestion?'Edit unsent suggestion '+id:'Reference suggestion '+id+' in chat')
   }
@@ -1707,7 +1498,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     })
     if (contentChanged || !general) anchorTargets.reset()
     if (contentChanged) {
-      selectionEditor.invalidateTarget()
       if (anchor?.range?.collapsed || (anchor && !anchor.element.isConnected)) hideToolbar()
       if (highlightChangedBlocks && !historical) for (const block of inserted) changedBlocks.add(block)
       highlightChangedBlocks=false
@@ -1739,11 +1529,9 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     fitGraph:legacy.fit,
     closeCitationCheck:citationCheck.close,
     dispose() {
-      diagramEditor?.close()
       listeners.abort()
       citationCheck.close()
       cancelMarquee()
-      nodeMove.cancel()
       resizeReview.disconnect()
       resizeControls.disconnect()
       legacy.dispose()
@@ -1821,9 +1609,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     editFeedback,
     async bind(path) {
       feedback.close()
-      diagramEditor?.close()
       documentSource.close()
-      nodeMove.cancel()
       documentCopy.close()
       citationCheck.close()
       repo=path; loaded=false; doc=null; target='body'; selected.clear(); scopeGeneration++
