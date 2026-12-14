@@ -1120,6 +1120,7 @@ test('saved sessions preview without launching an agent and continue by their or
   await page.reload()
   const restoredMessage=page.locator('#messages').getByText('The webhook falls back to email.')
   await restoredMessage.waitFor({state:'attached'})
+  await page.getByRole('button',{name:'Email events',exact:true}).waitFor()
   await showTranscript(page)
   await restoredMessage.waitFor()
 
@@ -4237,6 +4238,8 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
     await shape(ids[1]).dblclick()
     await part(ids[1]).press('F2')
     assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
+    await part(ids[1]).press('Enter')
+    assert.equal(await part(ids[1]).getAttribute('aria-pressed'),'true')
     await actions.getByRole('button',{name:'Comment',exact:true}).click()
     const single='Clarify the purpose of this entry.'
     await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(single)
