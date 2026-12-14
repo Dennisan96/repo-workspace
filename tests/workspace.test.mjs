@@ -2420,6 +2420,7 @@ test('text selection offers comments, chat references and a reviewable Backspace
   const beforeSuggestion=await scroll.evaluate(el=>el.scrollTop)
   await actions.getByRole('button',{name:'Suggest edit'}).click()
   assert.equal(await page.getByRole('textbox',{name:'Replacement text'}).inputValue(),'Queue')
+  assert.equal(await prompt.isVisible(),true)
   assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeSuggestion)
   assert.ok(Math.abs((await page.locator('#selection-review').boundingBox()).y-(await paragraph.boundingBox()).y)<130)
   await page.locator('#selection-review').getByRole('button',{name:'Cancel'}).click()
