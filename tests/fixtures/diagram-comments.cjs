@@ -5,7 +5,7 @@ const {spawnSync}=require('node:child_process')
 
 const thread='9f63a55c-24b5-49aa-9ad4-297681f27120'
 const graph={id:'delivery',title:'Event routing',nodes:[
-  {id:'router',label:'Router'},{id:'email',label:'Email worker'},
+  {id:'router',label:'Router',position:[195,72]},{id:'email',label:'Email worker'},
   {id:'webhook',label:'Webhook worker'},{id:'audit',label:'Audit log'},
 ],edges:[
   {id:'send',from:'router',to:'email',label:'Deliver email'},
@@ -48,7 +48,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       call('suggest_diagram',{base_version_id:1,operation_id:'label',
         label_edit:{diagram_id:'delivery',element_kind:'node',element_id:'router',label:'Delivery router'},
         comment_replies:[{comment_id:comment,reply:'The delivery router owns routing.'}]})
-      call('suggest_diagram',{base_version_id:1,operation_id:'competing-move',diagram:{...graph,
+      call('suggest_diagram',{base_version_id:1,operation_id:'layout',diagram:{...graph,
         nodes:[{...graph.nodes[0],position:[270,95]},...graph.nodes.slice(1)]}})
       reply='Staged a label and a separate layout change.'
     }
