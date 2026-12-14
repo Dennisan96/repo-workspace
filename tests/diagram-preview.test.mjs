@@ -178,7 +178,7 @@ test('a review-only handler renders, describes, and selects components without a
     viewer.innerHTML=documentMarkdown.render(source)
     hydrateDocumentDiagrams(viewer)
     document.body.append(viewer)
-    const diagram=documentDiagram(source,'review').diagram
+    const diagram=documentDiagram(source,'review')
     const figure=viewer.querySelector('figure')
     const node=figure.querySelector('[data-diagram-element="first"]')
     const preview=await renderDiagramPreview(diagram,{panelWidth:360})

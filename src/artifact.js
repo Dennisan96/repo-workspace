@@ -786,7 +786,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const figure=element?.closest('.workspace-diagram[data-diagram-id]')
     if (!figure) return null
     const diagramId=figure.dataset.diagramId
-    const diagram=documentDiagram(previewValue('body'),diagramId)?.diagram
+    const diagram=documentDiagram(previewValue('body'),diagramId)
     const {kind:elementKind,id:elementId,label:value,from,to}=diagramMember(element,diagram)
     const endpoints=from && to ? from+' → '+to : undefined
     const label=value || endpoints || element.dataset.diagramLabel
@@ -806,7 +806,7 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
       } else {
         const element=parts[0].closest('.workspace-diagram')
         const diagramId=element.dataset.diagramId
-        const diagram=documentDiagram(previewValue('body'),diagramId)?.diagram
+        const diagram=documentDiagram(previewValue('body'),diagramId)
         const members=parts.map(part=>{
           const member=diagramMember(part,diagram)
           return {...member,label:member.label.trim()?member.label:member.id}
@@ -1255,7 +1255,6 @@ export function mountArtifact(root,invoke,sessionId,attachReference,chat,changed
     const resolved=feedbackTarget(reference)
     const range=resolved instanceof Range ? resolved : null
     const element=range ? range.startContainer.parentElement : resolved || $('doc-title')
-    const key=referenceAnchor(reference)?.key || 'body'
     if (resolved) {
       const rect=anchorRect({element,range}) || targetRect(element)
       const panel=scroll.getBoundingClientRect()

@@ -138,8 +138,10 @@ export function diagramFromToken(token) {
 }
 
 export function documentDiagram(source,id) {
-  const token=documentMarkdown.parse(source,{}).find(token=>diagramFromToken(token)?.id===id)
-  return token && {diagram:diagramFromToken(token),start:token.map[0]}
+  for (const token of documentMarkdown.parse(source,{})) {
+    const diagram=diagramFromToken(token)
+    if (diagram && diagram.id===id) return diagram
+  }
 }
 
 export function diagramElement(diagram,kind,id) {
