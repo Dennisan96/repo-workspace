@@ -2351,6 +2351,23 @@ test('the document ends at its content and reviews pending changes separately',a
   await screenshot('07-compact-committed')
 })
 
+test('Folio keeps the passage clickable while the page is fading in',async t=>{
+  const {page,store}=await workspace(t,false,{reducedMotion:'no-preference'})
+  // Hold the opening transition across both clicks, regardless of test machine speed.
+  await page.addStyleTag({content:'.document { --dur-enter: 30000ms }'})
+  store('create_document',{title:'Retry policy',markdown:'Retry each delivery.',op:'opening-selection'})
+  const passage=page.locator('#body p').getByText('Retry each delivery.',{exact:true})
+  await passage.click({position:{x:17,y:10}})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  await actions.waitFor()
+  const toolbar=await actions.boundingBox()
+  assert.ok(toolbar.y+toolbar.height<=(await passage.boundingBox()).y)
+  await passage.dblclick({position:{x:17,y:10}})
+  assert.equal(await page.evaluate(()=>getSelection().toString()),'Retry')
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  assert.equal(await page.locator('#document-feedback-target').textContent(),'Retry')
+})
+
 test('text selection offers comments, chat references and a reviewable Backspace deletion',{timeout:15000},async t=>{
   const {page,store,state}=await workspace(t,false)
   const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2QAAAAASUVORK5CYII='

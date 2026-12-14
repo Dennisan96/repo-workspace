@@ -963,7 +963,7 @@ function makeView(record) {
     if (changed) {
       if (open) {
         animateIn(conversation,null)
-        animateIn(docPane,reason==='user' && !folio() && !document.getSelection()?.toString() ? 'pane' : 'fade')
+        animateIn(docPane)
       } else {
         animateIn(docPane,null)
         if (manuscript() && compactDocument.matches) animateIn(conversation,'fade')

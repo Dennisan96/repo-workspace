@@ -70,7 +70,6 @@ html.theme-switching :is(.sidebar,.settings-page,.topbar,.workspace-view) {
     --offset-press:0px;
     --offset-menu:0px;
     --offset-dialog:0px;
-    --offset-pane:0px;
   }
   *,*::before,*::after,dialog::backdrop {
     animation:none !important;
