@@ -153,28 +153,20 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.deepEqual(doc.pending,[])
       call('suggest_diagram',request(1,'candidate-resolution-after-discard'))
       reply='Staged candidate resolution again.'
-    } else if (prompt==='Restage candidate resolution on the saved layout.') {
-      const doc=call('read_artifact')
-      assert.equal(doc.version,2)
-      const moved=parsed(doc.fields.body).nodes.find(node=>node.id==='request').position
-      assert.notDeepEqual(moved,graph.nodes[0].position)
-      call('suggest_diagram',request(1,'stale-layout'),/document version changed/)
-      call('suggest_diagram',request(2,'candidate-resolution-rebased'))
-      reply='Staged candidate resolution on the saved layout.'
     } else {
       assert.equal(prompt,'Verify the committed Click completion diagram.')
       const doc=call('read_artifact')
-      assert.equal(doc.version,3)
+      assert.equal(doc.version,2)
       const revised=parsed(doc.fields.body)
-      assert.notDeepEqual(revised.nodes[0].position,graph.nodes[0].position)
-      assert.deepEqual(revised.nodes.slice(1,-1),graph.nodes.slice(1))
+      assert.deepEqual(revised.nodes.slice(0,-1),graph.nodes)
       assert.deepEqual(revised.nodes.at(-1),{id:'resolve',label:'Resolve candidates',position:[155,365]})
       assert.deepEqual(revised.edges.slice(0,3),graph.edges.slice(0,3))
       assert.deepEqual(revised.edges[3],{...graph.edges[3],from:'resolve'})
       assert.deepEqual(revised.edges[4],{id:'get-candidates',from:'complete',to:'resolve'})
       assert.deepEqual(revised.groups,[{...graph.groups[0],nodes:['complete','resolve','format']}])
       assert.equal(doc.fields.body.replace(JSON.stringify(revised),JSON.stringify(graph)),markdown)
-      assert.equal(call('suggest_diagram',request(2,'candidate-resolution-rebased')).status,'applied')
+      call('suggest_diagram',request(1,'stale-layout'),/document version changed/)
+      assert.equal(call('suggest_diagram',request(1,'candidate-resolution-after-discard')).status,'applied')
       assert.deepEqual(call('read_artifact').pending,[])
       reply='Verified the reopened diagram and saved layout.'
     }

@@ -40,6 +40,12 @@ createInterface({input:process.stdin}).on('line',line=>{
     if (prompt.startsWith('Draft the rollout document')) {
       call('create_document',{title:'Delivery rollout',markdown:before(graph)+ending,operation_id:'draft-rollout'})
       reply='Staged the rollout document.'
+    } else if (prompt.includes('Give the router its own space.')) {
+      const snapshot=call('read_artifact')
+      assert.equal(snapshot.version,1)
+      call('suggest_diagram',{base_version_id:1,operation_id:'layout',diagram:{...graph,
+        nodes:[{...graph.nodes[0],position:[240,145]},graph.nodes[1]]}})
+      reply='Staged the router position for review.'
     } else if (prompt.includes('Add the rollout validation section')) {
       const snapshot=call('read_artifact')
       assert.ok([1,2].includes(snapshot.version))
@@ -48,9 +54,11 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.equal(Boolean(position),snapshot.version===2)
       const expected={...graph,nodes:[{...graph.nodes[0],position},graph.nodes[1]]}
       assert.equal(snapshot.fields.body,before(expected)+ending)
-      assert.match(prompt,/diagram rollout, node router, version 1/)
-      const commentId=prompt.match(/Comment ID: (\S+)/)?.[1]
-      assert.ok(commentId)
+      const {comments}=call('list_comments')
+      const comment=comments.find(item=>item.reference.comment==='Track this rollout node.')
+      assert.ok(comment)
+      assert.match(comment.reference.label,/diagram rollout, node router, version 1/)
+      const commentId=comment.comment_id
       call('suggest_changes',{base_version_id:snapshot.version,operation_id:'add-validation',
         edits:[{target:'body',value:before(expected)+'\n\n'+prose}],
         comment_replies:[{comment_id:commentId,reply:'The router stays the rollout reference.'}]})
@@ -63,7 +71,8 @@ createInterface({input:process.stdin}).on('line',line=>{
       assert.ok(position?.length===2)
       const expected={...graph,nodes:[{...graph.nodes[0],position},graph.nodes[1]]}
       assert.equal(snapshot.fields.body,before(expected)+'\n\n'+prose)
-      assert.equal(snapshot.addressed_comments[0].version,3)
+      const answer=snapshot.addressed_comments.find(item=>item.reply==='The router stays the rollout reference.')
+      assert.equal(answer?.version,3)
       reply='Verified the exact committed rollout source and diagram IDs.'
     }
     send({id,result:{turn:{id:'turn'}}})
