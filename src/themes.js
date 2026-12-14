@@ -9,8 +9,8 @@ export const THEMES = [
     id: DEFAULT_THEME,
     name: 'Manuscript',
     mode: 'light',
-    description: 'Ivory reading page, serif text, warm margin notes',
-    preview: { frame: '#f1eee4', side: '#ebe3d6', chat: '#f5eee1', doc: '#fbf8ef', ink: '#2d251e', sideInk: '#2d251e', accent: '#934b34', cite: '#316346' },
+    description: 'Document-first workspace with a white page and blue accents',
+    preview: { frame: '#f3f4f8', side: '#f3f4f8', chat: '#fafbfe', doc: '#ffffff', ink: '#222639', sideInk: '#222639', accent: '#3859ae', cite: '#316346' },
   },
   {
     id: 'espresso',

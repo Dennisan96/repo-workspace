@@ -47,7 +47,7 @@ function formatReference({id,number,label,excerpt,comment,suggestion,anchor,base
   return tokenFor(number)+' '+kind+label+ids+quote+group+(detail ? '\n\n'+detail : '')
 }
 
-export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,editFeedback,getDocumentComments,syncChannel,agentOptions}) {
+export function mountChat({record,root,call,changed,completionUpdated,saveRecord,trace,referencesChanged,locateReference,revealChatTurn,editFeedback,getDocumentComments,getFeedbackText=()=>'',syncChannel,agentOptions}) {
   const $=id=>root.querySelector('#'+id)
   const list=$('messages'), prompt=$('prompt'), status=$('status')
   const turnStatus=$('turn-state'), turnMessage=$('turn-message')
@@ -84,6 +84,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
   let latestAssistant,paintFrame=0
   const referenceList=$('chat-references')
   const reviewQueue=$('chat-review-queue')
+  let draftDocument, documentFirst=false
   const restoredDraft=compactDraft(draft.references,draft.text)
   record.references=restoredDraft.items
   record.draft=restoredDraft.value
@@ -503,12 +504,14 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const documents=new Set(pending.map(item=>item.docId).filter(Boolean))
     const scope=documents.size>1?' across '+documents.size+' documents':''
     reviewQueue.hidden=!summary
-    reviewQueue.textContent=summary ? 'Unsent · '+summary+scope+' · Sends with your message' : ''
+    const queueText=summary ? 'Unsent · '+summary+scope : ''
+    reviewQueue.textContent=queueText && !documentFirst ? queueText+' · Sends with your message' : queueText
     const chips=[]
     for (const reference of record.references || []) {
       const source=reviewSource(reference,record.references)
+      const local=Boolean(documentFirst && draftDocument && draftDocument===reference.docId && documents.size===1)
       const fingerprint=JSON.stringify([reference,source,pending.includes(reference),Boolean(sending(reference.id)),
-        record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
+        local,record.references.some(other=>other!==reference && referenceNumbers(other.comment || '').includes(reference.number))])
       const previous=referenceChips.get(reference.id)
       if (previous?.fingerprint===fingerprint) {
         chips.push(previous.item)
@@ -533,10 +536,10 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       badge.setAttribute('aria-label',reference.answerId ? 'Find '+tokenFor(reference.number)+' in chat' :
         reference.codeEvidenceId ? 'Open code for '+tokenFor(reference.number) : 'Find '+tokenFor(reference.number)+' in document')
       badge.disabled=!(attachedContext(reference) || reference.docId || reference.replyToCommentId || referenceAnchor(reference))
-      badge.onclick=()=>reference.answerId ? locateTurn(reference.answerId) : locateReference(reference)
+      badge.onclick=()=>reference.answerId ? revealChatTurn(reference.answerId) : locateReference(reference)
       const text=node('span','reference-text')
       if (source) {
-        text.append(node('span','reference-source',source))
+        if (!local) text.append(node('span','reference-source',source))
         for (const button of [badge,insert]) button.setAttribute('aria-description',source)
       }
       text.append(node('span','reference-label',label))
@@ -1036,6 +1039,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       }
     }
     retainLinks(text)
+    retainLinks(getFeedbackText())
     for (const reference of retained) retainLinks(reference.comment || '')
     const compacted=compactDraft(before.filter(reference=>retained.has(reference)).map(reference=>
       original(reference) ? {...reference,reused:true} : reference),text)
@@ -1178,7 +1182,7 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     const target=reply || (completedStatus ? turnStatus : cards.get(runId))
     if (!target?.getClientRects().length) return false
     const rect=target.getBoundingClientRect()
-    const clip=(target===turnStatus ? list.closest('.conversation') : list).getBoundingClientRect()
+    const clip=(target===turnStatus ? turnStatus.parentElement : list).getBoundingClientRect()
     const top=Math.max(rect.top,clip.top,0), bottom=Math.min(rect.bottom,clip.bottom,window.innerHeight)
     const left=Math.max(rect.left,clip.left,0), right=Math.min(rect.right,clip.right,window.innerWidth)
     // At narrow widths the document pane can cover a chat that still has layout bounds.
@@ -1298,9 +1302,11 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
     root.toggleAttribute('data-tool-stopping',Boolean(stopping))
     turnStatus.dataset.state=nativeHandoff ? 'native_handoff' : sending ? 'starting' : state || ''
     const archivedError=entries.get(turn?.runId+':error')?.text
+    const transcriptClosed=root.classList.contains('folio-stage') && !root.classList.contains('chat-open')
+    $('view-folio-reply').hidden=restoring || !transcriptClosed || state!=='completed' || reviewReady || sending
     const headline=label===archivedError ? label?.replace(/\.$/,'') : label
     if (turnStatus.textContent!==(headline || '')) turnStatus.textContent=headline || ''
-    const turnError=!sending && !archivedError && turn?.error!==label ? turn?.error : ''
+    const turnError=!sending && (!archivedError || transcriptClosed) && turn?.error!==label ? turn?.error || archivedError : ''
     const uncertain=!sending && reviewDelivery
       ? ' Review delivery before sending another message.' : ''
     const unavailable=!findHarness(record.harness) ?
@@ -1659,6 +1665,12 @@ export function mountChat({record,root,call,changed,completionUpdated,saveRecord
       return reference
     },
     setLayout:layout.setLayout,
+    setDraftDocument(docId,staged) {
+      if (draftDocument===docId && documentFirst===staged) return
+      draftDocument=docId
+      documentFirst=staged
+      renderReferences()
+    },
     hide(){retryDialog.close();visuals.close();scrollAnchor=scroll.capture();scroll.pause();layout.cancelGlide();subagents.close()},
     show(){restoring=false;layout.size();scroll.restore(scrollAnchor);schedulePaint()},
     submit,refreshCommands:commandPicker.refresh,stop,poll,renderState,deliveryReview,closeAgentSettings:agentSettings.close,

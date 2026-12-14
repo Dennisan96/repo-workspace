@@ -14,7 +14,6 @@
   --offset-press: 1px;
   --offset-menu: 4px;
   --offset-dialog: 8px;
-  --offset-pane: 12px;
 
   --font-ui: Geist, -apple-system, BlinkMacSystemFont, sans-serif;
   --font-serif: 'Iowan Old Style', 'New York', Georgia, serif;
@@ -179,29 +178,27 @@
 }
 
 :root[data-theme="manuscript"] {
-  --surface-shell: #f1eee4;
-  --surface-sidebar: #ebe3d6;
-  --surface-canvas: #f5eee1;
-  --surface-doc: #fbf8ef;
-  --surface-elevated: #fffdf6;
-  --surface-subtle: #efebe0;
-  --surface-code: #f2eee3;
-  --ink: #2d251e;
-  --ink-soft: #514237;
-  --muted: #6f6052;
-  --border-subtle: #dbd4c7;
-  --border-strong: #b9ac9b;
-  --font-doc-body: var(--font-serif);
-  --accent: #934b34;
-  --accent-hi: #934b34;
-  --accent-hover: #793c29;
-  --accent-fg: #fffdf6;
-  --ref-bg: #f3e5cf;
-  --ref-bg-hover: #efdbbc;
-  --ref-ink: #894931;
+  --surface-shell: #f3f4f8;
+  --surface-sidebar: #f3f4f8;
+  --surface-canvas: #fafbfe;
+  --surface-doc: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #f1f3fa;
+  --surface-code: #f3f4f8;
+  --ink: #222639;
+  --ink-soft: #424a61;
+  --muted: #606981;
+  --border-subtle: #e4e7f0;
+  --border-strong: #cdd3e3;
+  --accent: #3859ae;
+  --accent-hi: #3859ae;
+  --accent-hover: #2e4890;
+  --accent-fg: #ffffff;
+  --ref-bg: #eef2ff;
+  --ref-bg-hover: #e2eaff;
+  --ref-ink: #2e4890;
   --ref-pin-bg: var(--accent);
   --ref-pin-fg: var(--accent-fg);
-  --ref-highlight: rgb(231 166 55 / 24%);
   --cite-ink: #316346;
   --cite-bg: #eaf0e2;
   --island-gap: 0px;

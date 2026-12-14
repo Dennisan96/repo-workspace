@@ -2,7 +2,6 @@ import { animateIn } from './motion.js'
 import { isDiagramEditable } from './diagram.js'
 import { diagramElement, documentDiagram, inlineMarkdownText, markdownTextSelection, replaceDiagramLabel } from './markdown.js'
 import { anchorRect, placeAnchoredCard, targetRect } from './artifact-selection.js'
-import { mountReferenceHighlights, referenceLabel, tokenFor } from './references.js'
 
 export function prepareInlineEdit(item,{source,displayed,references,context,initial,version,inline,matchingSourceLine}) {
   const {key,quote,range,diagram}=item
@@ -62,10 +61,8 @@ export function selectionEditOffset(anchor,scroll) {
   return {x:rect.left-panel.left,y:rect.top-panel.top+scroll.scrollTop,width:rect.width,height:rect.height}
 }
 
-export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referenceTarget}) {
+export function mountSelectionEditor(root,{review,reviewText,scroll,referenceTarget}) {
   const $=id=>root.querySelector('#'+id)
-  const referencePicker=$('selection-reference')
-  const {render:highlightReferences,dispose}=mountReferenceHighlights(reviewText,chat.draftReferences)
 
   let placement, groupTarget
   function show(draft,value,markdown) {
@@ -73,12 +70,10 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     const wasHidden=review.hidden
     const {mode,key,quote,feedbackId}=draft
     const field=mode==='field'
-    const commentLabel=draft.context?.replyToCommentId ? 'Edit unsent reply' : 'Edit unsent comment'
     review.classList.toggle('inline-selection-review',!!draft.inline)
-    $('selection-review-label').textContent=mode==='comment'?(feedbackId?commentLabel:'Comment for the agent')
-      : mode==='diagram' ? 'Edit '+draft.context.anchor.elementKind+' label'
+    $('selection-review-label').textContent=mode==='diagram' ? 'Edit '+draft.context.anchor.elementKind+' label'
       : field ? (markdown?'Edit Markdown':key==='title'?'Edit title':key==='body'?'Edit overview':'Edit label') : 'Replacement text'
-    $('selection-save').textContent=feedbackId?'Save changes':mode==='comment'?'Save comment':'Save suggestion'
+    $('selection-save').textContent=feedbackId?'Save changes':'Save suggestion'
     $('selection-cancel').textContent='Cancel'
     $('selection-quote').textContent=quote || ''
     $('selection-quote').hidden=!quote || !!draft.inline
@@ -86,11 +81,9 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     reviewText.rows=draft.inline?1:field && markdown?5:2
     reviewText.value=value
     $('selection-review-input').hidden=false
-    $('selection-save').disabled=draft.inline || mode==='diagram' || (mode==='comment' && !value.trim())
+    $('selection-save').disabled=draft.inline || mode==='diagram'
     review.hidden=false
     if (wasHidden) animateIn(review)
-    showReferencePicker(draft)
-    highlightReferences()
   }
 
   function position(reviewDraft) {
@@ -112,18 +105,5 @@ export function mountSelectionEditor(root,{review,reviewText,scroll,chat,referen
     } else placement=placeAnchoredCard(review,rect,panel,placement)
   }
 
-  function showReferencePicker(reviewDraft) {
-    const items=chat.pickerReferences().filter(item=>item.id!==reviewDraft?.feedbackId)
-    const numbers=new Map(chat.draftReferences().map(item=>[item.id,item.number]))
-    referencePicker.replaceChildren(new Option('Insert reference…',''),...items.map(item=>
-      new Option((numbers.has(item.id) ? tokenFor(numbers.get(item.id)) : 'Earlier ·')+' '+referenceLabel(item).replace(/\s+/g,' ').slice(0,86),item.id)
-    ))
-    referencePicker.hidden=reviewDraft?.mode!=='comment' || !items.length
-  }
-  referencePicker.onchange=()=>{
-    if (referencePicker.value) chat.useReference(referencePicker.value,reviewText)
-    referencePicker.value=''
-  }
-
-  return {show,position,showReferencePicker,highlightReferences,dispose,invalidateTarget(){groupTarget=undefined}}
+  return {show,position,invalidateTarget(){groupTarget=undefined}}
 }

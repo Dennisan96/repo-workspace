@@ -1,0 +1,189 @@
+.folio-transcript,
+.folio-dock { display: contents; }
+
+.folio-transcript-heading,
+#folio-tools-toggle { display: none; }
+
+:root[data-theme="manuscript"] body:has(#workspace > .folio-stage) {
+  grid-template-columns: 0 minmax(0, 1fr);
+  transition: none;
+
+  .sidebar-slot { overflow: visible; }
+
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(320px, 86vw);
+    z-index: 61;
+    box-shadow: var(--shadow-lg);
+  }
+
+  #sidebar-scrim { display: block; position: fixed; inset: 0; z-index: 60; background: var(--backdrop); }
+  #compact-new { display: none; }
+
+  .topbar {
+    border-bottom: 0;
+    background: var(--surface-doc);
+    padding-inline: clamp(8px, 2vw, 26px);
+  }
+
+  .topbar .document-button[aria-expanded="true"]:not(:has(.document-updates:not([hidden]))) { display: none; }
+  .topbar #header-actions { margin-inline-start: 0; }
+  .topbar .repository-open-button { width: 32px; padding-inline: 0; background: transparent; }
+  .topbar .repository-open-button > span { display: none; }
+}
+
+:root[data-theme="manuscript"] .workspace-view.folio-stage {
+  --folio-dock-width: 520px;
+  --folio-edge: clamp(10px, 2.4vw, 22px);
+
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  grid-template-areas: "document" "dock";
+  gap: 0;
+  background: var(--surface-doc);
+
+  > .document {
+    grid-area: document;
+    position: relative;
+    inset: auto;
+    width: 100%;
+    z-index: auto;
+    border: 0;
+    box-shadow: none;
+  }
+
+  > .pane-separator { display: none; }
+
+  > .conversation,
+  .chat-center { display: contents; }
+
+  :is(.margin-heading, .greeting, .design-starts, #expand-doc, #document-unsent) { display: none; }
+  #document-chat { display: inline-flex; }
+
+  .folio-transcript {
+    display: none;
+    grid-area: transcript;
+    min-width: 0;
+    min-height: 0;
+    border-inline-start: 1px solid var(--line);
+    background: var(--surface-doc);
+    container: conversation / inline-size;
+  }
+
+  &.chat-open .folio-transcript { display: flex; flex-direction: column; }
+
+  .folio-transcript-heading {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px var(--folio-edge);
+    border-block-end: 1px solid var(--line);
+  }
+
+  .folio-transcript-heading h2 { font-size: 14px; font-weight: 600; }
+  #messages { padding-inline: var(--folio-edge); }
+
+  &:not(.chat-open) #jump-to-latest { display: none; }
+
+  .folio-dock {
+    z-index: 5;
+    grid-area: dock;
+    display: grid;
+    justify-items: center;
+    min-width: 0;
+    padding: 8px var(--folio-edge) max(16px, env(safe-area-inset-bottom));
+    background: var(--surface-doc);
+  }
+
+  .folio-dock > :not(.composer) { width: min(100%, var(--folio-dock-width)); }
+  .folio-dock:not(:has([data-tools-open])) #open-native-handoff:not(:has(#native-handoff-return:not([hidden]))) { display: none; }
+  #requests { max-height: min(27dvh, 250px); }
+
+  .composer {
+    width: min(100%, var(--folio-dock-width));
+    padding: 5px 7px 5px 8px;
+    container: conversation / inline-size;
+    border-radius: 24px;
+    border-color: var(--border-strong);
+    box-shadow: 0 3px 12px color-mix(in srgb, var(--ink) 5%, transparent);
+  }
+
+  .composer:focus-within { border-color: var(--accent-border); }
+  #commands { top: auto; bottom: calc(100% + 7px); }
+
+  .composer:not([data-document-feedback]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 4px;
+
+    > :is(#queued-followup, #chat-images, #chat-references, #chat-review-queue, #feedback-edit-status) {
+      flex: 0 1 100%;
+      order: -1;
+      min-width: 0;
+      margin-block-start: 3px;
+    }
+
+    .composer-message { flex: 1 1 90px; min-width: 0; order: 1; margin: 0; }
+    :is(#prompt, .reference-backdrop) { padding: 3px 2px; }
+    #prompt { display: block; min-height: 27px; }
+
+    #folio-tools-toggle {
+      display: inline-flex;
+      align-self: end;
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      color: var(--accent);
+    }
+
+    #folio-tools-toggle[aria-expanded="true"] { background: var(--accent-soft); }
+    :is(.composer-footer, .composer-tools, .composer-actions-row) { display: contents; }
+    #composer-actions { order: 2; align-self: end; }
+    #composer-actions button { border-radius: 50%; }
+
+    &[data-tools-open]::after { content: ""; order: 3; flex-basis: 100%; }
+    &:not([data-tools-open]) :is(.folder-wrap, .agent-pills, #open-existing-session, #attach-image, #repository-git-status) { display: none; }
+
+    :is(.folder-wrap, .agent-pills, #open-existing-session, #attach-image, #repository-git-status) { order: 4; margin-block-start: 4px; }
+    #repository-git-status { position: static; width: auto; max-width: 100%; }
+  }
+
+  @media (width > 800px) {
+    &.chat-open {
+      --folio-chat-width: clamp(300px, 30%, 470px);
+      grid-template-columns: minmax(0, 1fr) 0 var(--folio-chat-width);
+      grid-template-areas: "document separator transcript" "dock dock dock";
+    }
+
+    &.chat-open > .pane-separator { display: block; grid-area: separator; width: var(--separator-hit); }
+    &:not(.chat-open) .doc-toolbar {
+      align-self: end;
+      width: min(400px, 55vw);
+      min-height: var(--topbar-height);
+      margin-block-start: calc(-1 * var(--topbar-height));
+      border-block-end: 0;
+    }
+  }
+
+  @media (width <= 800px) {
+    &.chat-open > .document { visibility: hidden; }
+    .folio-transcript { grid-area: document; border-inline-start: 0; }
+  }
+}
+
+@media (width > 800px) {
+  :root[data-theme="manuscript"] body:has(#workspace > .folio-stage:not(.chat-open)) .topbar {
+    padding-inline-end: min(408px, 56vw);
+  }
+
+  :root[data-theme="manuscript"][data-chat-split] .workspace-view.folio-stage.chat-open {
+    --folio-chat-width: clamp(
+      var(--split-min-chat) * var(--split-min-scale),
+      var(--chat-split) * var(--split-available),
+      var(--split-available) - var(--split-min-doc) * var(--split-min-scale)
+    );
+  }
+}

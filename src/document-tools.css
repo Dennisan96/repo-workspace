@@ -2,74 +2,100 @@
   position: relative;
   container-type: inline-size;
 }
-.workspace-view.review-focus .document:has(#document-tools:not([hidden])) {
-  position: relative;
-  inset: auto;
-}
 #document-tools {
+  display: contents;
+}
+
+.doc-toolbar:has(#document-actions[open], #document-outline-panel:not([hidden]), #document-find-panel:not([hidden])) {
+  z-index: 9;
+}
+
+#document-tools > button,
+#document-actions summary {
+  width: 33px;
+  height: 33px;
+}
+
+#document-tools > button[aria-expanded="true"],
+#document-actions[open] summary {
+  background: var(--ref-bg);
+  color: var(--ref-ink);
+}
+
+#document-actions {
+  flex: none;
+}
+
+#document-actions:not(:has(#document-action-list > button:not([hidden]))) {
+  display: none;
+}
+
+#document-actions summary {
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--radius-sm);
+}
+
+#document-actions summary::-webkit-details-marker {
+  display: none;
+}
+
+:is(#document-action-list, #document-outline-panel, #document-find-panel) {
   position: absolute;
-  z-index: 6;
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  z-index: 9;
+  inset-block-start: calc(100% + 5px);
   width: max-content;
-  max-width: calc(100% - 24px);
+  max-width: calc(100% - 12px);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-md);
+}
+
+#document-action-list {
+  inset-inline-end: 6px;
+  display: grid;
+  gap: 1px;
   padding: 4px;
-  border: 1px solid var(--rim-strong, var(--border-strong));
-  border-radius: 999px;
-  background: var(--surface-glass, light-dark(color-mix(in srgb, var(--surface-elevated, #fffdf9) 84%, transparent), rgba(31, 26, 22, 0.84)));
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
-  box-shadow: var(--shadow-md), var(--specular-top, inset 0 1px 0 rgba(255, 244, 228, 0.07));
-  interpolate-size: allow-keywords;
-  transition: width var(--dur-layout) var(--ease-standard), border-radius var(--dur-layout) var(--ease-standard);
 }
-#document-tools:has(#document-find-panel:not([hidden])) {
-  width: 352px;
-  border-radius: var(--radius-lg, 14px);
+
+#document-action-list button {
+  justify-content: flex-start;
+  min-height: 34px;
+  padding: 5px 9px;
+  text-align: start;
+  color: var(--ink);
 }
-@media (prefers-reduced-motion: reduce) {
-  #document-tools { transition: none; }
+
+#document-action-list button:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  color: var(--ref-ink);
 }
-.document:has(#document-tools:not([hidden])) article { padding-bottom: 98px; }
-.document:has(#document-tools:not([hidden])) :is(#selection-actions,#selection-review,#comment-peek) { z-index: 7; }
-.reviewing-changes #document-tools,
-.reviewing-comments #document-tools { display: none; }
-.document-tool-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
+
+#document-action-list svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
 }
-.document-tool-actions button {
-  min-height: 30px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  color: var(--ink-soft, #cfbfae);
-  font-size: 12px;
-  font-weight: 550;
-  line-height: 1.25;
-  white-space: nowrap;
-}
-.document-tool-actions button:hover { background: var(--fill-hover, var(--surface-subtle)); color: var(--ink, #f2ece3); }
-.document-tool-actions button[aria-expanded="true"] { background: var(--accent-soft, rgba(229, 154, 60, 0.16)); color: var(--accent, #e59a3c); }
+
 #document-outline-panel {
-  position: absolute;
-  bottom: calc(100% + 10px);
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(340px, calc(100vw - 32px));
-  max-width: calc(100cqw - 24px);
-  max-height: min(380px,52dvh);
+  inset-inline-start: 6px;
+  width: 270px;
+  max-height: min(380px, 52dvh);
   overflow: auto;
   overscroll-behavior: contain;
   padding: 6px;
-  border: 1px solid var(--rim-strong, var(--border-strong));
-  border-radius: var(--radius-md, 12px);
-  background: var(--surface-elevated, #28241f);
-  box-shadow: var(--shadow-md), var(--specular-top, inset 0 1px 0 rgba(255, 244, 228, 0.07));
 }
+
+.reviewing-changes #document-tools,
+.reviewing-comments #document-tools,
+:is(.reviewing-changes, .reviewing-comments) #document-action-list :is(#document-find, #document-edit-source),
+:is(.reviewing-changes, .reviewing-comments) #document-actions:not(:has(:is(#save-repository-document, #document-copy):not([hidden]))) {
+  display: none;
+}
+
 #document-outline-items { list-style: none; margin: 0; padding: 0; }
 #document-outline-items li { padding-inline-start: calc(var(--outline-indent, 0) * 9px); color: var(--muted, #65616a); font-size: 12px; }
 #document-outline-items button { display: block; width: 100%; min-height: 28px; padding-inline: 8px; text-align: left; overflow-wrap: anywhere; }
@@ -79,7 +105,9 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  margin-top: 4px;
+  inset-inline-end: 6px;
+  width: 352px;
+  padding: 5px;
 }
 #document-find-query, #revision-note, #document-source-title, #document-source-body,
 .version-compare-controls select {
@@ -103,7 +131,6 @@
 #document-find-panel > button { flex: none; width: 28px; height: 30px; padding: 0; border-radius: 999px; }
 #document-find-panel > button:enabled:hover { background: var(--fill-hover, var(--surface-subtle)); color: var(--ink, #f2ece3); }
 @container (max-width: 235px) {
-  .document-tool-actions button { padding-inline: 5px; font-size: 11px; }
   #document-find-panel > button { width: 24px; }
 }
 .document-find-highlights { position: absolute; inset: 0 0 auto; height: 0; pointer-events: none; }
@@ -166,8 +193,8 @@
   animation: document-find-expand var(--dur-layout) var(--ease-enter);
 }
 @keyframes document-find-expand {
-  from { height: 0; opacity: 0; margin-top: 0; overflow: clip; }
-  to { height: auto; opacity: 1; margin-top: 4px; overflow: clip; }
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 @media (prefers-reduced-motion: reduce) {
   #document-find-panel:not([hidden]) { animation: none; }

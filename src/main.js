@@ -120,13 +120,14 @@ const settingsPage = mountSettingsPage(document, {
 settingsPage.syncAppearance(appearance)
 
 function showAppearance(next) {
-  if (appearance.theme !== next.theme) applyTheme(next.theme)
+  const themeChanged=appearance.theme!==next.theme
+  if (themeChanged) applyTheme(next.theme)
   if (appearance.docFont !== next.docFont) applyDocFont(next.docFont)
   if (appearance.uiDensity !== next.uiDensity) applyUiDensity(next.uiDensity)
   const busyActionChanged=appearance.busySubmitBehavior!==next.busySubmitBehavior
   appearance = next
   settingsPage.syncAppearance(appearance)
-  if (busyActionChanged) for (const view of views.values()) view.updateControls()
+  if (busyActionChanged || themeChanged) for (const view of views.values()) view.updateControls()
 }
 
 function saveAppearance(key, value) {
@@ -324,6 +325,8 @@ function documentPreviewSize(root) {
   const probe=document.createElement('div')
   probe.className='workspace-view has-document'
   probe.classList.toggle('review-focus',root.classList.contains('review-focus'))
+  probe.classList.toggle('folio-stage',document.documentElement.dataset.theme==='manuscript')
+  probe.classList.toggle('chat-open',root.classList.contains('chat-open'))
   probe.inert=true
   probe.setAttribute('aria-hidden','true')
   Object.assign(probe.style,{position:'fixed',visibility:'hidden',pointerEvents:'none',
@@ -727,6 +730,7 @@ async function attachExistingSession(scope,session,pages) {
       syncChannel?.postMessage({type:'sessions'})
     }
     activate(record)
+    views.get(record.id)?.showTranscript()
   }
 }
 const narrowSidebar=matchMedia('(max-width: 460px)')
@@ -736,21 +740,22 @@ const main=/** @type {HTMLElement} */ (document.querySelector('.main'))
 const sidebarCacheKey='workspace.sidebarCollapsed.cache'
 let desktopCollapsed=document.documentElement.hasAttribute('data-sidebar-collapsed')
 let sidebarTransitionTimer, drawerOpen=false, sidebarRevision=0, sidebarWrites=Promise.resolve(), pendingSidebarWrites=0
+const drawerSidebar=()=>narrowSidebar.matches || Boolean($('workspace').querySelector(':scope > .folio-stage'))
 
 function syncSidebar() {
-  const narrow=narrowSidebar.matches
-  const open=narrow ? drawerOpen : !desktopCollapsed
+  const drawer=drawerSidebar()
+  const open=drawer ? drawerOpen : !desktopCollapsed
   sidebar.hidden=!open
   document.body.toggleAttribute('data-sidebar-ready',true)
-  document.body.toggleAttribute('data-drawer-open',narrow && open)
-  sidebarClose.hidden=!narrow
-  sidebarScrim.hidden=!(narrow && open)
-  main.inert=narrow && open
+  document.body.toggleAttribute('data-drawer-open',drawer && open)
+  sidebarClose.hidden=!drawer
+  sidebarScrim.hidden=!(drawer && open)
+  main.inert=drawer && open
   $('compact-new').hidden=open
   sidebarToggle.setAttribute('aria-expanded',String(open))
   sidebarToggle.title=open?'Hide sessions':'Show sessions'
   sidebarToggle.setAttribute('aria-label',sidebarToggle.title)
-  if (narrow && open) {
+  if (drawer && open) {
     sidebar.setAttribute('role','dialog')
     sidebar.setAttribute('aria-modal','true')
   } else {
@@ -795,7 +800,7 @@ function restoreSidebar(stored, revision) {
 }
 
 sidebarToggle.onclick=()=>{
-  if (narrowSidebar.matches) setDrawerOpen(!drawerOpen)
+  if (drawerSidebar()) setDrawerOpen(!drawerOpen)
   else {
     const wasCollapsed=desktopCollapsed
     // Flush the initial track width as well as any interrupted transition.
@@ -806,7 +811,7 @@ sidebarToggle.onclick=()=>{
 }
 sidebarClose.onclick=sidebarScrim.onclick=()=>setDrawerOpen(false)
 narrowSidebar.addEventListener('change',()=>{
-  const restore=sidebar.contains(document.activeElement) && narrowSidebar.matches
+  const restore=sidebar.contains(document.activeElement) && drawerSidebar()
   document.body.classList.remove('sidebar-transition')
   setDrawerOpen(false,false)
   syncSidebar()
@@ -881,6 +886,7 @@ function makeView(record) {
   const docPane=/** @type {HTMLElement} */ (root.querySelector('aside.document'))
   const prompt=el('prompt'), status=el('status')
   const composer=/** @type {HTMLFormElement} */ (root.querySelector('.composer'))
+  const toolsToggle=el('folio-tools-toggle')
   const designStarts=root.querySelector('.design-starts')
   const promptPlaceholder=prompt.placeholder
   const compactDocument=matchMedia('(max-width: 800px)')
@@ -897,19 +903,70 @@ function makeView(record) {
   const trace=(event,detail={},runId=null)=>{call('trace_ui',{event,detail,runId}).catch(e=>console.error('Session trace',e))}
   let previousDocId=null
   const conversation=el('conversation-pane')
+  const transcript=el('folio-transcript')
+  const showChatButton=el('document-chat'), closeChatButton=el('close-folio-chat')
+  const folio=()=>manuscript() && !docPane.hidden
+  function setComposerTools(open) {
+    composer.toggleAttribute('data-tools-open',open)
+    toolsToggle.setAttribute('aria-expanded',String(open))
+    if (!open) {
+      folderPicker.close()
+      chat.closeAgentSettings()
+    }
+  }
+  toolsToggle.onclick=()=>setComposerTools(!composer.hasAttribute('data-tools-open'))
+  function setTranscript(open,focus=true) {
+    if (root.classList.contains('chat-open')===open) return
+    root.classList.toggle('chat-open',open)
+    if (!open) endSplitDrag()
+    showChatButton.setAttribute('aria-expanded',String(open))
+    trace('ui.artifact_chat',{open})
+    schedulePreviewWidth()
+    controls()
+    if (focus) (open ? closeChatButton : showChatButton).focus({preventScroll:true})
+  }
+  showChatButton.setAttribute('aria-controls','folio-transcript')
+  showChatButton.setAttribute('aria-expanded','false')
+  closeChatButton.onclick=()=>setTranscript(false)
+  el('view-folio-reply').onclick=()=>setTranscript(true)
+  transcript.onkeydown=event=>{
+    if (event.key!=='Escape' || event.defaultPrevented || !folio() || !root.classList.contains('chat-open') ||
+      document.querySelector('dialog:modal')) return
+    event.preventDefault()
+    setTranscript(false)
+  }
+  function syncFolioStage() {
+    const staged=folio()
+    const changed=root.classList.contains('folio-stage')!==staged
+    root.classList.toggle('folio-stage',staged)
+    if (staged) {
+      root.classList.remove('review-focus')
+      conversation.removeAttribute('aria-label')
+      transcript.setAttribute('aria-label','Agent chat')
+    } else {
+      conversation.setAttribute('aria-label','Agent chat')
+      transcript.removeAttribute('aria-label')
+    }
+    separator.setAttribute('aria-controls',staged ? 'folio-transcript' : 'conversation-pane')
+    chat.setDraftDocument(staged ? artifact.docId : null,staged)
+    if (root.isConnected && changed) {
+      if (!drawerSidebar()) setDrawerOpen(false,false)
+      syncSidebar()
+    }
+  }
   function panel(open,reason){
     if (!open) {artifact.rememberReading();endSplitDrag()}
     const changed=docPane.hidden===open
     docPane.hidden=!open
     root.classList.toggle('has-document',open)
+    syncFolioStage()
     if (changed) {
-      const narrowSwap=manuscript() && compactDocument.matches
       if (open) {
         animateIn(conversation,null)
-        animateIn(docPane,reason==='user' && !narrowSwap && !document.getSelection()?.toString() ? 'pane' : 'fade')
+        animateIn(docPane)
       } else {
         animateIn(docPane,null)
-        if (narrowSwap) animateIn(conversation,'fade')
+        if (manuscript() && compactDocument.matches) animateIn(conversation,'fade')
       }
       schedulePreviewWidth()
     }
@@ -942,14 +999,14 @@ function makeView(record) {
   let hadAttention=false
   function exposeRequest() {
     root.classList.remove('review-focus')
-    if (!docPane.hidden && compactDocument.matches) panel(false,'agent_input')
+    if (!folio() && !docPane.hidden && compactDocument.matches) panel(false,'agent_input')
   }
   function referenceProblem(reference,message) {
     if (!chat.draftReferences().some(item=>item.id===reference.id)) {
       status.textContent=message
       return
     }
-    if (compactDocument.matches) panel(false,'reference_unavailable')
+    if (!folio() && compactDocument.matches) panel(false,'reference_unavailable')
     chat.showReferenceProblem(reference,message)
   }
   async function showReferenceDocument(reference) {
@@ -987,6 +1044,8 @@ function makeView(record) {
       syncChannel?.postMessage({type:'sessions'})
     },
     getDocumentComments:()=>artifact?.documentComments || [],
+    getFeedbackText:()=>artifact?.feedbackDraftText || '',
+    revealChatTurn:locateChatTurn,
     changed(){
       if (disposed) return
       if (chat.parentAttention && !hadAttention && root.isConnected) exposeRequest()
@@ -1003,6 +1062,7 @@ function makeView(record) {
       }
       if (!(await showReferenceDocument(reference))) return
       if (docPane.hidden && artifact.exists) {panel(true,'locate_reference');controls()}
+      if (folio() && compactDocument.matches) setTranscript(false,false)
       const problem=await artifact.locateReference(reference)
       if (problem) referenceProblem(reference,problem)
     },
@@ -1014,7 +1074,7 @@ function makeView(record) {
   const splitGraph=el('graph')
   let splitDrag, splitSettleTimer
   function splitGeometry() {
-    const chatWidth=conversation.getBoundingClientRect().width
+    const chatWidth=(folio() ? transcript : conversation).getBoundingClientRect().width
     const width=chatWidth+docPane.getBoundingClientRect().width
     const styles=getComputedStyle(root)
     const minChat=Number(styles.getPropertyValue('--split-min-chat'))
@@ -1147,11 +1207,13 @@ function makeView(record) {
   previewObserver.observe(root)
   previewObserver.observe(el('body'))
   previewObserver.observe(conversation)
+  previewObserver.observe(transcript)
   function locateChatTurn(turnId) {
     if (initializing) {pendingChatTurn=turnId;return}
     if (!root.isConnected) return
     root.classList.remove('review-focus')
-    if (!docPane.hidden && compactDocument.matches) panel(false,'comment_chat')
+    if (folio()) setTranscript(true)
+    else if (!docPane.hidden && compactDocument.matches) panel(false,'comment_chat')
     controls()
     if (!chat.locateTurn(turnId)) {
       void chat.poll(true).then(()=>{
@@ -1174,6 +1236,7 @@ function makeView(record) {
     },
     onSwitchChat:sessionId=>{ void switchToSession(sessionId) },
     showUnsentFeedback,
+    showFeedbackComposer,
     showCodeEvidence:codeEvidence,
   })
   const repository=mountRepoMarkdown(root,{
@@ -1195,7 +1258,8 @@ function makeView(record) {
       controls()
       // Loading can finish after the reader has tabbed into the sidebar or composer.
       if (document.activeElement===repository.button || document.activeElement===document.body) {
-        artifactButton.focus({preventScroll:true})
+        const target=folio() ? showChatButton : artifactButton
+        target.focus({preventScroll:true})
       }
     },
     reconciled:()=>artifact.refresh(),
@@ -1218,6 +1282,7 @@ function makeView(record) {
   }
   function controls() {
     syncCompactDocumentChat()
+    syncFolioStage()
     const agent=findHarness(record.harness)
     const sessionArchived=Boolean(record.archivedAt)
     el('archived-session').hidden=!sessionArchived
@@ -1289,12 +1354,11 @@ function makeView(record) {
     const description=artifact.updates ? 'Review incoming document changes' : ''
     artifactButton.setAttribute('aria-description',description)
     artifactButton.title=description
-    const deferOpening=manuscript() && compactDocument.matches && !initializing && (chat.busy || record.started)
     if (!artifact.exists) {
       if(!docPane.hidden)panel(false,'artifact_unavailable')
       if(artifact.loaded && artifact.panelState) artifact.setPanelState(null)
     } else if(!folderStale && previousDocId!==artifact.docId && artifact.panelState!=='closed' &&
-      (chat.requestedDesign || (!previousDocId && !deferOpening))) {
+      (chat.requestedDesign || !previousDocId)) {
       panel(true,'artifact_available')
     }
     previousDocId=artifact.docId
@@ -1308,7 +1372,7 @@ function makeView(record) {
     expand.lastElementChild.textContent=expandLabel
     artifactButton.setAttribute('aria-expanded',String(!docPane.hidden))
     chat.setLayout(record.started || chat.busy,!docPane.hidden,initializing)
-    prompt.placeholder=initializing ? 'Restoring draft…' : docPane.hidden ? promptPlaceholder : 'Reply in chat…'
+    prompt.placeholder=initializing ? 'Restoring draft…' : docPane.hidden ? promptPlaceholder : folio() ? 'Message…' : 'Reply in chat…'
     if (previewWidthDoc!==artifact.docId) {
       previewWidthDoc=artifact.docId
       schedulePreviewWidth()
@@ -1397,11 +1461,19 @@ function makeView(record) {
   }
   el('expand-doc').onclick=()=>{const expanded=root.classList.toggle('review-focus');trace('ui.artifact_focus',{expanded});controls();artifact.fitGraph()}
   el('close-doc').onclick=()=>{panel(false,'user');controls();artifactButton.focus()}
-  el('document-chat').onclick=()=>{panel(false,'show_chat');controls();prompt.focus()}
-  function showUnsentFeedback(feedbackId=undefined) {
+  showChatButton.onclick=()=>{
+    if (folio()) setTranscript(!root.classList.contains('chat-open'))
+    else {panel(false,'show_chat');controls();prompt.focus()}
+  }
+  function showFeedbackComposer(reason='feedback_ready') {
     root.classList.remove('review-focus')
-    if (compactDocument.matches) panel(false,'feedback_ready')
+    if (folio()) {
+      if (compactDocument.matches) setTranscript(false,false)
+    } else if (compactDocument.matches && !docPane.hidden) panel(false,reason)
     controls()
+  }
+  function showUnsentFeedback(feedbackId=undefined) {
+    showFeedbackComposer()
     prompt.focus()
     if (feedbackId) chat.revealFeedback(feedbackId)
   }
@@ -1447,9 +1519,7 @@ function makeView(record) {
   }
   function attachReference(reference,editor) {
     if (editor) return chat.addReference(reference,editor)
-    root.classList.remove('review-focus')
-    if (compactDocument.matches && !docPane.hidden) panel(false,'chat_reference')
-    controls()
+    showFeedbackComposer('chat_reference')
     return chat.addReference(reference)
   }
   el('stop').onclick=()=>chat.stop()
@@ -1545,12 +1615,10 @@ function makeView(record) {
       artifact.rememberReading()
       endSplitDrag()
       chat.hide()
-      chat.closeAgentSettings()
-      folderPicker.close()
+      setComposerTools(false)
       repository.close()
       existingSessions.close()
       handoff.close()
-      chat.closeAgentSettings()
       artifact.closeCitationCheck()
     },
     dispose() {
@@ -1566,6 +1634,7 @@ function makeView(record) {
       chat.dispose()
     },
     locateTurn:locateChatTurn,
+    showTranscript() {if (manuscript()) setTranscript(true,false)},
     pollChat() {
       if (!initializing && !disposed) void chat.poll().then(()=>chat.acknowledgeVisibleCompletion()).catch(()=>{})
     },
@@ -1585,6 +1654,7 @@ function makeView(record) {
       folderPicker.close()
       chat.closeAgentSettings()
       controls()
+      syncSidebar()
       if (!initializing && bound && !folderStale) artifact.invalidate()
       schedulePreviewWidth()
       if (record.archivedAt) el('restore-session').focus()

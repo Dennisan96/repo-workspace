@@ -7,21 +7,18 @@ export function prefersReducedMotion() {
   return reducedMotion?.matches ?? false
 }
 
-/** @param {Element} element @param {'fade'|'menu'|'pane'|'drawer'|null} preset */
+/** @param {Element} element @param {'fade'|'menu'|'drawer'|null} preset */
 export function animateIn(element, preset = 'fade') {
   entries.get(element)?.cancel()
   if (!preset || prefersReducedMotion() || !element.isConnected) return
   const style = getComputedStyle(element)
-  const offset = {
-    fade: 'none',
-    menu: '0 calc(-1 * var(--offset-menu))',
-    pane: 'var(--offset-pane) 0',
-    drawer: 'calc(-100% * var(--direction, 1)) 0',
-  }[preset]
-  const animation = element.animate([
-    {opacity: preset === 'fade' ? .55 : 0, translate: offset},
+  // Even an animated translate of 'none' can rebase fixed descendants in Chrome.
+  const frames = preset === 'fade' ? [{opacity: .55}, {opacity: 1}] : [
+    {opacity: 0, translate: preset === 'drawer'
+      ? 'calc(-100% * var(--direction, 1)) 0' : '0 calc(-1 * var(--offset-menu))'},
     {opacity: 1, translate: 'none'},
-  ], {
+  ]
+  const animation = element.animate(frames, {
     duration: parseFloat(style.getPropertyValue(preset === 'drawer' ? '--dur-layout' : '--dur-enter')),
     easing: style.getPropertyValue('--ease-enter').trim(),
   })

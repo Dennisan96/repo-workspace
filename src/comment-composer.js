@@ -317,9 +317,9 @@ export function mountCommentComposer(root,{getDocument,getHistorical,enqueue,onQ
   }
 
   return {
-    sync(open,busy) {
+    sync(open,busy,composingFeedback) {
       const current=currentTarget()
-      root.hidden=!current
+      root.hidden=!current || composingFeedback
       if (open && current) {
         const changed=disabled!==busy
         disabled=busy

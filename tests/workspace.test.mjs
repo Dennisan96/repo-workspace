@@ -1,3 +1,5 @@
+import {showTranscript,showSessions,showComposerTools} from './fixtures/folio.mjs'
+import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {ganttFixture,barFixture,lineFixture} from './fixtures/gantt-chart.mjs'
 import recordDiagrams from './fixtures/er-class.json' with {type:'json'}
@@ -484,7 +486,7 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
       await page.locator('#repo').getByText(state.folder.split('/').pop(),{exact:true}).waitFor()
     }
     if (withArtifact) {
-      await page.locator('.document-button').waitFor()
+      await page.locator('.document:visible, .document-button:visible').first().waitFor()
       if(await page.locator('.document').isHidden())await page.locator('.document-button').click()
       await page.getByRole('button',{name:'Email events',exact:true}).waitFor()
     }
@@ -493,10 +495,72 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   return {page,open,state,store,seedLegacyDocument}
 }
 
+test('Folio keeps one composer, approvals, and responses with the open document',async t=>{
+  const {page,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
+  const button=name=>page.getByRole('button',{name,exact:true})
+  const documentPane=page.getByRole('complementary',{name:'Session document'})
+  const chat=page.getByRole('region',{name:'Agent chat'})
+  const composer=page.locator('.composer')
+  const prompt=page.getByRole('textbox',{name:'Message',exact:true})
+  const shots=process.env.FOLIO_LAYOUT_SCREENSHOTS
+  const capture=async name=>{if (shots) await page.screenshot({path:join(shots,name+'.png')})}
+  const documentWidth=await documentPane.evaluate(element=>element.clientWidth)
+  assert.equal(documentWidth,1320)
+  assert.equal(await chat.isVisible(),false)
+  assert.equal(await page.locator('#sidebar').isVisible(),false)
+  assert.equal(await button('Attach image').isVisible(),false)
+  assert.equal(await prompt.getAttribute('placeholder'),'Message…')
+  await capture('folio-document-wide')
+
+  await button('Show sessions').click()
+  await page.getByRole('dialog',{name:'Agent sessions'}).waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(await button('Show sessions').evaluate(element=>element===document.activeElement),true)
+
+  await prompt.fill('Explain fallback routing')
+  const wideComposer=await composer.boundingBox()
+  await button('Show chat').click()
+  await chat.waitFor()
+  assert.deepEqual(await composer.boundingBox(),wideComposer)
+  await button('Close chat').click()
+  assert.equal(await prompt.inputValue(),'Explain fallback routing')
+
+  await page.setViewportSize({width:390,height:740})
+  await button('Email events').click()
+  await page.locator('#selection-add').click()
+  await documentPane.waitFor()
+  assert.match(await prompt.inputValue(),/Explain fallback routing.*\[@1\]/)
+  assert.equal(await page.locator('#chat-references .reference-token').innerText(),'[@1]')
+  await button('Composer tools').click()
+  await button('Attach image').waitFor()
+  await button('Composer tools').click()
+  assert.equal(await button('Attach image').isVisible(),false)
+  assert.equal(await page.evaluate(()=>document.body.scrollWidth),390)
+  await capture('folio-reference-compact')
+
+  await button('Send message').click()
+  await state.accept(0,{state:'awaiting_input',requests:[{id:'confirm',kind:'approval',title:'Allow fixture action',allow:true}]})
+  await page.getByText('Allow fixture action',{exact:true}).waitFor()
+  await documentPane.waitFor()
+  await button('Allow once').click()
+  await page.getByText('Allow fixture action',{exact:true}).waitFor({state:'hidden'})
+  assert.equal(state.answers[0]?.requestId,'confirm')
+  state.complete(0,[{id:'response',kind:'assistant',text:'Email handles the fallback route.'}])
+  await button('View response').click()
+  await chat.getByText('Email handles the fallback route.',{exact:true}).waitFor()
+  await prompt.waitFor()
+  await capture('folio-transcript-compact')
+  await button('Close chat').press('Escape')
+  await documentPane.waitFor()
+  assert.equal(await chat.isVisible(),false)
+  assert.equal(await button('Show chat').evaluate(element=>element===document.activeElement),true)
+})
+
 for (const theme of ['manuscript','editorial']) {
   test(`the split pane resizes and restores both panes in ${theme}`,async t=>{
     const {page,open,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
     if (theme==='editorial') {
+      await page.locator('#sidebar-toggle').click()
       await page.locator('#settings-trigger').click()
       await page.locator('[data-theme-option="editorial"]').click()
       await page.getByRole('button',{name:'Back to workspace'}).click()
@@ -507,6 +571,7 @@ for (const theme of ['manuscript','editorial']) {
     const doc=page.getByRole('complementary',{name:'Session document'})
     const graph=page.locator('#graph')
     const button=name=>page.getByRole('button',{name,exact:true})
+    if (theme==='manuscript') await button('Show chat').click()
     await page.exposeFunction('lastSplitPreview',()=>state.previewWidths?.at(-1))
     const waitForWidth=(width,source)=>page.waitForFunction(async expected=>{
       const measured=await window.lastSplitPreview()
@@ -532,10 +597,12 @@ for (const theme of ['manuscript','editorial']) {
     await page.mouse.move(start.x,start.y)
     await page.mouse.down()
     assert.equal(await workspaceView.getAttribute('data-resizing'),'true')
-    await page.mouse.move(start.x-80,start.y+20,{steps:4})
+    // The initial Folio reading column has a maximum width. Drag far enough to reflow it.
+    const drag=theme==='manuscript' ? 240 : 80
+    await page.mouse.move(start.x-drag,start.y+20,{steps:4})
     await frames()
-    assert.ok(Math.abs((await center()).x-(start.x-80))<1)
-    assert.ok(Math.abs((await chat.boundingBox()).width-(originalChatWidth-80*expected))<1)
+    assert.ok(Math.abs((await center()).x-(start.x-drag))<1)
+    assert.ok(Math.abs((await chat.boundingBox()).width-(originalChatWidth-drag*expected))<1)
     assert.equal(await graph.getAttribute('viewBox'),originalGraph)
     assert.deepEqual(state.previewWidths,[])
     await page.mouse.up()
@@ -552,6 +619,7 @@ for (const theme of ['manuscript','editorial']) {
     await waitForWidth(openWidth,'expected_panel')
     await button('Document').click()
     await open()
+    if (theme==='manuscript') await button('Show chat').click()
     assert.ok(Math.abs((await center()).x-dragged.x)<1)
     await separator.press('ArrowRight')
     assert.ok(Math.abs((await center()).x-dragged.x-24)<1)
@@ -577,14 +645,14 @@ for (const theme of ['manuscript','editorial']) {
     await separator.press('Enter')
     assert.equal((await chat.boundingBox()).width,originalChatWidth)
 
-    await button('Expand review').click()
+    await button(theme==='manuscript' ? 'Close chat' : 'Expand review').click()
     await separator.waitFor({state:'hidden'})
     await button('Show chat').click()
     await separator.waitFor()
     for (const width of [800,390]) {
       await page.setViewportSize({width,height:860})
       await separator.waitFor({state:'hidden'})
-      await doc.waitFor()
+      await doc.waitFor({state:theme==='manuscript' ? 'hidden' : 'visible'})
     }
     await page.setViewportSize({width:900,height:860})
     await separator.waitFor()
@@ -754,7 +822,7 @@ test('the desktop document action copies the committed delivery board and its po
   state.copyReview=content=>{received.push(content)}
   const pending='Pending route outside the export'
   store('suggest',{base:2,op:'pending-route',edits:[{target:'email_path',value:pending}]})
-  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByText('Event delivery · Version 2',{exact:true}).waitFor()
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
@@ -772,7 +840,7 @@ test('the desktop document action copies the committed delivery board and its po
   assert.equal(png.readUInt32BE(16),1120)
   await page.keyboard.press('Escape')
   await copy.waitFor({state:'hidden'})
-  assert.equal(await page.locator('#document-copy').evaluate(button=>button===document.activeElement),true)
+  assert.equal(await page.locator('#document-actions summary').evaluate(button=>button===document.activeElement),true)
 })
 
 test('a crowded document toolbar keeps all controls and review overlays reachable', async t=>{
@@ -785,7 +853,7 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
     await page.getByRole('heading',{name:heading,exact:true}).click()
     await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
     await page.getByRole('textbox',{name:'Comment for the agent'}).fill(text)
-    await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+    await page.locator('.composer').getByRole('button',{name:'Save comment'}).click()
   }
   await addComment('Shared review anchor','Shared review note about dispatch.')
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
@@ -807,32 +875,34 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   const pending=store('suggest',{base:2,op:'pending-toolbar-proposal',author:'codex',
     edits:[{target:'body',value:markdown.replace('the fallback','the fallback and its result')+'\n\nReview on Fridays.'}]})
   const button=(name)=>page.getByRole('button',{name,exact:true})
-  const history=button('Version history'), exportButton=button('Export to Google Docs')
+  const history=button('Version history'), actions=button('Document actions')
   const toolbar=page.locator('.doc-toolbar')
   await button('Changes').waitFor()
   await button('Comments').waitFor()
-  await button('Show 1 unsent feedback item in chat').waitFor()
+  await page.locator('#chat-review-queue').getByText('Unsent · 1 comment',{exact:true}).waitFor()
 
-  const ids=['document-unsent','document-changes','document-comments','expand-doc',
-    'save-repository-document','document-copy','document-history','close-doc']
+  const ids=['document-outline','document-changes','document-comments',
+    'document-chat','document-history','actions','close-doc']
   const assertToolbarFits=async (width,expectedIds)=>{
     await page.setViewportSize({width,height:740})
     // Measure before any click or focus can scroll an offscreen target into view.
     const layout=await toolbar.evaluate(toolbar=>{
       const bounds=toolbar.getBoundingClientRect()
-      const buttons=[...toolbar.querySelectorAll('button:not(#history-menu button)')].filter(button=>button.offsetWidth)
-      return {scroll:scrollX,ids:buttons.map(button=>button.id),labels:buttons.map(button=>button.innerText),
+      const buttons=[...toolbar.querySelectorAll('button,summary')].filter(button=>
+        button.offsetWidth && !button.closest('#history-menu,#document-action-list,#document-outline-panel,#document-find-panel'))
+      const commentIcon=toolbar.querySelector('#document-comments svg').getBoundingClientRect()
+      return {scroll:scrollX,ids:buttons.map(button=>button.id || 'actions'),commentIconWidth:commentIcon.width,
         fit:buttons.every(button=>{
           const box=button.getBoundingClientRect()
-          const hit=ratio=>document.elementFromPoint(box.left+ratio*box.width,box.top+box.height/2)?.closest('button')
+          const hit=ratio=>document.elementFromPoint(box.left+ratio*box.width,box.top+box.height/2)?.closest('button,summary')
           return box.left>=Math.max(0,bounds.left) && box.right<=Math.min(innerWidth,bounds.right)
             && box.top>=bounds.top && box.bottom<=bounds.bottom && box.width>=32 && box.height>=32
             && [.1,.5,.9].every(ratio=>hit(ratio)===button)
         })}
     })
     assert.equal(layout.scroll,0,'horizontal scroll at '+width)
-    assert.deepEqual(layout.ids,width<=800 ? expectedIds.map(id=>id==='expand-doc'?'document-chat':id) : expectedIds)
-    assert.equal(layout.labels[layout.ids.indexOf('document-copy')],'Export')
+    assert.deepEqual(layout.ids,expectedIds)
+    assert.ok(layout.commentIconWidth>=12,'the Comments icon is visible at '+width)
     assert.ok(layout.fit,'all targets fit at viewport '+width)
   }
   for (const width of [1280,900,390,360,320]) await assertToolbarFits(width,ids)
@@ -843,13 +913,19 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   for (const width of [900,320]) await assertToolbarFits(width,previewIds)
 
   await page.setViewportSize({width:900,height:740})
-  await exportButton.click()
+  assert.equal(await button('Export to Google Docs').isVisible(),false)
+  await actions.press('Enter')
+  await page.keyboard.press('Tab')
+  assert.equal(await button('Find').evaluate(button=>button===document.activeElement),true)
+  await page.keyboard.press('Escape')
+  assert.equal(await button('Find').isVisible(),false)
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByText('Delivery retry design · Version 2',{exact:true}).waitFor()
   await page.keyboard.press('Escape')
   await copy.waitFor({state:'hidden'})
-  assert.equal(await exportButton.evaluate(button=>button===document.activeElement),true)
-  await page.keyboard.press('Tab')
+  assert.equal(await actions.evaluate(button=>button===document.activeElement),true)
+  await page.keyboard.press('Shift+Tab')
   assert.equal(await history.evaluate(button=>button===document.activeElement),true)
   await history.press('Enter')
   const older=button('Version 1')
@@ -860,8 +936,8 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await older.click()
   await page.getByText('Viewing version 1',{exact:false}).waitFor()
   await button('Back to latest').click()
-  await button('Expand review').click()
   await button('Show chat').click()
+  await button('Close chat').click()
 
   await page.setViewportSize({width:390,height:740})
   const marker=button('Read addressed comment on Shared review anchor')
@@ -873,11 +949,9 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   assert.ok(peekBounds.x>=scrollBounds.x && peekBounds.y>=scrollBounds.y)
   assert.ok(peekBounds.x+peekBounds.width<=390)
   await button('Close comment preview').tap()
-  await button('Show 1 unsent feedback item in chat').tap()
-  await page.locator('.document').waitFor({state:'hidden'})
-  await page.locator('.document-button').tap()
+  await prompt.tap()
+  assert.equal(await page.locator('.document').isVisible(),true)
   const changes=page.getByRole('region',{name:'Review changes'})
-  await changes.getByRole('button',{name:'View document'}).tap()
 
   await page.setViewportSize({width:320,height:650})
   await button('Changes').tap()
@@ -970,8 +1044,9 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await documentToggle.tap()
   await changes.getByRole('button',{name:'View document'}).tap()
   await button('Comments').waitFor()
-  await button('Show 1 unsent feedback item in chat').waitFor()
-  await exportButton.tap()
+  await page.locator('#chat-review-queue').getByText('Unsent · 1 comment',{exact:true}).waitFor()
+  await actions.tap()
+  await button('Export to Google Docs').tap()
   await copy.getByText('Delivery retry design · Version 2',{exact:true}).waitFor()
   if (process.env.DOC01_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'compact-reopened-export.png')})
@@ -1003,6 +1078,7 @@ test('saved sessions preview without launching an agent and continue by their or
   const firstListing=new Promise(resolve=>{releaseListing=resolve})
   const listExternal=state.listExternal
   state.listExternal=async args=>{await firstListing;return listExternal(args)}
+  await showComposerTools(page)
   await open.click()
   await picker.locator('[aria-busy="true"] .skeleton-row').first().waitFor()
   const frame=()=>picker.evaluate(dialog=>{
@@ -1027,17 +1103,26 @@ test('saved sessions preview without launching an agent and continue by their or
   assert.equal(state.submissions.length,0)
   await proceed.click()
   await page.locator('#messages').getByText('Earlier question from the CLI').waitFor()
+  await page.locator('#prompt:not([readonly])').waitFor()
   assert.equal(state.submissions.length,0)
   const rows=page.getByRole('navigation',{name:'Sessions',exact:true})
+  await showSessions(page)
   await rows.getByRole('button',{name:'Keep this unsent draft',exact:true}).click()
   assert.equal(await prompt.inputValue(),'Keep this unsent draft')
+  await showComposerTools(page)
   await open.click()
   await picker.getByRole('button',{name:'More sessions'}).click()
   await picker.getByRole('button',{name:/Saved delivery analysis/}).click()
   await proceed.click()
+  await page.locator('#prompt:not([readonly])').waitFor()
+  await showSessions(page)
   assert.equal(await rows.getByRole('button',{name:'Saved delivery analysis',exact:true}).count(),1)
   await page.reload()
-  await page.locator('#messages').getByText('The webhook falls back to email.').waitFor()
+  const restoredMessage=page.locator('#messages').getByText('The webhook falls back to email.')
+  await restoredMessage.waitFor({state:'attached'})
+  await page.getByRole('button',{name:'Email events',exact:true}).waitFor()
+  await showTranscript(page)
+  await restoredMessage.waitFor()
 
   await prompt.fill('Follow up on delivery.')
   await page.getByRole('button',{name:'Email events',exact:true}).click()
@@ -1257,6 +1342,8 @@ test('two running chats route input to separate agents in different folders',asy
   state.folder='/test/mobile-client'
   await page.locator('#open').click()
   await page.locator('#browse').click()
+  await page.locator('#agent-settings-trigger:enabled').waitFor({state:'attached'})
+  await showComposerTools(page)
   await setHarness(page,'claude')
   await page.locator('#prompt').fill('Explore mobile sync')
   await page.locator('#start').click()
@@ -1264,7 +1351,9 @@ test('two running chats route input to separate agents in different folders',asy
   const launches=state.submissions
   assert.deepEqual(launches.map(launch=>launch.harness),['codex','claude'])
   assert.notEqual(...launches.map(launch=>state.bindings.get(launch.sessionId)))
+  await showTranscript(page)
   await page.getByText('Mobile response').waitFor()
+  await showSessions(page)
   await page.locator('.session-row').filter({hasText:'Explore mobile sync'}).waitFor()
   await page.locator('.session-row').filter({hasText:'Review delivery retries'}).click()
   assert.equal(await page.getByText('Mobile response').count(),0)
@@ -1282,7 +1371,9 @@ test('drafts, recent folder picks and the active chat survive reopening',async t
   assert.equal(state.bindings.size,2)
   await page.locator('#prompt').fill('Second draft')
   await page.reload()
+  await page.locator('#prompt:not([readonly])').waitFor()
   assert.equal(await page.locator('#prompt').inputValue(),'Second draft')
+  await showSessions(page)
   await page.locator('.session-row').last().click()
   assert.equal(await page.locator('#prompt').inputValue(),'First draft')
 })
@@ -1572,7 +1663,6 @@ test('empty chats stay chat-only until a proposal exists, and discarding it rest
   await page.locator('.running-dot').waitFor()
   assert.equal(await button.isVisible(),false)
   const proposal=store('suggest',{author:'codex',base:0,op:'create',edits:[{target:'body',value:'Draft an event delivery plan.'}]})
-  await button.waitFor()
   await pane.waitFor()
   assert.equal(await page.locator('#body').textContent(),'Draft an event delivery plan.')
   await page.getByRole('button',{name:'Discard suggestion '+proposal.proposal_id,exact:true}).click()
@@ -1587,9 +1677,8 @@ test('discard agent suggestions from the preview and Changes, preserving drafts 
   const body=page.locator('#body')
   await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
   const storedDraft='My unsaved routing notes.'
-  const editMarkdown=page.getByRole('button',{name:'Edit Markdown',exact:true})
   const editor=page.getByRole('textbox',{name:'Markdown source',exact:true})
-  await editMarkdown.click()
+  await openDocumentAction(page,'Edit Markdown')
   await editor.fill(storedDraft)
   await editor.press('Escape')
   await editor.waitFor({state:'hidden'})
@@ -1633,7 +1722,7 @@ test('discard agent suggestions from the preview and Changes, preserving drafts 
   await page.reload()
   await body.getByText('The router dispatches delivery events.',{exact:true}).waitFor()
   assert.equal(await page.getByRole('button',{name:'Changes',exact:true}).count(),0)
-  await editMarkdown.click()
+  await openDocumentAction(page,'Edit Markdown')
   assert.equal(await editor.inputValue(),storedDraft)
   assert.deepEqual(store('read_version',{version:1}),documentBefore)
   assert.deepEqual(store('snapshot').pending,[])
@@ -1666,7 +1755,9 @@ test('the document takes most of the shared workspace while chat stays usable',a
   const chat=page.getByRole('region',{name:'Agent chat',exact:true})
   const doc=page.getByRole('complementary',{name:'Session document',exact:true})
   const layout=page.locator('.workspace-view')
-  const composer=chat.locator('.composer-tools')
+  const composer=page.locator('.composer')
+  await showTranscript(page)
+  await showComposerTools(page)
   for (const viewport of [{width:1440,height:900},{width:900,height:580}]) {
     await page.setViewportSize(viewport)
     const [area,chatPane,docPane,spacing]=await Promise.all([
@@ -1737,6 +1828,8 @@ test('the composer shows confirmed settings and reloads pending approval with th
   state.discoverSettings=()=>({permissionOptions:options,modelOptions:[{value:'fixture-next',label:'Next model'}]})
   assert.equal(await permission.isVisible(),false)
   await page.reload()
+  await page.locator('#prompt:not([readonly])').waitFor()
+  await showComposerTools(page)
   await modelPill(page).getByText('Codex default',{exact:true}).waitFor()
   assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
   await prompt.fill('Review the route')
@@ -1775,6 +1868,7 @@ test('the composer shows confirmed settings and reloads pending approval with th
     requests:[{id:'confirm',kind:'approval',title:'Allow file changes',detail:'docs/delivery.md',allow:true}],
   })
   await page.getByText('Waiting for your input',{exact:true}).waitFor()
+  await showComposerTools(page)
   await trigger.click()
   await panel.getByText('Current turn · Ask when requested',{exact:true}).waitFor()
   await panel.getByText('Current turn · fixture-rerouted',{exact:true}).waitFor()
@@ -2140,6 +2234,7 @@ test('Find follows focus and deleting a view releases its global listeners and o
       }
     }
   })
+  await showSessions(page)
   await page.locator('#new-session').click()
   const id=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
   await page.locator('[data-actions="'+id+'"]').click()
@@ -2216,8 +2311,10 @@ test('the document ends at its content and reviews pending changes separately',a
   }
   await assertReadingEnd()
   assert.equal(await button('Changes').isVisible(),false)
+  await button('Show chat').click()
+  await assertReadingEnd()
   await screenshot('01-normal-empty')
-  await button('Expand review').click()
+  await button('Close chat').click()
   await assertReadingEnd()
   await screenshot('02-expanded-empty')
 
@@ -2254,6 +2351,23 @@ test('the document ends at its content and reviews pending changes separately',a
   await screenshot('07-compact-committed')
 })
 
+test('Folio keeps the passage clickable while the page is fading in',async t=>{
+  const {page,store}=await workspace(t,false,{reducedMotion:'no-preference'})
+  // Hold the opening transition across both clicks, regardless of test machine speed.
+  await page.addStyleTag({content:'.document { --dur-enter: 30000ms }'})
+  store('create_document',{title:'Retry policy',markdown:'Retry each delivery.',op:'opening-selection'})
+  const passage=page.locator('#body p').getByText('Retry each delivery.',{exact:true})
+  await passage.click({position:{x:17,y:10}})
+  const actions=page.getByRole('group',{name:'Document review actions'})
+  await actions.waitFor()
+  const toolbar=await actions.boundingBox()
+  assert.ok(toolbar.y+toolbar.height<=(await passage.boundingBox()).y)
+  await passage.dblclick({position:{x:17,y:10}})
+  assert.equal(await page.evaluate(()=>getSelection().toString()),'Retry')
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  assert.equal(await page.locator('#document-feedback-target').textContent(),'Retry')
+})
+
 test('text selection offers comments, chat references and a reviewable Backspace deletion',{timeout:15000},async t=>{
   const {page,store,state}=await workspace(t,false)
   const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2QAAAAASUVORK5CYII='
@@ -2284,11 +2398,16 @@ test('text selection offers comments, chat references and a reviewable Backspace
   const beforeComment=await scroll.evaluate(el=>el.scrollTop)
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
   assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeComment)
-  const notePosition=await page.locator('#selection-review').boundingBox()
-  const passagePosition=await paragraph.boundingBox()
-  assert.ok(Math.abs(notePosition.y-passagePosition.y)<100)
-  await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain how the queue is monitored.')
-  await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+  const feedback=page.locator('.composer')
+  const note=feedback.getByRole('textbox',{name:'Comment for the agent'})
+  await note.waitFor()
+  assert.equal(await page.locator('#selection-review').isVisible(),false)
+  assert.equal(await prompt.isVisible(),false)
+  assert.equal(await feedback.locator('textarea:visible').count(),1)
+  assert.equal(await feedback.locator('#document-feedback-target').innerText(),'Queue')
+  assert.equal(await note.evaluate(element=>element===document.activeElement),true)
+  await note.fill('Explain how the queue is monitored.')
+  await page.locator('.composer').getByRole('button',{name:'Save comment'}).click()
   await references.getByText('Explain how the queue is monitored.').waitFor()
   await formattedComment()
   async function formattedComment(){
@@ -2299,8 +2418,8 @@ test('text selection offers comments, chat references and a reviewable Backspace
     await page.getByRole('combobox',{name:'Insert reference into comment'}).selectOption({label:'[@2] Explain how the queue is monitored.'})
     await page.keyboard.type('please explain this too.')
     assert.equal(await followUp.inputValue(),'Related to [@2] please explain this too.')
-    assert.equal(await page.locator('.review-message mark').innerText(),'[@2]')
-    await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+    assert.equal(await page.locator('.composer-message:visible mark').innerText(),'[@2]')
+    await page.locator('.composer').getByRole('button',{name:'Save comment'}).click()
     await references.getByText('Related to [@2] please explain this too.').waitFor()
   }
 
@@ -2319,6 +2438,7 @@ test('text selection offers comments, chat references and a reviewable Backspace
   const beforeSuggestion=await scroll.evaluate(el=>el.scrollTop)
   await actions.getByRole('button',{name:'Suggest edit'}).click()
   assert.equal(await page.getByRole('textbox',{name:'Replacement text'}).inputValue(),'Queue')
+  assert.equal(await prompt.isVisible(),true)
   assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeSuggestion)
   assert.ok(Math.abs((await page.locator('#selection-review').boundingBox()).y-(await paragraph.boundingBox()).y)<130)
   await page.locator('#selection-review').getByRole('button',{name:'Cancel'}).click()
@@ -2341,7 +2461,7 @@ test('text selection offers comments, chat references and a reviewable Backspace
   await page.getByText('Suggestion ready for review.',{exact:true}).waitFor()
   assert.equal(await scroll.evaluate(el=>el.scrollTop),beforeDeletion)
   assert.ok((await page.locator('#body').innerText()).startsWith('invoices'))
-  await page.getByText('Unsent · 2 comments and 1 suggestion · Sends with your message',{exact:true}).waitFor()
+  await page.waitForFunction(()=>document.querySelectorAll('#chat-references button[aria-label^="Edit unsent "]').length===3)
   await acceptAllChanges(page)
   await page.getByText('Version 2 saved.',{exact:true}).waitFor()
   assert.equal(store('snapshot').fields.title,'Invoice scanner')
@@ -2353,6 +2473,7 @@ test('text selection offers comments, chat references and a reviewable Backspace
   assert.match(sent,/\[@2\] Comment on Document/)
   assert.match(sent,/\[@3\] Comment on Document[\s\S]*Related to \[@2\] please explain/)
   assert.doesNotMatch(sent,/\[@4\] Suggestion for Document/)
+  await showTranscript(page)
   await page.locator('.sent-draft mark').getByText('[@1]',{exact:true}).waitFor()
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
@@ -2361,10 +2482,10 @@ test('text selection offers comments, chat references and a reviewable Backspace
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
   await page.getByRole('textbox',{name:'Comment for the agent'}).fill('A follow-up to ')
   await page.getByRole('combobox',{name:'Insert reference into comment'}).selectOption({label:'Earlier · Related to [@2] please explain this too.'})
-  await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+  await page.locator('.composer').getByRole('button',{name:'Save comment'}).click()
   await page.getByRole('button',{name:'Send message'}).click()
   const {prompt:followUp}=await state.accept(1)
-  await page.getByText('Review the queued items below.',{exact:true}).waitFor()
+  await page.getByText('Review the queued items below.',{exact:true}).waitFor({state:'attached'})
   assert.match(followUp,/A follow-up to \[@1\]/)
   assert.match(followUp,/\[@1\] Comment on Document[\s\S]*Related to \[@2\]/)
   assert.match(followUp,/\[@2\] Comment on Document/)
@@ -2382,11 +2503,27 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
   const send=page.getByRole('button',{name:'Send message',exact:true})
   const saveBeforeSend=page.getByText('Save changes or cancel the feedback edit before sending.',{exact:true})
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2QAAAAASUVORK5CYII=','base64')
+  await page.locator('#image-file').setInputFiles({name:'example.png',mimeType:'image/png',buffer:png})
+  const thumbnail=page.getByRole('img',{name:'example.png'})
+  await thumbnail.waitFor()
   await prompt.fill('Review this along with my notes.')
+  await prompt.evaluate(element=>element.setSelectionRange(7,14,'backward'))
   await heading.click()
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
-  await page.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain image limits.')
-  await page.getByRole('button',{name:'Save comment',exact:true}).click()
+  const note=page.locator('.composer').getByRole('textbox',{name:'Comment for the agent'})
+  assert.equal(await thumbnail.isVisible(),false)
+  await note.fill('Discard this wording.')
+  await note.press('Escape')
+  assert.equal(await note.isVisible(),false)
+  assert.equal(await thumbnail.isVisible(),true)
+  assert.deepEqual(await prompt.evaluate(element=>[element===document.activeElement,element.selectionStart,
+    element.selectionEnd,element.selectionDirection]),[true,7,14,'backward'])
+  await heading.click()
+  await actions.getByRole('button',{name:'Comment',exact:true}).click()
+  assert.equal(await note.inputValue(),'')
+  await note.fill('Explain image limits.')
+  await note.press('Enter')
   const originalComment=composer.getByRole('button',{name:'Edit unsent comment: Explain image limits.',exact:true})
   await originalComment.waitFor()
   const activeId=state.prefs.activeSession
@@ -2403,11 +2540,9 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   await page.mouse.click(point.x,point.y)
   const commentEditor=page.getByRole('textbox',{name:'Edit unsent comment',exact:true})
   assert.equal(await commentEditor.inputValue(),'Explain image limits.')
-  assert.equal(await send.isEnabled(),true)
+  assert.equal(await send.isVisible(),false)
   await commentEditor.fill('Explain both image dimensions and byte limits.')
-  await saveBeforeSend.waitFor()
-  assert.equal(await send.isDisabled(),true)
-  await prompt.press('Enter')
+  assert.equal(await send.isVisible(),false)
   assert.equal(await page.locator('.user').count(),0)
   assert.equal(await commentEditor.evaluate(element=>element===document.activeElement),true)
   await page.getByRole('button',{name:'Save changes',exact:true}).click()
@@ -2458,7 +2593,7 @@ test('saved feedback can be edited in place, survives a reload, and sends with t
   assert.notEqual(store('snapshot').pending[0].id,originalSuggestion.id)
   await send.click()
   const {prompt:sent}=await state.accept(0,{remote:'thread'})
-  await page.locator('.user').waitFor()
+  await page.locator('.user').waitFor({state:'attached'})
   const outgoing=sent
   assert.match(outgoing,/Review this along with my notes\./)
   assert.match(outgoing,/Explain both image dimensions and byte limits\./)
@@ -2504,7 +2639,7 @@ test('the @ picker mentions unsent and shared comments at the cursor',async t=>{
   await comment('Intake limits','Clarify the maximum file size.')
   await send.click()
   const first=await startTurn(0)
-  await page.locator('.user').first().waitFor()
+  await page.locator('.user').first().waitFor({state:'attached'})
   const sharedId=first.match(/Comment ID: ([^\n]+)/)[1]
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
@@ -2557,7 +2692,7 @@ test('the @ picker mentions unsent and shared comments at the cursor',async t=>{
   await prompt.press('Backspace')
   await send.click()
   const outgoing=await startTurn(1)
-  await page.locator('.user').nth(1).waitFor()
+  await page.locator('.user').nth(1).waitFor({state:'attached'})
   assert.match(outgoing,/^Compare \[@1\] against the default\. Then compare \[@2\], too\./)
   assert.match(outgoing,/\[@1\] Comment on Document[^\n]*\n> Retry policy\n\nExplain which failures we retry\./)
   assert.match(outgoing,new RegExp('\\[@2\\] Comment on Document[^\\n]*Comment ID: '+sharedId))
@@ -2577,8 +2712,9 @@ test('a diagram edge can be added to the chat composer from its toolbar',{timeou
   await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Add to chat'}).click()
   const references=page.getByRole('list',{name:'Document references'})
   await references.getByText('Email queued',{exact:true}).waitFor()
-  await page.getByText('Unsent · 1 suggestion · Sends with your message',{exact:true}).waitFor()
-  assert.equal(await page.locator('.document').isVisible(),false)
+  await page.getByText('Unsent · 1 suggestion',{exact:true}).waitFor()
+  assert.equal(await page.locator('.document').isVisible(),true)
+  assert.equal(await page.locator('#prompt:focus').count(),1)
   await page.keyboard.type('Rename this edge.')
   await page.getByRole('button',{name:'Send message'}).click()
   const {prompt:sent}=await state.accept(0,{remote:'thread'})
@@ -2754,7 +2890,7 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   const addComment=async(heading,comment)=>{
     await page.getByRole('heading',{name:heading,exact:true}).click()
     await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
-    await page.locator('#selection-review textarea').fill(comment)
+    await page.locator('.composer').getByRole('textbox',{name:'Comment for the agent'}).fill(comment)
     await button('Save comment').click()
   }
   await addComment('Delivery contract',rootComment)
@@ -2777,7 +2913,9 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await state.emitArtifact()
 
   const card=(surface,comment)=>surface.locator('.comment-card').filter({hasText:comment})
-  const input=thread=>thread.getByRole('textbox',{name:'Reply to comment',exact:true})
+  const feedback=page.locator('.composer')
+  const input=feedback.getByRole('textbox',{name:'Reply to comment',exact:true})
+  const saveReply=feedback.getByRole('button',{name:'Save reply',exact:true})
   const action=(thread,name)=>thread.getByRole('button',{name,exact:true})
   const peek=page.getByRole('dialog',{name:'Comment thread'})
   const sidebar=page.getByRole('region',{name:'Comments'})
@@ -2796,33 +2934,36 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await page.getByRole('heading',{name:'Delivery contract',exact:true}).scrollIntoViewIfNeeded()
   await marker().click()
   await action(inline,'Reply').press('Enter')
-  assert.equal(await input(inline).evaluate(el=>el===document.activeElement),true)
-  assert.equal(await action(inline,'Save reply').isDisabled(),true)
-  await input(inline).fill('    ')
-  assert.equal(await action(inline,'Save reply').isDisabled(),true)
+  assert.equal(await input.evaluate(el=>el===document.activeElement),true)
+  assert.equal(await inline.getByRole('textbox').count(),0)
+  assert.equal(await prompt.isVisible(),false)
+  assert.equal(await saveReply.isDisabled(),true)
+  await input.fill('    ')
+  assert.equal(await saveReply.isDisabled(),true)
   const tooLong='é'.repeat(2001)
-  await input(inline).fill(tooLong)
-  await action(inline,'Save reply').click()
-  await inline.getByRole('status').getByText(/Shorten it and try again/).waitFor()
-  assert.equal(await input(inline).inputValue(),tooLong)
+  await input.fill(tooLong)
+  await saveReply.click()
+  await feedback.getByRole('status').getByText(/Shorten it and try again/).waitFor()
+  assert.equal(await input.inputValue(),tooLong)
   assert.equal(state.submissions.length,1)
   assert.equal(humanReplies().length,1)
 
   const first='Does the key need to be unique for a day?'
-  await input(inline).fill(first)
-  await input(inline).evaluate(el=>el.setSelectionRange(9,16))
+  await input.fill(first)
+  await input.evaluate(el=>el.setSelectionRange(9,16))
+  await capture('00-active-reply-desktop')
   const scroll=page.locator('.document .scroll')
   const before=await scroll.evaluate(el=>el.scrollTop)
   await button('All comments').click()
-  const caret=thread=>input(thread).evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd])
-  assert.deepEqual(await caret(root),[true,9,16])
-  // Return to the same visible passage and save through the inline form.
+  const caret=()=>input.evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd])
+  assert.deepEqual(await caret(),[true,9,16])
+  // Return to the same visible passage and save with the same composer.
   await button('View document').click()
   assert.equal(await scroll.evaluate(el=>el.scrollTop),before)
   await marker().click()
-  assert.equal(await input(inline).inputValue(),first)
-  await action(inline,'Save reply').press('Enter')
-  await input(inline).waitFor({state:'hidden'})
+  assert.equal(await input.inputValue(),first)
+  await input.press('Enter')
+  await input.waitFor({state:'hidden'})
   await editReply(first).waitFor()
   assert.equal(await prompt.evaluate(el=>el===document.activeElement),true)
   assert.equal(await prompt.inputValue(),instruction)
@@ -2835,23 +2976,23 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   // Preserve the current caret and reply editor when an agent reply arrives on another thread.
   await button('Comments').click()
   await action(sibling,'Reply').click()
-  await input(sibling).fill('Can the retention policy be made explicit?')
-  await input(sibling).evaluate(el=>el.setSelectionRange(4,11))
-  const inputNode=await input(sibling).elementHandle()
+  await input.fill('Can the retention policy be made explicit?')
+  await input.evaluate(el=>el.setSelectionRange(4,11))
+  const inputNode=await input.elementHandle()
   const revision=store('suggest',{base:1,op:'follow-up-proposal',author:'codex',
     edits:[{target:'body',value:body+'\n\nKeep the key for at least 24 hours.'}],
     comment_replies:[{comment_id:id,reply:'The uniqueness window is 24 hours.'}]})
   store('apply',{head:1,ids:[revision.proposal_id]})
   await root.getByText('The uniqueness window is 24 hours.',{exact:true}).waitFor()
-  assert.equal(await input(sibling).evaluate((el,previous)=>el===previous,inputNode),true)
-  assert.deepEqual(await caret(sibling),[true,4,11])
+  assert.equal(await input.evaluate((el,previous)=>el===previous,inputNode),true)
+  assert.deepEqual(await caret(),[true,4,11])
 
   const second='What happens after the uniqueness window expires?'
   const discard='Remove this draft.'
   for (const text of [second,discard]) {
     await action(root,'Reply').click()
-    await input(root).fill(text)
-    await action(root,'Save reply').click()
+    await input.fill(text)
+    await saveReply.click()
     await editReply(text).waitFor()
   }
   const edited='Does the key need to be unique for 24 hours?'
@@ -2861,6 +3002,10 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await editor.fill(edited)
   await button('Save changes').click()
   await editReply(edited).waitFor()
+  await action(sibling,'Reply').click()
+  assert.equal(await input.inputValue(),'Can the retention policy be made explicit?')
+  assert.deepEqual(await caret(),[true,4,11])
+  await input.press('Escape')
   await button('Remove reference to '+discard).click()
   await editReply(discard).waitFor({state:'hidden'})
   assert.equal(state.drafts.get(sessionId).references.find(item=>item.comment===edited).id,firstId)
@@ -2881,8 +3026,8 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   await page.locator('#version').getByText('Version 3',{exact:true}).waitFor()
   await page.setViewportSize({width:390,height:844})
   await page.reload()
-  await page.locator('.document-button').waitFor()
-  if (await page.locator('.document').isVisible()) await page.locator('#document-chat').click()
+  await page.locator('.document-button').waitFor({state:'attached'})
+  if (!await prompt.isVisible() && await page.locator('#document-chat').isVisible()) await page.locator('#document-chat').click()
   await editReply(edited).waitFor()
   await editReply(second).waitFor()
   await button('Edit unsent comment: '+note).waitFor()
@@ -2893,12 +3038,12 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   assert.equal(await root.locator('.comment-reply').count(),2)
   const detached='Please keep this discussion attached to the delivery guide.'
   await action(root,'Reply').click()
-  await input(root).fill(detached)
+  await input.fill(detached)
   await capture('02-detached-editor-narrow')
 
   state.failWrite='save_session_draft'
-  await action(root,'Save reply').click()
-  await input(root).waitFor({state:'hidden'})
+  await saveReply.click()
+  await input.waitFor({state:'hidden'})
   await editReply(detached).waitFor()
   assert.equal(await editReply(detached).evaluate(chip=>{
     const list=chip.closest('#chat-references').getBoundingClientRect()
@@ -2921,6 +3066,7 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   recordAccepted(sent.userItem)
   await state.emitArtifact()
   state.complete(1,[{id:'response',kind:'assistant',text:'I reviewed the additional feedback.'}])
+  await showTranscript(page)
   await page.getByText('I reviewed the additional feedback.',{exact:true}).waitFor()
   const replies=sent.userItem.references.filter(item=>item.replyToCommentId)
   assert.equal(sent.userItem.displayText,instruction)
@@ -2944,7 +3090,9 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   state.complete(2)
   await page.locator('#stop').waitFor({state:'hidden'})
 
-  await page.locator('.document-button').click()
+  const closeChat=page.locator('#close-folio-chat')
+  if (await closeChat.isVisible()) await closeChat.click()
+  if (!await page.locator('.document').isVisible()) await page.locator('.document-button').click()
   if (!await sidebar.isVisible()) await button('Comments').click()
   for (const text of [oldReply,edited,second,detached]) {
     const row=root.locator('.comment-reply-human').getByText(text,{exact:true})
@@ -2988,11 +3136,11 @@ test('comments leave the document on resolution and remain in the collapsed arch
     await page.getByRole('heading',{name:heading,exact:true}).click()
     await page.getByRole('group',{name:'Document review actions'}).getByRole('button',{name:'Comment',exact:true}).click()
     await page.getByRole('textbox',{name:'Comment for the agent'}).fill(comment)
-    await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
+    await page.locator('.composer').getByRole('button',{name:'Save comment'}).click()
   }
   await page.getByRole('button',{name:'Send message'}).click()
   const {prompt:sent}=await state.accept(0,{remote:'thread'})
-  await page.locator('.user').waitFor()
+  await page.locator('.user').waitFor({state:'attached'})
   const ids=[...(sent).matchAll(/Comment ID: ([a-f0-9-]{36})/g)].map(match=>match[1])
   assert.equal(ids.length,3)
   state.complete(0)
@@ -3125,7 +3273,7 @@ test('resolving a comment in an inline group leaves the other comment open',asyn
   store('create_document',{title:'Webhook delivery',markdown:body,op:'shared-comment-anchor'})
   const heading=page.getByRole('heading',{name:'Delivery contract',exact:true})
   const actions=page.getByRole('group',{name:'Document review actions'})
-  const editor=page.locator('#selection-review')
+  const editor=page.locator('#document-feedback')
   const ids=[]
   for (const comment of ['Which header carries the retry key?','How long does the server keep the key?']) {
     await heading.click()
@@ -3316,7 +3464,7 @@ test('Document sources preview captured lines, check committed versions on deman
   await preview.waitFor({state:'hidden'})
   assert.equal(await sources.first().evaluate(element=>element===document.activeElement),true)
   assert.deepEqual(requests,[])
-  await button('Find').click()
+  await openDocumentAction(page,'Find')
   await page.getByRole('searchbox',{name:'Find in document'}).fill('index.js')
   const findMark=page.locator('.document-find-match.active')
   await findMark.waitFor()
@@ -3376,7 +3524,7 @@ test('Document sources preview captured lines, check committed versions on deman
   assert.equal(await scroll.evaluate(element=>element.scrollTop),readingPosition)
   assert.equal(await draft.inputValue(),'Keep the pending note about cancellation.')
   assert.equal(await check.evaluate(element=>element===document.activeElement),true)
-  await page.locator('#selection-cancel').click()
+  await page.getByRole('button',{name:'Cancel comment',exact:true}).click()
 
   await paragraph.evaluate(element=>{
     const range=document.createRange()
@@ -3393,12 +3541,12 @@ test('Document sources preview captured lines, check committed versions on deman
   assert.equal(await page.evaluate(()=>document.getSelection().toString()),prompt)
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
   await draft.fill('Clarify when callers receive the promise.')
-  await page.locator('#selection-review').getByRole('button',{name:'Save comment'}).click()
-  await button('Show 1 unsent feedback item in chat').waitFor()
+  await page.locator('.composer').getByRole('button',{name:'Save comment'}).click()
+  await page.locator('#chat-references').getByText('Clarify when callers receive the promise.').waitFor()
   const marker=page.getByRole('button',{name:/Edit unsent comment \[1\] on The scheduler counts/})
   await marker.click()
   assert.equal(await page.getByRole('textbox',{name:'Edit unsent comment'}).inputValue(),'Clarify when callers receive the promise.')
-  await page.locator('#selection-cancel').click()
+  await page.getByRole('button',{name:'Cancel comment',exact:true}).click()
   await page.setViewportSize({width:390,height:740})
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
   const textBounds=await paragraph.boundingBox()
@@ -3777,7 +3925,7 @@ test('Citation upkeep stays quiet and keeps workspace settings and evidence vers
   assert.equal(await button(page,'Changes').isVisible(),false)
   assert.equal(state.submissions.length,0)
   await capture(page,'04-open-comment-after-repair-desktop')
-  await page.locator('#selection-cancel').click()
+  await page.getByRole('button',{name:'Cancel comment',exact:true}).click()
 
   const sourceOne=tab=>tab.getByRole('button',{name:/^Source 1, src\/transport\.js:/})
   const evidenceDialog=tab=>tab.getByRole('dialog',{name:'Code evidence',exact:true})
@@ -3995,7 +4143,7 @@ test('flowchart shapes and styles survive canvas edits and document export',asyn
 
   let exported
   state.copyReview=content=>{exported=content}
-  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
   await copy.getByText('Version 2 copied.',{exact:true}).waitFor()
@@ -4009,6 +4157,7 @@ for (const [diagram,edgeId,groupIds] of [
 ]) {
   test(diagram.type+' diagrams support chat references, comments, marquee and Google Docs export',async t=>{
     const {page,store,state}=await workspace(t,false,{viewport:{width:1700,height:1100}})
+    await setHarness(page,'codex')
     store('create_document',{title:'Diagram for review',markdown:diagramFence(diagram),op:diagram.id})
     await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const figure=page.locator('#body [data-diagram-id="'+diagram.id+'"]')
@@ -4019,7 +4168,7 @@ for (const [diagram,edgeId,groupIds] of [
     const anchor=id=>part(id).locator('[data-diagram-anchor]')
     const actions=page.getByRole('group',{name:'Document review actions'})
     const references=page.getByRole('list',{name:'Document references'})
-    const editor=page.locator('#selection-review')
+    const editor=page.locator('#document-feedback')
     const edgeLabel=await part(edgeId).getAttribute('data-diagram-label')
 
     await anchor(edgeId).dblclick()
@@ -4056,14 +4205,13 @@ for (const [diagram,edgeId,groupIds] of [
 
     let exported
     state.copyReview=content=>{exported=content}
-    await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+    await openDocumentAction(page,'Export to Google Docs')
     const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copy.getByRole('button',{name:'Copy version',exact:true}).click()
     await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
     assert.ok(exported.text.includes(edgeLabel))
     assert.match(exported.html,/data:image\/png;base64,iVBORw0KGgo/)
     await copy.getByRole('button',{name:'Close copy dialog'}).click()
-    await setHarness(page,'codex')
     await page.getByRole('button',{name:'Send message',exact:true}).click()
     const submission=await state.accept(0)
     const single=submission.userItem.references.find(reference=>reference.anchor?.elementId===edgeId)
@@ -4086,7 +4234,7 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
     await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
     const figure=page.locator('#body [data-diagram-id="'+graph.id+'"]')
     const actions=page.getByRole('group',{name:'Document review actions'})
-    const editor=page.locator('#selection-review')
+    const editor=page.locator('#document-feedback')
     const references=page.getByRole('list',{name:'Document references'})
     const ids=kind==='er'?['account','account.id','bills']:['service','service.store','depends']
     const expectedKinds=kind==='er'?['entity','field','relation']:['class','member','relation']
@@ -4107,6 +4255,8 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
     await shape(ids[1]).dblclick()
     await part(ids[1]).press('F2')
     assert.equal(await page.getByRole('dialog',{name:/^Edit diagram/}).count(),0)
+    await part(ids[1]).press('Enter')
+    assert.equal(await part(ids[1]).getAttribute('aria-pressed'),'true')
     await actions.getByRole('button',{name:'Comment',exact:true}).click()
     const single='Clarify the purpose of this entry.'
     await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(single)
@@ -4131,7 +4281,7 @@ for (const [kind,graph] of Object.entries(recordDiagrams)) {
 
     let exported
     state.copyReview=content=>{exported=content}
-    await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+    await openDocumentAction(page,'Export to Google Docs')
     const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copy.getByRole('button',{name:'Copy version',exact:true}).click()
     await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
@@ -4179,7 +4329,7 @@ for (const compact of [false,true]) {
     const expected=['edge:router','node:router','node:processor']
     const frame=figure.locator('.workspace-diagram-marquee')
     const actions=page.getByRole('group',{name:'Document review actions'})
-    const editor=page.locator('#selection-review')
+    const editor=page.locator('#document-feedback')
     const references=page.getByRole('list',{name:'Document references'})
     const before=store('snapshot')
 
@@ -4258,11 +4408,11 @@ for (const compact of [false,true]) {
     }
     await editor.getByRole('button',{name:'Save comment',exact:true}).click()
     const showUnsent=page.getByRole('button',{name:'Show 1 unsent feedback item in chat',exact:true})
-    if (compact) await showUnsent.click()
-    await page.getByText('Unsent · 1 comment · Sends with your message',{exact:true}).waitFor()
+    if (compact && await showUnsent.isVisible()) await showUnsent.click()
+    await page.getByText(/^Unsent · 1 comment/).waitFor()
     await page.reload()
     const edit=editor.getByRole('textbox',{name:'Edit unsent comment'})
-    if (compact) await showUnsent.click()
+    if (compact && await showUnsent.isVisible()) await showUnsent.click()
     await references.getByText('Explain how these components share delivery ownership.',{exact:true}).waitFor()
     if (compact) await references.getByRole('button',{name:'Find [@1] in document',exact:true}).click()
     await page.locator('.document-feedback-badge').waitFor()
@@ -4274,7 +4424,7 @@ for (const compact of [false,true]) {
     const note='Describe who owns retries across this delivery group.'
     await edit.fill(note)
     await editor.getByRole('button',{name:'Save changes',exact:true}).click()
-    if (compact) await showUnsent.click()
+    if (compact && await showUnsent.isVisible()) await showUnsent.click()
     await references.getByText(note,{exact:true}).waitFor()
     await page.getByRole('button',{name:'Send message',exact:true}).click()
     const submission=await state.accept(0,{remote:'review-group'})
@@ -4306,9 +4456,8 @@ for (const compact of [false,true]) {
     store('apply',{head:2,ids:[updated]})
     await page.reload()
     if (compact) {
-      const toggle=page.getByRole('button',{name:'Document',exact:true})
-      await toggle.waitFor()
-      if (await toggle.getAttribute('aria-expanded')==='false') await toggle.click()
+      await page.locator('.document:visible,.document-button:visible').first().waitFor()
+      if (!await page.locator('.document').isVisible()) await page.locator('.document-button').click()
     }
     const marker=page.getByRole('button',{name:/Read addressed comment on 3 diagram components/})
     const peek=page.getByRole('dialog',{name:'Comment thread',exact:true})
@@ -4360,6 +4509,7 @@ test('invoice diagram benchmark preserves the review loop and remains selectable
       .map(other=>label+' / '+other.label))
   })
   assert.deepEqual(overlaps,[],'Diagram boxes and edge labels have distinct space')
+  await edge.scrollIntoViewIfNeeded()
   const shaft=await edge.locator('.workspace-diagram-edge-hit').evaluate(path=>{
     const matrix=path.getScreenCTM(), length=path.getTotalLength()
     for (let distance=12;distance<length-12;distance+=4) {
@@ -4449,6 +4599,7 @@ test('inline diagram references retain their exact node and edge across review, 
   const actions=page.getByRole('group',{name:'Document review actions'})
   const references=page.getByRole('list',{name:'Document references'})
   const editor=page.locator('#selection-review')
+  const feedback=page.locator('#document-feedback')
 
   await figure('delivery').waitFor()
   assert.equal(await body.getAttribute('role'),'group')
@@ -4457,15 +4608,15 @@ test('inline diagram references retain their exact node and edge across review, 
   assert.equal(await node('delivery').getAttribute('aria-pressed'),'true')
   assert.equal(await actions.getByRole('button',{name:'Comment',exact:true}).evaluate(el=>el===document.activeElement),true)
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
-  await editor.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain why the router owns fan-out.')
+  await feedback.getByRole('textbox',{name:'Comment for the agent'}).fill('Explain why the router owns fan-out.')
   assert.equal(await node('delivery').getAttribute('aria-pressed'),'true')
-  await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+  await feedback.getByRole('button',{name:'Save comment',exact:true}).click()
   assert.equal(await node('delivery').getAttribute('aria-pressed'),'false')
   await references.getByText('Explain why the router owns fan-out.',{exact:true}).waitFor()
   await clickPart(node('delivery'))
-  await editor.getByRole('textbox',{name:'Edit unsent comment'}).waitFor()
+  await feedback.getByRole('textbox',{name:'Edit unsent comment'}).waitFor()
   assert.equal(await node('delivery').getAttribute('aria-pressed'),'true')
-  await editor.getByRole('button',{name:'Cancel',exact:true}).click()
+  await feedback.getByRole('button',{name:'Cancel comment',exact:true}).click()
   assert.equal(await node('delivery').getAttribute('aria-pressed'),'false')
 
   await body.locator('p').getByText('Router',{exact:true}).click()
@@ -4635,8 +4786,9 @@ test('a committed suggestion linked in chat becomes a reference and leaves other
   await prompt.fill('Keep [@1] as context for the next question.')
   await page.locator('#body p').click()
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
-  await editor.getByRole('textbox').fill('Check the frequency after applying [@1].')
-  await editor.getByRole('button',{name:'Save comment',exact:true}).click()
+  const feedback=page.locator('#document-feedback')
+  await feedback.getByRole('textbox').fill('Check the frequency after applying [@1].')
+  await feedback.getByRole('button',{name:'Save comment',exact:true}).click()
   const queue=page.getByRole('region',{name:'Review changes'})
   await page.getByRole('button',{name:'Changes',exact:true}).click()
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
@@ -4646,10 +4798,10 @@ test('a committed suggestion linked in chat becomes a reference and leaves other
   await references.getByRole('button',{name:/Insert \[@1\] for/}).waitFor()
   assert.equal(await page.getByRole('button',{name:/Edit unsent suggestion/}).count(),0)
   assert.equal(await prompt.inputValue(),'Keep [@1] as context for the next question.')
-  assert.match(await page.locator('#chat-review-queue').textContent(),/Unsent · 1 comment ·/)
+  assert.match(await page.locator('#chat-review-queue').textContent(),/Unsent · 1 comment/)
   await page.reload()
   await references.getByRole('button',{name:/Edit unsent comment: Check the frequency/}).click()
-  assert.equal(await editor.getByRole('textbox').inputValue(),'Check the frequency after applying [@1].')
+  assert.equal(await feedback.getByRole('textbox').inputValue(),'Check the frequency after applying [@1].')
 })
 
 for (const touch of [false,true]) {
@@ -4863,7 +5015,7 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   await page.mouse.click(shaft.x,shaft.y)
   const toolbar=page.getByRole('group',{name:'Document review actions'})
   await toolbar.getByRole('button',{name:'Comment',exact:true}).click()
-  const editor=page.locator('#selection-review')
+  const editor=page.locator('#document-feedback')
   await editor.getByRole('textbox').fill('Name what is being queued.')
   await editor.getByRole('button',{name:'Save comment',exact:true}).click()
   await page.getByRole('button',{name:'Send message',exact:true}).click()
@@ -5350,7 +5502,7 @@ test('timeline and chart components stay reviewable through chat, comments and G
   await page.mouse.up()
   await actions.getByText('2 components selected',{exact:true}).waitFor()
   await actions.getByRole('button',{name:'Comment',exact:true}).click()
-  const editor=page.locator('#selection-review')
+  const editor=page.locator('#document-feedback')
   const note='How do instrumentation and mirrored traffic validate the canary?'
   await editor.getByRole('textbox',{name:'Comment for the agent'}).fill(note)
   await editor.getByRole('button',{name:'Save comment',exact:true}).click()
@@ -5364,7 +5516,7 @@ test('timeline and chart components stay reviewable through chat, comments and G
 
   let exported
   state.copyReview=content=>{exported=content}
-  await page.getByRole('button',{name:'Export to Google Docs',exact:true}).click()
+  await openDocumentAction(page,'Export to Google Docs')
   const copy=page.getByRole('dialog',{name:'Copy for Google Docs'})
   await copy.getByRole('button',{name:'Copy version',exact:true}).click()
   await copy.getByText('Version 1 copied.',{exact:true}).waitFor()
@@ -5533,7 +5685,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
   const paragraphs=page.locator('#body p').filter({hasText:quote+ending})
   const actions=page.getByRole('group',{name:'Document review actions'})
-  const editor=page.locator('#selection-review')
+  const editor=page.locator('#document-feedback')
   const comments=page.getByRole('region',{name:'Comments',exact:true})
   const comment='When should the north delivery retry?'
   await paragraphs.first().dblclick({position:{x:17,y:10}})

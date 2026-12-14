@@ -1,3 +1,5 @@
+import {openDocumentAction} from './fixtures/document-actions.mjs'
+import {showSessions,showTranscript} from './fixtures/folio.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
@@ -142,7 +144,7 @@ test('a question and document keep captured code when Git advances or the source
     assert.equal(await page.getByRole('textbox',{name:'Message'}).inputValue(),question)
 
     await page.getByRole('button',{name:'Send message'}).click()
-    await page.getByText('Drafted the design with captured code evidence.').waitFor()
+    await page.getByText('Drafted the design with captured code evidence.').waitFor({state:'attached'})
     await page.getByRole('heading',{name:'Delivery retry design'}).waitFor()
     assert.equal(await page.locator('#document-changes').isVisible(),false)
     await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
@@ -170,6 +172,7 @@ test('a question and document keep captured code when Git advances or the source
     await modal.getByText(/Working copy · Snapshot/).waitFor()
     await modal.getByText('const RETRY_LIMIT = 5',{exact:true}).waitFor()
     await modal.getByRole('button',{name:'Close code evidence'}).click()
+    await showTranscript(page)
     await page.getByText('3 attached references',{exact:true}).click()
     await page.getByRole('button',{name:/Open code evidence.*scheduleRetry/}).click()
     await modal.getByText('Git commit '+captured,{exact:false}).waitFor()
@@ -346,7 +349,7 @@ test('agents capture code evidence autonomously and export portable citations to
     // Agent autonomously investigates and cites without any human attachment.
     await page.getByRole('textbox',{name:'Message'}).fill('Investigate retry handling and draft an audit.')
     await page.getByRole('button',{name:'Send message'}).click()
-    await page.getByText('Captured verified evidence autonomously and drafted the audit.').waitFor()
+    await page.getByText('Captured verified evidence autonomously and drafted the audit.').waitFor({state:'attached'})
     await page.getByRole('heading',{name:'Autonomous retry audit'}).waitFor()
     assert.equal(await page.locator('#document-changes').isVisible(),false)
     await page.locator('#version').getByText('Version 1',{exact:true}).waitFor()
@@ -383,7 +386,7 @@ test('agents capture code evidence autonomously and export portable citations to
     await receiver.goto('https://doc07-paste.test/')
 
     await page.bringToFront()
-    await page.getByRole('button',{name:'Export to Google Docs'}).click()
+    await openDocumentAction(page,'Export to Google Docs')
     const copyDialog=page.getByRole('dialog',{name:'Copy for Google Docs'})
     await copyDialog.getByText('Autonomous retry audit · Version 1',{exact:true}).waitFor()
     const appendixBox=copyDialog.getByRole('checkbox',{name:/Include source evidence appendix \(1 local capture\)/})
@@ -420,7 +423,7 @@ test('agents capture code evidence autonomously and export portable citations to
     await copyDialog.getByRole('button',{name:'Close copy dialog'}).click()
 
     // Save to repository Markdown and verify portable citations on disk.
-    await page.getByRole('button',{name:'Save to repository'}).click()
+    await openDocumentAction(page,'Save to repository')
     const saveDialog=page.locator('#repository-save')
     await saveDialog.getByLabel('New Markdown path').fill('docs/retry-audit.md')
     await saveDialog.getByRole('button',{name:'Save Markdown',exact:true}).click()
@@ -433,7 +436,7 @@ test('agents capture code evidence autonomously and export portable citations to
     assert.ok(savedMarkdown.includes('(../src/local-draft.js#L1-L3)'))
 
     // Re-checking save status reports exact match.
-    await page.getByRole('button',{name:'Save to repository'}).click()
+    await openDocumentAction(page,'Save to repository')
     await saveDialog.getByText('Version 1 matches the repository file.').waitFor()
     await saveDialog.getByRole('button',{name:'Close repository save'}).click()
 
@@ -442,6 +445,7 @@ test('agents capture code evidence autonomously and export portable citations to
     git('commit','--quiet','-m','Remove retry worker after audit')
     await sourceCheck.click()
     await sourcesPanel.getByRole('status').getByText('1 needs review · 1 matching',{exact:true}).waitFor()
+    await showSessions(page)
     await page.getByRole('button',{name:'New agent session'}).press('Enter')
     await sourcesPanel.waitFor({state:'hidden'})
     await chooseWorkspacePath(page,folder)
@@ -629,6 +633,8 @@ test('citation capture keeps a clean tree and offers explicit recovery after a b
     await page.getByRole('heading',{name:'Proposed delivery'}).waitFor()
     await page.locator('#body').getByText('Unverified',{exact:true}).waitFor()
     await page.reload()
+    await page.getByRole('heading',{name:'Proposed delivery'}).waitFor()
+    await showTranscript(page)
     await page.getByText('Saved the proposal without a citation.').waitFor()
     await page.locator('.capture-result').getByText(file,{exact:true}).waitFor()
     assert.equal(await notice.count(),0)
@@ -643,6 +649,7 @@ test('citation capture keeps a clean tree and offers explicit recovery after a b
     assert.equal(sql('SELECT count(*) FROM code_evidence'),'0')
     checkTree()
 
+    await showSessions(page)
     await page.getByRole('button',{name:'New agent session'}).click()
     await chooseWorkspacePath(page,repo)
     await ask('Authorized capture of src/delivery.js lines 2–4.')
@@ -661,9 +668,12 @@ test('citation capture keeps a clean tree and offers explicit recovery after a b
     await modal.getByRole('button',{name:'Close code evidence'}).click()
     checkTree()
 
+    await showSessions(page)
     await page.getByRole('button',{name:'New agent session'}).click()
     await chooseWorkspacePath(page,repo)
     await ask('Partial design. Capture only src/delivery.js.')
+    await page.getByRole('heading',{name:'Partial design'}).waitFor()
+    await showTranscript(page)
     await notice.getByText('notes.md',{exact:true}).waitFor()
     assert.match(await notice.innerText(),/No reason provided\./)
     assert.match(await notice.innerText(),/draft.*Document/)
