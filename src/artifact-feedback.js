@@ -147,15 +147,19 @@ export function mountArtifactFeedback(composer,{chat,keepReading,showComposer,sa
   }
   composer.addEventListener('submit',onSubmit,true)
 
+  function editingSaved(draft) {
+    if (!draft?.feedbackId) return false
+    const pending=chat.pendingFeedback().find(item=>item.id===draft.feedbackId)
+    return Boolean(pending && draft.text.trim()!==pending.comment)
+  }
+
   return {
     open,close,focus,input,panel,
     get active(){return active},
-    get editingSaved(){
-      if (!active?.feedbackId) return false
-      const pending=chat.pendingFeedback().find(item=>item.id===active.feedbackId)
-      return Boolean(pending && active.text.trim()!==pending.comment)
+    get editingSaved(){return editingSaved(active)},
+    get text(){
+      return [...drafts.values()].filter(draft=>!draft.feedbackId || editingSaved(draft)).map(draft=>draft.text).join('\n')
     },
-    get text(){return [...drafts.values()].map(draft=>draft.text).join('\n')},
     updateReferences(numbers) {
       if (numbers) for (const draft of drafts.values()) {
         const position=index=>renumberReferences(draft.text.slice(0,index),numbers).length
