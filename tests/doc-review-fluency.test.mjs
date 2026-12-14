@@ -36,18 +36,25 @@ createInterface({input:process.stdin}).on('line',line=>{
   if (method==='thread/start' || method==='thread/resume') send({id,result:{thread:{id:thread}}})
   if (method!=='turn/start') return
   try {
-    const ids=[...params.input[0].text.matchAll(/Comment ID: ([\w-]+)/g)].map(match=>match[1])
-    if (ids.length!==2) throw Error('Expected two comment IDs')
-    for (const [index,comment_id] of ids.entries()) {
-      const request={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'reply_to_comment',arguments:{
-        comment_id,operation_id:'fluency-reply-'+index,reply:'Reviewed note '+(index+1)+'.',
-      }}}
+    const prompt=params.input[0].text
+    const rename=prompt.includes('diagram delivery, edge reply')
+    const ids=[...prompt.matchAll(/Comment ID: ([\w-]+)/g)].map(match=>match[1])
+    if (!rename && ids.length!==2) throw Error('Expected two comment IDs')
+    const requests=rename ? [{name:'suggest_diagram',arguments:{
+      operation_id:'clarify-reply',base_version_id:1,label_edit:{
+        diagram_id:'delivery',element_kind:'edge',element_id:'reply',label:'202 if commit confirmed, else 503',
+      },
+    }}] : ids.map((comment_id,index)=>({name:'reply_to_comment',arguments:{
+      comment_id,operation_id:'fluency-reply-'+index,reply:'Reviewed note '+(index+1)+'.',
+    }}))
+    for (const params of requests) {
+      const request={jsonrpc:'2.0',id:1,method:'tools/call',params}
       const child=spawnSync(protocol('command'),protocol('args'),{input:JSON.stringify(request)+'\n',encoding:'utf8'})
       const reply=JSON.parse(child.stdout).result
       if (reply.isError) throw Error(reply.content[0].text)
     }
     send({id,result:{turn:{id:'fixture-turn'}}})
-    send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:'Both notes reviewed.'}})
+    send({method:'item/agentMessage/delta',params:{threadId:thread,itemId:'reply',delta:rename?'Staged the reply label.':'Both notes reviewed.'}})
     send({method:'turn/completed',params:{threadId:thread,turn:{status:'completed'}}})
   } catch (error) {send({id,error:{code:-32603,message:error.message}})}
 })
@@ -117,17 +124,19 @@ test('Changes compares a reply label at desktop and compact widths and commits o
   await sourceField.press('Escape')
   const draft='Check the retry policy before the pilot.'
   const prompt=page.getByRole('textbox',{name:'Message',exact:true})
-  await prompt.fill(draft)
+  const oldLabel='202 or 503',newLabel='202 if commit confirmed, else 503'
   const reply=page.locator('#body [data-diagram-element="reply"]')
+  await prompt.fill('Clarify the reply label. ')
   await reply.evaluate(node=>node.scrollIntoView({block:'center'}))
   await reply.press('Space')
-  await button(page,'Suggest edit').click()
-  const input=page.getByRole('textbox',{name:'Edit edge label',exact:true})
-  const oldLabel='202 or 503',newLabel='202 if commit confirmed, else 503'
-  assert.equal(await input.inputValue(),oldLabel)
-  await input.fill(newLabel)
-  await button(page,'Save suggestion').click()
-  await page.locator('#body [data-diagram-element="reply"][data-diagram-label="'+newLabel+'"]').waitFor()
+  await button(page,'Add to chat').click()
+  await button(page,'Send message').click()
+  await page.getByText('Staged the reply label.',{exact:true}).waitFor({state:'attached'})
+  await page.locator('#stop').waitFor({state:'hidden'})
+  await prompt.fill(draft)
+  assert.equal(await reply.getAttribute('data-diagram-label'),oldLabel)
+  await reply.evaluate(node=>node.scrollIntoView({block:'center'}))
+  await settle(page)
   const initial=(await reply.boundingBox()).y
   await button(page,'Changes').click()
   const queue=page.getByRole('region',{name:'Review changes'})
