@@ -1,3 +1,4 @@
+import {showTranscript,showSessions,showComposerTools} from './fixtures/folio.mjs'
 import {openDocumentAction} from './fixtures/document-actions.mjs'
 import {deliverySequence,deliveryState} from './fixtures/sequence-state.mjs'
 import {ganttFixture,barFixture,lineFixture} from './fixtures/gantt-chart.mjs'
@@ -41,12 +42,6 @@ async function acceptAllChanges(page) {
   const queue=await openChanges(page)
   await queue.getByRole('button',{name:'Accept all',exact:true}).click()
   await queue.getByRole('button',{name:'Commit version',exact:true}).click()
-}
-
-async function showReviewTranscript(page) {
-  const chat=page.locator('#messages')
-  if (!await chat.isVisible()) await page.locator('#document-chat').click()
-  await chat.waitFor()
 }
 
 async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
@@ -500,21 +495,6 @@ async function workspace(t, withArtifact=true, pageOptions, bindOnOpen=true) {
   return {page,open,state,store,seedLegacyDocument}
 }
 
-async function revealComposerTools(page) {
-  const toggle=page.locator('#folio-tools-toggle[aria-expanded="false"]')
-  if (await toggle.isVisible()) await toggle.click()
-}
-
-async function revealFolioChat(page) {
-  const toggle=page.locator('#document-chat[aria-expanded="false"]')
-  if (await toggle.isVisible()) await toggle.click()
-}
-
-async function revealSessions(page) {
-  const toggle=page.getByRole('button',{name:'Show sessions',exact:true})
-  if (await toggle.isVisible()) await toggle.click()
-}
-
 test('Folio keeps one composer, approvals, and responses with the open document',async t=>{
   const {page,state}=await workspace(t,true,{viewport:{width:1320,height:860},reducedMotion:'reduce'})
   const button=name=>page.getByRole('button',{name,exact:true})
@@ -617,10 +597,12 @@ for (const theme of ['manuscript','editorial']) {
     await page.mouse.move(start.x,start.y)
     await page.mouse.down()
     assert.equal(await workspaceView.getAttribute('data-resizing'),'true')
-    await page.mouse.move(start.x-80,start.y+20,{steps:4})
+    // The initial Folio reading column has a maximum width. Drag far enough to reflow it.
+    const drag=theme==='manuscript' ? 240 : 80
+    await page.mouse.move(start.x-drag,start.y+20,{steps:4})
     await frames()
-    assert.ok(Math.abs((await center()).x-(start.x-80))<1)
-    assert.ok(Math.abs((await chat.boundingBox()).width-(originalChatWidth-80*expected))<1)
+    assert.ok(Math.abs((await center()).x-(start.x-drag))<1)
+    assert.ok(Math.abs((await chat.boundingBox()).width-(originalChatWidth-drag*expected))<1)
     assert.equal(await graph.getAttribute('viewBox'),originalGraph)
     assert.deepEqual(state.previewWidths,[])
     await page.mouse.up()
@@ -1062,8 +1044,9 @@ test('a crowded document toolbar keeps all controls and review overlays reachabl
   await documentToggle.tap()
   await changes.getByRole('button',{name:'View document'}).tap()
   await button('Comments').waitFor()
-  await button('Show 1 unsent feedback item in chat').waitFor()
-  await exportButton.tap()
+  await page.locator('#chat-review-queue').getByText('Unsent · 1 comment',{exact:true}).waitFor()
+  await actions.tap()
+  await button('Export to Google Docs').tap()
   await copy.getByText('Delivery retry design · Version 2',{exact:true}).waitFor()
   if (process.env.DOC01_SCREENSHOT_DIR) {
     await page.screenshot({path:join(process.env.DOC01_SCREENSHOT_DIR,'compact-reopened-export.png')})
@@ -1095,7 +1078,7 @@ test('saved sessions preview without launching an agent and continue by their or
   const firstListing=new Promise(resolve=>{releaseListing=resolve})
   const listExternal=state.listExternal
   state.listExternal=async args=>{await firstListing;return listExternal(args)}
-  await revealComposerTools(page)
+  await showComposerTools(page)
   await open.click()
   await picker.locator('[aria-busy="true"] .skeleton-row').first().waitFor()
   const frame=()=>picker.evaluate(dialog=>{
@@ -1123,21 +1106,21 @@ test('saved sessions preview without launching an agent and continue by their or
   await page.locator('#prompt:not([readonly])').waitFor()
   assert.equal(state.submissions.length,0)
   const rows=page.getByRole('navigation',{name:'Sessions',exact:true})
-  await revealSessions(page)
+  await showSessions(page)
   await rows.getByRole('button',{name:'Keep this unsent draft',exact:true}).click()
   assert.equal(await prompt.inputValue(),'Keep this unsent draft')
-  await revealComposerTools(page)
+  await showComposerTools(page)
   await open.click()
   await picker.getByRole('button',{name:'More sessions'}).click()
   await picker.getByRole('button',{name:/Saved delivery analysis/}).click()
   await proceed.click()
   await page.locator('#prompt:not([readonly])').waitFor()
-  await revealSessions(page)
+  await showSessions(page)
   assert.equal(await rows.getByRole('button',{name:'Saved delivery analysis',exact:true}).count(),1)
   await page.reload()
   const restoredMessage=page.locator('#messages').getByText('The webhook falls back to email.')
   await restoredMessage.waitFor({state:'attached'})
-  await revealFolioChat(page)
+  await showTranscript(page)
   await restoredMessage.waitFor()
 
   await prompt.fill('Follow up on delivery.')
@@ -1359,7 +1342,7 @@ test('two running chats route input to separate agents in different folders',asy
   await page.locator('#open').click()
   await page.locator('#browse').click()
   await page.locator('#agent-settings-trigger:enabled').waitFor({state:'attached'})
-  await revealComposerTools(page)
+  await showComposerTools(page)
   await setHarness(page,'claude')
   await page.locator('#prompt').fill('Explore mobile sync')
   await page.locator('#start').click()
@@ -1367,9 +1350,9 @@ test('two running chats route input to separate agents in different folders',asy
   const launches=state.submissions
   assert.deepEqual(launches.map(launch=>launch.harness),['codex','claude'])
   assert.notEqual(...launches.map(launch=>state.bindings.get(launch.sessionId)))
-  await revealFolioChat(page)
+  await showTranscript(page)
   await page.getByText('Mobile response').waitFor()
-  await revealSessions(page)
+  await showSessions(page)
   await page.locator('.session-row').filter({hasText:'Explore mobile sync'}).waitFor()
   await page.locator('.session-row').filter({hasText:'Review delivery retries'}).click()
   assert.equal(await page.getByText('Mobile response').count(),0)
@@ -1389,7 +1372,7 @@ test('drafts, recent folder picks and the active chat survive reopening',async t
   await page.reload()
   await page.locator('#prompt:not([readonly])').waitFor()
   assert.equal(await page.locator('#prompt').inputValue(),'Second draft')
-  await revealSessions(page)
+  await showSessions(page)
   await page.locator('.session-row').last().click()
   assert.equal(await page.locator('#prompt').inputValue(),'First draft')
 })
@@ -1772,8 +1755,8 @@ test('the document takes most of the shared workspace while chat stays usable',a
   const doc=page.getByRole('complementary',{name:'Session document',exact:true})
   const layout=page.locator('.workspace-view')
   const composer=page.locator('.composer')
-  await revealFolioChat(page)
-  await revealComposerTools(page)
+  await showTranscript(page)
+  await showComposerTools(page)
   for (const viewport of [{width:1440,height:900},{width:900,height:580}]) {
     await page.setViewportSize(viewport)
     const [area,chatPane,docPane,spacing]=await Promise.all([
@@ -1845,7 +1828,7 @@ test('the composer shows confirmed settings and reloads pending approval with th
   assert.equal(await permission.isVisible(),false)
   await page.reload()
   await page.locator('#prompt:not([readonly])').waitFor()
-  await revealComposerTools(page)
+  await showComposerTools(page)
   await modelPill(page).getByText('Codex default',{exact:true}).waitFor()
   assert.equal(await page.getByText(/awaits confirmation/i).count(),0)
   await prompt.fill('Review the route')
@@ -1884,7 +1867,7 @@ test('the composer shows confirmed settings and reloads pending approval with th
     requests:[{id:'confirm',kind:'approval',title:'Allow file changes',detail:'docs/delivery.md',allow:true}],
   })
   await page.getByText('Waiting for your input',{exact:true}).waitFor()
-  await revealComposerTools(page)
+  await showComposerTools(page)
   await trigger.click()
   await panel.getByText('Current turn · Ask when requested',{exact:true}).waitFor()
   await panel.getByText('Current turn · fixture-rerouted',{exact:true}).waitFor()
@@ -2250,6 +2233,7 @@ test('Find follows focus and deleting a view releases its global listeners and o
       }
     }
   })
+  await showSessions(page)
   await page.locator('#new-session').click()
   const id=await page.evaluate(()=>sessionStorage.getItem('workspace.activeSession'))
   await page.locator('[data-actions="'+id+'"]').click()
@@ -2326,8 +2310,10 @@ test('the document ends at its content and reviews pending changes separately',a
   }
   await assertReadingEnd()
   assert.equal(await button('Changes').isVisible(),false)
+  await button('Show chat').click()
+  await assertReadingEnd()
   await screenshot('01-normal-empty')
-  await button('Expand review').click()
+  await button('Close chat').click()
   await assertReadingEnd()
   await screenshot('02-expanded-empty')
 
@@ -2468,7 +2454,7 @@ test('text selection offers comments, chat references and a reviewable Backspace
   assert.match(sent,/\[@2\] Comment on Document/)
   assert.match(sent,/\[@3\] Comment on Document[\s\S]*Related to \[@2\] please explain/)
   assert.doesNotMatch(sent,/\[@4\] Suggestion for Document/)
-  await showReviewTranscript(page)
+  await showTranscript(page)
   await page.locator('.sent-draft mark').getByText('[@1]',{exact:true}).waitFor()
   state.complete(0)
   await page.locator('#stop').waitFor({state:'hidden'})
@@ -2708,7 +2694,8 @@ test('a diagram edge can be added to the chat composer from its toolbar',{timeou
   const references=page.getByRole('list',{name:'Document references'})
   await references.getByText('Email queued',{exact:true}).waitFor()
   await page.getByText('Unsent · 1 suggestion',{exact:true}).waitFor()
-  assert.equal(await page.locator('.document').isVisible(),false)
+  assert.equal(await page.locator('.document').isVisible(),true)
+  assert.equal(await page.locator('#prompt:focus').count(),1)
   await page.keyboard.type('Rename this edge.')
   await page.getByRole('button',{name:'Send message'}).click()
   const {prompt:sent}=await state.accept(0,{remote:'thread'})
@@ -3060,7 +3047,7 @@ test('shared comment follow-ups queue in chat, survive reload and publish on Sen
   recordAccepted(sent.userItem)
   await state.emitArtifact()
   state.complete(1,[{id:'response',kind:'assistant',text:'I reviewed the additional feedback.'}])
-  await showReviewTranscript(page)
+  await showTranscript(page)
   await page.getByText('I reviewed the additional feedback.',{exact:true}).waitFor()
   const replies=sent.userItem.references.filter(item=>item.replyToCommentId)
   assert.equal(sent.userItem.displayText,instruction)
@@ -5006,7 +4993,7 @@ test('reviewing the revised first draft saves the target edit and agent reply to
   await page.mouse.click(shaft.x,shaft.y)
   const toolbar=page.getByRole('group',{name:'Document review actions'})
   await toolbar.getByRole('button',{name:'Comment',exact:true}).click()
-  const editor=page.locator('#selection-review')
+  const editor=page.locator('#document-feedback')
   await editor.getByRole('textbox').fill('Name what is being queued.')
   await editor.getByRole('button',{name:'Save comment',exact:true}).click()
   await page.getByRole('button',{name:'Send message',exact:true}).click()
@@ -5676,7 +5663,7 @@ test('a shared selection follows its occurrence and detaches when an identical p
   const button=(scope,name)=>scope.getByRole('button',{name,exact:true})
   const paragraphs=page.locator('#body p').filter({hasText:quote+ending})
   const actions=page.getByRole('group',{name:'Document review actions'})
-  const editor=page.locator('#selection-review')
+  const editor=page.locator('#document-feedback')
   const comments=page.getByRole('region',{name:'Comments',exact:true})
   const comment='When should the north delivery retry?'
   await paragraphs.first().dblclick({position:{x:17,y:10}})

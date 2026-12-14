@@ -1,7 +1,7 @@
 export async function showTranscript(page) {
-  const messages=page.locator('#messages')
-  if (!await messages.isVisible()) await page.locator('#document-chat').click()
-  await messages.waitFor()
+  const toggle=page.locator('#document-chat[aria-expanded="false"]')
+  if (await toggle.isVisible()) await toggle.click()
+  await page.getByRole('region',{name:'Agent chat',exact:true}).waitFor()
 }
 
 export async function showSessions(page) {

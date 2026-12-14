@@ -1476,6 +1476,8 @@ createInterface({input:process.stdin}).on('line',line=>{
     assert.equal(outcome,'Rendered without a view at '+rememberedWidth+' px.')
     const reopened = await browserContext.newPage()
     await reopened.goto('http://127.0.0.1:' + server.httpServer.address().port)
+    await reopened.locator('#artifact-title').waitFor()
+    await showTranscript(reopened)
     await reopened.getByText(outcome,{exact:true}).waitFor()
     await reopened.locator('#version').getByText('Version 2',{exact:true}).waitFor()
     if (process.env.HEADLESS_PREVIEW_SCREENSHOT_DIR) {

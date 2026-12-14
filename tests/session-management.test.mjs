@@ -201,7 +201,7 @@ test('design search isolates same-named workspaces through rename, archive and r
   await showSessions(page)
   const actions=button('Actions for Retry limits',sidebar)
   await actions.focus()
-  await page.locator('#document-chats [aria-current="true"]').waitFor()
+  await page.locator('#document-chats [aria-current="true"]').waitFor({state:'attached'})
   assert.ok(await actions.evaluate(el=>el===document.activeElement),'finishing the document open preserves sidebar focus')
   await page.keyboard.press('Enter')
   await button('Rename',dialog).press('Enter')

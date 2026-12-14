@@ -48,7 +48,8 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
       const subagents=page.getByRole('button',{name:/^Subagents, /})
       await page.getByRole('button',{name:'Subagents, 2 total, 1 running',exact:true}).waitFor()
       assert.equal(await page.locator('#messages').getByText('Retry coverage matches the policy.').count(),0)
-      await exact(page,'Expand review').click()
+      await exact(page,'Show chat').waitFor()
+      assert.equal(await page.locator('#messages').isVisible(),false)
       const document=page.getByRole('complementary',{name:'Session document'})
       const docScroll=document.locator('.scroll')
       await docScroll.evaluate(node=>{node.scrollTop=1150})
@@ -71,7 +72,8 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
 
       await writeFile(join(repo,'request-input'),'go')
       await page.getByRole('button',{name:'Subagents, 2 total, 1 needs input',exact:true}).waitFor()
-      assert.equal(await page.locator('.workspace-view').evaluate(node=>node.classList.contains('review-focus')),true)
+      assert.equal(await document.isVisible(),true)
+      assert.equal(await page.locator('#messages').isVisible(),false)
       assert.equal(await docScroll.evaluate(node=>node.scrollTop),before)
       if (shots) await page.screenshot({path:join(shots,provider+'-attention.png')})
 
@@ -155,6 +157,7 @@ for (const [provider,label] of [['codex','Codex'],['claude','Claude Code']]) {
 
       await page.reload()
       await page.getByRole('button',{name:'Subagents, 2 total',exact:true}).waitFor()
+      await exact(page,'Show chat').click()
       await prompt.fill('Continue the parent conversation.')
       await exact(page,'Send message').click()
       await page.getByText('The parent chat resumed.',{exact:true}).waitFor()

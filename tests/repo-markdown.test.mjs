@@ -217,11 +217,11 @@ else {
     await page.locator('#repository-git-status').getByText(/ · Clean$/).waitFor()
     await open(page,'Retry worker design')
     assert.equal(await page.locator('#session-title').isVisible(),false)
-    await showSessions(page)
-    const initialChat=getButton(page,'Retry worker design Codex')
+    const initialChat=page.locator('#document-chats button[aria-current=true]')
+    await initialChat.waitFor({state:'attached'})
+    assert.equal(await initialChat.isVisible(),false)
     assert.equal(await initialChat.getAttribute('aria-current'),'true')
     assert.equal(await initialChat.locator('small').textContent(),'Codex')
-    await getButton(page,'Close sessions').click()
     assert.equal(await page.locator('#document-path').getAttribute('title'),relative)
     assert.equal(await page.locator('[data-diagram-element="worker"]').getAttribute('data-diagram-label'),'Retry worker')
     assert.equal(await page.getByRole('link',{name:'Captured source'}).getAttribute('href'),href)
@@ -283,7 +283,7 @@ else {
 
     await page.setViewportSize({width:820,height:860})
     await showComposerTools(page)
-    const controls=await margin.locator('.composer-tools').evaluate(toolbar=>{
+    const controls=await page.locator('.composer-tools').evaluate(toolbar=>{
       const workspace=toolbar.querySelector('#repo')
       const actions=toolbar.closest('.composer')
       const repository=toolbar.parentElement.querySelector('#repository-git-label')
@@ -344,12 +344,12 @@ else {
     const activeChat=await firstChat.getAttribute('aria-current')==='true' ? firstChat : secondChat
     const otherChat=activeChat===firstChat ? secondChat : firstChat
     await second.setViewportSize({width:390,height:844})
-    const [firstChip,secondChip,version]=await Promise.all([
-      firstChat.boundingBox(), secondChat.boundingBox(), second.locator('#version').boundingBox(),
+    const [firstChip,secondChip,newChat]=await Promise.all([
+      firstChat.boundingBox(), secondChat.boundingBox(), second.locator('#new-chat-on-document').boundingBox(),
     ])
     const midline=box=>box.y+box.height/2
     assert.equal(firstChip.y,secondChip.y)
-    assert.ok(Math.abs(midline(firstChip)-midline(version))<2,'chat controls share the version row')
+    assert.ok(Math.abs(midline(firstChip)-midline(newChat))<2,'attached chats and the new chat action share one row')
     const activeId=await activeChat.getAttribute('data-session-id')
     const otherId=await otherChat.getAttribute('data-session-id')
     const activeSession=async id=>second.waitForFunction(expected=>sessionStorage.getItem('workspace.activeSession')===expected,id)
@@ -784,7 +784,6 @@ test('an unsaved document keeps its title, shared comments and selected agent ac
   await page.locator('#agent-settings-trigger:enabled').waitFor({state:'attached'})
   assert.equal(await page.locator('#open').isEnabled(),false)
   assert.equal(await page.locator('#repo').textContent(),'backfill')
-  await showComposerTools(page)
   await setHarness(page,'claude')
   await showSessions(page)
   await row(original).click()
@@ -948,7 +947,6 @@ createInterface({input:process.stdin}).on('line',line=>{
     await page.getByRole('button',{name:'New chat on this document',exact:true}).click()
     await page.waitForFunction(id=>sessionStorage.getItem('workspace.activeSession')!==id,originalSession)
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
-    await showComposerTools(page)
     await setHarness(page,'claude')
     await page.locator('#version').getByText('Version 2',{exact:true}).waitFor()
 
@@ -1942,6 +1940,7 @@ createInterface({input:process.stdin}).on('line',line=>{
     await prompt.waitFor()
   }
   const showDocument=async()=>{
+    if (await button('Close chat').isVisible()) await button('Close chat').click()
     if (!await page.locator('#body').isVisible() && !await sidebar.isVisible()) {
       await button('Document').click()
     }
