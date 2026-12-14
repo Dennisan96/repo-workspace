@@ -15,11 +15,10 @@ export const nodeKinds={
   decision:{label:'Decision'},
   terminal:{label:'Start / End'},
 }
-export const edgeStyles={solid:'Solid',dashed:'Dashed',bidirectional:'Bidirectional'}
+const edgeStyles=/** @type {const} */ (['solid','dashed','bidirectional'])
 
 const GROUP_GAP=24
 let nextMarker=0
-const flowScenes=new WeakMap()
 
 function validLayout(layout,edges) {
   if (!layout || typeof layout!=='object' || Array.isArray(layout) || !hasFields(layout,['main_path','return_edges'])) return false
@@ -41,7 +40,7 @@ function validLayout(layout,edges) {
 }
 
 /** @typedef {{id:string,label:string,kind?:keyof typeof nodeKinds,position?:[number,number]}} WorkspaceDiagramNode */
-/** @typedef {{id:string,from:string,to:string,label?:string,style?:keyof typeof edgeStyles}} WorkspaceDiagramEdge */
+/** @typedef {{id:string,from:string,to:string,label?:string,style?:(typeof edgeStyles)[number]}} WorkspaceDiagramEdge */
 /** @typedef {{id:string,type?:'flow',title?:string,nodes:WorkspaceDiagramNode[],edges:WorkspaceDiagramEdge[],groups?:{id:string,label:string,nodes:string[]}[],layout?:{main_path?:string[],return_edges?:string[]}}} FlowDiagram */
 
 /** @returns {FlowDiagram|null} */
@@ -77,7 +76,7 @@ function parseFlow(diagram) {
     if (!edge || !validId(edge.id) || edges.has(edge.id)
       || !nodes.has(edge.from) || !nodes.has(edge.to)
       || (edge.label!=null && !validText(edge.label))
-      || (Object.hasOwn(edge,'style') && (typeof edge.style!=='string' || !Object.hasOwn(edgeStyles,edge.style)))
+      || (Object.hasOwn(edge,'style') && (typeof edge.style!=='string' || !edgeStyles.includes(edge.style)))
       || !hasFields(edge,['id','from','to','label','style'])) return null
     edges.set(edge.id,edge)
   }
@@ -371,31 +370,6 @@ function badgeCutout({x,y,width,height}) {
     h ${-w} a ${r} ${r} 0 0 1 ${-r} ${-r} v ${-h} a ${r} ${r} 0 0 1 ${r} ${-r} Z`
 }
 
-function setGeometry(element,geometry) {
-  for (const [name,value] of Object.entries(geometry)) {
-    const next=String(value)
-    if (element.getAttribute(name)!==next) element.setAttribute(name,next)
-  }
-}
-
-function placeLabel(label,x,y,lineHeight) {
-  if (x===Number(label.getAttribute('x')) && y===Number(label.getAttribute('y'))) return
-  setGeometry(label,{x,y})
-  for (const [index,line] of [...label.children].entries()) {
-    setGeometry(line,{x,y:y+(index-(label.children.length-1)/2)*lineHeight})
-  }
-}
-
-function placeNode(node,{x,y}) {
-  const label=node.querySelector('text')
-  const icon=node.querySelector('.workspace-diagram-kind')
-  const shape=node.querySelector('[data-diagram-anchor]')
-  const diamond=shape.tagName==='polygon'
-  setGeometry(shape,nodeShapePosition(x,y,diamond))
-  if (icon) setGeometry(icon,{transform:kindPosition(x,y)})
-  placeLabel(label,icon ? x+11 : x,y,diamond?15:18)
-}
-
 function nodeShapePosition(x,y,diamond) {
   const halfWidth=NODE_WIDTH/2,halfHeight=NODE_HEIGHT/2
   return diamond
@@ -412,22 +386,13 @@ function drawGroup(scene,group,positions,bounds) {
   const width=Math.max(...nodes.map(node=>node.x))+NODE_WIDTH/2+12-x
   const height=Math.max(...nodes.map(node=>node.y))+NODE_HEIGHT/2+12-y
   bounds.push({x:x-8,y:y-8},{x:x+width+8,y:y+height+8})
-  let element=scene.groups.get(group.id)
-  if (!element) {
-    element=svgElement('g',{class:'workspace-diagram-group','aria-hidden':'true'})
-    element.append(
-      svgElement('title',{},group.label),
-      svgElement('rect',{rx:10,class:'workspace-diagram-group-box'}),
-      svgElement('text',{class:'workspace-diagram-group-label'}),
-    )
-    scene.groups.set(group.id,element)
-    scene.fragment.append(element)
-  }
-  const [,box,label]=element.children
-  setGeometry(box,{x,y,width,height})
-  setGeometry(label,{x:x+10,y:y+15})
-  const text=shorten(group.label,width-20)
-  if (label.textContent!==text) label.textContent=text
+  const element=svgElement('g',{class:'workspace-diagram-group','aria-hidden':'true'})
+  element.append(
+    svgElement('title',{},group.label),
+    svgElement('rect',{x,y,width,height,rx:10,class:'workspace-diagram-group-box'}),
+    svgElement('text',{x:x+10,y:y+15,class:'workspace-diagram-group-label'},shorten(group.label,width-20)),
+  )
+  scene.fragment.append(element)
 }
 
 function createFlowScene(diagram) {
@@ -448,44 +413,47 @@ function createFlowScene(diagram) {
     defs.append(cutouts)
     clipUrl=`url(#${clipId})`
   }
-  return {fragment,markerUrl:`url(#${markerId})`,clip,clipUrl,groups:new Map(),edges:new Map(),nodes:new Map()}
+  return {fragment,markerUrl:`url(#${markerId})`,clip,clipUrl}
 }
 
-function drawEdge(scene,edge,from,to,interactive) {
+function drawEdge(scene,edge,from,to,interactive,{path,candidates},occupied,bounds,cutouts) {
   const label=edge.label || ''
   const arrow=edge.style==='bidirectional'?' ↔ ':' → '
   const endpoints=from.label+arrow+to.label
   const name=label.trim() || endpoints
-  const element=target('edge',edge.id,label,name,interactive,label.trim() ? endpoints : '',true)
+  const element=target('edge',edge.id,label,name,interactive,label.trim() ? endpoints : '')
   const {clipUrl,markerUrl}=scene
-  const hit=interactive && svgElement('path',{class:'workspace-diagram-edge-hit','clip-path':clipUrl})
-  if (hit) element.append(hit)
+  if (interactive) element.append(svgElement('path',{d:path,class:'workspace-diagram-edge-hit','clip-path':clipUrl}))
   const wireClass='workspace-diagram-wire'+(edge.style==='dashed'?' workspace-diagram-wire-dashed':'')
-  const wire=svgElement('path',{class:wireClass,'marker-end':markerUrl,'clip-path':clipUrl,
-    ...(edge.style==='bidirectional'?{'marker-start':markerUrl}:{})})
-  element.append(wire)
+  element.append(svgElement('path',{d:path,class:wireClass,'marker-end':markerUrl,'clip-path':clipUrl,
+    ...(edge.style==='bidirectional'?{'marker-start':markerUrl}:{})}))
   scene.fragment.append(element)
   if (!label.trim()) {
-    const anchor=svgElement('circle',{r:9,fill:'transparent','data-diagram-anchor':''})
-    element.append(anchor)
-    return {hit,wire,anchor}
+    const {x:cx,y:cy}=candidates[0]
+    element.append(svgElement('circle',{cx,cy,r:9,fill:'transparent','data-diagram-anchor':''}))
+    return
   }
   const lines=labelLines(name,146)
-  const anchor=svgElement('rect',{rx:BADGE_RADIUS,class:'workspace-diagram-edge-badge','data-diagram-anchor':''})
-  element.append(anchor)
-  drawLabel(element,lines,0,0,13,'workspace-diagram-edge-label')
-  return {hit,wire,anchor,label:element.lastElementChild,leader:null,
-    width:Math.max(...lines.map(textWidth))+16,height:lines.length===1?22:36}
+  // A centered badge needs room for both arrowheads in a narrow gap.
+  const clearance=edge.style==='bidirectional'?18:6
+  const badge=badgePosition(candidates,Math.max(...lines.map(textWidth))+16,lines.length===1?22:36,occupied,clearance)
+  const {x,y,width,height,anchor}=badge
+  occupied.push(badge)
+  cutouts.push(badgeCutout(badge))
+  bounds.push({x:x-width/2-8,y:y-height/2-8},{x:x+width/2+8,y:y+height/2+8})
+  if (Math.abs(x-anchor.x)>width/2 || Math.abs(y-anchor.y)>height/2) {
+    element.append(svgElement('path',{d:`M ${point(anchor)} L ${point(badge)}`,class:'workspace-diagram-badge-leader','clip-path':clipUrl}))
+  }
+  element.append(svgElement('rect',{x:x-width/2,y:y-height/2,width,height,rx:BADGE_RADIUS,
+    class:'workspace-diagram-edge-badge','data-diagram-anchor':''}))
+  drawLabel(element,lines,x,y,13,'workspace-diagram-edge-label')
 }
 
-export function renderFlow(svg,diagram,interactive,{keepFrame=false,editable=false,frame=undefined}={}) {
+function renderFlow(svg,diagram,interactive) {
   const mainEdges=new Set(diagram.layout?.main_path)
   const returnEdges=new Set(diagram.layout?.return_edges)
   const {positions,width,height}=layout(diagram,mainEdges,returnEdges)
-  // During a drag only positions change. Keep event targets, focus, selection,
-  // and fragment IDs attached while the full routing calculation runs again.
-  const existing=keepFrame && flowScenes.get(svg)
-  const scene=existing || createFlowScene(diagram)
+  const scene=createFlowScene(diagram)
   const cutouts=[]
   const groups=new Map()
   for (const edge of diagram.edges) {
@@ -494,8 +462,7 @@ export function renderFlow(svg,diagram,interactive,{keepFrame=false,editable=fal
     groups.get(key).push(edge.id)
   }
   const occupied=[...positions.values()].map(node=>({...node,width:NODE_WIDTH,height:NODE_HEIGHT}))
-  const canvasRight=editable ? Math.max(320,...occupied.map(node=>node.x+NODE_WIDTH/2+GUTTER)) : width
-  const bounds=[{x:0,y:0},{x:canvasRight,y:editable?Math.max(280,height+88):height}]
+  const bounds=[{x:0,y:0},{x:width,y:height}]
   for (const group of diagram.groups || []) drawGroup(scene,group,positions,bounds)
   const leftNode=Math.min(0,...occupied.map(node=>node.x-NODE_WIDTH/2-GUTTER))
   const rightNode=Math.max(width,...occupied.map(node=>node.x+NODE_WIDTH/2+GUTTER))
@@ -510,62 +477,28 @@ export function renderFlow(svg,diagram,interactive,{keepFrame=false,editable=fal
     const from=positions.get(edge.from),to=positions.get(edge.to)
     const group=groups.get(pairKey(edge))
     const lane=mainEdges.has(edge.id) ? 0 : group.indexOf(edge.id)-(group.length-1)/2
-    const {path,candidates,bounds:pathBounds}=route(from,to,ports.get(edge.id),lane,sideLanes,leftNode,rightNode,returnEdges.has(edge.id))
-    let parts=scene.edges.get(edge.id)
-    if (!parts) {
-      parts=drawEdge(scene,edge,from,to,interactive)
-      scene.edges.set(edge.id,parts)
-    }
-    bounds.push(...pathBounds)
-    if (parts.hit) setGeometry(parts.hit,{d:path})
-    setGeometry(parts.wire,{d:path})
-    if (!parts.label) {
-      const {x,y}=candidates[0]
-      setGeometry(parts.anchor,{cx:x,cy:y})
-      continue
-    }
-    // A centered badge needs room for both arrowheads in a narrow gap.
-    const clearance=edge.style==='bidirectional'?18:6
-    const badge=badgePosition(candidates,parts.width,parts.height,occupied,clearance)
-    const {x,y,width,height,anchor}=badge
-    occupied.push(badge)
-    cutouts.push(badgeCutout(badge))
-    bounds.push({x:x-width/2-8,y:y-height/2-8},{x:x+width/2+8,y:y+height/2+8})
-    if (Math.abs(x-anchor.x)>width/2 || Math.abs(y-anchor.y)>height/2) {
-      parts.leader ||= svgElement('path',{class:'workspace-diagram-badge-leader','clip-path':scene.clipUrl})
-      setGeometry(parts.leader,{d:`M ${point(anchor)} L ${point(badge)}`})
-      if (!parts.leader.parentNode) parts.anchor.before(parts.leader)
-    } else {
-      parts.leader?.remove()
-    }
-    setGeometry(parts.anchor,{x:x-width/2,y:y-height/2,width,height})
-    placeLabel(parts.label,x,y,13)
+    const geometry=route(from,to,ports.get(edge.id),lane,sideLanes,leftNode,rightNode,returnEdges.has(edge.id))
+    bounds.push(...geometry.bounds)
+    drawEdge(scene,edge,from,to,interactive,geometry,occupied,bounds,cutouts)
   }
-  if (existing) {
-    for (const [id,node] of scene.nodes) placeNode(node,positions.get(id))
-  } else {
-    const groupLabels=new Map((diagram.groups || []).flatMap(group=>group.nodes.map(id=>[id,group.label])))
-    for (const {id,label,kind} of diagram.nodes) {
-      const {x,y}=positions.get(id)
-      const semantic=nodeKinds[kind]
-      const description=[semantic?.label,groupLabels.get(id)].filter(Boolean).join(' · ')
-      const element=target('node',id,label,label,interactive,description,true)
-      const diamond=kind==='decision'
-      const geometry=nodeShapePosition(x,y,diamond)
-      element.append(svgElement(diamond?'polygon':'rect',{
-        ...geometry,...(!diamond?{width:NODE_WIDTH,height:NODE_HEIGHT,rx:kind==='terminal'?NODE_HEIGHT/2:9}:{}),
-        class:'workspace-diagram-node-box','data-diagram-anchor':'',...(semantic && !semantic.path?{'data-diagram-node-kind':kind}:{}),
-      }))
-      if (semantic?.path) element.append(svgElement('path',{d:semantic.path,transform:kindPosition(x,y),class:'workspace-diagram-kind',
-        'data-diagram-node-kind':kind,'aria-hidden':'true'}))
-      // Keep wrapped labels within the narrower area above and below the center.
-      const maxWidth=diamond ? (textWidth(label)<=126?126:86) : NODE_WIDTH-(semantic?.path?43:kind==='terminal'?40:22)
-      drawLabel(element,labelLines(label,maxWidth),x+(semantic?.path?11:0),y,diamond?15:18,'workspace-diagram-node-label')
-      scene.nodes.set(id,element)
-      scene.fragment.append(element)
-    }
-    svg.replaceChildren(scene.fragment)
-    flowScenes.set(svg,scene)
+  const groupLabels=new Map((diagram.groups || []).flatMap(group=>group.nodes.map(id=>[id,group.label])))
+  for (const {id,label,kind} of diagram.nodes) {
+    const {x,y}=positions.get(id)
+    const semantic=nodeKinds[kind]
+    const description=[semantic?.label,groupLabels.get(id)].filter(Boolean).join(' · ')
+    const element=target('node',id,label,label,interactive,description)
+    const diamond=kind==='decision'
+    const geometry=nodeShapePosition(x,y,diamond)
+    element.append(svgElement(diamond?'polygon':'rect',{
+      ...geometry,...(!diamond?{width:NODE_WIDTH,height:NODE_HEIGHT,rx:kind==='terminal'?NODE_HEIGHT/2:9}:{}),
+      class:'workspace-diagram-node-box','data-diagram-anchor':'',...(semantic && !semantic.path?{'data-diagram-node-kind':kind}:{}),
+    }))
+    if (semantic?.path) element.append(svgElement('path',{d:semantic.path,transform:kindPosition(x,y),class:'workspace-diagram-kind',
+      'data-diagram-node-kind':kind,'aria-hidden':'true'}))
+    // Keep wrapped labels within the narrower area above and below the center.
+    const maxWidth=diamond ? (textWidth(label)<=126?126:86) : NODE_WIDTH-(semantic?.path?43:kind==='terminal'?40:22)
+    drawLabel(element,labelLines(label,maxWidth),x+(semantic?.path?11:0),y,diamond?15:18,'workspace-diagram-node-label')
+    scene.fragment.append(element)
   }
   const left=Math.floor(Math.min(...bounds.map(item=>item.x))),top=Math.floor(Math.min(...bounds.map(item=>item.y)))
   const viewWidth=Math.ceil(Math.max(...bounds.map(item=>item.x)))-left
@@ -574,65 +507,10 @@ export function renderFlow(svg,diagram,interactive,{keepFrame=false,editable=fal
     // Invisible hit strokes use the same gaps as the visible wires, so a badge
     // retains priority even when another edge is drawn after it.
     const outer=`M ${left} ${top} h ${viewWidth} v ${viewHeight} h ${-viewWidth} Z`
-    setGeometry(scene.clip,{d:[outer,...cutouts].join(' ')})
+    scene.clip.setAttribute('d',[outer,...cutouts].join(' '))
   }
-  if (!keepFrame) {
-    if (frame) frame.bounds={left,top,right:left+viewWidth,bottom:top+viewHeight}
-    else setDiagramFrame(svg,left,top,viewWidth,viewHeight)
-  }
-}
-
-// Nodes use a fixed footprint. Preview that footprint at a free position in
-// the resulting layout so adding an unconnected node cannot cover a neighbor.
-export function diagramDrawBox(svg,diagram,viewport) {
-  const frame=svgElement('rect',{class:'diagram-draw-box','aria-hidden':'true',width:NODE_WIDTH,height:NODE_HEIGHT,rx:9})
-  const newNode={id:crypto.randomUUID(),label:'New node'}
-  const positions=layout({...diagram,nodes:[...diagram.nodes,newNode]},new Set(diagram.layout?.main_path),
-    new Set(diagram.layout?.return_edges)).positions
-  positions.delete(newNode.id)
-  const occupied=[...positions.values()]
-  svg.append(frame)
-  function nearest(x,y,limits) {
-    const {left=-MAX_NODE_COORDINATE,right=MAX_NODE_COORDINATE,top=-MAX_NODE_COORDINATE,bottom=MAX_NODE_COORDINATE}=limits || {}
-    if (left>right || top>bottom) return
-    const [requestedX,requestedY]=boundDiagramPosition(x,y)
-    const cx=Math.max(left,Math.min(right,requestedX)), cy=Math.max(top,Math.min(bottom,requestedY))
-    // A free rectangle's nearest center is either the requested center or
-    // aligned with a neighboring rectangle's expanded boundary on each axis.
-    const xs=new Set([cx]),ys=new Set([cy])
-    for (const node of occupied) {
-      xs.add(Math.ceil(node.x+NODE_WIDTH+6)).add(Math.floor(node.x-NODE_WIDTH-6))
-      ys.add(Math.ceil(node.y+NODE_HEIGHT+6)).add(Math.floor(node.y-NODE_HEIGHT-6))
-    }
-    let position,distance=Infinity
-    for (const px of xs) for (const py of ys) {
-      const d=(px-requestedX)**2+(py-requestedY)**2
-      if (d>=distance || px<left || px>right || py<top || py>bottom) continue
-      if (occupied.some(node=>Math.abs(node.x-px)<NODE_WIDTH+6 && Math.abs(node.y-py)<NODE_HEIGHT+6)) continue
-      position=[px,py]
-      distance=d
-    }
-    return position
-  }
-  const limits=viewport && {
-    left:Math.max(-MAX_NODE_COORDINATE,Math.ceil(viewport.left+NODE_WIDTH/2+4)),
-    right:Math.min(MAX_NODE_COORDINATE,Math.floor(viewport.right-NODE_WIDTH/2-4)),
-    top:Math.max(-MAX_NODE_COORDINATE,Math.ceil(viewport.top+NODE_HEIGHT/2+4)),
-    bottom:Math.min(MAX_NODE_COORDINATE,Math.floor(viewport.bottom-NODE_HEIGHT/2-4)),
-  }
-  function place(x,y) {
-    const position=nearest(x,y,limits) || nearest(x,y) || boundDiagramPosition(x,y)
-    frame.setAttribute('x',position[0]-NODE_WIDTH/2)
-    frame.setAttribute('y',position[1]-NODE_HEIGHT/2)
-    return position
-  }
-  return {place,remove:()=>frame.remove()}
-}
-
-/** @returns {[number,number]} */
-export function boundDiagramPosition(x,y) {
-  const bounded=value=>Math.max(-MAX_NODE_COORDINATE,Math.min(MAX_NODE_COORDINATE,Math.round(value)))
-  return [bounded(x),bounded(y)]
+  svg.replaceChildren(scene.fragment)
+  setDiagramFrame(svg,left,top,viewWidth,viewHeight)
 }
 
 function describeFlow({nodes,edges}) {
@@ -648,7 +526,6 @@ function describeFlow({nodes,edges}) {
 /** @type {import('./registry.js').DiagramHandler<FlowDiagram>} */
 export const flowHandler={
   type:'flow',
-  editable:true,
   parse:parseFlow,
   render:renderFlow,
   describe:describeFlow,

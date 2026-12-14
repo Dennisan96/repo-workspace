@@ -117,7 +117,6 @@ function drawClassMarker(marker,relation,start) {
 /** @type {import('./registry.js').DiagramHandler<ClassDiagram>} */
 export const classHandler={
   type:'class',
-  editable:false,
   parse:parseClass,
   render(svg,{classes,relations},interactive) {
     const cards=classes.map(cls=>{

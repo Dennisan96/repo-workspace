@@ -17,9 +17,8 @@ import {validId,validText} from './shared.js'
  * @template {WorkspaceDiagram} T
  * @typedef {{
  *   type:string,
- *   editable:boolean,
  *   parse:(object:any)=>T|null,
- *   render:(svg:SVGSVGElement,diagram:T,interactive:boolean,options:{editable?:boolean,frame?:object})=>void,
+ *   render:(svg:SVGSVGElement,diagram:T,interactive:boolean)=>void,
  *   describe:(diagram:T)=>string,
  *   elementInfo:(diagram:T,kind:string,id:string)=>DiagramElementInfo|null,
  * }} DiagramHandler
@@ -53,10 +52,6 @@ export function isFlowDiagram(diagram) {
 
 export function diagramHandler(diagram) {
   return handlers.get(getDiagramType(diagram))
-}
-
-export function isDiagramEditable(diagram) {
-  return diagram!=null && diagramHandler(diagram)?.editable===true
 }
 
 /** @returns {WorkspaceDiagram|null} */

@@ -210,7 +210,7 @@ function describeSequence(diagram) {
 
 /** @type {import('./registry.js').DiagramHandler<SequenceDiagram>} */
 export const sequenceHandler={
-  type:'sequence',editable:false,parse:parseSequence,render:renderSequence,describe:describeSequence,
+  type:'sequence',parse:parseSequence,render:renderSequence,describe:describeSequence,
   elementInfo(diagram,kind,id) {
     if (kind==='message') {
       const message=diagram.messages.find(item=>item.id===id)

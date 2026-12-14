@@ -150,12 +150,11 @@ test('a review-only handler renders, describes, and selects components without a
   const result=await page.evaluate(async()=>{
     const {registerDiagramHandler}=await import('/src/diagrams/registry.js')
     const {drawLabel,labelLines,setDiagramFrame,svgElement,target}=await import('/src/diagrams/shared.js')
-    const {diagramElementInfo,describeDiagram,mountDiagramMarquee,mountDiagramNodeMove,parseDiagram,renderDiagram}=await import('/src/diagram.js')
-    const {diagramEditSummary,diagramElement,documentDiagram,documentMarkdown,hydrateDocumentDiagrams}=await import('/src/markdown.js')
-    const {prepareInlineEdit}=await import('/src/artifact-inline-edit.js')
+    const {diagramElementInfo,describeDiagram,mountDiagramMarquee,parseDiagram}=await import('/src/diagram.js')
+    const {diagramElement,documentDiagram,documentMarkdown,hydrateDocumentDiagrams}=await import('/src/markdown.js')
     const {renderDiagramPreview}=await import('/src/diagram-preview.js')
     registerDiagramHandler({
-      type:'review-fixture',editable:false,
+      type:'review-fixture',
       parse:object=>Array.isArray(object.components)?object:null,
       render(svg,{components},interactive) {
         setDiagramFrame(svg,0,0,320,120)
@@ -174,7 +173,6 @@ test('a review-only handler renders, describes, and selects components without a
       {id:'first',label:'First step'},{id:'second',label:'An unusually long label requiring truncation'},
     ]})
     const source=['```workspace-diagram',raw,'```'].join('\n')
-    const revised=source.replace('First step','New step')
     const viewer=document.createElement('section')
     viewer.style.width='360px'
     viewer.innerHTML=documentMarkdown.render(source)
@@ -184,17 +182,13 @@ test('a review-only handler renders, describes, and selects components without a
     const figure=viewer.querySelector('figure')
     const node=figure.querySelector('[data-diagram-element="first"]')
     const preview=await renderDiagramPreview(diagram,{panelWidth:360})
-    const move=mountDiagramNodeMove(viewer,{prepare:()=>{throw Error('Review-only node entered drag logic')}})
     mountDiagramMarquee(viewer,{allowed:()=>true,preview:()=>{},commit:parts=>{
       viewer.dataset.selected=parts.map(part=>part.dataset.diagramElement).join(',')
     }})
     return {
-      diagramType:figure.dataset.diagramType,editable:figure.dataset.diagramEditable,
-      editButton:!!renderDiagram(diagram,{editable:true}).querySelector('[data-diagram-edit]'),
-      keyshortcuts:node.getAttribute('aria-keyshortcuts'),keyboardMove:move.start(node),
+      diagramType:figure.dataset.diagramType,
+      tabIndex:node.tabIndex,
       element:diagramElement(diagram,'node','first'),info:diagramElementInfo(diagram,'node','first'),
-      summary:diagramEditSummary(source,revised,{start:1,before:raw,after:raw.replace('First step','New step')},true),
-      inlineError:prepareInlineEdit({key:'body',element:node,diagram:{diagramId:'review',elementKind:'node',elementId:'first'}},{source}).error,
       description:describeDiagram(diagram),crossings:preview.report.signals.edgeBoxCrossings,
       truncated:preview.report.signals.truncatedLabels,png:preview.png.slice(0,12),
       unknown:parseDiagram(raw.replace('review-fixture','unknown')),
@@ -202,9 +196,8 @@ test('a review-only handler renders, describes, and selects components without a
     }
   })
   assert.deepEqual(result,{
-    diagramType:'review-fixture',editable:'false',editButton:false,keyshortcuts:null,keyboardMove:false,
-    element:null,info:{id:'first',label:'First step'},summary:{diagramChanged:true},
-    inlineError:'This diagram is available for review.',
+    diagramType:'review-fixture',tabIndex:0,
+    element:null,info:{id:'first',label:'First step'},
     description:'First step / An unusually long label requiring truncation',crossings:[],
     truncated:[{kind:'node',id:'second'}],png:'iVBORw0KGgoA',unknown:null,empty:null,
   })
@@ -319,7 +312,7 @@ test('Gantt and quantitative charts render full dark and paper images with bound
       const parts=[...svg.querySelectorAll('[data-diagram-element]')].map(part=>{
         const {diagramKind:kind,diagramElement:id,diagramLabel:label}=part.dataset
         return {kind,id,label,info:diagramElementInfo(diagram,kind,id)?.label,
-          anchor:!!part.querySelector('[data-diagram-anchor]'),editable:part.hasAttribute('aria-keyshortcuts')}
+          anchor:!!part.querySelector('[data-diagram-anchor]'),tabIndex:part.tabIndex}
       })
       const laidOut=[...svg.querySelectorAll('text')].every(text=>{
         const box=text.getBBox()
@@ -329,7 +322,7 @@ test('Gantt and quantitative charts render full dark and paper images with bound
       const milestoneLabels=[...svg.querySelectorAll('.diagram-gantt-milestone-label')].map(node=>node.textContent)
       const dark=await renderDiagramPreview(diagram,{panelWidth:view.width+2})
       const paper=await renderDiagramImage(svg)
-      figures.push({parts,laidOut,thresholdBoxes,milestoneLabels,dark,paper,editable:figure.dataset.diagramEditable})
+      figures.push({parts,laidOut,thresholdBoxes,milestoneLabels,dark,paper})
     }
     const extreme={...lineFixture,categories:['Negative','Positive'],thresholds:[],
       series:[{id:'extreme',label:'Extreme values',values:[-Number.MAX_VALUE,Number.MAX_VALUE]}]}
@@ -340,10 +333,9 @@ test('Gantt and quantitative charts render full dark and paper images with bound
   assert.equal(result.acceptsInvalid,false)
   assert.equal(result.invalidCoordinates,false)
   assert.deepEqual(result.figures[0].milestoneLabels,['Feb 5, 12:00'])
-  for (const {parts,laidOut,thresholdBoxes,dark,paper,editable} of result.figures) {
-    assert.equal(editable,'false')
+  for (const {parts,laidOut,thresholdBoxes,dark,paper} of result.figures) {
     assert.equal(laidOut,true)
-    assert.ok(parts.every(({label,info,anchor,editable})=>label===info && anchor && !editable))
+    assert.ok(parts.every(({label,info,anchor,tabIndex})=>label===info && anchor && tabIndex===0))
     assert.ok(thresholdBoxes.every((y,i)=>i===0 || y-thresholdBoxes[i-1]>=20))
     assert.equal(dark.report.signals.horizontalOverflow,false)
     assert.equal(dark.report.signals.offscreenLabelCount,0)
